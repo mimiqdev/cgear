@@ -114,19 +114,21 @@ describe("Sidebar shell snapshot hydration", () => {
       };
       const rightEdge = (frame: { x: number; width: number }) => frame.x + frame.width;
 
-      const topicsToggle = findNode((node) => node.testID === "sidebar-topics-toggle");
-      const threadsToggle = findNode((node) => node.testID === "sidebar-threads-toggle");
+      const topicsSection = findNode((node) => node.testID === "sidebar-topics-section");
+      const threadsSection = findNode((node) => node.testID === "sidebar-threads-section");
+      const topicsRule = findNode((node) => node.testID === "sidebar-topics-rule");
+      const threadsRule = findNode((node) => node.testID === "sidebar-threads-rule");
       const completedHeader = findNode((node) =>
         (node.testID ?? "").startsWith("sidebar-topic-completed-header-"),
       );
       const completedArchive = findNode((node) =>
         (node.testID ?? "").startsWith("sidebar-topic-archive-completed-"),
       );
-      if (topicsToggle === null) {
-        throw new Error("sidebar-topics-toggle is not on screen");
+      if (topicsSection === null || threadsSection === null) {
+        throw new Error("Region section headers are not on screen");
       }
-      if (threadsToggle === null) {
-        throw new Error("sidebar-threads-toggle is not on screen");
+      if (topicsRule === null || threadsRule === null) {
+        throw new Error("Region hairline rules are not on screen");
       }
       if (completedHeader === null) {
         throw new Error("sidebar-topic-completed-header is not on screen");
@@ -134,10 +136,13 @@ describe("Sidebar shell snapshot hydration", () => {
       if (completedArchive === null) {
         throw new Error("sidebar-topic-archive-completed is not on screen");
       }
+      expect(app.count("id:sidebar-topics-toggle")).toBe(0);
+      expect(app.count("id:sidebar-threads-toggle")).toBe(0);
       const allTopicsBtn = frameOf(app, "sidebar-all-topics");
-      const topicsLabel = firstTextNode(topicsToggle);
-      const threadsLabel = firstTextNode(threadsToggle);
+      const topicsLabel = firstTextNode(topicsSection);
+      const threadsLabel = firstTextNode(threadsSection);
       const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
+      const workerGuide = frameOf(app, "topic-tree-guide-thread-worker-1");
       const leadTitle = firstTextNode(findNode((node) => node.testID === "sidebar-topic-topic-1")!);
       const emptyLeadNode = findNode((node) => node.testID === "sidebar-topic-topic-2")!;
       const emptyLeadTitle = firstTextNode(emptyLeadNode);
@@ -160,12 +165,18 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(nonTextHeaderChildren.length).toBe(1);
       const completedChevron = nonTextHeaderChildren[0]!;
 
-      // Strict left-to-right hierarchy: TOPICS toggle === THREADS toggle === Lead toggle < Completed chevron < label === active child title.
-      expect(topicsToggle.frame.x <= leadToggle.x).toBe(true);
-      expect(topicsToggle.frame.x).toBe(leadToggle.x);
-      expect(threadsToggle.frame.x).toBe(topicsToggle.frame.x);
+      // Strict left-to-right hierarchy: TOPICS label === THREADS label === Lead toggle < tree guide < Completed chevron < label === active child title.
+      expect(topicsLabel.frame.x).toBe(leadToggle.x);
       expect(threadsLabel.frame.x).toBe(topicsLabel.frame.x);
-      expect(threadsLabel.frame.x).toBe(leadTitle.frame.x);
+      expect(Math.abs(workerGuide.x - (leadToggle.x + leadToggle.width / 2)) <= 1).toBe(true);
+      expect(workerGuide.width).toBe(1);
+      // Hairline rules span strictly between region labels and right-side actions.
+      expect(topicsRule.frame.height).toBe(1);
+      expect(topicsRule.frame.x >= rightEdge(topicsLabel.frame)).toBe(true);
+      expect(rightEdge(topicsRule.frame) <= allTopicsBtn.x).toBe(true);
+      expect(threadsRule.frame.height).toBe(1);
+      expect(threadsRule.frame.x >= rightEdge(threadsLabel.frame)).toBe(true);
+      expect(rightEdge(threadsRule.frame) <= rightEdge(allTopicsBtn)).toBe(true);
       expect(completedChevron.frame.x > leadToggle.x).toBe(true);
       expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
       expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
@@ -178,10 +189,6 @@ describe("Sidebar shell snapshot hydration", () => {
 
       // Right-edge alignment across TOPICS "All", Completed archive button, and hovered thread row action.
       expect(Math.abs(rightEdge(allTopicsBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
-      // Both section headers keep one row height without a trailing action.
-      expect(frameOf(app, "sidebar-threads-section").height).toBe(
-        frameOf(app, "sidebar-topics-section").height,
-      );
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:archive-thread-thread-normal-1");
       const normalArchiveBtn = frameOf(app, "archive-thread-thread-normal-1");
@@ -252,7 +259,7 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
-  test("renders semantic Topic status instead of relative timestamps and collapses/expands THREADS (auto-expanding on search)", async () => {
+  test("renders semantic Topic status instead of relative timestamps and non-collapsible TOPICS/THREADS region rules", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
       width: 400,
@@ -260,7 +267,9 @@ describe("Sidebar shell snapshot hydration", () => {
     });
     try {
       await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:sidebar-topics-rule");
       await app.waitFor("id:sidebar-threads-section");
+      await app.waitFor("id:sidebar-threads-rule");
       await app.waitFor("id:thread-thread-normal-1");
 
       // Topic Lead rows show semantic live status (Running / Idle) instead of timestamps.
@@ -271,9 +280,11 @@ describe("Sidebar shell snapshot hydration", () => {
       const status1 = frameOf(app, "topic-status-topic-1");
       const status2 = frameOf(app, "topic-status-topic-2");
       expect(Math.abs((status1.x + status1.width) - (status2.x + status2.width)) <= 2).toBe(true);
-      expect(app.texts("id:sidebar-threads-toggle")).toEqual(["THREADS1"]);
-      expect(app.texts()).toContain("THREADS");
-      expect(app.texts()).toContain("1");
+      expect(app.count("id:sidebar-topics-toggle")).toBe(0);
+      expect(app.count("id:sidebar-threads-toggle")).toBe(0);
+      expect(app.texts()).toContain("TOPICS · 2");
+      expect(app.texts()).toContain("THREADS · 1");
+      expect(app.texts("id:sidebar-threads-section")).toEqual(["THREADS · 1"]);
       // Confirm Topic Lead rows do not render a relative timestamp while the regular thread still does.
       const relativeTimeRe = /^\d+[mhd]$|^now$/;
       const topicRowTexts = [
@@ -286,17 +297,40 @@ describe("Sidebar shell snapshot hydration", () => {
       // Only the single non-Topic regular thread (topic-1 worker is running, both Topic Leads show status) has a relative timestamp.
       expect(app.texts().filter((t) => relativeTimeRe.test(t)).length).toBe(1);
 
-      // Collapsing THREADS hides standalone threads; expanding shows them again.
-      await app.press("id:sidebar-threads-toggle");
-      expect(app.count("id:thread-thread-normal-1")).toBe(0);
-      await app.press("id:sidebar-threads-toggle");
-      await app.waitFor("id:thread-thread-normal-1");
-
-      // Searching while THREADS is collapsed auto-expands matching standalone threads.
-      await app.press("id:sidebar-threads-toggle");
-      expect(app.count("id:thread-thread-normal-1")).toBe(0);
+      // Searching keeps matching standalone threads visible directly under THREADS.
       await app.type("id:sidebar-search", "Normal");
       await app.waitFor("id:thread-thread-normal-1");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("hides the Completed row tree guide in selection mode", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:topic-tree-guide-thread-worker-1");
+      const findGuideId = (prefix: string) => {
+        const pending = [...app.layoutTree()];
+        for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+          if ((node.testID ?? "").startsWith(prefix)) return node.testID!;
+          pending.push(...node.children);
+        }
+        return null;
+      };
+      const completedGuideId = findGuideId("topic-completed-tree-guide-");
+      expect(completedGuideId).not.toBeNull();
+
+      await app.press("id:sidebar-project-scope");
+      await app.waitFor("id:sidebar-scope-select-mode");
+      await app.press("id:sidebar-scope-select-mode");
+
+      expect(app.count("id:topic-tree-guide-thread-worker-1")).toBe(0);
+      expect(app.count(`id:${completedGuideId}`)).toBe(0);
     } finally {
       app.dispose();
     }

@@ -8,7 +8,6 @@ import {
   buildTopicTreeRows,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
-  isStandaloneThreadsCollapsed,
   isTopicChildActiveOrRelevant,
   isTopicCompletedHeaderItem,
   resolveTopicLeadStatus,
@@ -457,7 +456,6 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
     threadsByEnv: new Map([[env.environmentId, [regular]]]),
     collapsedProjects: {},
     topicsSection: {
-      collapsed: false,
       showArchived: false,
       totalCount: 1,
       rows: topicRows,
@@ -475,59 +473,16 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
     "topics_section_header",
     "tree_thread",
     "topic_completed_header",
-    "section_divider",
     "threads_section_header",
     "unified_thread",
   ]);
   expect(rows[1]?.kind === "tree_thread" && rows[1].topicLead !== undefined).toBe(true);
   expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.count === 1).toBe(true);
   expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.expanded === false).toBe(true);
-  expect(rows[4]?.kind === "threads_section_header" ? { count: rows[4].count, collapsed: rows[4].collapsed } : null).toEqual({
-    count: 1,
-    collapsed: false,
-  });
-
-  const collapsedTopicList = buildSidebarListRows({
-    environments: [env],
-    visibleEnvironments: [env],
-    allProjectCount: 1,
-    isUnifiedMode: true,
-    orgPrefs: DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
-    searchQuery: "",
-    threadFilter: "all",
-    scopedProject: null,
-    showProjectBadge: true,
-    hasNewThreadTarget: true,
-    defaultEnvId: env.environmentId,
-    unifiedSections,
-    unifiedSnoozedExpanded: false,
-    unifiedSettledExpanded: false,
-    visibleProjectGroups: [],
-    visibleGroupKeyRows: [],
-    threadsByEnv: new Map([[env.environmentId, [regular]]]),
-    collapsedProjects: {},
-    topicsSection: {
-      collapsed: true,
-      showArchived: false,
-      totalCount: 1,
-      rows: topicRows,
-      showHeader: true,
-      showEmptyState: true,
-    },
-    snoozedKeys: new Set(),
-    showBottomSnoozedShelf: false,
-    bottomSnoozedExpanded: false,
-    snoozedShelfEntries: [],
-  });
-  expect(collapsedTopicList.map((r) => r.kind)).toEqual([
-    "topics_section_header",
-    "section_divider",
-    "threads_section_header",
-    "unified_thread",
-  ]);
+  expect(rows[3]?.kind === "threads_section_header" ? rows[3].count : null).toBe(1);
 });
 
-test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-expands on search, and omits it when not applicable", () => {
+test("buildSidebarListRows emits non-collapsible THREADS region header below Topics and omits it when not applicable", () => {
   const p1 = makeProject("p1", "Alpha");
   const env: SidebarListEnvironmentInput = {
     environmentId: "env1" as EnvironmentId,
@@ -574,7 +529,6 @@ test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-
       settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
     });
   const baseTopics = {
-    collapsed: false,
     showArchived: false,
     totalCount: 1,
     rows: topicRows,
@@ -605,56 +559,52 @@ test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-
     snoozedShelfEntries: [],
   };
 
-  // Collapsed THREADS hides standalone threads while keeping total count (pinned + active + settled).
-  const collapsed = buildSidebarListRows({
+  // All view emits THREADS directly below Topics without a separate divider row and keeps total count (pinned + active + settled).
+  const allRows = buildSidebarListRows({
     ...base,
     unifiedSections: makeSections([pinned, regular, settled]),
-    unifiedThreadsCollapsed: true,
     threadsByEnv: new Map([[env.environmentId, [pinned, regular, settled]]]),
   });
-  assertUniqueKeys(collapsed);
-  expect(collapsed.map((r) => r.kind)).toEqual([
+  assertUniqueKeys(allRows);
+  expect(allRows.map((r) => r.kind)).toEqual([
     "topics_section_header",
     "tree_thread",
-    "section_divider",
     "threads_section_header",
+    "section_header",
+    "unified_thread",
+    "section_header",
+    "unified_thread",
+    "collapsible_section_header",
   ]);
-  const collapsedHeader = collapsed[3];
-  expect(collapsedHeader?.kind === "threads_section_header" ? { count: collapsedHeader.count, collapsed: collapsedHeader.collapsed } : null).toEqual({
-    count: 3,
-    collapsed: true,
-  });
+  const threadsHeader = allRows[2];
+  expect(threadsHeader?.kind === "threads_section_header" ? threadsHeader.count : null).toBe(3);
 
-  // Searching auto-expands THREADS so matching standalone rows remain visible.
+  // Searching keeps standalone matching rows visible with updated count and no extra divider row.
   const searched = buildSidebarListRows({
     ...base,
     searchQuery: "beta",
     unifiedSections: makeSections([pinned, regular, settled], "beta"),
-    unifiedThreadsCollapsed: true,
     threadsByEnv: new Map([[env.environmentId, [pinned, regular, settled]]]),
   });
   expect(searched.map((r) => r.kind)).toEqual([
     "topics_section_header",
     "tree_thread",
-    "section_divider",
     "threads_section_header",
     "unified_thread",
   ]);
-  const searchHeader = searched[3];
-  expect(searchHeader?.kind === "threads_section_header" ? { count: searchHeader.count, collapsed: searchHeader.collapsed } : null).toEqual({
-    count: 1,
-    collapsed: false,
-  });
+  const searchHeader = searched[2];
+  expect(searchHeader?.kind === "threads_section_header" ? searchHeader.count : null).toBe(1);
 
-  // Omitted in unified mode when no standalone threads exist.
+  // Omitted in unified mode when no standalone threads exist; keeps divider after Topics.
   const noStandalone = buildSidebarListRows({
     ...base,
     unifiedSections: makeSections([]),
     threadsByEnv: new Map([[env.environmentId, []]]),
   });
   expect(noStandalone.some((r) => r.kind === "threads_section_header")).toBe(false);
+  expect(noStandalone.some((r) => r.kind === "section_divider")).toBe(true);
 
-  // Omitted in folder/projects mode even when Topics section is shown.
+  // Omitted in folder/projects mode even when Topics section is shown; keeps divider after Topics.
   const projectsMode = buildSidebarListRows({
     ...base,
     isUnifiedMode: false,
@@ -663,8 +613,9 @@ test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-
     threadsByEnv: new Map([[env.environmentId, [regular]]]),
   });
   expect(projectsMode.some((r) => r.kind === "threads_section_header")).toBe(false);
+  expect(projectsMode.some((r) => r.kind === "section_divider")).toBe(true);
 
-  // Filtered view stays visible and never collapses behind THREADS even when unifiedThreadsCollapsed is true.
+  // Filtered view omits THREADS region header and keeps matching threads visible.
   const runningThread = makeThread("run-1", "p1", { title: "Running Alpha", status: "running" });
   const runningFiltered = partitionSidebarThreadSections({
     environments: [
@@ -687,14 +638,13 @@ test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-
     ...base,
     threadFilter: "running",
     unifiedSections: runningFiltered,
-    unifiedThreadsCollapsed: true,
     threadsByEnv: new Map([[env.environmentId, [runningThread]]]),
   });
   expect(filteredRows.some((r) => r.kind === "threads_section_header")).toBe(false);
   expect(filteredRows.some((r) => r.kind === "unified_thread" && r.entry.thread.id === "run-1")).toBe(true);
 });
 
-test("collapsed THREADS keeps filtered threads and expanded Archived dock entries visible for navigation", () => {
+test("getVisibleUnifiedEntries keeps active, filtered, and expanded Archived dock entries visible for navigation", () => {
   const envId = "env1" as EnvironmentId;
   const p1 = makeProject("p1", "Alpha");
   const active = makeThread("act-1", "p1", { title: "Active" });
@@ -704,7 +654,7 @@ test("collapsed THREADS keeps filtered threads and expanded Archived dock entrie
   });
   const running = makeThread("run-1", "p1", { title: "Running", status: "running" });
 
-  // All view with THREADS collapsed hides standalone active rows but preserves expanded Archived dock entries.
+  // All view includes active rows and expanded Archived dock entries.
   const allPartition = partitionSidebarThreadSections({
     environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [active, archived] }],
     snoozedKeys: new Set(),
@@ -715,25 +665,16 @@ test("collapsed THREADS keeps filtered threads and expanded Archived dock entrie
     activeThreadKey: null,
     settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
   });
-  const collapsedAll = isStandaloneThreadsCollapsed({
-    hasTopicsSection: true,
-    threadFilter: "all",
-    standaloneCount: allPartition.active.length,
-    threadsCollapsed: true,
-    searchQuery: "",
-  });
-  expect(collapsedAll).toBe(true);
   expect(
     getVisibleUnifiedEntries(allPartition, {
       threadFilter: "all",
       snoozedExpanded: false,
       settledExpanded: false,
       archivedExpanded: true,
-      threadsCollapsed: collapsedAll,
     }).map((e) => e.thread.id),
-  ).toEqual(["arc-1"]);
+  ).toEqual(["act-1", "arc-1"]);
 
-  // Filtered view never collapses standalone threads even when threadsCollapsed is true.
+  // Filtered view includes matching running threads.
   const runningPartition = partitionSidebarThreadSections({
     environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [running, archived] }],
     snoozedKeys: new Set(),
@@ -744,34 +685,14 @@ test("collapsed THREADS keeps filtered threads and expanded Archived dock entrie
     activeThreadKey: null,
     settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
   });
-  const collapsedFiltered = isStandaloneThreadsCollapsed({
-    hasTopicsSection: true,
-    threadFilter: "running",
-    standaloneCount: runningPartition.active.length,
-    threadsCollapsed: true,
-    searchQuery: "",
-  });
-  expect(collapsedFiltered).toBe(false);
   expect(
     getVisibleUnifiedEntries(runningPartition, {
       threadFilter: "running",
       snoozedExpanded: false,
       settledExpanded: false,
       archivedExpanded: false,
-      threadsCollapsed: collapsedFiltered,
     }).map((e) => e.thread.id),
   ).toEqual(["run-1"]);
-
-  // Without a Topics section, threadsCollapsed has no effect.
-  expect(
-    isStandaloneThreadsCollapsed({
-      hasTopicsSection: false,
-      threadFilter: "all",
-      standaloneCount: allPartition.active.length,
-      threadsCollapsed: true,
-      searchQuery: "",
-    }),
-  ).toBe(false);
 });
 
 test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting > paused > idle precedence", () => {

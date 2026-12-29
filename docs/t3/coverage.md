@@ -1,5 +1,13 @@
 # 移植差距与验收矩阵
 
+> **2026-12-29 安全静态 SVG 预览与 Topic Lead 视觉输出（#199，C-Gear 增强）**：
+>
+> **已实现**：（1）`src/ui/markdownExtensionsLogic.ts` 新增 `sanitizeStaticSvg`：剔除 `DOCTYPE`/`ENTITY`、主动/嵌入标签（`<script>`、`<foreignObject>`、`<iframe/frame/frameset/object/embed/applet/portal/image/audio/video/source/track/form/input/button/select/textarea/link/meta/base/handler>` 及 SMIL 动画标签）、`on*` 事件与危险属性、非片段 `href`/`xlink:href`、CSS 注释/转义绕过与 `@import`/`@font-face`/`image-set`/`url(...)` 外链；对含 `<`/`&` 的安全 `<style>` 自动包裹 CDATA，从 `viewBox` 推断缺失宽高并编码为 `data:image/svg+xml;charset=utf-8,...`。（2）`src/ui/MarkdownExtensions.tsx` 的 `MarkdownCodeBlock` 支持静态 SVG 默认预览 + Preview/Source 切换、`onError` 自动回退源码及剥离告警。（3）`crates/cgear-server/src/workspace_api.rs` 允许 `topic_scratch`（Topic Lead）线程经 `/api/threads/{id}/files/raw` 只读访问安全本地绝对路径栅格图片（`png/jpg/jpeg/jfif/webp/gif/avif/bmp/ico`，例如 Provider artifact 目录）；相对路径仍报 `topic_scratch_private`，非图片、敏感目录（`secrets`/`.ssh`/`.gnupg`/`.aws`/`.env`/`auth.json`）、`ServerInternalPaths` 与符号链接绕过一律 403。（4）`crates/cgear-server/src/mcp.rs` 将 `cgear_attachment_prepare_upload`、`cgear_attachment_discard`、`cgear_thread_send_attachments`、`html_preview`、`html_render` 加入 `TOPIC_LEAD_ALLOWED_TOOLS`（`filePath` 读取仍受 `resolve_workspace_root_for_mcp` 保护，禁止读 `topic_scratch`）。
+>
+> **已验证**：`node scripts/check-repo.mjs`（9/9）、`nsh check`、`nsh test`（`markdownExtensionsLogic.test.ts`、`attachmentMedia.test.ts`、`htmlRenderCards.test.ts`、`topicLeadUi.test.tsx` 25/25）、`cargo test --offline -p cgear-server --test topic_http_and_scratch_guard -- --test-threads=1`（2/2）、`--test mcp_attachments_and_html`（3/3）、`--test topic_mcp_boundaries`（2/2）；只读核查 `~/.nsh/runtime/web/nsh.js` 确认 NSH Web 端原生使用 `data:image/svg+xml` 驱动 `<img>`。
+>
+> **未验证**：真实浏览器/原生桌面端对内联 SVG 预览切换与 Topic Lead 本地生成图片的端到端渲染。
+
 > **2026-12-28 时间线阅读位置与展开状态（#161，C-Gear 增强；本次未做 T3 对照）**：
 >
 > **已实现**：按「环境 + 线程 + 主视图/嵌入视图」在 `Timeline` 组件外保存阅读状态（`src/ui/timelineReadingState.ts`，仅内存，LRU 上限 100，不跨重载）：是否在底部、视口顶部行首个条目 ID 与行内偏移（NSH `ListRef.measureScrollPosition` / `scrollToIndex({ viewOffset })`）、工具组与委派通知展开状态（工具组按条目 ID 记录，加载更早消息导致行键变化后仍保持展开）。线程被服务端移除或环境被遗忘时清理。离开时在底部则回到底部并继续跟随；离开时在中间则恢复原位置，沿用现有「Jump to latest」按钮。指定条目、引用、深链接和用户主动操作优先于保存位置。锚点不在已加载范围内时一次性回退到底部，不自动翻页、不重试；恢复后 4 秒内若新快照丢掉锚点也回退一次。切换线程后、恢复完成前到达的滚动事件不写入状态。搜索状态仍在切换时重置。若更早条目并入锚点所在行，行内偏移作废，定位到该行顶部。

@@ -124,6 +124,7 @@ import {
   SidebarSnoozedShelfRow,
   ThreadRow,
   TOPIC_CHILD_PADDING_LEFT_PX,
+  TOPIC_TREE_GUIDE_LEFT_PX,
   type SidebarSnoozeContext,
 } from "./sidebarRows";
 import {
@@ -132,7 +133,6 @@ import {
   buildTopicSectionItems,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
-  isStandaloneThreadsCollapsed,
   isTopicCompletedHeaderItem,
   topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
@@ -421,8 +421,6 @@ export function Sidebar(props: SidebarProps) {
     collapsedThreads.set(next);
   };
   const newTopicDialogOpen = signal(false);
-  const topicsCollapsed = signal(false);
-  const threadsCollapsed = signal(false);
   const expandedCompletedTopics = signal<Record<string, boolean>>({});
   const expandedCompletedTopicKeys = computed<ReadonlySet<string>>(() => {
     const record = expandedCompletedTopics();
@@ -519,7 +517,6 @@ export function Sidebar(props: SidebarProps) {
     const currentEntries = entries();
     if (currentEntries.length === 0) {
       return {
-        collapsed: topicsCollapsed(),
         showArchived: false,
         totalCount: 0,
         rows: [],
@@ -583,7 +580,6 @@ export function Sidebar(props: SidebarProps) {
       ? !searching || rows.length > 0
       : rows.length > 0;
     return {
-      collapsed: topicsCollapsed(),
       showArchived,
       totalCount: visibleTopicCount,
       rows,
@@ -643,7 +639,7 @@ export function Sidebar(props: SidebarProps) {
   });
   const topicNavigableEntries = computed<SidebarVisibleThreadEntry[]>(() => {
     const section = topicsSection();
-    if (!section.showHeader || section.collapsed) return [];
+    if (!section.showHeader) return [];
     const out: SidebarVisibleThreadEntry[] = [];
     for (const item of section.rows) {
       if (isTopicCompletedHeaderItem(item)) continue;
@@ -1481,18 +1477,6 @@ export function Sidebar(props: SidebarProps) {
     );
     if (isUnifiedMode()) {
       const sections = unifiedSections();
-      const standaloneCount =
-        sections.pinned.length +
-        sections.active.length +
-        sections.snoozed.length +
-        sections.settled.length;
-      const standaloneCollapsed = isStandaloneThreadsCollapsed({
-        hasTopicsSection: topicsSection().showHeader,
-        threadFilter: threadFilter(),
-        standaloneCount,
-        threadsCollapsed: threadsCollapsed(),
-        searchQuery: searchQuery(),
-      });
       return [
         ...topicWorkers,
         ...getVisibleUnifiedEntries(sections, {
@@ -1500,7 +1484,6 @@ export function Sidebar(props: SidebarProps) {
           snoozedExpanded: unifiedSnoozedExpanded(),
           settledExpanded: unifiedSettledExpanded(),
           archivedExpanded: showArchivedDock() && unifiedArchivedExpanded(),
-          threadsCollapsed: standaloneCollapsed,
         }),
       ];
     }
@@ -2051,7 +2034,6 @@ export function Sidebar(props: SidebarProps) {
       hasNewThreadTarget: newThreadTarget() !== null,
       defaultEnvId: defaultEnvId(),
       unifiedSections: unifiedSections(),
-      unifiedThreadsCollapsed: threadsCollapsed(),
       unifiedSnoozedExpanded: unifiedSnoozedExpanded(),
       unifiedSettledExpanded: unifiedSettledExpanded(),
       visibleProjectGroups: visibleProjectGroups(),
@@ -3074,12 +3056,9 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <SidebarSectionHeader
                     testID="sidebar-topics-section"
-                    toggleTestID="sidebar-topics-toggle"
+                    ruleTestID="sidebar-topics-rule"
                     label="Topics"
                     count={() => header().count}
-                    collapsed={() => header().collapsed}
-                    recycleKey="sec:topics:toggle"
-                    onToggle={() => topicsCollapsed.update((v) => !v)}
                   >
                     <Button
                       variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
@@ -3106,12 +3085,10 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <SidebarSectionHeader
                     testID="sidebar-threads-section"
-                    toggleTestID="sidebar-threads-toggle"
+                    ruleTestID="sidebar-threads-rule"
                     label="Threads"
                     count={() => header().count}
-                    collapsed={() => header().collapsed}
-                    recycleKey="sec:threads:toggle"
-                    onToggle={() => threadsCollapsed.update((v) => !v)}
+                    topSpacing
                   />
                 );
               }}
@@ -3145,9 +3122,17 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <View
                     testID={`sidebar-topic-completed-row-${safeDomToken(shelfKey())}`}
-                    class="h-6 w-full flex-row items-center gap-0.5 pr-0.5"
+                    class="relative h-6 w-full flex-row items-center gap-0.5 pr-0.5"
                     style={{ paddingLeft: TOPIC_COMPLETED_ROW_PADDING_LEFT_PX }}
                   >
+                    <If when={!selectionMode()}>
+                      <View
+                        testID={`topic-completed-tree-guide-${safeDomToken(shelfKey())}`}
+                        importantForAccessibility="no"
+                        class="absolute inset-y-0 w-px bg-border/45"
+                        style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
+                      />
+                    </If>
                     <Button
                       variant="ghost"
                       size="sm"

@@ -3,63 +3,41 @@ import { cleanup, computed, createMotion, effect, reduceMotion, Text, View } fro
 
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
-import { ICON_MOTION_SPECS, resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon } from "./icons";
+import { ICON_MOTION_SPECS } from "./iconMotion";
 import { UiTooltip } from "./primitives";
 import { resolveTopicLeadStatus, type TopicLeadMeta } from "./sidebarListRows";
 
 export interface SidebarSectionHeaderProps {
   testID: string;
-  toggleTestID: string;
+  ruleTestID?: string;
   label: string;
   count: Accessor<number>;
-  collapsed: Accessor<boolean>;
-  recycleKey: string;
-  onToggle: () => void;
+  /** Extra top breathing space for secondary zone dividers (e.g. `THREADS`). */
+  topSpacing?: boolean;
   children?: JSX.Element;
 }
 
 /**
- * Shared collapsible section header for top-level sidebar groups (`TOPICS`, `THREADS`).
- * Keeps the toggle chevron at `x = 14px`, title rail at `x = 36px`, and right-edge padding identical.
+ * Non-collapsible Region Rule divider for top-level sidebar zones (`TOPICS`, `THREADS`).
+ * Keeps the label left-aligned at `x = 14px` (matching the Topic chevron rail) with a
+ * hairline rule separating it from the right-aligned section actions.
  */
 export function SidebarSectionHeader(props: SidebarSectionHeaderProps) {
   return (
     <View
       testID={props.testID}
-      class="min-h-8 flex-row items-center justify-between pl-1.5 pr-0.5 py-1"
+      class="flex-row items-center gap-2 pl-1.5 pr-0.5 py-1"
+      classList={{ "pt-2.5": props.topSpacing === true }}
     >
+      <Text class="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80">
+        {props.count() > 0 ? `${props.label} · ${props.count()}` : props.label}
+      </Text>
       <View
-        role="button"
-        focusable
-        onPress={props.onToggle}
-        accessibilityLabel={
-          props.collapsed()
-            ? `Expand ${props.label.toLowerCase()} section`
-            : `Collapse ${props.label.toLowerCase()} section`
-        }
-        accessibilityState={{ expanded: !props.collapsed() }}
-        class="flex-row items-center gap-1.5"
-        testID={props.toggleTestID}
-      >
-        <View class="size-4 shrink-0 items-center justify-center">
-          <UiIcon
-            name="chevronRight"
-            rotateDeg={() => resolveChevronRotateDeg(!props.collapsed())}
-            recycleKey={() => props.recycleKey}
-            class="size-3 shrink-0 tint-muted-foreground"
-          />
-        </View>
-        <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-          {props.label}
-        </Text>
-        <If when={props.count() > 0}>
-          <Text class="text-[11px] text-muted-foreground/80">
-            {`${props.count()}`}
-          </Text>
-        </If>
-      </View>
-      <View class="flex-row items-center gap-1">
+        testID={props.ruleTestID}
+        importantForAccessibility="no"
+        class="flex-1 h-px bg-border/50"
+      />
+      <View class="shrink-0 flex-row items-center gap-1">
         {props.children}
       </View>
     </View>
@@ -70,6 +48,7 @@ export interface TopicStatusIndicatorProps {
   meta: Accessor<TopicLeadMeta>;
   /** Draws the dot as a hexagon under the C-Gear theme. */
   themeStyle?: ThemeStyle;
+  testID?: string;
 }
 
 /**
@@ -100,7 +79,7 @@ export function TopicStatusIndicator(props: TopicStatusIndicatorProps) {
       side="top"
       trigger={
         <View
-          testID={`topic-status-${props.meta().topic.id}`}
+          testID={props.testID ?? `topic-status-${props.meta().topic.id}`}
           accessible={true}
           role="status"
           accessibilityLabel={status().accessibilityLabel}

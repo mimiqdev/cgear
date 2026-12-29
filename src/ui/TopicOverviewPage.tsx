@@ -1,28 +1,5 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import { Input } from "nsh/base";
-import {
-  Alert,
-  AlertDescription,
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Field,
-  FieldLabel,
-  Separator,
-  Spinner,
-  Switch,
-  Textarea,
-  toast,
-} from "nsh-shadcn";
+import { Button, toast } from "nsh-shadcn";
 
 import type {
   DelegatedAcceptanceState,
@@ -40,24 +17,24 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { statusMarkStyle } from "./cgearTheme";
-import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
-import { CompactSelect, UiErrorBanner } from "./primitives";
+import { UiErrorBanner } from "./primitives";
+import { TopicStatusIndicator } from "./sidebarChrome";
+import type { TopicLeadMeta } from "./sidebarListRows";
 import {
   buildTopicWorkerDag,
   buildTopicWorkerWaveGroups,
-  displayWorkerRole,
-  mapWorkerStatus,
-  shouldShowStatusPill,
-  type TopicDagNode,
 } from "./topicDagLogic";
 import {
+  TopicMemoryDialogs,
+  TopicOverviewBriefSection,
+  TopicOverviewMemorySection,
+} from "./TopicOverviewMemorySection";
+import { TopicOverviewScopeSection } from "./TopicOverviewScopeSection";
+import { TopicOverviewWorkersSection } from "./TopicOverviewWorkersSection";
+import {
   allowedWorkerCeilingModes,
-  formatLeadModeLabel,
-  formatMemoryKindLabel,
-  formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
   narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
@@ -75,13 +52,6 @@ export interface TopicOverviewPageProps {
   /** Opens the Lead thread at one of its messages. */
   onOpenLeadMessage?: (itemId: TurnItemId) => void;
 }
-
-const MEMORY_KINDS: readonly TopicMemoryKind[] = [
-  "decision",
-  "constraint",
-  "fact",
-  "open_question",
-];
 
 export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const detail = signal<TopicDetail | null>(null);
@@ -143,6 +113,10 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return props.topic;
   });
 
+  const isArchived = computed(
+    () => liveTopic().status === "archived" || Boolean(liveTopic().archivedAt),
+  );
+
   const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
     narrowRuntimeModeToCeiling(liveTopic().workerRuntimeCeiling, sessionCeiling()),
   );
@@ -174,11 +148,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return s.getThreadDetail(liveTopic().leadThreadId);
   });
 
+  const leadThreadShell = computed(() => {
+    const s = store();
+    if (!s) return null;
+    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
+  });
+
+  const leadSessionEpoch = computed(
+    () => leadThreadDetail()?.thread.sessionEpoch ?? leadThreadShell()?.sessionEpoch ?? 1,
+  );
+
   const leadProvider = computed(() => {
     const s = store();
-    const leadThread =
-      leadThreadDetail()?.thread ??
-      s?.threads().find((t) => t.id === liveTopic().leadThreadId);
+    const leadThread = leadThreadDetail()?.thread ?? leadThreadShell();
     if (!s || !leadThread) return null;
     return s.providers().find((p) => p.instanceId === leadThread.providerInstanceId) ?? null;
   });
@@ -201,6 +183,56 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const entries = detail()?.memoryEntries ?? [];
     const sorted = sortTopicMemoryEntries(entries);
     return showSuperseded() ? sorted : sorted.filter((e) => e.status === "active");
+  });
+
+  const topicPendingAttention = computed(() =>
+    props.registry.getTopicPendingAttention(props.environmentId, liveTopic().id),
+  );
+
+  const topicLeadMeta = computed<TopicLeadMeta>(() => {
+    const topic = liveTopic();
+    const s = store();
+    const threads = s?.threads() ?? [];
+    let isRunning = false;
+    let isWaitingApproval = false;
+    for (const t of threads) {
+      if (t.archivedAt !== undefined && t.archivedAt !== null) continue;
+      const belongs =
+        t.id === topic.leadThreadId ||
+        t.lineage.parentThreadId === topic.leadThreadId ||
+        t.attachedTopicId === topic.id;
+      if (!belongs) continue;
+      if (t.status === "running" || t.activeRunId !== null) {
+        isRunning = true;
+      }
+      if (t.status === "waiting_approval" || t.pendingRequestCount > 0) {
+        isWaitingApproval = true;
+      }
+    }
+    const pending = topicPendingAttention();
+    let actionableAttentionCount = 0;
+    for (const entry of pending) {
+      if (entry.item.requestKind !== "automation_paused") {
+        actionableAttentionCount += 1;
+      }
+    }
+    return {
+      environmentId: props.environmentId,
+      topic,
+      attentionCount: pending.length,
+      actionableAttentionCount,
+      isRunning,
+      isWaitingApproval,
+      activeActivity: null,
+      isStale: s !== null && s.connectionState() !== "connected",
+    };
+  });
+
+  const projectCountLabel = computed(() => {
+    const count = boundProjects().length;
+    if (count === 0) return "No projects";
+    if (count === 1) return "1 project";
+    return `${count} projects`;
   });
 
   const refreshDetail = async (
@@ -292,6 +324,16 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     lastFetchedKey = fetchKey;
     void refreshDetail(envId, topicId);
   });
+
+  const handleChangeBriefDraft = (value: string) => {
+    if (!briefDirty()) {
+      briefBaseRevision.set(liveTopic().briefRevision);
+    }
+    briefDraft.set(value);
+    briefDirty.set(
+      value !== liveTopic().briefMd || liveTopic().briefRevision !== briefBaseRevision(),
+    );
+  };
 
   const discardBriefLocal = () => {
     const latest = liveTopic();
@@ -709,6 +751,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const rolloverError = signal<string | null>(null);
   const exportBusy = signal(false);
   const restoreBusy = signal(false);
+
   async function handleExportMarkdown(): Promise<void> {
     if (exportBusy()) return;
     exportBusy.set(true);
@@ -721,6 +764,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       exportBusy.set(false);
     }
   }
+
   async function handleRestoreTopic(): Promise<void> {
     if (restoreBusy()) return;
     restoreBusy.set(true);
@@ -740,11 +784,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       restoreBusy.set(false);
     }
   }
-  const leadThreadShell = computed(() => {
-    const s = store();
-    if (!s) return null;
-    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
-  });
+
   const canRolloverLead = computed(() => {
     const lead = leadThreadShell();
     if (lead === null) return false;
@@ -756,6 +796,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       lead.pendingRequestCount === 0
     );
   });
+
   async function handleRolloverSession(): Promise<void> {
     if (!canRolloverLead() || rolloverBusy()) return;
     rolloverBusy.set(true);
@@ -775,6 +816,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       rolloverBusy.set(false);
     }
   }
+
   const multiRepoProjectTitleByThread = computed<ReadonlyMap<ThreadId, string>>(() => {
     const map = new Map<ThreadId, string>();
     if (boundProjects().length < 2) return map;
@@ -789,978 +831,246 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
     return map;
   });
+
   const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
     const map = new Map<ThreadId, number>();
-    for (const entry of props.registry.getTopicPendingAttention(
-      props.environmentId,
-      liveTopic().id,
-    )) {
+    for (const entry of topicPendingAttention()) {
       map.set(entry.item.threadId, (map.get(entry.item.threadId) ?? 0) + 1);
     }
     return map;
   });
+
   const workerDag = computed(() =>
     buildTopicWorkerDag({
       topic: liveTopic(),
       leadThread: leadThreadShell(),
       workers: workers(),
-      attentionItems: props.registry
-        .getTopicPendingAttention(props.environmentId, liveTopic().id)
-        .map((e) => e.item),
+      attentionItems: topicPendingAttention().map((e) => e.item),
       projectTitlesByThread: multiRepoProjectTitleByThread(),
     }),
   );
+
   const viewportWidth = computed(() => windowSize().width);
   const showSecondaryMeta = computed(() => viewportWidth() >= 520);
   const workerWaveGroups = computed(() =>
     buildTopicWorkerWaveGroups(workerDag(), viewportWidth()),
   );
 
-  const renderDagNode = (node: TopicDagNode) => {
-    const roleLabel = displayWorkerRole(node.role);
-    const showStatus = shouldShowStatusPill(node.status, node.needsYou);
-    const isLead = node.kind === "lead";
-    return (
-      <View
-        role="button"
-        focusable
-        testID={`topic-dag-node-${node.threadId}`}
-        onPress={() => {
-          if (isLead) {
-            props.onBackToChat?.();
-          } else {
-            props.onOpenWorkerThread?.(node.threadId);
-          }
-        }}
-        class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2 py-1.5 hover:bg-accent/50"
-        classList={{
-          "bg-destructive/10 hover:bg-destructive/15": node.needsYou,
-          "bg-accent/40": !node.needsYou && node.status === "running",
-        }}
-      >
-        <If when={!isLead}>
-          <View
-            class="size-2 shrink-0 rounded-full"
-            style={statusMarkStyle(props.registry.themeStyle())}
-            classList={{
-              "bg-destructive": node.needsYou || node.status === "failed",
-              "bg-primary": !node.needsYou && node.status === "running",
-              "bg-emerald-500/70": !node.needsYou && node.status === "completed",
-              "bg-muted-foreground/50": !node.needsYou && node.status === "idle",
-            }}
-          />
-        </If>
-        <Text
-          testID={`topic-dag-node-title-${node.threadId}`}
-          class="min-w-0 flex-1 truncate text-xs text-foreground"
-          classList={{
-            "font-semibold": isLead,
-            "font-medium": !isLead,
-          }}
-        >
-          {node.label}
-        </Text>
-        <View class="shrink-0 flex-row items-center gap-1.5">
-          <If when={showSecondaryMeta() && roleLabel !== null}>
-            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
-              {roleLabel ?? ""}
-            </Text>
-          </If>
-          <If when={showSecondaryMeta() && node.projectTitle !== undefined}>
-            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
-              {node.projectTitle ?? ""}
-            </Text>
-          </If>
-          <If when={showStatus}>
-            <View testID={`topic-dag-node-badge-${node.threadId}`} class="shrink-0">
-              <Badge
-                variant={node.needsYou || node.status === "failed" ? "destructive" : "default"}
-                label={node.needsYou ? `Needs You (${node.attentionCount})` : node.status}
-              />
-            </View>
-          </If>
-        </View>
-      </View>
-    );
-  };
-
   return (
-    <Scroll class="flex-1 bg-background" testID="topic-overview-page">
-      <View class="mx-auto flex w-full max-w-4xl flex-col gap-5 px-6 py-5">
-        <If when={loadError() !== null}>
-          <UiErrorBanner message={loadError()} />
-        </If>
-        <If when={rolloverError() !== null}>
-          <UiErrorBanner message={rolloverError()} />
-        </If>
-
-        {/* Topic quick actions bar */}
-        <View class="flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-2 min-w-0">
-            <Text class="truncate text-sm font-semibold text-foreground">{liveTopic().title}</Text>
-            <If when={liveTopic().status === "archived" || Boolean(liveTopic().archivedAt)}>
-              <Badge variant="outline" label="Archived" />
-            </If>
-          </View>
-          <View class="flex-row items-center gap-2 shrink-0">
-            <If when={liveTopic().status === "archived" || Boolean(liveTopic().archivedAt)}>
-              <Button
-                variant="outline"
-                size="xs"
-                label={restoreBusy() ? "Restoring..." : "Restore Topic"}
-                disabled={restoreBusy()}
-                testID="topic-overview-restore"
-                onPress={() => void handleRestoreTopic()}
-              />
-            </If>
-            <Button
-              variant="outline"
-              size="xs"
-              label={
-                exportBusy()
-                  ? "Exporting..."
-                  : boundProjects().length === 0
-                    ? "Bind a project to export"
-                    : "Export Markdown"
-              }
-              disabled={exportBusy() || boundProjects().length === 0}
-              testID="topic-overview-export-md"
-              onPress={() => void handleExportMarkdown()}
-            />
-          </View>
-        </View>
-
-        {/* Section 1: Workers (List | Graph DAG) */}
-        <View
-          class="min-w-0 flex flex-col gap-3 border-b border-border/60 pb-5"
-          testID="topic-workers-section"
-        >
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2">
-              <Text class="text-sm font-semibold text-foreground">Workers</Text>
-              <Text class="text-xs tabular-nums text-muted-foreground">{`${workers().length}`}</Text>
-              <Text class="text-[11px] text-muted-foreground/70">
-                {`· Epoch ${leadThreadShell()?.sessionEpoch ?? 1}`}
-              </Text>
-            </View>
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
-                <Button
-                  variant={workersViewMode() === "list" ? "secondary" : "ghost"}
-                  size="xs"
-                  label="List"
-                  testID="topic-workers-view-list"
-                  class="h-5 px-2 text-[11px]"
-                  onPress={() => workersViewMode.set("list")}
-                />
-                <Button
-                  variant={workersViewMode() === "dag" ? "secondary" : "ghost"}
-                  size="xs"
-                  label="Graph"
-                  testID="topic-workers-view-dag"
-                  class="h-5 px-2 text-[11px]"
-                  onPress={() => workersViewMode.set("dag")}
-                />
-              </View>
-              <Button
-                variant="outline"
-                size="xs"
-                label={rolloverBusy() ? "Rolling over…" : "Rollover Session"}
-                disabled={!canRolloverLead() || rolloverBusy()}
-                testID="topic-rollover-session"
-                class="h-6 px-2 text-[11px]"
-                onPress={() => void handleRolloverSession()}
-              />
+    <View
+      testID="topic-overview-page"
+      class="flex-1 min-h-0 flex-col bg-background"
+    >
+      {/* Cohesive Page Header */}
+      <View
+        testID="topic-overview-header"
+        class="shrink-0 border-b border-border/60 bg-background"
+      >
+        <View class="mx-auto w-full max-w-4xl flex-col gap-2 px-6 py-3.5">
+          <View class="min-w-0 w-full flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2 min-w-0">
               <If when={props.onBackToChat !== undefined}>
                 <Button
                   variant="ghost"
                   size="xs"
+                  leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 tint-muted-foreground" />}
                   label="Back to Lead Chat"
-                  class="h-6 px-2 text-[11px]"
+                  class="-ml-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  testID="topic-overview-back"
                   onPress={props.onBackToChat}
                 />
               </If>
-            </View>
-          </View>
-
-          <If when={workersViewMode() === "list"}>
-            <View class="min-w-0 flex flex-col" testID="topic-workers-list">
-              <If when={workers().length === 0}>
-                <Text class="py-1 text-xs text-muted-foreground">
-                  No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
+              <If when={props.onBackToChat === undefined}>
+                <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Topic Overview
                 </Text>
               </If>
-              <Each of={workers()} key={(task) => task.taskId}>
-                {(task, idx) => {
-                  const status = computed(() => mapWorkerStatus(task().status));
-                  const attnCount = computed(() => {
-                    const explicit = topicAttentionByThread().get(task().childThreadId) ?? 0;
-                    if (explicit > 0) return explicit;
-                    return task().hasPendingApproval || task().hasPendingQuestion ? 1 : 0;
-                  });
-                  const needsYou = computed(() => attnCount() > 0);
-                  const roleLabel = computed(() => displayWorkerRole(task().role));
-                  const projectTitle = computed(() =>
-                    multiRepoProjectTitleByThread().get(task().childThreadId),
-                  );
-                  const showStatus = computed(() => shouldShowStatusPill(status(), needsYou()));
-                  return (
-                    <View class="min-w-0 flex-col">
-                      <If when={idx() > 0}>
-                        <View class="mx-2 h-px bg-border/40" />
-                      </If>
-                      <View
-                        testID={`topic-worker-row-${task().childThreadId}`}
-                        role="button"
-                        focusable
-                        onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
-                        class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2.5 py-2 hover:bg-accent/50"
-                        classList={{
-                          "bg-destructive/10 hover:bg-destructive/15": needsYou(),
-                          "bg-accent/40": !needsYou() && status() === "running",
-                        }}
-                      >
-                        <View
-                          class="size-2 shrink-0 rounded-full"
-                          style={statusMarkStyle(props.registry.themeStyle())}
-                          classList={{
-                            "bg-destructive": needsYou() || status() === "failed",
-                            "bg-primary": !needsYou() && status() === "running",
-                            "bg-emerald-500/70": !needsYou() && status() === "completed",
-                          }}
-                        />
-                        <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                          {task().title || task().role || task().childThreadId}
-                        </Text>
-                        <View class="shrink-0 flex-row items-center gap-2">
-                          <If when={showSecondaryMeta() && roleLabel() !== null}>
-                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
-                              {roleLabel() ?? ""}
-                            </Text>
-                          </If>
-                          <If when={showSecondaryMeta() && projectTitle() !== undefined}>
-                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
-                              {projectTitle() ?? ""}
-                            </Text>
-                          </If>
-                          <If when={showStatus()}>
-                            <Badge
-                              variant={
-                                needsYou() || status() === "failed" ? "destructive" : "default"
-                              }
-                              label={needsYou() ? `Needs You (${attnCount()})` : status()}
-                            />
-                          </If>
-                          <UiIcon
-                            name="chevronRight"
-                            class="size-3 shrink-0 tint-muted-foreground/60"
-                          />
-                        </View>
-                      </View>
-                      <DelegatedResultCard
-                        task={task}
-                        busy={() => acceptanceBusyTaskId() !== null}
-                        onDecide={(state) => void recordUserAcceptance(task(), state)}
-                        onOpenSource={props.onOpenLeadMessage}
-                      />
-                    </View>
-                  );
-                }}
-              </Each>
             </View>
-          </If>
-
-          <If when={workersViewMode() === "dag"}>
-            <View testID="topic-workers-dag" class="min-w-0 w-full flex flex-col overflow-hidden">
-              <If when={workerWaveGroups().lead !== null}>
-                {() => {
-                  const lead = () => workerWaveGroups().lead!;
-                  const hasWaves = () => workerWaveGroups().waves.length > 0;
-                  return (
-                    <View class="min-w-0 w-full flex-row items-stretch">
-                      <View class="relative w-[21px] shrink-0">
-                        <If when={hasWaves()}>
-                          <View
-                            class="absolute bottom-0 w-px bg-border"
-                            style={{ left: 10, top: 14 }}
-                            testID="topic-dag-connector-lead-spine"
-                          />
-                        </If>
-                        <View
-                          class="absolute size-[9px] rounded-full"
-                          style={{ left: 6, top: 9, ...statusMarkStyle(props.registry.themeStyle()) }}
-                          classList={{
-                            "bg-destructive": lead().needsYou || lead().status === "failed",
-                            "bg-primary": !lead().needsYou && lead().status === "running",
-                            "bg-muted-foreground/50":
-                              !lead().needsYou &&
-                              lead().status !== "running" &&
-                              lead().status !== "failed",
-                          }}
-                        />
-                      </View>
-                      <View class="min-w-0 flex-1 pb-1">
-                        {renderDagNode(lead())}
-                      </View>
-                    </View>
-                  );
-                }}
-              </If>
-
-              <If when={workerWaveGroups().waves.length === 0}>
-                <Text class="pl-7 pt-1 text-xs text-muted-foreground">
-                  No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
-                </Text>
-              </If>
-
-              <Each of={workerWaveGroups().waves} key={(wave) => `wave-${wave.index}`}>
-                {(wave, waveIdx) => {
-                  const isLast = () => waveIdx() === workerWaveGroups().waves.length - 1;
-                  return (
-                    <View
-                      class="min-w-0 w-full flex-row items-stretch"
-                      testID={`topic-dag-wave-${wave().index}`}
-                    >
-                      {/* Main continuous vertical spine + overlaid junction dot + horizontal elbow */}
-                      <View
-                        class="relative w-[21px] shrink-0"
-                        testID={`topic-dag-connector-junction-${wave().index}`}
-                      >
-                        <View
-                          class="absolute top-0 w-px bg-border"
-                          style={isLast() ? { left: 10, height: 14 } : { left: 10, bottom: 0 }}
-                          testID={`topic-dag-connector-spine-${wave().index}`}
-                        />
-                        <View
-                          class="absolute right-0 h-px bg-border"
-                          style={{ left: 10, top: 13 }}
-                          testID={`topic-dag-connector-elbow-${wave().index}`}
-                        />
-                        <View
-                          class="absolute size-[7px] rounded-full bg-border"
-                          style={{ left: 7, top: 10 }}
-                          testID={`topic-dag-connector-dot-${wave().index}`}
-                        />
-                      </View>
-
-                      {/* Sequential single worker */}
-                      <If when={wave().layout === "single"}>
-                        <View class="min-w-0 flex-1 pb-0.5">
-                          {renderDagNode(wave().nodes[0]!)}
-                        </View>
-                      </If>
-
-                      {/* Parallel fork (2-3 siblings on wide viewports): horizontal branch bar into columns */}
-                      <If when={wave().layout === "columns"}>
-                        <View
-                          class="min-w-0 flex-1 flex-row items-start pb-1"
-                          testID={`topic-dag-connector-fork-${wave().index}`}
-                        >
-                          <Each of={wave().nodes} key={(node) => node.id}>
-                            {(node, siblingIdx) => {
-                              const hasNext = () => siblingIdx() < wave().nodes.length - 1;
-                              return (
-                                <View class="min-w-0 flex-1 flex-col">
-                                  <View class="relative w-full" style={{ height: 24 }}>
-                                    <View
-                                      class="absolute left-0 h-px bg-border"
-                                      style={{ top: 13, width: 12 }}
-                                      testID={
-                                        siblingIdx() === 0
-                                          ? `topic-dag-connector-fork-bar-${wave().index}`
-                                          : undefined
-                                      }
-                                    />
-                                    <If when={hasNext()}>
-                                      <View
-                                        class="absolute right-0 h-px bg-border"
-                                        style={{ left: 12, top: 13 }}
-                                      />
-                                    </If>
-                                    <View
-                                      class="absolute bottom-0 w-px bg-border"
-                                      style={{ left: 11, top: 14 }}
-                                    />
-                                  </View>
-                                  <View
-                                    class="min-w-0 w-full"
-                                    classList={{ "pr-2": hasNext() }}
-                                  >
-                                    {renderDagNode(node())}
-                                  </View>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                        </View>
-                      </If>
-
-                      {/* Parallel fork (narrow viewports or 4+ siblings): vertical sub-rail to preserve title width */}
-                      <If when={wave().layout === "rail"}>
-                        <View
-                          class="min-w-0 flex-1 flex-col pb-1"
-                          testID={`topic-dag-connector-fork-${wave().index}`}
-                        >
-                          <Each of={wave().nodes} key={(node) => node.id}>
-                            {(node, siblingIdx) => {
-                              const hasPrev = () => siblingIdx() > 0;
-                              const hasNext = () => siblingIdx() < wave().nodes.length - 1;
-                              return (
-                                <View class="min-w-0 w-full flex-row items-stretch">
-                                  <View class="relative w-3 shrink-0">
-                                    <If when={hasPrev() || hasNext()}>
-                                      <View
-                                        class="absolute w-px bg-border"
-                                        style={
-                                          !hasPrev()
-                                            ? { left: 0, top: 13, bottom: 0 }
-                                            : hasNext()
-                                              ? { left: 0, top: 0, bottom: 0 }
-                                              : { left: 0, top: 0, height: 14 }
-                                        }
-                                      />
-                                    </If>
-                                    <View
-                                      class="absolute left-0 right-0 h-px bg-border"
-                                      style={{ top: 13 }}
-                                      testID={
-                                        siblingIdx() === 0
-                                          ? `topic-dag-connector-rail-arm-${wave().index}`
-                                          : undefined
-                                      }
-                                    />
-                                  </View>
-                                  <View class="min-w-0 flex-1 pb-0.5 pl-0.5">
-                                    {renderDagNode(node())}
-                                  </View>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                        </View>
-                      </If>
-                    </View>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
-        </View>
-
-        {/* Section 2: Topic Brief & Memory */}
-        <Card>
-          <CardHeader class="flex-row items-center justify-between pb-3">
-            <View class="flex-row items-center gap-2">
-              <CardTitle title="Topic Brief" />
-              <Badge variant="outline" label={`rev ${liveTopic().briefRevision}`} />
-            </View>
-            <View class="flex-row items-center gap-2">
-              <If when={briefDirty()}>
+            <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
+              <If when={isArchived()}>
                 <Button
-                  variant="ghost"
-                  size="sm"
-                  label="Discard"
-                  disabled={briefSaving() || briefReloading()}
-                  onPress={discardBriefLocal}
+                  variant="outline"
+                  size="xs"
+                  label={restoreBusy() ? "Restoring..." : "Restore Topic"}
+                  disabled={restoreBusy()}
+                  class="h-7 px-2.5 text-xs"
+                  testID="topic-overview-restore"
+                  onPress={() => void handleRestoreTopic()}
                 />
               </If>
               <Button
-                size="sm"
-                label={briefSaving() ? "Saving..." : "Save Brief"}
-                disabled={briefSaving() || briefReloading() || !briefDirty()}
-                onPress={() => void saveBrief()}
-                testID="topic-brief-save"
+                variant="ghost"
+                size="xs"
+                leading={<UiIcon name="rotateCcw" class="size-3 shrink-0 tint-muted-foreground" />}
+                label={rolloverBusy() ? "Rolling over…" : "Rollover Session"}
+                disabled={!canRolloverLead() || rolloverBusy()}
+                class="h-7 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                testID="topic-rollover-session"
+                onPress={() => void handleRolloverSession()}
               />
-            </View>
-          </CardHeader>
-          <CardContent class="flex flex-col gap-3">
-            <If when={briefRemoteConflict() || briefError() !== null}>
-              <Alert variant="destructive">
-                <View class="flex-col gap-2">
-                  <AlertDescription
-                    description={
-                      briefError() !== null
-                        ? isOptimisticLockConflict(briefError())
-                          ? `Brief revision conflict (${briefError()}). Reload latest or rebase your draft onto the latest revision.`
-                          : briefError() ?? ""
-                        : `Brief was updated remotely (rev ${liveTopic().briefRevision} vs draft rev ${briefBaseRevision()}). Saving will fail until reloaded or rebased.`
-                    }
-                  />
-                  <If when={briefRemoteConflict() || isOptimisticLockConflict(briefError())}>
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        label={briefReloading() ? "Reloading..." : "Reload latest"}
-                        disabled={briefReloading() || briefSaving()}
-                        onPress={() => void reloadLatestBrief("replace")}
-                        testID="topic-brief-reload"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        label="Keep draft on latest rev"
-                        disabled={briefReloading() || briefSaving()}
-                        onPress={() => void reloadLatestBrief("rebase")}
-                        testID="topic-brief-rebase"
-                      />
-                    </View>
-                  </If>
-                </View>
-              </Alert>
-            </If>
-            <Textarea
-              class="min-h-32 text-xs font-mono"
-              placeholder="Write the authoritative Topic Brief..."
-              value={briefDraft()}
-              onChange={({ value }) => {
-                if (!briefDirty()) {
-                  briefBaseRevision.set(liveTopic().briefRevision);
+              <Button
+                variant="outline"
+                size="xs"
+                leading={<UiIcon name="download" class="size-3 shrink-0 tint-foreground" />}
+                label={
+                  exportBusy()
+                    ? "Exporting..."
+                    : boundProjects().length === 0
+                      ? "Bind a project to export"
+                      : "Export Markdown"
                 }
-                briefDraft.set(value);
-                briefDirty.set(value !== liveTopic().briefMd || liveTopic().briefRevision !== briefBaseRevision());
-              }}
-              testID="topic-brief-textarea"
-            />
-
-            <Separator />
-
-            <View class="flex-row items-center justify-between">
-              <View class="flex-row items-center gap-2">
-                <Text class="text-sm font-semibold text-foreground">Topic Memory</Text>
-                <Badge variant="secondary" label={`${visibleMemories().length}`} />
-                <If when={loading()}>
-                  <Spinner class="size-3.5 text-muted-foreground" />
-                </If>
-              </View>
-              <View class="flex-row items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  label={showSuperseded() ? "Hide Superseded" : "Show Superseded"}
-                  onPress={() => showSuperseded.set(!showSuperseded())}
-                />
-                <Button
-                  size="sm"
-                  label="+ Add Memory"
-                  onPress={openCreateMemory}
-                  testID="topic-memory-add"
-                />
-              </View>
-            </View>
-
-            <If when={visibleMemories().length === 0}>
-              <Text class="text-xs text-muted-foreground">
-                No memory entries yet. Add durable decisions, constraints, or facts here.
-              </Text>
-            </If>
-            <View class="flex flex-col gap-2">
-              <Each of={visibleMemories()} key={(entry) => entry.id}>
-                {(entry) => (
-                  <View class="flex flex-col gap-2 rounded-md border border-border p-3">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <View class="flex-1 flex-row items-center gap-1.5 flex-wrap">
-                        <Text class="text-xs font-semibold text-foreground">{entry().slug}</Text>
-                        <Badge variant="outline" label={formatMemoryKindLabel(entry().kind)} />
-                        <Badge variant="secondary" label={`rev ${entry().revision}`} />
-                        <If when={entry().projectId}>
-                          {(projectId) => (
-                            <Badge
-                              variant="outline"
-                              label={projectTitleById().get(projectId()) ?? projectId()}
-                            />
-                          )}
-                        </If>
-                        <If when={entry().locked}>
-                          <Badge variant="default" label="Locked" />
-                        </If>
-                        <If when={entry().status === "superseded"}>
-                          <Badge variant="destructive" label="Superseded" />
-                        </If>
-                      </View>
-                      <View class="shrink-0 flex-row items-center gap-1">
-                        <Button variant="ghost" size="xs" label="History" onPress={() => void openHistory(entry())} />
-                        <Button variant="ghost" size="xs" label="Edit" onPress={() => openEditMemory(entry())} />
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          label={entry().locked ? "Unlock" : "Lock"}
-                          onPress={() => void toggleMemoryLock(entry())}
-                        />
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          label={entry().status === "active" ? "Supersede" : "Restore"}
-                          onPress={() => void supersedeOrRestoreMemory(entry())}
-                        />
-                      </View>
-                    </View>
-                    <Text class="text-xs text-foreground">{entry().content}</Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </CardContent>
-        </Card>
-
-        {/* Section 3: Scope & Sessions */}
-        <Card>
-          <CardHeader class="pb-3">
-            <CardTitle title="Scope & Sessions" />
-          </CardHeader>
-          <CardContent class="flex flex-col gap-4">
-            <If when={scopeError() !== null}>
-              <UiErrorBanner message={scopeError()} />
-            </If>
-
-            <View class="flex flex-col gap-2">
-              <Text class="text-xs font-medium text-foreground">Bound Projects</Text>
-              <If when={boundProjects().length === 0}>
-                <Text class="text-xs text-muted-foreground">No projects linked yet.</Text>
-              </If>
-              <Each of={boundProjects()} key={(b) => b.projectId}>
-                {(binding) => {
-                  const projTitle = computed(
-                    () =>
-                      allUserProjects().find((p) => p.id === binding().projectId)?.title ??
-                      binding().projectId,
-                  );
-                  const isMulti = computed(() => boundProjects().length >= 2);
-                  const noteDraft = signal(binding().note);
-                  let lastSyncedNote = binding().note;
-                  effect(() => {
-                    const serverNote = binding().note;
-                    if (serverNote !== lastSyncedNote) {
-                      lastSyncedNote = serverNote;
-                      noteDraft.set(serverNote);
-                    }
-                  });
-                  const noteDirty = computed(() => noteDraft().trim() !== binding().note.trim());
-                  return (
-                    <View class="flex flex-col gap-1.5 rounded-md border border-border px-3 py-2">
-                      <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-2 min-w-0">
-                          <Text class="truncate text-xs font-medium text-foreground">
-                            {projTitle()}
-                          </Text>
-                          <If when={binding().isPrimary}>
-                            <Badge variant="secondary" label="Primary" />
-                          </If>
-                        </View>
-                        <View class="flex-row items-center gap-1 shrink-0">
-                          <If when={isMulti() && !binding().isPrimary}>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              label="Set Primary"
-                              disabled={scopeBusy()}
-                              testID={`topic-overview-set-primary-${binding().projectId}`}
-                              onPress={() =>
-                                void updateProjectBinding(
-                                  binding().projectId,
-                                  true,
-                                  noteDraft(),
-                                )
-                              }
-                            />
-                          </If>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            label="Unlink"
-                            disabled={scopeBusy()}
-                            onPress={() => void unlinkProject(binding().projectId)}
-                          />
-                        </View>
-                      </View>
-                      <If when={isMulti()}>
-                        <View class="flex-row items-center gap-1.5">
-                          <Input
-                            class="h-7 flex-1 text-xs"
-                            placeholder="One-line repo role (e.g. Backend API, Web UI)…"
-                            value={noteDraft()}
-                            disabled={scopeBusy()}
-                            testID={`topic-overview-project-note-${binding().projectId}`}
-                            onChange={({ value }) => noteDraft.set(value)}
-                            onSubmit={() => {
-                              if (noteDirty() && !scopeBusy()) {
-                                void updateProjectBinding(
-                                  binding().projectId,
-                                  binding().isPrimary,
-                                  noteDraft(),
-                                );
-                              }
-                            }}
-                          />
-                          <If when={noteDirty()}>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              label="Save"
-                              disabled={scopeBusy()}
-                              testID={`topic-overview-save-note-${binding().projectId}`}
-                              onPress={() =>
-                                void updateProjectBinding(
-                                  binding().projectId,
-                                  binding().isPrimary,
-                                  noteDraft(),
-                                )
-                              }
-                            />
-                          </If>
-                        </View>
-                      </If>
-                    </View>
-                  );
-                }}
-              </Each>
-              <If when={unlinkedProjects().length > 0}>
-                <View class="flex-row items-center gap-2 pt-1">
-                  <CompactSelect
-                    value={linkProjectId()}
-                    onValueChange={({ value }) => linkProjectId.set(value ?? "")}
-                    items={[
-                      { value: "", title: "Select project to link..." },
-                      ...unlinkedProjects().map((p) => ({ value: p.id, title: p.title })),
-                    ]}
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    label="Link Project"
-                    disabled={scopeBusy() || !linkProjectId()}
-                    onPress={() => void linkProject()}
-                  />
-                </View>
-              </If>
-            </View>
-
-            <Separator />
-
-            <View class="flex flex-col gap-3">
-              <View class="flex-row items-center justify-between">
-                <View class="flex-1 flex-col gap-0.5 pr-3">
-                  <Text class="text-xs font-medium text-foreground">Lead Mode</Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    {liveTopic().leadMode === "full"
-                      ? "Full Coordinator: runs in the bound primary project with Lead runtime permissions and MCP orchestration."
-                      : "Read-only Coordinator: runs in topic scratch with read-only gating and delegates edits to Workers."}
-                  </Text>
-                </View>
-                <CompactSelect
-                  value={liveTopic().leadMode}
-                  disabled={scopeBusy()}
-                  onValueChange={({ value }) => {
-                    if (value === "read_only" || value === "full") {
-                      void updateTopicSetting({ leadMode: value });
-                    }
-                  }}
-                  items={[
-                    { value: "read_only", title: formatLeadModeLabel("read_only") },
-                    { value: "full", title: formatLeadModeLabel("full") },
-                  ]}
-                />
-              </View>
-
-              <View class="flex-row items-center justify-between">
-                <View class="flex-1 flex-col gap-0.5 pr-3">
-                  <Text class="text-xs font-medium text-foreground">Lead Enforcement</Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    {liveTopic().leadMode === "full"
-                      ? "Only applies to Read-only Coordinator mode."
-                      : `Current provider gating: ${enforcementBadge().label}`}
-                  </Text>
-                </View>
-                <Switch
-                  checked={liveTopic().strictEnforcement}
-                  disabled={scopeBusy() || liveTopic().leadMode === "full"}
-                  onCheckedChange={({ checked }) =>
-                    void updateTopicSetting({ strictEnforcement: checked })
-                  }
-                />
-              </View>
-
-              <View class="flex-row items-center justify-between">
-                <View class="flex-1 flex-col gap-0.5 pr-3">
-                  <Text class="text-xs font-medium text-foreground">Worker Execution Ceiling</Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    {effectiveWorkerCeiling() !== liveTopic().workerRuntimeCeiling
-                      ? `Configured: ${formatRuntimeCeilingLabel(liveTopic().workerRuntimeCeiling)} (capped by session ceiling: ${formatRuntimeCeilingLabel(sessionCeiling())}).`
-                      : "Maximum runtime permission granted to delegated Workers."}
-                  </Text>
-                </View>
-                <CompactSelect
-                  value={effectiveWorkerCeiling()}
-                  onValueChange={({ value }) => {
-                    if (value) void updateTopicSetting({ workerRuntimeCeiling: value as RuntimeMode });
-                  }}
-                  items={allowedCeilings().map((mode) => ({
-                    value: mode,
-                    title: formatRuntimeCeilingLabel(mode),
-                  }))}
-                />
-              </View>
-
-              <View class="flex-row items-center justify-between">
-                <View class="flex-1 flex-col gap-0.5 pr-3">
-                  <Text class="text-xs font-medium text-foreground">Automation Paused</Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    Pause automatic wakeups while keeping manual Lead chat active.
-                  </Text>
-                </View>
-                <Switch
-                  checked={liveTopic().automationPaused}
-                  disabled={scopeBusy()}
-                  onCheckedChange={({ checked }) =>
-                    void updateTopicSetting({ automationPaused: checked })
-                  }
-                />
-              </View>
-
-              <View class="flex-row items-center justify-between">
-                <Text class="text-xs text-muted-foreground">{`Topic Revision: ${liveTopic().revision}`}</Text>
-                <Text class="text-xs text-muted-foreground">
-                  {`Lead Session Epoch: ${leadThreadDetail()?.thread.sessionEpoch ?? 1}`}
-                </Text>
-              </View>
-            </View>
-          </CardContent>
-        </Card>
-      </View>
-
-      {/* Memory Create / Edit Dialog */}
-      <Dialog
-        open={memoryDialogOpen()}
-        onOpenChange={({ open }) => {
-          if (!open && !memBusy()) memoryDialogOpen.set(false);
-        }}
-      >
-        <DialogContent class="max-w-lg p-6 gap-4">
-          <DialogHeader>
-            <DialogTitle text={editingEntry() ? "Edit Memory Entry" : "Add Memory Entry"} />
-            <DialogDescription
-              text={
-                editingEntry()
-                  ? `Updating revision ${editingEntry()!.revision} with optimistic lock.`
-                  : "Create a durable Topic memory entry."
-              }
-            />
-          </DialogHeader>
-          <View class="flex flex-col gap-4">
-            <If when={memError() !== null}>
-              <UiErrorBanner message={memError()} />
-            </If>
-            <Field>
-              <FieldLabel label="Slug" />
-              <Input
-                class="h-9 text-sm"
-                disabled={editingEntry() !== null}
-                placeholder="e.g. sqlite-only-storage"
-                value={memSlug()}
-                onChange={({ value }) => memSlug.set(value)}
-              />
-            </Field>
-            <Field>
-              <FieldLabel label="Kind" />
-              <CompactSelect
-                value={memKind()}
-                onValueChange={({ value }) => {
-                  if (value) memKind.set(value as TopicMemoryKind);
-                }}
-                items={MEMORY_KINDS.map((k) => ({
-                  value: k,
-                  title: formatMemoryKindLabel(k),
-                }))}
-              />
-            </Field>
-            <If when={memoryScopeItems().length > 1}>
-              <Field>
-                <FieldLabel label="Applies to" />
-                <CompactSelect
-                  value={memProjectId()}
-                  onValueChange={({ value }) => memProjectId.set(value ?? "")}
-                  items={memoryScopeItems()}
-                />
-              </Field>
-            </If>
-            <Field>
-              <FieldLabel label="Content" />
-              <Textarea
-                class="min-h-28 text-sm"
-                placeholder="Markdown content..."
-                value={memContent()}
-                onChange={({ value }) => memContent.set(value)}
-              />
-            </Field>
-            <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
-              <Text class="text-sm text-foreground">Lock entry (prevent Lead edits)</Text>
-              <Switch
-                checked={memLocked()}
-                onCheckedChange={({ checked }) => memLocked.set(checked)}
+                disabled={exportBusy() || boundProjects().length === 0}
+                class="h-7 px-2.5 text-xs"
+                testID="topic-overview-export-md"
+                onPress={() => void handleExportMarkdown()}
               />
             </View>
           </View>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              label="Cancel"
-              disabled={memBusy()}
-              onPress={() => memoryDialogOpen.set(false)}
-            />
-            <Button
-              label={memBusy() ? "Saving..." : "Save"}
-              disabled={memBusy()}
-              onPress={() => void saveMemory()}
-            />
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
-      {/* Memory History Dialog */}
-      <Dialog
-        open={historyEntry() !== null}
-        onOpenChange={({ open }) => {
-          if (!open) historyEntry.set(null);
-        }}
-      >
-        <DialogContent class="max-w-xl p-6 gap-4">
-          <DialogHeader>
-            <DialogTitle text={`Revision History · ${historyEntry()?.slug ?? ""}`} />
-            <DialogDescription text="Full revision audit trail for this memory entry." />
-          </DialogHeader>
-          <If when={historyError() !== null}>
-            <UiErrorBanner message={historyError()} />
-          </If>
-          <Scroll class="flex-1" style={{ height: 340 }}>
-            <View class="flex flex-col gap-2 pr-2">
-              <If when={historyLoading()}>
-                <Spinner class="size-4 text-muted-foreground" />
+          <View class="flex-col gap-1 min-w-0">
+            <View class="flex-row items-center gap-2 min-w-0">
+              <Text
+                testID="topic-overview-title"
+                class="min-w-0 flex-1 truncate text-base font-semibold tracking-tight text-foreground"
+              >
+                {liveTopic().title}
+              </Text>
+              <If when={isArchived()}>
+                <View class="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5">
+                  <Text class="text-[10px] font-medium leading-none text-amber-700 dark:text-amber-400">
+                    Archived
+                  </Text>
+                </View>
               </If>
-              <If when={!historyLoading() && historyRecords().length === 0}>
-                <Text class="text-xs text-muted-foreground">No history records found.</Text>
-              </If>
-              <Each of={historyRecords()} key={(rec) => rec.id}>
-                {(rec) => (
-                  <View class="flex flex-col gap-1 rounded-md border border-border p-3">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-xs font-semibold text-foreground">
-                        {`rev ${rec().revision} · ${rec().action} · by ${rec().author}`}
-                      </Text>
-                      <Text class="text-[11px] text-muted-foreground">
-                        {`topic rev ${rec().topicRevision}`}
-                      </Text>
-                    </View>
-                    <Text class="text-xs text-foreground">{rec().snapshot.content}</Text>
-                  </View>
-                )}
-              </Each>
             </View>
-          </Scroll>
-          <DialogFooter>
-            <Button variant="outline" label="Close" onPress={() => historyEntry.set(null)} />
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </Scroll>
+
+            <View class="flex-row flex-wrap items-center gap-2" testID="topic-overview-meta">
+              <TopicStatusIndicator
+                meta={topicLeadMeta}
+                themeStyle={props.registry.themeStyle()}
+                testID="topic-overview-status"
+              />
+              <Text class="text-[11px] text-muted-foreground/50">·</Text>
+              <Text class="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {`Epoch ${leadSessionEpoch()}`}
+              </Text>
+              <Text class="text-[11px] text-muted-foreground/50">·</Text>
+              <Text class="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {`rev ${liveTopic().revision}`}
+              </Text>
+              <Text class="text-[11px] text-muted-foreground/50">·</Text>
+              <Text class="text-[11px] text-muted-foreground">
+                {projectCountLabel()}
+              </Text>
+            </View>
+          </View>
+        </View>
+      </View>
+
+      <Scroll class="flex-1 min-h-0 bg-background">
+        <View class="mx-auto flex w-full max-w-4xl flex-col gap-6 px-6 py-6">
+          <If when={loadError() !== null}>
+            <UiErrorBanner message={loadError()} />
+          </If>
+          <If when={rolloverError() !== null}>
+            <UiErrorBanner message={rolloverError()} />
+          </If>
+
+          {/* Section 1: Workers (List | Graph DAG) */}
+          <TopicOverviewWorkersSection
+            themeStyle={() => props.registry.themeStyle()}
+            workers={workers}
+            workersViewMode={workersViewMode}
+            onChangeViewMode={(mode) => workersViewMode.set(mode)}
+            workerWaveGroups={workerWaveGroups}
+            showSecondaryMeta={showSecondaryMeta}
+            multiRepoProjectTitleByThread={multiRepoProjectTitleByThread}
+            topicAttentionByThread={topicAttentionByThread}
+            acceptanceBusyTaskId={acceptanceBusyTaskId}
+            onRecordUserAcceptance={(task, state) => void recordUserAcceptance(task, state)}
+            onOpenWorkerThread={props.onOpenWorkerThread}
+            onBackToChat={props.onBackToChat}
+            onOpenLeadMessage={props.onOpenLeadMessage}
+          />
+
+          {/* Section 2: Topic Brief */}
+          <TopicOverviewBriefSection
+            briefRevision={() => liveTopic().briefRevision}
+            briefBaseRevision={briefBaseRevision}
+            briefDraft={briefDraft}
+            briefDirty={briefDirty}
+            briefSaving={briefSaving}
+            briefReloading={briefReloading}
+            briefError={briefError}
+            briefRemoteConflict={briefRemoteConflict}
+            onChangeBriefDraft={handleChangeBriefDraft}
+            onDiscardBrief={discardBriefLocal}
+            onSaveBrief={() => void saveBrief()}
+            onReloadBrief={(mode) => void reloadLatestBrief(mode)}
+          />
+
+          {/* Section 3: Topic Memory */}
+          <TopicOverviewMemorySection
+            visibleMemories={visibleMemories}
+            projectTitleById={projectTitleById}
+            loading={loading}
+            showSuperseded={showSuperseded}
+            onToggleShowSuperseded={() => showSuperseded.set(!showSuperseded())}
+            onOpenCreateMemory={openCreateMemory}
+            onOpenEditMemory={openEditMemory}
+            onOpenHistory={(entry) => void openHistory(entry)}
+            onToggleLock={(entry) => void toggleMemoryLock(entry)}
+            onSupersedeOrRestore={(entry) => void supersedeOrRestoreMemory(entry)}
+          />
+
+          {/* Section 4: Scope & Sessions */}
+          <TopicOverviewScopeSection
+            topic={liveTopic}
+            boundProjects={boundProjects}
+            allUserProjects={allUserProjects}
+            unlinkedProjects={unlinkedProjects}
+            linkProjectId={linkProjectId}
+            scopeBusy={scopeBusy}
+            scopeError={scopeError}
+            enforcementBadge={enforcementBadge}
+            effectiveWorkerCeiling={effectiveWorkerCeiling}
+            sessionCeiling={sessionCeiling}
+            allowedCeilings={allowedCeilings}
+            onChangeLinkProjectId={(value) => linkProjectId.set(value)}
+            onLinkProject={() => void linkProject()}
+            onUpdateProjectBinding={(projectId, isPrimary, note) =>
+              void updateProjectBinding(projectId, isPrimary, note)
+            }
+            onUnlinkProject={(projectId) => void unlinkProject(projectId)}
+            onUpdateTopicSetting={(patch) => void updateTopicSetting(patch)}
+          />
+        </View>
+      </Scroll>
+
+      <TopicMemoryDialogs
+        memoryDialogOpen={memoryDialogOpen}
+        editingEntry={editingEntry}
+        memSlug={memSlug}
+        memKind={memKind}
+        memContent={memContent}
+        memLocked={memLocked}
+        memProjectId={memProjectId}
+        memBusy={memBusy}
+        memError={memError}
+        memoryScopeItems={memoryScopeItems}
+        onCloseMemoryDialog={() => memoryDialogOpen.set(false)}
+        onChangeSlug={(value) => memSlug.set(value)}
+        onChangeKind={(kind) => memKind.set(kind)}
+        onChangeProjectId={(projectId) => memProjectId.set(projectId)}
+        onChangeContent={(value) => memContent.set(value)}
+        onChangeLocked={(locked) => memLocked.set(locked)}
+        onSaveMemory={() => void saveMemory()}
+        historyEntry={historyEntry}
+        historyRecords={historyRecords}
+        historyLoading={historyLoading}
+        historyError={historyError}
+        onCloseHistory={() => historyEntry.set(null)}
+      />
+    </View>
   );
 }

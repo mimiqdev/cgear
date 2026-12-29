@@ -69,27 +69,35 @@ test("thread details switches between inline docked and popover at T3 canvas thr
   expect(shortCanvas.inlineVisible).toBe(false);
 });
 
-test("thread details reserves chat lane only when centered column would crowd inline card", () => {
+test("thread details reserves full inline lane across all inline widths so timeline scrollbar never overlaps card", () => {
   const reserve =
     THREAD_DETAILS_CARD_WIDTH + THREAD_DETAILS_CARD_GAP + THREAD_DETAILS_CARD_CLEARANCE;
 
-  // Ultra-wide canvas: centered 736px chat column stays naturally clear of the card.
-  const ultraWide = resolveThreadDetailsLayout({
-    canvasWidth: 1500,
-    canvasHeight: 800,
-    inlineOpen: true,
-  });
-  expect(ultraWide.mode).toBe("inline");
-  expect(ultraWide.chatLanePaddingRight).toBe(0);
+  for (const canvasWidth of [
+    THREAD_DETAILS_INLINE_MIN_CANVAS_WIDTH,
+    1060,
+    1092,
+    1160,
+    1200,
+    1232,
+    1320,
+    1372,
+    1384,
+    1500,
+  ]) {
+    const layout = resolveThreadDetailsLayout({
+      canvasWidth,
+      canvasHeight: 800,
+      inlineOpen: true,
+    });
+    expect(layout.mode).toBe("inline");
+    expect(layout.inlineVisible).toBe(true);
+    expect(layout.chatLanePaddingRight).toBe(reserve);
 
-  // Mid-wide canvas: shifts smoothly so right edge stays `clearance` clear of the card.
-  const midWide = resolveThreadDetailsLayout({
-    canvasWidth: 1200,
-    canvasHeight: 800,
-    inlineOpen: true,
-  });
-  expect(midWide.mode).toBe("inline");
-  expect(midWide.chatLanePaddingRight).toBe(736 + 2 * reserve - 1200);
+    const timelineRight = canvasWidth - layout.chatLanePaddingRight;
+    const cardLeft = canvasWidth - layout.cardGap - layout.cardWidth;
+    expect(timelineRight).toBeLessThanOrEqual(cardLeft - THREAD_DETAILS_CARD_CLEARANCE);
+  }
 
   // Closed inline card reserves zero lane padding.
   const closed = resolveThreadDetailsLayout({
