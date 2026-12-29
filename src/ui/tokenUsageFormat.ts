@@ -153,3 +153,43 @@ export function sumThreadTokenUsage(
     totalTokens,
   };
 }
+
+export interface ContextWindowUsage {
+  readonly usage: TokenUsage | null;
+  readonly usedTokens: number | null;
+  readonly maxTokens: number | null;
+  readonly usedPercent: number | null;
+}
+
+/** Returns the token usage recorded on the highest-ordinal run. */
+export function resolveLatestRunUsage(
+  runs: readonly { readonly ordinal: number; readonly usage?: TokenUsage }[],
+): TokenUsage | null {
+  let latest: { readonly ordinal: number; readonly usage?: TokenUsage } | null = null;
+  for (const run of runs) {
+    if (run.usage === undefined) continue;
+    if (latest === null || run.ordinal >= latest.ordinal) latest = run;
+  }
+  return latest?.usage ?? null;
+}
+
+/**
+ * Computes active context window usage from run history and model context window size.
+ * Shared across ChatHeader, ThreadDetailsPanel, and the C-Gear bottom status bar meter.
+ */
+export function resolveContextWindowUsage(
+  runs: readonly { readonly ordinal: number; readonly usage?: TokenUsage }[],
+  contextWindow: number | undefined | null,
+): ContextWindowUsage {
+  const maxTokens =
+    contextWindow !== undefined && contextWindow !== null && contextWindow > 0
+      ? contextWindow
+      : null;
+  const usage = resolveLatestRunUsage(runs);
+  const usedTokens = usage ? usage.totalTokens : null;
+  const usedPercent =
+    maxTokens !== null && usedTokens !== null
+      ? Math.round(Math.max(0, Math.min(100, (usedTokens / maxTokens) * 100)))
+      : null;
+  return { usage, usedTokens, maxTokens, usedPercent };
+}

@@ -6,8 +6,11 @@ import type { ClientRegistry } from "../runtime";
 import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   CGEAR_CHROME,
+  contextMeterColor,
   countThreadStatuses,
+  formatContextMeterTooltip,
   formatLcdClock,
+  formatThreadCountsTooltip,
   litSegments,
   withAlpha,
   type CGearChromePalette,
@@ -15,9 +18,12 @@ import {
 import { CGearHexButton } from "./CGearHexButton";
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { CGearMark } from "./icons";
+import { findModelInfoForSelection } from "./logic";
+import { UiTooltip } from "./primitives";
 import { nextTheme, themeIconName } from "./Sidebar";
 import type { NotificationSettings, ThreadNotificationCoordinator } from "./threadNotifications";
 import { ThreadNotificationsControl } from "./ThreadNotificationsControl";
+import { resolveContextWindowUsage } from "./tokenUsageFormat";
 
 const FRAME_INSET = 30;
 const ROW_MIN_HEIGHT = 36;
@@ -257,8 +263,39 @@ function CGearBottomRow(props: {
   const theme = computed(() => props.registry.theme());
   // A second press on a lit page button goes back to the chat, as the sidebar's buttons do.
   const togglePage = (page: WorkspacePage) => props.onOpenPage(props.activePage === page ? "chat" : page);
-  const lit = computed(() => litSegments(counts().running, counts().total, METER_SEGMENTS));
+  const activeStore = computed(() => props.registry.activeStore());
+  const activeDetail = computed(() => activeStore()?.activeThreadDetail() ?? null);
+  const activeThread = computed(() => {
+    const store = activeStore();
+    const threadId = props.registry.activeThreadId();
+    if (!store || threadId === null) return null;
+    const detail = activeDetail();
+    if (detail !== null && detail.thread.id === threadId) return detail.thread;
+    return store.threads().find((thread) => thread.id === threadId) ?? null;
+  });
+  const contextUsage = computed(() => {
+    const store = activeStore();
+    const thread = activeThread();
+    if (!thread) return resolveContextWindowUsage([], null);
+    const modelInfo = findModelInfoForSelection(store, thread.modelSelection);
+    return resolveContextWindowUsage(activeDetail()?.runs ?? [], modelInfo?.contextWindow);
+  });
+  const ctxPercent = computed(() => contextUsage().usedPercent);
+  const ctxLit = computed(() => {
+    const pct = ctxPercent();
+    return pct === null ? 0 : litSegments(pct, 100, METER_SEGMENTS);
+  });
   const p = () => props.palette;
+  const ctxColor = computed(() => contextMeterColor(p(), ctxPercent()));
+  const ctxLabel = computed(() => {
+    const pct = ctxPercent();
+    return pct === null ? "CTX --" : `CTX ${pct}%`;
+  });
+  const ctxTooltip = computed(() => {
+    const info = contextUsage();
+    return formatContextMeterTooltip(info.usedTokens, info.maxTokens, info.usedPercent);
+  });
+  const threadTooltip = computed(() => formatThreadCountsTooltip(counts()));
   const pieGradient = computed(() => {
     const { running, needs, failed, total } = counts();
     if (total === 0) return `conic-gradient(${withAlpha(p().lcd, 0.25)} 0 100%)`;
@@ -281,51 +318,73 @@ function CGearBottomRow(props: {
         borderTopColor: p().chromeLine,
       }}
     >
-      <View
-        accessible
-        role="text"
-        accessibilityLabel={`${counts().total} threads: ${counts().running} running, ${counts().needs} waiting for approval, ${counts().failed} stopped`}
-        class="flex-row items-center gap-2"
-      >
-        <View
-          style={{
-            width: 20,
-            height: 20,
-            borderRadius: 10,
-            backgroundImage: pieGradient(),
-            borderWidth: 1.5,
-            borderColor: p().chromeLine,
-          }}
-        />
-        <Text style={capText(p().chromeMuted)}>{`THREADS ${counts().total}`}</Text>
-      </View>
-      <Text style={{ ...capText(p().chromeMuted), marginLeft: 10 }}>{`RUNNING ${counts().running}/${counts().total}`}</Text>
-      <View
-        class="flex-row items-center gap-1 px-3"
-        style={{ height: 18, minWidth: 220 }}
-        accessible
-        role="progressbar"
-        accessibilityLabel={`${counts().running} of ${counts().total} threads running`}
-      >
-        <Image
-          src={meterFrameSvg(p().lcd)}
-          class="absolute inset-0"
-          style={{ filter: `drop-shadow(0 0 3px ${withAlpha(p().lcd, 0.6)})` }}
-        />
-        {Array.from({ length: METER_SEGMENTS }, (_, index) => (
+      <UiTooltip
+        text={threadTooltip()}
+        side="top"
+        align="start"
+        trigger={
           <View
-            style={{
-              width: 13,
-              height: 8,
-              borderRadius: 1,
-              transform: [{ skewX: "-20deg" }],
-              backgroundColor: index < lit() ? p().lcd : withAlpha(p().lcd, 0.2),
-              // While threads run, the lit segments ripple left to right.
-              ...(index < lit() && counts().running > 0 ? pulse(1600, index * 110) : {}),
-            }}
-          />
-        ))}
-      </View>
+            testID="cgear-thread-pie"
+            accessible
+            role="text"
+            accessibilityLabel={`${counts().total} active threads: ${counts().running} running, ${counts().needs} waiting, ${counts().failed} failed, ${counts().idle} idle`}
+            class="flex-row items-center gap-2"
+          >
+            <View
+              style={{
+                width: 20,
+                height: 20,
+                borderRadius: 10,
+                backgroundImage: pieGradient(),
+                borderWidth: 1.5,
+                borderColor: p().chromeLine,
+              }}
+            />
+            <Text style={capText(p().chromeMuted)}>{`THREADS ${counts().total}`}</Text>
+          </View>
+        }
+      />
+      <UiTooltip
+        text={ctxTooltip()}
+        side="top"
+        align="center"
+        trigger={
+          <View class="flex-row items-center gap-3" style={{ marginLeft: 10 }}>
+            <Text
+              testID="cgear-ctx-label"
+              style={capText(ctxPercent() !== null && ctxPercent()! >= 75 ? ctxColor() : p().chromeMuted)}
+            >
+              {ctxLabel()}
+            </Text>
+            <View
+              testID="cgear-ctx-meter"
+              class="flex-row items-center gap-1 px-3"
+              style={{ height: 18, minWidth: 220 }}
+              accessible
+              role="progressbar"
+              accessibilityLabel={`Context window usage: ${ctxTooltip()}`}
+            >
+              <Image
+                src={meterFrameSvg(ctxColor())}
+                class="absolute inset-0"
+                style={{ filter: `drop-shadow(0 0 3px ${withAlpha(ctxColor(), 0.6)})` }}
+              />
+              {Array.from({ length: METER_SEGMENTS }, (_, index) => (
+                <View
+                  style={{
+                    width: 13,
+                    height: 8,
+                    borderRadius: 1,
+                    transform: [{ skewX: "-20deg" }],
+                    backgroundColor: index < ctxLit() ? ctxColor() : withAlpha(ctxColor(), 0.2),
+                    ...(index < ctxLit() && activeThread()?.status === "running" ? pulse(1600, index * 110) : {}),
+                  }}
+                />
+              ))}
+            </View>
+          </View>
+        }
+      />
       <View class="flex-1" />
       <HostPressureIndicator registry={props.registry} />
       <View class="flex-row items-center gap-1.5">

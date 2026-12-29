@@ -5,6 +5,8 @@ import {
   formatCompactTurnUsage,
   formatTokenCount,
   formatUsageTooltipLines,
+  resolveContextWindowUsage,
+  resolveLatestRunUsage,
   sumThreadTokenUsage,
 } from "./tokenUsageFormat";
 
@@ -204,4 +206,46 @@ test("sumThreadTokenUsage aggregates across runs and handles mixed conventions",
   });
   // Mixed sum has true prompt = 10,000 + 11,000 = 21,000 -> 16,000 / 21,000 = 76%
   expect(cacheHitRatePercent(summed!)).toBe(76);
+});
+
+test("resolveLatestRunUsage returns usage from the highest ordinal run with usage", () => {
+  expect(resolveLatestRunUsage([])).toBeNull();
+  expect(resolveLatestRunUsage([{ ordinal: 1 }, { ordinal: 2, usage: undefined }])).toBeNull();
+
+  const first = usage({ totalTokens: 120_000 });
+  const second = usage({ totalTokens: 450_000 });
+  expect(
+    resolveLatestRunUsage([
+      { ordinal: 3, usage: second },
+      { ordinal: 1, usage: first },
+      { ordinal: 4 },
+    ]),
+  ).toBe(second);
+});
+
+test("resolveContextWindowUsage computes rounded clamped percentages and handles missing window", () => {
+  expect(resolveContextWindowUsage([], 1_000_000)).toEqual({
+    usage: null,
+    usedTokens: null,
+    maxTokens: 1_000_000,
+    usedPercent: null,
+  });
+
+  const active = usage({ totalTokens: 450_000 });
+  expect(resolveContextWindowUsage([{ ordinal: 1, usage: active }], 1_000_000)).toEqual({
+    usage: active,
+    usedTokens: 450_000,
+    maxTokens: 1_000_000,
+    usedPercent: 45,
+  });
+
+  expect(resolveContextWindowUsage([{ ordinal: 1, usage: active }], null)).toEqual({
+    usage: active,
+    usedTokens: 450_000,
+    maxTokens: null,
+    usedPercent: null,
+  });
+
+  const overflow = usage({ totalTokens: 1_500_000 });
+  expect(resolveContextWindowUsage([{ ordinal: 2, usage: overflow }], 1_000_000).usedPercent).toBe(100);
 });

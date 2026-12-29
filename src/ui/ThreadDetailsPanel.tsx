@@ -51,6 +51,7 @@ import {
   formatCompactTurnUsage,
   formatTokenCount,
   formatUsageTooltipLines,
+  resolveContextWindowUsage,
   sumThreadTokenUsage,
 } from "./tokenUsageFormat";
 import {
@@ -631,16 +632,6 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
   const activeGoal = computed(() => activeThread()?.goal ?? null);
   const hasTasksData = computed(() => activeGoal() !== null || planChecklist() !== null);
 
-  const latestUsage = computed<TokenUsage | null>(() => {
-    const runs = detail()?.runs ?? [];
-    let latest: RunRecord | null = null;
-    for (const run of runs) {
-      if (run.usage === undefined) continue;
-      if (latest === null || run.ordinal >= latest.ordinal) latest = run;
-    }
-    return latest?.usage ?? null;
-  });
-
   const threadUsage = computed<TokenUsage | null>(() => sumThreadTokenUsage(detail()?.runs ?? []));
 
   const contextInfo = computed(() => {
@@ -650,16 +641,10 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const provider = s?.providers().find((p) => p.instanceId === thread.providerInstanceId) ?? null;
     const modelLabel = modelLabelForSelection(s, thread.modelSelection);
     const modelInfo = findModelInfoForSelection(s, thread.modelSelection);
-    const maxTokens =
-      modelInfo?.contextWindow !== undefined && modelInfo.contextWindow > 0
-        ? modelInfo.contextWindow
-        : null;
-    const usage = latestUsage();
-    const usedTokens = usage ? usage.totalTokens : null;
-    const usedPercent =
-      maxTokens !== null && usedTokens !== null
-        ? Math.round(Math.max(0, Math.min(100, (usedTokens / maxTokens) * 100)))
-        : null;
+    const { usage, maxTokens, usedTokens, usedPercent } = resolveContextWindowUsage(
+      detail()?.runs ?? [],
+      modelInfo?.contextWindow,
+    );
     return {
       providerName: provider?.displayName ?? thread.providerInstanceId,
       modelLabel,

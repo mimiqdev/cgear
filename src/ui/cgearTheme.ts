@@ -1,6 +1,7 @@
 import type { Theme } from "nsh";
 
 import type { ThemeStyle } from "../runtime";
+import { formatTokenCount } from "./tokenUsageFormat";
 
 /**
  * The C-Gear theme: an homage to the Pokémon Black/White handheld's menu (roadmap A11).
@@ -190,25 +191,62 @@ export interface CGearThreadCounts {
   readonly running: number;
   readonly needs: number;
   readonly failed: number;
+  readonly idle: number;
   readonly total: number;
 }
 
-/** Counts unarchived threads by status for the top and bottom rows. `needs` is waiting approval. */
+/** Counts active (unarchived, unsettled) threads by status. `needs` is waiting approval. */
 export function countThreadStatuses(
-  threads: ReadonlyArray<{ status: string; archivedAt?: string | null }>,
+  threads: ReadonlyArray<{
+    status: string;
+    archivedAt?: string | null;
+    settledOverride?: "settled" | "active" | null;
+  }>,
 ): CGearThreadCounts {
   let running = 0;
   let needs = 0;
   let failed = 0;
+  let idle = 0;
   let total = 0;
   for (const thread of threads) {
     if (thread.archivedAt) continue;
+    if (thread.settledOverride === "settled") continue;
     total += 1;
     if (thread.status === "running") running += 1;
     else if (thread.status === "waiting_approval") needs += 1;
     else if (thread.status === "error" || thread.status === "interrupted") failed += 1;
+    else idle += 1;
   }
-  return { running, needs, failed, total };
+  return { running, needs, failed, idle, total };
+}
+
+/** Concise hover breakdown for the bottom-row active thread pie chart. */
+export function formatThreadCountsTooltip(counts: CGearThreadCounts): string {
+  return `${counts.running} running · ${counts.needs} waiting · ${counts.failed} failed · ${counts.idle} idle`;
+}
+
+/** Meter color for context window usage: red at >= 90%, amber at >= 75%, LCD green otherwise. */
+export function contextMeterColor(
+  palette: CGearChromePalette,
+  usedPercent: number | null,
+): string {
+  if (usedPercent === null) return palette.lcd;
+  if (usedPercent >= 90) return palette.red;
+  if (usedPercent >= 75) return palette.amber;
+  return palette.lcd;
+}
+
+/** Hover tooltip text for the bottom-row context window usage meter. */
+export function formatContextMeterTooltip(
+  usedTokens: number | null,
+  maxTokens: number | null,
+  usedPercent: number | null,
+): string {
+  if (usedTokens === null) return "No active context usage";
+  if (maxTokens !== null && usedPercent !== null) {
+    return `${formatTokenCount(usedTokens)} / ${formatTokenCount(maxTokens)} tokens (${usedPercent}%)`;
+  }
+  return `${formatTokenCount(usedTokens)} tokens used (context window unknown)`;
 }
 
 /** How many of `segments` meter cells light up for `value` of `total`; any nonzero value lights one. */
