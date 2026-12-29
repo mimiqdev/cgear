@@ -493,15 +493,18 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 "bg-accent/60": isSelected(),
                               }}
                             >
-                              <View class="pt-0.5">
+                              <View class="pt-0.5 shrink-0">
                                 <UiIcon name={iconInfo().icon} class={iconInfo().tintClass} />
                               </View>
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-xs font-medium text-foreground">
+                              <View testID={`pr-inbox-row-content-${item().number}`} class="flex-1 min-w-0 overflow-hidden gap-1">
+                                <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
+                                  <Text
+                                    testID={`pr-inbox-row-title-${item().number}`}
+                                    class="min-w-0 max-w-full shrink text-xs font-medium text-foreground"
+                                  >
                                     {item().title}
                                   </Text>
-                                  <Text class="text-xs font-mono text-muted-foreground">
+                                  <Text class="shrink-0 text-xs font-mono text-muted-foreground">
                                     {`#${item().number}`}
                                   </Text>
                                   <UiBadge label={item().projectTitle} tone="neutral" />
@@ -516,17 +519,20 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   </If>
                                 </View>
 
-                                <View class="flex-row flex-wrap items-center gap-2">
-                                  <Text class="text-[11px] font-mono text-muted-foreground">
+                                <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-2">
+                                  <Text
+                                    testID={`pr-inbox-row-branch-${item().number}`}
+                                    class="min-w-0 max-w-full shrink truncate text-[11px] font-mono text-muted-foreground"
+                                  >
                                     {`${item().headBranch} → ${item().baseBranch}`}
                                   </Text>
                                   <If when={item().author !== undefined && item().author !== ""}>
-                                    <Text class="text-[11px] text-muted-foreground">
+                                    <Text class="shrink-0 text-[11px] text-muted-foreground">
                                       {`@${item().author}`}
                                     </Text>
                                   </If>
                                   <If when={item().additions !== undefined || item().deletions !== undefined}>
-                                    <View class="flex-row items-center gap-1">
+                                    <View class="shrink-0 flex-row items-center gap-1">
                                       <Text class="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
                                         {`+${item().additions ?? 0}`}
                                       </Text>
@@ -536,7 +542,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                     </View>
                                   </If>
                                   <If when={updated() !== ""}>
-                                    <Text class="text-[11px] text-muted-foreground">
+                                    <Text class="shrink-0 text-[11px] text-muted-foreground">
                                       {updated()}
                                     </Text>
                                   </If>
@@ -568,7 +574,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 </If>
                               </View>
 
-                              <View class="shrink-0 flex-row items-center gap-1">
+                              <View testID={`pr-inbox-row-actions-${item().number}`} class="shrink-0 flex-row items-center gap-1">
                                 <UiIconButton
                                   icon="externalLink"
                                   size="xs"
