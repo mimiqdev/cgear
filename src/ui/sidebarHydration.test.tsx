@@ -50,6 +50,24 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
+  test("the New split button's menu opens the New Topic dialog", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      expect(app.count("id:new-topic-title-input")).toBe(0);
+      await app.press("id:sidebar-new-menu");
+      await app.waitFor("id:sidebar-new-topic");
+      await app.press("id:sidebar-new-topic");
+      await app.waitFor("id:new-topic-title-input");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("hover actions leave the multi-project marker uncovered", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
@@ -121,8 +139,6 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(app.count("id:sidebar-topics-toggle")).toBe(0);
       expect(app.count("id:sidebar-threads-toggle")).toBe(0);
       const allTopicsBtn = frameOf(app, "sidebar-all-topics");
-      const newTopicBtn = frameOf(app, "sidebar-new-topic");
-      const newThreadSectionBtn = frameOf(app, "sidebar-threads-new");
       const topicsLabel = firstTextNode(topicsSection);
       const threadsLabel = firstTextNode(threadsSection);
       const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
@@ -160,7 +176,7 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(rightEdge(topicsRule.frame) <= allTopicsBtn.x).toBe(true);
       expect(threadsRule.frame.height).toBe(1);
       expect(threadsRule.frame.x >= rightEdge(threadsLabel.frame)).toBe(true);
-      expect(rightEdge(threadsRule.frame) <= newThreadSectionBtn.x).toBe(true);
+      expect(rightEdge(threadsRule.frame) <= rightEdge(allTopicsBtn)).toBe(true);
       expect(completedChevron.frame.x > leadToggle.x).toBe(true);
       expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
       expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
@@ -171,9 +187,8 @@ describe("Sidebar shell snapshot hydration", () => {
         true,
       );
 
-      // Right-edge alignment across TOPICS "+", THREADS "+", Completed archive button, and hovered thread row action.
-      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(newThreadSectionBtn)) <= 2).toBe(true);
-      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
+      // Right-edge alignment across TOPICS "All", Completed archive button, and hovered thread row action.
+      expect(Math.abs(rightEdge(allTopicsBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:archive-thread-thread-normal-1");
       const normalArchiveBtn = frameOf(app, "archive-thread-thread-normal-1");
