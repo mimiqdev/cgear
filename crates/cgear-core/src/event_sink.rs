@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use cgear_contracts::{
     AggregateKind, CommandId, CommandReceipt, CommandReceiptStatus, EffectLane, IsoDateTime,
-    OrchestrationEvent, OutboxEffect, ShellStreamMessage, ThreadId, ThreadStreamMessage,
+    OrchestrationEvent, OutboxEffect, ShellStreamMessage, ThreadId, ThreadStreamMessage, TurnItem,
 };
 use rusqlite::{Connection, Transaction};
 use tokio::sync::{Notify, broadcast};
@@ -566,11 +566,24 @@ fn append_and_apply(
         if let OrchestrationEvent::ThreadUpdated { thread } = &mut pending.event {
             ProjectionStore::stamp_thread_activity(tx, thread, now)?;
         }
-        stored.push(append_and_apply_one(tx, command_id, pending, now)?);
+        let (saved, promoted_item) = append_and_apply_one(tx, command_id, pending, now)?;
+        stored.push(saved);
+        // Emit the moved user_message separately so live clients with paginated
+        // snapshots receive it at the tail, without feeding it into stale_updates.
+        if let Some(item) = promoted_item {
+            let item_event = PendingEvent {
+                aggregate_kind: AggregateKind::Thread,
+                stream_id: pending.stream_id.clone(),
+                event: OrchestrationEvent::TurnItemUpserted { item },
+            };
+            let (item_saved, _) = append_and_apply_one(tx, command_id, &item_event, now)?;
+            stored.push(item_saved);
+        }
     }
     // Contexts this commit's own events made stale follow them in the same transaction.
     for pending in &crate::delegation_context::stale_updates(tx, events)? {
-        stored.push(append_and_apply_one(tx, command_id, pending, now)?);
+        let (saved, _) = append_and_apply_one(tx, command_id, pending, now)?;
+        stored.push(saved);
     }
     let last_seq = stored.last().map_or(0, |event| event.seq);
     Ok((stored, last_seq))
@@ -581,7 +594,7 @@ fn append_and_apply_one(
     command_id: Option<&CommandId>,
     pending: &PendingEvent,
     now: &IsoDateTime,
-) -> Result<StoredEvent> {
+) -> Result<(StoredEvent, Option<TurnItem>)> {
     let event_id = format!("evt_{}", Uuid::new_v4());
     let saved = ProjectionStore::append_event(
         tx,
@@ -592,8 +605,8 @@ fn append_and_apply_one(
         command_id,
         now,
     )?;
-    ProjectionStore::apply_event(tx, &pending.event)?;
-    Ok(saved)
+    let promoted_item = ProjectionStore::apply_event(tx, &pending.event)?;
+    Ok((saved, promoted_item))
 }
 
 fn events_may_change_attention(events: &[StoredEvent]) -> bool {

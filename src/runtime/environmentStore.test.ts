@@ -926,3 +926,266 @@ test("out-of-order queued-to-running runUpdated moves user message after prior r
     "asst-b",
   ]);
 });
+
+test("shell stream arriving before threadUpdated moves promoted queued user message", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  const makeRun = (
+    id: string,
+    ordinal: number,
+    status: "running" | "completed" | "queued",
+    queueOrder?: number,
+  ) => ({
+    id,
+    threadId: "t1",
+    ordinal,
+    status,
+    providerInstanceId: "pi",
+    modelSelection: { instanceId: "pi", model: "test" },
+    runtimeMode: "approval-required" as const,
+    interactionMode: "default" as const,
+    createdBy: "user" as const,
+    creationSource: "client" as const,
+    requestedAt: "2026-01-01T00:00:01Z",
+    startedAt: status === "queued" ? null : "2026-01-01T00:00:01Z",
+    completedAt: status === "completed" ? "2026-01-01T00:00:02Z" : null,
+    error: null,
+    attachments: [],
+    followsThreadSelection: true,
+    ...(queueOrder !== undefined ? { queueOrder } : {}),
+  });
+  const userA: TurnItem = {
+    type: "user_message",
+    id: "user-a",
+    threadId: "t1",
+    runId: "run-a",
+    createdBy: "user",
+    creationSource: "client",
+    text: "User A",
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  };
+  const userB: TurnItem = { ...userA, id: "user-b", runId: "run-b", text: "User B" };
+  const asstA: TurnItem = {
+    type: "assistant_message",
+    id: "asst-a",
+    threadId: "t1",
+    runId: "run-a",
+    text: "Assistant A",
+    streaming: false,
+    createdAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  };
+
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: {
+      ...makeDetail(t1),
+      thread: { ...t1, status: "running", activeRunId: "run-a", updatedAt: "2026-01-01T00:00:02Z" },
+      runs: [makeRun("run-a", 1, "running"), makeRun("run-b", 2, "queued", 1)],
+      items: [userA, userB, asstA],
+    },
+  });
+
+  // Shell stream arrives first and advances detail.thread.activeRunId before thread stream threadUpdated.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 3,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:03Z" },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["user-a", "asst-a", "user-b"]);
+
+  // Subsequent thread stream threadUpdated sees matching activeRunId and keeps order intact.
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 4,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:03Z" },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["user-a", "asst-a", "user-b"]);
+});
+
+test("queueOrder cleared while queued moves promoted user message after reply", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  const makeRun = (
+    id: string,
+    ordinal: number,
+    status: "running" | "completed" | "queued",
+    queueOrder?: number,
+  ) => ({
+    id,
+    threadId: "t1",
+    ordinal,
+    status,
+    providerInstanceId: "pi",
+    modelSelection: { instanceId: "pi", model: "test" },
+    runtimeMode: "approval-required" as const,
+    interactionMode: "default" as const,
+    createdBy: "user" as const,
+    creationSource: "client" as const,
+    requestedAt: "2026-01-01T00:00:01Z",
+    startedAt: status === "queued" ? null : "2026-01-01T00:00:01Z",
+    completedAt: status === "completed" ? "2026-01-01T00:00:02Z" : null,
+    error: null,
+    attachments: [],
+    followsThreadSelection: true,
+    ...(queueOrder !== undefined ? { queueOrder } : {}),
+  });
+  const userA: TurnItem = {
+    type: "user_message",
+    id: "user-a",
+    threadId: "t1",
+    runId: "run-a",
+    createdBy: "user",
+    creationSource: "client",
+    text: "User A",
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  };
+  const userB: TurnItem = { ...userA, id: "user-b", runId: "run-b", text: "User B" };
+  const asstA: TurnItem = {
+    type: "assistant_message",
+    id: "asst-a",
+    threadId: "t1",
+    runId: "run-a",
+    text: "Assistant A",
+    streaming: false,
+    createdAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  };
+
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: {
+      ...makeDetail(t1),
+      thread: { ...t1, status: "running", activeRunId: "run-a", updatedAt: "2026-01-01T00:00:02Z" },
+      runs: [makeRun("run-a", 1, "running"), makeRun("run-b", 2, "queued", 1)],
+      items: [userA, userB],
+    },
+  });
+
+  // Shell stream advances activeRunId before Assistant A arrives on thread stream.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 3,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:03Z" },
+  });
+  store.applyThreadMessage("t1", { type: "itemUpserted", seq: 4, item: asstA });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["user-a", "user-b", "asst-a"]);
+
+  // runUpdated clears queueOrder (undefined on the wire) while status is still "queued".
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 5,
+    run: makeRun("run-b", 2, "queued"),
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["user-a", "asst-a", "user-b"]);
+});
+
+test("itemUpserted appends missing promoted user message on truncated snapshot and keeps queued edits in place", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  const makeRun = (
+    id: string,
+    ordinal: number,
+    status: "running" | "completed" | "queued",
+    queueOrder?: number,
+  ) => ({
+    id,
+    threadId: "t1",
+    ordinal,
+    status,
+    providerInstanceId: "pi",
+    modelSelection: { instanceId: "pi", model: "test" },
+    runtimeMode: "approval-required" as const,
+    interactionMode: "default" as const,
+    createdBy: "user" as const,
+    creationSource: "client" as const,
+    requestedAt: "2026-01-01T00:00:01Z",
+    startedAt: status === "queued" ? null : "2026-01-01T00:00:01Z",
+    completedAt: status === "completed" ? "2026-01-01T00:00:02Z" : null,
+    error: null,
+    attachments: [],
+    followsThreadSelection: true,
+    ...(queueOrder !== undefined ? { queueOrder } : {}),
+  });
+  const asstA1: TurnItem = {
+    type: "assistant_message",
+    id: "asst-a1",
+    threadId: "t1",
+    runId: "run-a",
+    text: "Assistant A1",
+    streaming: false,
+    createdAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  };
+  const asstA2: TurnItem = { ...asstA1, id: "asst-a2", text: "Assistant A2" };
+  const userB: TurnItem = {
+    type: "user_message",
+    id: "user-b",
+    threadId: "t1",
+    runId: "run-b",
+    createdBy: "user",
+    creationSource: "client",
+    text: "User B",
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  };
+  const userC: TurnItem = { ...userB, id: "user-c", runId: "run-c", text: "User C" };
+
+  // Reopened paginated snapshot omits User B (earlier than window), keeps Run A's tail and queued User C.
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: {
+      ...makeDetail(t1),
+      thread: { ...t1, status: "running", activeRunId: "run-a", updatedAt: "2026-01-01T00:00:02Z" },
+      runs: [
+        makeRun("run-a", 1, "running"),
+        makeRun("run-b", 2, "queued", 1),
+        makeRun("run-c", 3, "queued", 2),
+      ],
+      items: [asstA1, userC, asstA2],
+      hasEarlierItems: true,
+    },
+  });
+
+  // Editing still-queued non-active User C must not move it to the tail.
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 3,
+    item: { ...userC, text: "User C edited" },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["asst-a1", "user-c", "asst-a2"]);
+
+  // Promotion emits RunUpdated, ThreadUpdated, and ItemUpserted for missing User B.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 4,
+    run: makeRun("run-b", 2, "queued"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 5,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:03Z" },
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 6,
+    item: userB,
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "asst-a1",
+    "user-c",
+    "asst-a2",
+    "user-b",
+  ]);
+});
