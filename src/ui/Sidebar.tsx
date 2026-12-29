@@ -5,6 +5,7 @@ import { ContextMenu, Input, Popover } from "nsh/base";
 import {
   Badge,
   Button,
+  ButtonGroup,
   Card,
   Dialog,
   DialogContent,
@@ -12,6 +13,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -959,6 +965,19 @@ export function Sidebar(props: SidebarProps) {
       return null;
     },
   );
+  const newMenuOpen = signal(false);
+  const newThreadInProjects = computed(() => {
+    const currentEntries = entries();
+    const showEnv = currentEntries.length > 1;
+    return currentEntries.flatMap((entry) =>
+      entry.store.projects().map((project) => ({
+        key: `${entry.environmentId}:${project.id}`,
+        environmentId: entry.environmentId,
+        projectId: project.id,
+        label: showEnv ? `${project.title} · ${entry.saved.displayName}` : project.title,
+      })),
+    );
+  });
 
   effect(() => {
     setColorScheme(props.registry.theme());
@@ -2621,21 +2640,82 @@ export function Sidebar(props: SidebarProps) {
             </Popover>
           }
         />
-        <UiTooltip
-          text="New thread"
-          side="bottom"
-          align="end"
-          trigger={
-            <UiIconButton
-              icon="squarePen"
-              size="sm"
+        <ButtonGroup accessibilityLabel="Create" class="shrink-0">
+          <UiTooltip
+            text="New thread"
+            side="bottom"
+            align="end"
+            trigger={
+              <UiIconButton
+                icon="squarePen"
+                size="sm"
+                disabled={newThreadTarget() === null}
+                accessibilityLabel="New thread"
+                onPress={createGlobalThread}
+                testID="sidebar-new-thread"
+              />
+            }
+          />
+          <DropdownMenu
+            open={newMenuOpen()}
+            onOpenChange={({ open }) => newMenuOpen.set(open)}
+            side="bottom"
+            align="end"
+            sideOffset={4}
+            contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            trigger={
+              <DropdownMenuTrigger
+                variant="ghost"
+                size="icon-xs"
+                icon="chevron-down"
+                accessibilityLabel="More ways to create"
+                testID="sidebar-new-menu"
+                class="h-7 w-4 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              />
+            }
+          >
+            <DropdownMenuItem
+              label="New thread"
+              icon="square-pen"
               disabled={newThreadTarget() === null}
-              accessibilityLabel="New thread"
-              onPress={createGlobalThread}
-              testID="sidebar-new-thread"
+              testID="sidebar-new-menu-thread"
+              onSelect={() => {
+                newMenuOpen.set(false);
+                createGlobalThread();
+              }}
             />
-          }
-        />
+            <DropdownMenuSub
+              label="New thread in…"
+              inset
+              disabled={newThreadInProjects().length === 0}
+              contentClass="w-56 max-h-80 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            >
+              <Each of={newThreadInProjects()} key={(item) => item.key}>
+                {(item) => (
+                  <DropdownMenuItem
+                    label={item().label}
+                    icon="folder"
+                    testID={`sidebar-new-menu-thread-in-${item().projectId}`}
+                    onSelect={() => {
+                      newMenuOpen.set(false);
+                      void createThread(item().environmentId, item().projectId);
+                    }}
+                  />
+                )}
+              </Each>
+            </DropdownMenuSub>
+            <DropdownMenuSeparator class="my-1" />
+            <DropdownMenuItem
+              label="New Topic…"
+              icon="gallery-vertical-end"
+              testID="sidebar-new-topic"
+              onSelect={() => {
+                newMenuOpen.set(false);
+                newTopicDialogOpen.set(true);
+              }}
+            />
+          </DropdownMenu>
+        </ButtonGroup>
       </View>
 
       <If when={hasActiveScopeOrFilter()}>
@@ -2992,13 +3072,6 @@ export function Sidebar(props: SidebarProps) {
                       }
                       testID="sidebar-all-topics"
                     />
-                    <UiIconButton
-                      icon="plus"
-                      size="xs"
-                      accessibilityLabel="New Topic"
-                      onPress={() => newTopicDialogOpen.set(true)}
-                      testID="sidebar-new-topic"
-                    />
                   </SidebarSectionHeader>
                 );
               }}
@@ -3016,16 +3089,7 @@ export function Sidebar(props: SidebarProps) {
                     label="Threads"
                     count={() => header().count}
                     topSpacing
-                  >
-                    <UiIconButton
-                      icon="plus"
-                      size="xs"
-                      disabled={newThreadTarget() === null}
-                      accessibilityLabel="New Thread"
-                      onPress={createGlobalThread}
-                      testID="sidebar-threads-new"
-                    />
-                  </SidebarSectionHeader>
+                  />
                 );
               }}
             </If>

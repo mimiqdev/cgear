@@ -1357,3 +1357,381 @@ async fn shutdown_recovery_ignores_late_turn_settled_from_provider() {
     assert_eq!(startup_summary.interrupted_runs, 0);
     assert_eq!(startup_summary.continued_threads, 1);
 }
+
+fn seed_auth_session_with_mode(orch: &Orchestrator, session_id: &str, mode: RuntimeMode) {
+    let mode_str = cgear_core::projection::enum_to_str(&mode).expect("serialize runtime mode");
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+             VALUES (?1, ?2, 'test', '[\"orchestration:read\",\"orchestration:operate\"]', ?3, '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL)",
+            rusqlite::params![session_id, format!("hash_{session_id}"), mode_str],
+        )
+        .expect("insert auth_session");
+}
+
+async fn setup_topic_worker_for_restart(
+    session_id: &str,
+    session_mode: RuntimeMode,
+    topic_ceiling: RuntimeMode,
+) -> (
+    Orchestrator,
+    cgear_contracts::TopicId,
+    ThreadId,
+    ThreadId,
+    cgear_contracts::DelegatedTaskId,
+) {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let topic_id = cgear_contracts::TopicId::new(format!("topic_{}", uuid::Uuid::new_v4()));
+    let lead_thread_id = ThreadId::new(format!("lead_{}", uuid::Uuid::new_v4()));
+    let scratch_project_id = ProjectId::new(format!("scratch_{}", uuid::Uuid::new_v4()));
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: topic_id.to_string(),
+            title: "Restart Grant Topic".to_owned(),
+            brief_md: "Test brief".to_owned(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id,
+            provider_instance_id: ProviderInstanceId::new("mock"),
+            model_selection: model_selection(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(topic_ceiling),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![cgear_contracts::TopicProjectLinkInput {
+                project_id,
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .expect("dispatch topic create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let lead_before = orch.get_thread_detail(&lead_thread_id).unwrap().unwrap();
+    assert_eq!(lead_before.thread.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    seed_auth_session_with_mode(&orch, session_id, session_mode);
+    let lead_run_id = RunId::generate();
+    let receipt = orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_thread_id.clone(),
+                run_id: lead_run_id.clone(),
+                text: "Delegate work".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            session_mode,
+            Some(session_id.to_owned()),
+        )
+        .await
+        .expect("send lead turn");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let task_id = cgear_contracts::DelegatedTaskId::generate();
+    let worker_thread_id = ThreadId::generate();
+    let worker_run_id = RunId::generate();
+    let receipt = orch
+        .dispatch_with_session(
+            OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: task_id.clone(),
+                parent_thread_id: lead_thread_id.clone(),
+                parent_run_id: lead_run_id.clone(),
+                child_thread_id: worker_thread_id.clone(),
+                child_run_id: worker_run_id,
+                title: "Topic Worker job".to_owned(),
+                task: "Perform implementation".to_owned(),
+                role: Some("worker".to_owned()),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                wake_policy: DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            },
+            session_mode,
+            Some(session_id.to_owned()),
+        )
+        .await
+        .expect("delegate topic worker");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    settle_run(&orch, &lead_thread_id, &lead_run_id, Some("Delegated")).await;
+    let worker_before = orch.get_thread_detail(&worker_thread_id).unwrap().unwrap();
+    assert_eq!(worker_before.thread.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(worker_before.runs[0].runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(
+        worker_before.runs[0]
+            .delegation_grant
+            .as_ref()
+            .map(|g| g.runtime_ceiling),
+        Some(RuntimeMode::FullAccess)
+    );
+
+    (orch, topic_id, lead_thread_id, worker_thread_id, task_id)
+}
+
+#[tokio::test]
+async fn topic_worker_restart_continuation_preserves_full_access_grant_under_readonly_lead() {
+    let session_id = "sess_restart_full";
+    let (orch, topic_id, lead_thread_id, worker_thread_id, task_id) =
+        setup_topic_worker_for_restart(
+            session_id,
+            RuntimeMode::FullAccess,
+            RuntimeMode::FullAccess,
+        )
+        .await;
+
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 1);
+
+    let lead_after = orch.get_thread_detail(&lead_thread_id).unwrap().unwrap();
+    assert_eq!(lead_after.thread.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    let worker_after = orch.get_thread_detail(&worker_thread_id).unwrap().unwrap();
+    assert_eq!(worker_after.runs.len(), 2);
+    let continued = &worker_after.runs[1];
+    assert_eq!(continued.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(continued.delegated_task_id.as_ref(), Some(&task_id));
+    let grant = continued
+        .delegation_grant
+        .as_ref()
+        .expect("delegation_grant preserved on Topic Worker continuation");
+    assert_eq!(grant.runtime_ceiling, RuntimeMode::FullAccess);
+    assert_eq!(grant.granted_by_session_id.as_deref(), Some(session_id));
+    let topic = orch
+        .get_topic_shell(&topic_id)
+        .unwrap()
+        .expect("topic exists");
+    assert_eq!(grant.topic_revision, Some(topic.revision));
+    assert_eq!(worker_after.thread.runtime_mode, RuntimeMode::FullAccess);
+}
+
+#[tokio::test]
+async fn topic_worker_restart_continuation_clamps_to_lowered_topic_and_session_ceilings() {
+    // 1. Lowered Topic worker_runtime_ceiling clamps both run mode and grant ceiling.
+    let (orch_topic, topic_id, _lead_id, worker_id, _task_id) =
+        setup_topic_worker_for_restart(
+            "sess_topic_clamp",
+            RuntimeMode::FullAccess,
+            RuntimeMode::FullAccess,
+        )
+        .await;
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch_topic)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+
+    let update_receipt = orch_topic
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: Some(RuntimeMode::AutoAcceptEdits),
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .expect("topic update");
+    assert_eq!(update_receipt.status, CommandReceiptStatus::Accepted);
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch_topic)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 1);
+
+    let worker_after = orch_topic.get_thread_detail(&worker_id).unwrap().unwrap();
+    let continued = &worker_after.runs[1];
+    assert_eq!(continued.runtime_mode, RuntimeMode::AutoAcceptEdits);
+    assert_eq!(worker_after.thread.runtime_mode, RuntimeMode::AutoAcceptEdits);
+    let grant = continued.delegation_grant.as_ref().expect("grant preserved");
+    assert_eq!(grant.runtime_ceiling, RuntimeMode::AutoAcceptEdits);
+    let topic = orch_topic.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(grant.topic_revision, Some(topic.revision));
+
+    // 2. Lowered granting session max_runtime_mode clamps both run mode and grant ceiling.
+    let session_id = "sess_session_clamp";
+    let (orch_sess, _topic_id, _lead_id, worker_id, _task_id) =
+        setup_topic_worker_for_restart(
+            session_id,
+            RuntimeMode::FullAccess,
+            RuntimeMode::FullAccess,
+        )
+        .await;
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch_sess)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+
+    {
+        let db = orch_sess.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE auth_sessions SET max_runtime_mode = 'auto' WHERE session_id = ?1",
+                [session_id],
+            )
+            .expect("lower session max_runtime_mode");
+    }
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch_sess)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 1);
+
+    let worker_after = orch_sess.get_thread_detail(&worker_id).unwrap().unwrap();
+    let continued = &worker_after.runs[1];
+    assert_eq!(continued.runtime_mode, RuntimeMode::Auto);
+    assert_eq!(worker_after.thread.runtime_mode, RuntimeMode::Auto);
+    assert_eq!(
+        continued
+            .delegation_grant
+            .as_ref()
+            .map(|g| g.runtime_ceiling),
+        Some(RuntimeMode::Auto)
+    );
+}
+
+#[tokio::test]
+async fn topic_worker_restart_continuation_rejects_revoked_grant_session() {
+    let session_id = "sess_revoked_restart";
+    let (orch, _topic_id, _lead_id, worker_id, task_id) = setup_topic_worker_for_restart(
+        session_id,
+        RuntimeMode::FullAccess,
+        RuntimeMode::FullAccess,
+    )
+    .await;
+
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1",
+                rusqlite::params![session_id, IsoDateTime::now().as_str()],
+            )
+            .expect("revoke auth_session");
+    }
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 0);
+
+    let worker_after = orch.get_thread_detail(&worker_id).unwrap().unwrap();
+    assert_eq!(worker_after.runs.len(), 1);
+    assert_eq!(worker_after.thread.status, ThreadStatus::Interrupted);
+
+    let direct = orch
+        .enqueue_restart_continuation(
+            worker_id,
+            RunId::generate(),
+            "continue".to_owned(),
+            Some(task_id),
+        )
+        .await
+        .expect("enqueue_restart_continuation");
+    assert_eq!(direct.status, CommandReceiptStatus::Rejected);
+    assert!(
+        direct.error.as_deref().unwrap_or("").contains("revoked"),
+        "expected revoked error, got {:?}",
+        direct.error
+    );
+}
+
+#[tokio::test]
+async fn non_topic_subagent_restart_continuation_clamps_to_parent_runtime_mode() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let parent_thread_id = create_thread(&orch, &project_id, "Non-topic Parent").await;
+    let parent_run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent_thread_id, parent_run_id.clone(), "Plan").await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(&orch, &parent_thread_id, &parent_run_id, Some("Done")).await;
+
+    let (task, receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id,
+            title: "Subagent".to_owned(),
+            task: "Work".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Lower non-Topic parent thread mode to ApprovalRequired before restarting.
+    let mode_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadUpdate {
+            command_id: CommandId::generate(),
+            thread_id: parent_thread_id,
+            title: None,
+            pinned: None,
+            model_selection: None,
+            runtime_mode: Some(RuntimeMode::ApprovalRequired),
+            interaction_mode: None,
+        })
+        .await
+        .expect("lower parent runtime_mode");
+    assert_eq!(mode_receipt.status, CommandReceiptStatus::Accepted);
+
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 1);
+
+    let child_after = orch
+        .get_thread_detail(&task.child_thread_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_after.runs.len(), 2);
+    assert_eq!(child_after.runs[1].runtime_mode, RuntimeMode::ApprovalRequired);
+    assert!(child_after.runs[1].delegation_grant.is_none());
+    assert_eq!(child_after.thread.runtime_mode, RuntimeMode::ApprovalRequired);
+}

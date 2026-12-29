@@ -3941,21 +3941,37 @@ impl OrchestratorMcpService {
         let requested_project = optional_str(args, &["projectId", "project_id"])?;
         let limit = optional_u64(args, &["limit"])?;
         let parent = self.parent_thread()?;
-        let project_id = parent.project_id.to_string();
-        if let Some(other) = requested_project
-            && other != project_id
-        {
-            return Err(McpToolError::forbidden(
-                "Thread list is restricted to the current project.",
-            ));
-        }
-        let threads: Vec<ThreadShell> = {
+        let (project_id, threads): (String, Vec<ThreadShell>) = {
             let db = self
                 .orchestrator
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let project_id = match requested_project {
+                Some(other) if other != parent.project_id.as_str() => {
+                    if let Some(ref topic) = caller_topic {
+                        if !topic
+                            .projects
+                            .iter()
+                            .any(|b| b.project_id.as_str() == other.as_str())
+                        {
+                            return Err(McpToolError::forbidden(
+                                "Project is not bound to this Topic.",
+                            ));
+                        }
+                        other
+                    } else {
+                        return Err(McpToolError::forbidden(
+                            "Thread list is restricted to the current project.",
+                        ));
+                    }
+                }
+                _ => parent.project_id.to_string(),
+            };
             let mut out = Vec::new();
             for thread in ProjectionStore::list_threads(conn, include_archived)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
@@ -3967,7 +3983,7 @@ impl OrchestratorMcpService {
                     out.push(thread);
                 }
             }
-            out
+            (project_id, out)
         };
         let threads: Vec<ThreadShell> = match limit {
             Some(n) => threads.into_iter().take(n as usize).collect(),
@@ -4617,36 +4633,44 @@ impl OrchestratorMcpService {
         Ok(Some(target))
     }
 
+    pub(super) fn effective_target_runtime_ceiling(
+        &self,
+        target: &ThreadShell,
+    ) -> Result<RuntimeMode, McpToolError> {
+        let db = self
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+        let conn = db.connection();
+        if let Some(topic) =
+            ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+            && target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
+            && topic
+                .projects
+                .iter()
+                .any(|b| b.project_id == target.project_id)
+        {
+            return Ok(ProjectionStore::get_run(conn, &self.scope.parent_run_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .and_then(|r| r.delegation_grant)
+                .map(|g| narrow_runtime_mode(g.runtime_ceiling, topic.worker_runtime_ceiling))
+                .unwrap_or(self.scope.effective_runtime_mode));
+        }
+        Ok(self.scope.effective_runtime_mode)
+    }
+
     fn ensure_thread_accessible(&self, thread_id: &ThreadId) -> Result<(), McpToolError> {
         let target = self.ensure_thread_in_project(thread_id)?;
-        if thread_id != &self.scope.parent_thread_id {
-            let effective_ceiling = {
-                let db = self
-                    .orchestrator
-                    .db()
-                    .lock()
-                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                let conn = db.connection();
-                if ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-                    .is_some()
-                    && target.lineage.parent_thread_id.as_ref()
-                        == Some(&self.scope.parent_thread_id)
-                {
-                    ProjectionStore::get_run(conn, &self.scope.parent_run_id)
-                        .map_err(|e| McpToolError::internal(e.to_string()))?
-                        .and_then(|r| r.delegation_grant)
-                        .map(|g| g.runtime_ceiling)
-                        .unwrap_or(self.scope.effective_runtime_mode)
-                } else {
-                    self.scope.effective_runtime_mode
-                }
-            };
-            if target.runtime_mode.is_above(effective_ceiling) {
-                return Err(McpToolError::forbidden(
-                    "Target thread runtime mode is above this session's ceiling.",
-                ));
-            }
+        if thread_id != &self.scope.parent_thread_id
+            && target
+                .runtime_mode
+                .is_above(self.effective_target_runtime_ceiling(&target)?)
+        {
+            return Err(McpToolError::forbidden(
+                "Target thread runtime mode is above this session's ceiling.",
+            ));
         }
         Ok(())
     }

@@ -314,12 +314,15 @@ fn fetch_pr_by_number_for_write(
     match remote.forge {
         ForgeKind::Github => {
             let num_str = number.to_string();
+            let repo_arg = gh_repo_arg(remote);
             let (ok, stdout, stderr) = run_gh(
                 root,
                 &[
                     "pr",
                     "view",
                     &num_str,
+                    "--repo",
+                    &repo_arg,
                     "--json",
                     "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles,mergeable,mergeCommit,mergedBy",
                 ],
@@ -401,6 +404,10 @@ fn gh_api_hostname_args(remote: &ForgeRemote) -> Vec<String> {
     } else {
         vec!["--hostname".to_owned(), remote.host.clone()]
     }
+}
+
+fn gh_repo_arg(remote: &ForgeRemote) -> String {
+    format!("{}/{}", remote.host, remote.slug())
 }
 
 /// Lists pull requests in the workspace's repository.
@@ -1140,10 +1147,13 @@ pub fn merge_pull_request(
     match remote.forge {
         ForgeKind::Github => {
             let num_str = number.to_string();
+            let repo_arg = gh_repo_arg(&remote);
             let mut args = vec![
                 "pr".to_owned(),
                 "merge".to_owned(),
                 num_str,
+                "--repo".to_owned(),
+                repo_arg,
                 input.method.as_gh_flag().to_owned(),
             ];
             if input.auto {
