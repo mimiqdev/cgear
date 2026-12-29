@@ -2628,6 +2628,7 @@ impl Orchestrator {
     ) -> Result<CommandReceipt> {
         let _guard = self.command_lock.lock().await;
         let max_mode = self.config.host_max_runtime_mode;
+        let session_active = self.session_active_check();
         let command_id = CommandId::generate();
         let commit_command_id = command_id.clone();
         let outcome = self.sink.commit_command_with(&command_id, move |tx| {
@@ -2664,9 +2665,10 @@ impl Orchestrator {
                     error: "Restart requires explicit user action for this thread.".to_owned(),
                 });
             }
-            if let Some(run_id) = ProjectionStore::get_restart_recovery_state(tx, &thread_id)?
-                .and_then(|state| state.interrupted_run_id)
-                && result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
+            let interrupted_run_id = ProjectionStore::get_restart_recovery_state(tx, &thread_id)?
+                .and_then(|state| state.interrupted_run_id);
+            if let Some(ref run_id) = interrupted_run_id
+                && result_reports::is_result_recovery_run(tx, &thread_id, run_id)?
             {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -2736,7 +2738,8 @@ impl Orchestrator {
             } else {
                 None
             };
-            if let Some(topic) = topic_for_thread(tx, &thread)? {
+            let topic = topic_for_thread(tx, &thread)?;
+            if let Some(ref topic) = topic {
                 if topic.automation_paused {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -2748,7 +2751,7 @@ impl Orchestrator {
                 if thread.id == topic.lead_thread_id && topic.max_auto_turns_per_human_turn > 0 {
                     let used = read_topic_auto_turns_used(tx, &topic.id)?;
                     if used >= u64::from(topic.max_auto_turns_per_human_turn) {
-                        let mut paused_topic = topic;
+                        let mut paused_topic = topic.clone();
                         paused_topic.automation_paused = true;
                         paused_topic.automation_pause_reason =
                             Some(cgear_contracts::AutomationPauseReason::AutoTurnBudget);
@@ -2775,22 +2778,15 @@ impl Orchestrator {
             }
 
             let effective_selection = thread.model_selection.clone();
-            let mut ceiling = max_mode;
-            if let Some(ref parent_id) = thread.lineage.parent_thread_id
-                && let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)?
-            {
-                ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
-            }
-            let effective_mode = narrow_runtime_mode(ceiling, thread.runtime_mode);
             let ordinal = ProjectionStore::next_run_ordinal(tx, &thread_id)?;
-            let run = RunRecord {
+            let mut run = RunRecord {
                 id: run_id.clone(),
                 thread_id: thread_id.clone(),
                 ordinal,
                 status: RunStatus::Queued,
                 provider_instance_id: effective_selection.instance_id.clone(),
                 model_selection: effective_selection.clone(),
-                runtime_mode: effective_mode,
+                runtime_mode: thread.runtime_mode,
                 interaction_mode: thread.interaction_mode,
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Server,
@@ -2809,6 +2805,62 @@ impl Orchestrator {
                 structured_output: None,
                 delegation_grant: None,
             };
+            let effective_mode = if let Some(ref topic) = topic
+                && thread.id != topic.lead_thread_id
+            {
+                let grant_source_run_id = interrupted_run_id
+                    .as_ref()
+                    .or_else(|| delegated_task.as_ref().and_then(|t| t.child_run_id.as_ref()));
+                let mut grant = match grant_source_run_id {
+                    Some(rid) => ProjectionStore::get_run(tx, rid)?
+                        .filter(|r| r.thread_id == thread_id)
+                        .and_then(|r| r.delegation_grant),
+                    None => None,
+                };
+                run.delegation_grant = grant.clone();
+                if let Some(err) = validate_topic_queued_run_start(
+                    tx,
+                    &thread,
+                    &run,
+                    max_mode,
+                    None,
+                    session_active.as_deref(),
+                )? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: err,
+                    });
+                }
+                if let Some(ref mut g) = grant {
+                    let mut grant_ceiling = narrow_runtime_mode(
+                        narrow_runtime_mode(max_mode, g.runtime_ceiling),
+                        topic.worker_runtime_ceiling,
+                    );
+                    if let Some(ref sid) = g.granted_by_session_id
+                        && let Some(session_max) = session_max_runtime_mode_in_tx(tx, sid)?
+                    {
+                        grant_ceiling = narrow_runtime_mode(grant_ceiling, session_max);
+                    }
+                    if let Some(peer_ceiling) = g.peer_ceiling {
+                        grant_ceiling = narrow_runtime_mode(grant_ceiling, peer_ceiling);
+                    }
+                    g.runtime_ceiling = narrow_runtime_mode(grant_ceiling, thread.runtime_mode);
+                    g.topic_revision = Some(topic.revision);
+                }
+                run.delegation_grant = grant;
+                effective_queued_runtime_mode(tx, &thread, &run, max_mode)?
+            } else {
+                let mut ceiling = max_mode;
+                if let Some(ref parent_id) = thread.lineage.parent_thread_id
+                    && let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)?
+                {
+                    ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
+                }
+                narrow_runtime_mode(ceiling, thread.runtime_mode)
+            };
+            run.runtime_mode = effective_mode;
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
                 thread_id: thread_id.clone(),
@@ -12814,6 +12866,25 @@ fn validate_topic_queued_run_start_inner(
         }
     }
     Ok(None)
+}
+
+fn session_max_runtime_mode_in_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+) -> Result<Option<RuntimeMode>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT max_runtime_mode FROM auth_sessions WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to query delegation grant session max_runtime_mode")?;
+    raw.map(|value| {
+        crate::projection::enum_from_str::<RuntimeMode>(&value)
+            .with_context(|| format!("invalid auth_sessions.max_runtime_mode `{value}`"))
+    })
+    .transpose()
 }
 
 fn is_session_revoked_in_tx(
