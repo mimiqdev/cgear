@@ -5516,6 +5516,9 @@ function ThreadRow(props: ThreadRowProps) {
             />
           </View>
         </If>
+        <If when={!hasChildren() && isTopicInset() && depth() === 0}>
+          <View class="size-4 shrink-0" />
+        </If>
 
         <ContextMenu
           open={menuOpen()}
@@ -5552,7 +5555,18 @@ function ThreadRow(props: ThreadRowProps) {
                 class="flex-1 min-w-0 flex-col justify-center"
               >
                 <View class="flex-row items-center gap-1.5 min-w-0">
-                  {/* Leads the title: hover actions overlay the end of the row. */}
+                  <Text
+                    class="min-w-0 truncate text-[13px]"
+                    classList={{
+                      "flex-1": !isTopicLead(),
+                      shrink: isTopicLead(),
+                      "font-medium text-sidebar-accent-foreground": active() || isTopicLead(),
+                      "text-sidebar-foreground/85": !active() && !isTopicLead(),
+                    }}
+                  >
+                    {displayTitle()}
+                  </Text>
+                  {/* Right after the title so Topic Lead titles stay vertically aligned. */}
                   <If when={resolveTopicProjectsIndicator(topicLead()?.topic.projects?.length ?? 0)}>
                     {(indicator) => (
                       <UiTooltip
@@ -5573,15 +5587,6 @@ function ThreadRow(props: ThreadRowProps) {
                       />
                     )}
                   </If>
-                  <Text
-                    class="flex-1 min-w-0 truncate text-[13px]"
-                    classList={{
-                      "font-medium text-sidebar-accent-foreground": active() || isTopicLead(),
-                      "text-sidebar-foreground/85": !active() && !isTopicLead(),
-                    }}
-                  >
-                    {displayTitle()}
-                  </Text>
                   <If when={topicLead()}>
                     {(meta) => (
                       <>

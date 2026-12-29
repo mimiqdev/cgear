@@ -115,11 +115,19 @@ describe("Sidebar shell snapshot hydration", () => {
       const newTopicBtn = frameOf(app, "sidebar-new-topic");
       const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
       const leadTitle = firstTextNode(findNode((node) => node.testID === "sidebar-topic-topic-1")!);
+      const emptyLeadNode = findNode((node) => node.testID === "sidebar-topic-topic-2")!;
+      const emptyLeadTitle = firstTextNode(emptyLeadNode);
+      const multiProjectMarker = frameOf(app, "sidebar-topic-projects-topic-2");
       const activeChildNode = findNode((node) => node.testID === "thread-thread-worker-1")!;
       const activeChildTitle = firstTextNode(activeChildNode);
       const completedLabel = completedHeader.children.find((child) => child.type === "text");
       const nonTextHeaderChildren = completedHeader.children.filter((child) => child.type !== "text");
-      if (leadTitle === null || activeChildTitle === null || completedLabel === undefined) {
+      if (
+        leadTitle === null ||
+        emptyLeadTitle === null ||
+        activeChildTitle === null ||
+        completedLabel === undefined
+      ) {
         throw new Error("Expected title nodes are missing");
       }
       // Completed header renders only the chevron + label (no redundant check icon).
@@ -132,6 +140,9 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(completedChevron.frame.x > leadToggle.x).toBe(true);
       expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
       expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
+      // Childless multi-project Topic Lead keeps its title aligned with Lead & active child titles, with badge after the title.
+      expect(emptyLeadTitle.frame.x).toBe(leadTitle.frame.x);
+      expect(multiProjectMarker.x >= emptyLeadTitle.frame.x + emptyLeadTitle.frame.width).toBe(true);
       expect(completedLabel.frame.x < completedHeader.frame.x + completedHeader.frame.width / 2).toBe(
         true,
       );
