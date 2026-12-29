@@ -164,9 +164,9 @@ workflows.getDefinition,T/packages/contracts/src/rpc.ts:719,T/apps/server/src/ws
 workflows.saveDefinition,T/packages/contracts/src/rpc.ts:720,T/apps/server/src/ws.ts:4036,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1306
 workflows.deleteDefinition,T/packages/contracts/src/rpc.ts:721,T/apps/server/src/ws.ts:4038,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1306
 scheduledTasks.subscribe,T/packages/contracts/src/rpc.ts:723,T/apps/server/src/ws.ts:4039,A58 计划任务执行,C/crates/cgear-server/src/settings_api.rs:350
-homeWidgets.subscribe,T/packages/contracts/src/rpc.ts:724,T/apps/server/src/ws.ts:4046,B31 系统小组件,C/src/ui/Workspace.tsx:493
-homeWidgets.delete,T/packages/contracts/src/rpc.ts:725,T/apps/server/src/ws.ts:4051,B31 系统小组件,C/src/ui/Workspace.tsx:493
-homeWidgets.applyEdits,T/packages/contracts/src/rpc.ts:726,T/apps/server/src/ws.ts:4047,B31 系统小组件,C/src/ui/Workspace.tsx:493
+homeWidgets.subscribe,T/packages/contracts/src/rpc.ts:724,T/apps/server/src/ws.ts:4046,B31 系统小组件,C/src/ui/Workspace.tsx:2422
+homeWidgets.delete,T/packages/contracts/src/rpc.ts:725,T/apps/server/src/ws.ts:4051,B31 系统小组件,C/src/ui/Workspace.tsx:2422
+homeWidgets.applyEdits,T/packages/contracts/src/rpc.ts:726,T/apps/server/src/ws.ts:4047,B31 系统小组件,C/src/ui/Workspace.tsx:2422
 scheduledTasks.upsert,T/packages/contracts/src/rpc.ts:727,T/apps/server/src/ws.ts:4041,A58 计划任务执行,C/crates/cgear-server/src/settings_api.rs:468
 scheduledTasks.setEnabled,T/packages/contracts/src/rpc.ts:728,T/apps/server/src/ws.ts:4042,A58 计划任务执行,C/crates/cgear-server/src/settings_api.rs:468
 scheduledTasks.delete,T/packages/contracts/src/rpc.ts:729,T/apps/server/src/ws.ts:4055,A58 计划任务执行,C/crates/cgear-server/src/settings_api.rs:578

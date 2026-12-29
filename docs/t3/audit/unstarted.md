@@ -11,7 +11,7 @@
 |编号与模块|本地相邻能力|上游能力与缺项|源码依据|
 |---|---|---|---|
 |B02 线程分组与标签|项目树、置顶及状态筛选|命名线程组、图标编辑及标签数据模型|[`C/src/ui/Sidebar.tsx:77`](../../../src/ui/Sidebar.tsx#L77)<br>`T/apps/web/src/components/ThreadGroupDialog.tsx:50`<br>`T/packages/contracts/src/threadTags.ts:7`|
-|B04 首次使用向导|空状态与手工配对|首次启动门控、代理检测配置、历史会话扫描及导入|[`C/src/ui/Workspace.tsx:493`](../../../src/ui/Workspace.tsx#L493)<br>`T/apps/web/src/components/onboarding/FirstRunGate.tsx:109`<br>`T/apps/web/src/components/onboarding/WelcomeAgentSetup.tsx:79`<br>`T/packages/contracts/src/rpc.ts:569`|
+|B04 首次使用向导|空状态与手工配对|首次启动门控、代理检测配置、历史会话扫描及导入|[`C/src/ui/Workspace.tsx:2422`](../../../src/ui/Workspace.tsx#L2422)<br>`T/apps/web/src/components/onboarding/FirstRunGate.tsx:109`<br>`T/apps/web/src/components/onboarding/WelcomeAgentSetup.tsx:79`<br>`T/packages/contracts/src/rpc.ts:569`|
 |B05 访客分享|机器配对和对端订阅面向已授权设备|生成访客分享、访问专用只读页面、投递裁剪后的流及附件|[`C/crates/cgear-server/src/http_ws.rs:963`](../../../crates/cgear-server/src/http_ws.rs#L963)<br>`T/apps/server/src/guest/GuestShareService.ts:110`<br>`T/apps/server/src/guest/guestView.ts:9`<br>`T/apps/web/src/routes/guest.tsx:5`|
 |B06 Issue 集成|具备项目与 PR 关联|连接 Jira 和 Linear、绑定项目、筛选列表、详情与模板、创建修改、评论反应、关联线程|[`C/src/runtime/registry.ts:890`](../../../src/runtime/registry.ts#L890)<br>`T/packages/contracts/src/rpc.ts:794`<br>`T/packages/contracts/src/rpc.ts:786`<br>`T/apps/web/src/components/settings/IssueTrackerSettings.tsx:54`|
 |B07 分诊|可手工开始普通线程|按应用版本选择对应源代码、准备诊断上下文、通过 CLI 启动专用排查会话|[`C/crates/cgear-server/src/main.rs:40`](../../../crates/cgear-server/src/main.rs#L40)<br>`T/apps/server/src/triage/TriageService.ts:33`<br>`T/apps/server/src/triage/triagePrompt.ts:5`<br>`T/apps/server/src/cli/triage.ts:63`<br>`T/apps/server/src/triage/triagePrompt.ts:297`<br>[`C/crates/cgear-server/src/main.rs:148`](../../../crates/cgear-server/src/main.rs#L148)|
@@ -53,7 +53,7 @@
 |B28 SSH 与 WSL|直连运行中的服务端|SSH 配置、提示登录、隧道及远端启动，WSL 服务定位与路径映射|[`C/src/runtime/rpcClient.ts:96`](../../../src/runtime/rpcClient.ts#L96)<br>`T/apps/desktop/src/ssh/DesktopSshEnvironment.ts:60`<br>`T/apps/desktop/src/wsl/DesktopWslBackend.ts:18`<br>`T/apps/web/src/wslPaths.ts:32`|
 |B29 Tailscale 端点|用户手填主机|自动识别网络端点并提供连接候选|[`C/src/ui/PairingDialog.tsx:28`](../../../src/ui/PairingDialog.tsx#L28)<br>`T/apps/desktop/src/backend/tailscaleEndpointProvider.ts:161`|
 |B30 移动原生端|共用 NSH 入口|两套移动实现所覆盖的原生导航、深链、前后台恢复、系统意图和推送注册，按能力只计一次|[`C/nsh.json:6`](../../../nsh.json#L6)<br>`T/apps/mobile/src/App.tsx:159`<br>`T/apps/mobile-nitro/src/App.tsx:164`<br>`T/apps/mobile-nitro/src/features/intents/intentsRuntime.ts:223`<br>`T/apps/mobile-nitro/src/features/notifications/pushRegistration.ts:36`|
-|B31 系统小组件|工作台空状态|代理活动和订阅用量组件、可编辑主页组件、服务端订阅与编辑合并|[`C/src/ui/Workspace.tsx:493`](../../../src/ui/Workspace.tsx#L493)<br>`T/apps/mobile/src/widgets/AgentActivityWidget.tsx:23`<br>`T/apps/mobile-nitro/src/widgets/WidgetSyncCoordinator.tsx:133`<br>`T/apps/server/src/homeWidgets.ts:26`|
+|B31 系统小组件|工作台空状态|代理活动和订阅用量组件、可编辑主页组件、服务端订阅与编辑合并|[`C/src/ui/Workspace.tsx:2422`](../../../src/ui/Workspace.tsx#L2422)<br>`T/apps/mobile/src/widgets/AgentActivityWidget.tsx:23`<br>`T/apps/mobile-nitro/src/widgets/WidgetSyncCoordinator.tsx:133`<br>`T/apps/server/src/homeWidgets.ts:26`|
 
 ## 明确排除的上游能力
 

@@ -20,7 +20,7 @@
 |A06 导航|主页面、环境/项目/线程、Topic 视图及 Needs You 筛选统一为 `WorkspaceLocation`，经 `navigate()` 写入可前进后退的历史（2026-12-28，#157）；右栏可重开关闭的标签|缺草稿及线程深链、通用视图恢复与手势导航|[`C/src/runtime/navigationHistory.ts:33`](../../../src/runtime/navigationHistory.ts#L33)<br>[`C/src/runtime/registry.ts:1288`](../../../src/runtime/registry.ts#L1288)<br>[`C/src/ui/RightPanel.tsx:241`](../../../src/ui/RightPanel.tsx#L241)<br>`T/apps/web/src/navigationHistory.ts:10`<br>`T/apps/web/src/reopenClosedView.ts:24`<br>`T/apps/web/src/components/HistorySwipeNavigation.tsx:101`|
 |A07 命令面板|匹配线程、消息正文和项目，提供新建、配对、切换主题等动作|补分层查找、线程动作、设置直达、端口转发项和主题选择|[`C/src/ui/CommandPalette.tsx:249`](../../../src/ui/CommandPalette.tsx#L249)<br>`T/apps/web/src/components/CommandPaletteLookups.ts:77`<br>`T/apps/web/src/components/CommandPalettePortForwardItems.tsx:36`<br>`T/apps/web/src/components/CommandPaletteThreadActions.tsx:73`|
 |A08 后台通知|浏览器通知和窗口聚焦|补事件分级配置、音效解锁、未读角标和跨线程通知协调|[`C/src/ui/Sidebar.tsx:179`](../../../src/ui/Sidebar.tsx#L179)<br>`T/apps/web/src/threadNotifications.ts:9`<br>`T/apps/web/src/components/settings/NotificationSettings.tsx:16`|
-|A09 布局|左右栏宽度存储及收起|补面板动画配置、线程独立窗口及其状态同步|[`C/src/ui/Workspace.tsx:98`](../../../src/ui/Workspace.tsx#L98)<br>`T/apps/web/src/panelAnimations.ts:9`<br>`T/apps/web/src/threadPopoutStore.ts:32`<br>`T/apps/web/src/components/ThreadPopoutHost.tsx:185`|
+|A09 布局|左右栏宽度存储及收起|补面板动画配置、线程独立窗口及其状态同步|[`C/src/ui/Workspace.tsx:194`](../../../src/ui/Workspace.tsx#L194)<br>`T/apps/web/src/panelAnimations.ts:9`<br>`T/apps/web/src/threadPopoutStore.ts:32`<br>`T/apps/web/src/components/ThreadPopoutHost.tsx:185`|
 
 ## 设置与运维
 

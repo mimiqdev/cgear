@@ -18,7 +18,6 @@ import {
   EmptyMedia,
   EmptyTitle,
   Spinner,
-  toast,
 } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TopicId, TurnItemId } from "../contracts";
@@ -44,29 +43,12 @@ import {
 } from "./keybindings";
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
-import {
-  isEmptyTopicLeadThread,
-  runStarterPromptSend,
-  starterPromptContextKey,
-  type StarterPromptSendRequest,
-} from "./topicOnboardingLogic";
+import { createTopicStarterPrompts } from "./topicStarterPrompts";
 import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
 import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
 import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
-import {
-  estimateChatCanvasWidth,
-  promotePopoverToInline,
-  readPersistedThreadDetailsVisibility,
-  resolveThreadDetailsLayout,
-  selectThreadDetailsVisibility,
-  setThreadDetailsOpen,
-  syncThreadDetailsWithInspectorTransition,
-  threadDetailsContextKey,
-  toggleThreadDetailsOpen,
-  writePersistedThreadDetailsVisibility,
-  type ThreadDetailsVisibility,
-} from "./threadDetailsLayout";
+import { createThreadDetailsVisibility } from "./threadDetailsVisibility";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
@@ -84,20 +66,8 @@ import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
 import { NeedsYouPage } from "./NeedsYouPage";
 import { AllTopicsPage } from "./AllTopicsPage";
-import {
-  anchorAttention,
-  followAttention,
-  IDLE_ATTENTION_FOCUS,
-  pendingRequestIds,
-  attentionItemKey,
-  linkedAttentionTarget,
-  remoteAttentionBlocker,
-  type AttentionFocusState,
-  type AttentionView,
-  type ScopedAttentionItem,
-} from "./needsYouLogic";
-import { RemoteThreadView, type RemoteThreadViewState } from "./RemoteThreadView";
-import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
+import { RemoteThreadView } from "./RemoteThreadView";
+import { createWorkspaceAttention } from "./workspaceAttention";
 import { TopicOverviewPage } from "./TopicOverviewPage";
 import { Sidebar, type SidebarVimController } from "./Sidebar";
 import {
@@ -196,278 +166,17 @@ export function Workspace(props: WorkspaceProps) {
   const topicViewMode = registry.activeTopicView;
   const needsYouTopicFilter = registry.needsYouTopicFilter;
   const activeTopicInfo = computed(() => registry.getActiveTopic());
-  const activeTopicCtx = computed(() => registry.getActiveTopicContext());
-  const sendingStarterPromptKeys = signal<ReadonlySet<string>>(new Set());
-  const dismissedOnboardingOpeningKey = signal<string | null>(null);
-  const activeOpeningKey = computed<string | null>(() => {
-    const envId = registry.activeEnvironmentId();
-    const threadId = registry.activeStore()?.activeThreadId() ?? null;
-    if (envId === null || threadId === null) return null;
-    return starterPromptContextKey(envId, threadId);
-  });
-  let lastOpeningKey: string | null = null;
-  effect(() => {
-    const envId = registry.activeEnvironmentId();
-    const threadId = registry.activeStore()?.activeThreadId() ?? null;
-    const nextKey = envId !== null && threadId !== null ? starterPromptContextKey(envId, threadId) : null;
-    // Observe draftRevision so restored drafts (including whitespace-only drafts)
-    // immediately mark the current opening dismissed and stay dismissed after clearing.
-    registry.draftRevision();
-    const openingChanged = nextKey !== lastOpeningKey;
-    if (openingChanged) {
-      lastOpeningKey = nextKey;
-      dismissedOnboardingOpeningKey.set(null);
-    }
-    if (envId !== null && threadId !== null && nextKey !== null) {
-      if (registry.getDraft(envId, threadId).length > 0) {
-        dismissedOnboardingOpeningKey.set(nextKey);
-      }
-    }
-  });
-  const onboardingDismissed = computed(() => {
-    const opening = activeOpeningKey();
-    return opening !== null && dismissedOnboardingOpeningKey() === opening;
-  });
-  const markOnboardingDismissed = (envId: EnvironmentId, threadId: ThreadId) => {
-    const key = starterPromptContextKey(envId, threadId);
-    if (activeOpeningKey() === key) {
-      dismissedOnboardingOpeningKey.set(key);
-    }
-  };
-  const sendingStarterPrompt = computed(() => {
-    const opening = activeOpeningKey();
-    return opening !== null && sendingStarterPromptKeys().has(opening);
-  });
-
-  const handleSendTopicStarterPrompt = async (request: StarterPromptSendRequest) => {
-    await runStarterPromptSend({
-      environmentId: request.environmentId,
-      threadId: request.threadId,
-      prompt: request.prompt,
-      getDraft: (e, t) => registry.getDraft(e, t),
-      setDraft: (e, t, text) => registry.setDraft(e, t, text),
-      canSend: (e, t) => {
-        if (
-          registry.activeEnvironmentId() !== e ||
-          (registry.activeStore()?.activeThreadId() ?? null) !== t
-        ) {
-          return false;
-        }
-        const store = registry.getStore(e);
-        const thread = store?.threads().find((item) => item.id === t) ?? null;
-        const topic = store?.getTopicByLeadThreadId(t) ?? null;
-        if (thread === null || topic === null) return false;
-        const detailItems = store?.getThreadDetail(t)?.items.length ?? 0;
-        return isEmptyTopicLeadThread({
-          activeTopic: topic,
-          activeThreadId: t,
-          itemCount: thread.itemCount,
-          hasItems: detailItems > 0,
-          hasActiveRun: thread.activeRunId !== null,
-        });
-      },
-      dispatchSend: async (e, t, text) => {
-        await dispatchChecked(registry, e, {
-          type: "runSendMessage",
-          threadId: t,
-          runId: crypto.randomUUID(),
-          text,
-          createdBy: "user",
-          creationSource: "client",
-          queueIfRunning: false,
-        });
-      },
-      onDismiss: (e, t) => markOnboardingDismissed(e, t),
-      isActiveThread: (e, t) =>
-        registry.activeEnvironmentId() === e &&
-        (registry.activeStore()?.activeThreadId() ?? null) === t,
-      onDraftConflict: () => {
-        toast.info("Send or clear your current draft before using a starter prompt.");
-      },
-      onError: (err) => {
-        toast.error(describeError(err));
-      },
-      onFocusComposer: () => {
-        focusedEditor?.focus();
-      },
-      isKeyBusy: (originKey) => sendingStarterPromptKeys().has(originKey),
-      setKeyBusy: (originKey, busy) => {
-        sendingStarterPromptKeys.update((prev) => {
-          const next = new Set(prev);
-          if (busy) next.add(originKey);
-          else next.delete(originKey);
-          return next;
-        });
-      },
-    });
-  };
-  const attentionFocus = signal<AttentionFocusState>(IDLE_ATTENTION_FOCUS);
-
-  // A linked host's thread shown read-only in the chat area, with the selection it was opened over.
-  const remoteThreadView = signal<{
-    state: RemoteThreadViewState;
-    openedOver: { environmentId: EnvironmentId | null; threadId: ThreadId | null };
-  } | null>(null);
-  const remotePairingPrefill = signal<LinkedPairingPrefill | null>(null);
-
-  function openRemoteThreadView(state: RemoteThreadViewState): void {
-    remoteThreadView.set({
-      state,
-      openedOver: { environmentId: registry.activeEnvironmentId(), threadId: registry.activeThreadId() },
-    });
-    registry.navigate({ page: "chat", topicView: "chat" });
-  }
-
-  // Choosing another thread, or leaving the chat page, closes the read-only view.
-  effect(() => {
-    const environmentId = registry.activeEnvironmentId();
-    const threadId = registry.activeThreadId();
-    const page = activeMainPage();
-    const current = untracked(remoteThreadView);
-    if (current === null) return;
-    if (
-      page !== "chat" ||
-      environmentId !== current.openedOver.environmentId ||
-      threadId !== current.openedOver.threadId
-    ) {
-      remoteThreadView.set(null);
-    }
-  });
-
-  /**
-   * After this device connects to the execution host, opens the original Worker on the request
-   * the user came for, unless they moved on meanwhile. Answering stays their separate action.
-   */
-  async function handleRemoteConnected(state: RemoteThreadViewState): Promise<void> {
-    const environmentId = state.target.remoteEnvironmentId;
-    const threadId = state.target.remoteThreadId;
-    const store = registry.getStore(environmentId);
-    const findThread = () => store?.threads().find((thread) => thread.id === threadId) ?? null;
-    let thread = findThread();
-    for (let waited = 0; thread === null && waited < 10_000; waited += 250) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      thread = findThread();
-    }
-    const stillHere = remoteThreadView()?.state === state && activeMainPage() === "chat";
-    if (!stillHere) {
-      toast.success(`Connected to ${state.executionName}.`);
-      return;
-    }
-    if (thread === null) {
-      toast.error(`Connected to ${state.executionName}, but its Worker hasn't synced yet. Open it from the sidebar.`);
-      return;
-    }
-    const request = (store?.getThreadDetail(threadId)?.pendingRequests ?? []).find(
-      (entry) => entry.id === state.entry.item.requestId,
-    ) ?? null;
-    registry.navigate({ page: "chat", topicView: "chat", environmentId, projectId: thread.projectId, threadId });
-    focusAttentionRequest(state.entry, environmentId);
-    if (request !== null && request.status !== "pending") {
-      toast.info("This request was already handled on another device.");
-    } else {
-      toast.success(`Connected to ${state.executionName}. Review the request before answering.`);
-    }
-  }
-
-  function openAttentionItemInChat(entry: ScopedAttentionItem): void {
-    const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
-    const store = registry.getStore(targetEnvId);
-    const blocker = remoteAttentionBlocker(entry, store);
-    const linked = blocker === null
-      ? null
-      : linkedAttentionTarget(entry, registry.getStore(entry.environmentId)?.peerLinks() ?? []);
-    if (linked !== null) {
-      openRemoteThreadView({
-        target: {
-          viaEnvironmentId: linked.viaEnvironmentId,
-          linkId: linked.link.id,
-          remoteThreadId: linked.remoteThreadId,
-          remoteEnvironmentId: linked.link.peerEnvironmentId,
-        },
-        executionName: linked.link.peerName,
-        viaName: entry.environmentName,
-        title: entry.threadTitle ?? entry.item.title,
-        entry,
-      });
-      return;
-    }
-    if (blocker) {
-      registry.navigate({ page: "needs-you" });
-      toast.error(blocker);
-      return;
-    }
-    const targetThread = store?.threads().find((t) => t.id === entry.item.threadId);
-    const projectId =
-      targetThread?.projectId ??
-      (entry.item.topicId !== undefined
-        ? store?.topics().find((t) => t.id === entry.item.topicId)?.scratchProjectId
-        : undefined);
-    const knownProjectId =
-      projectId ?? (registry.activeEnvironmentId() === targetEnvId ? registry.activeProjectId() : undefined);
-    registry.navigate(
-      knownProjectId !== undefined
-        ? {
-            page: "chat",
-            topicView: "chat",
-            environmentId: targetEnvId,
-            projectId: knownProjectId,
-            threadId: entry.item.threadId,
-          }
-        : { page: "chat", topicView: "chat" },
-    );
-    focusAttentionRequest(entry, targetEnvId);
-  }
-
-  function focusAttentionRequest(entry: ScopedAttentionItem, environmentId: EnvironmentId): void {
-    const view = untracked(attentionView);
-    const chosen = anchorAttention({ ...entry, key: attentionItemKey(environmentId, entry.item) });
-    attentionFocus.set(
-      view?.environmentId === environmentId && view.threadId === entry.item.threadId
-        ? followAttention(chosen, view)
-        : chosen,
-    );
-  }
-
-  // A string, so streamed thread output does not rebuild the attention view.
-  const threadRequestKey = computed(() => {
-    const ctx = activeTopicCtx();
-    if (ctx === null) return "";
-    const store = registry.getStore(ctx.environmentId);
-    return pendingRequestIds(store?.getThreadDetail(ctx.activeThread.id) ?? null).join("\0");
-  });
-  const attentionView = computed<AttentionView | null>(() => {
-    const ctx = activeTopicCtx();
-    if (ctx === null) return null;
-    const store = registry.getStore(ctx.environmentId);
-    return {
-      environmentId: ctx.environmentId,
-      topicId: ctx.topic.id,
-      threadId: ctx.activeThread.id,
-      isViewingWorker: ctx.isViewingWorker,
-      live: store?.connectionState() === "connected" && store.shellHydrated(),
-      items: registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id),
-      threadRequestIds: threadRequestKey() === "" ? [] : threadRequestKey().split("\0"),
-      resolvedHere: registry.locallyResolvedAttention(),
-    };
-  });
-  // Attention changes only update what ApprovalBar presents; they never navigate.
-  effect(() => {
-    const view = attentionView();
-    const current = untracked(attentionFocus);
-    const next = followAttention(current, view);
-    if (next !== current) attentionFocus.set(next);
-  });
-  function returnToTopicLead(): void {
-    const ctx = registry.getActiveTopicContext();
-    if (ctx === null) return;
-    registry.navigate({
-      page: "chat",
-      topicView: "chat",
-      environmentId: ctx.environmentId,
-      projectId: ctx.topic.scratchProjectId,
-      threadId: ctx.topic.leadThreadId,
-    });
-  }
+  const { sendingStarterPrompt, onboardingDismissed, markOnboardingDismissed, handleSendTopicStarterPrompt } =
+    createTopicStarterPrompts(registry, () => focusedEditor?.focus());
+  const {
+    attentionFocus,
+    attentionView,
+    remoteThreadView,
+    remotePairingPrefill,
+    openAttentionItemInChat,
+    handleRemoteConnected,
+    returnToTopicLead,
+  } = createWorkspaceAttention(registry);
   const openTopicOverview = (environmentId: EnvironmentId, topicId: TopicId) => {
     const topic = registry.getStore(environmentId)?.topics().find((t) => t.id === topicId);
     if (topic === undefined) return;
@@ -558,119 +267,20 @@ export function Workspace(props: WorkspaceProps) {
   );
   const inspectorOpen = computed(() => layout().inspectorVisible);
 
-  const threadDetailsVisibilityByContext = signal<Record<string, ThreadDetailsVisibility>>(
-    readPersistedThreadDetailsVisibility(storage),
-  );
-  const measuredChatCanvasSize = signal<{ width: number; height: number } | null>(null);
   let headerProjectScriptActions: ChatHeaderProjectScriptActions | null = null;
-
-  const activeThreadDetailsKey = computed(() => {
-    const envId = registry.activeEnvironmentId();
-    const tid = registry.activeThreadId();
-    return envId !== null && tid !== null ? threadDetailsContextKey(envId, tid) : null;
-  });
-
-  const activeThreadDetailsVisibility = computed(() =>
-    selectThreadDetailsVisibility(threadDetailsVisibilityByContext(), activeThreadDetailsKey()),
-  );
-
-  const estimatedChatCanvasWidth = computed(() =>
-    estimateChatCanvasWidth({
-      viewportWidth: effectiveViewportWidth(),
-      sidebarOccupiedWidth: layout().sidebarOccupiedWidth,
-      inlineInspectorVisible: layout().inlineInspectorVisible,
-      displayedInspectorWidth: layout().displayedInspectorWidth,
-    }),
-  );
-
-  const chatCanvasWidth = computed(() => {
-    if (props.viewportWidthOverride !== undefined) {
-      return estimatedChatCanvasWidth();
-    }
-    return measuredChatCanvasSize()?.width ?? estimatedChatCanvasWidth();
-  });
-
-  const chatCanvasHeight = computed(() => {
-    const measured = measuredChatCanvasSize()?.height;
-    if (measured !== undefined && Number.isFinite(measured) && measured > 0) return measured;
-    const winHeight = windowSize().height;
-    return Number.isFinite(winHeight) && winHeight > 0 ? Math.max(0, winHeight - 48) : null;
-  });
-
-  const threadDetailsLayout = computed(() =>
-    resolveThreadDetailsLayout({
-      canvasWidth: chatCanvasWidth(),
-      canvasHeight: chatCanvasHeight(),
-      inlineOpen: activeThreadDetailsVisibility().inlineOpen,
-    }),
-  );
-
-  const threadDetailsOpen = computed(() =>
-    threadDetailsLayout().mode === "inline"
-      ? activeThreadDetailsVisibility().inlineOpen
-      : activeThreadDetailsVisibility().popoverOpen,
-  );
-
-  const toggleThreadDetailsInline = () => {
-    const key = activeThreadDetailsKey();
-    if (key === null) return;
-    const next = toggleThreadDetailsOpen(threadDetailsVisibilityByContext(), key, "inline");
-    threadDetailsVisibilityByContext.set(next);
-    writePersistedThreadDetailsVisibility(next, storage);
-  };
-
-  const setThreadDetailsPopoverOpen = (open: boolean) => {
-    const key = activeThreadDetailsKey();
-    if (key === null) return;
-    threadDetailsVisibilityByContext.set(
-      setThreadDetailsOpen(threadDetailsVisibilityByContext(), key, "popover", open),
-    );
-  };
-
-  // Match T3: when the chat canvas widens into inline mode while a popover is
-  // open, seamlessly promote it into the docked inline card.
-  effect(() => {
-    if (threadDetailsLayout().mode !== "inline") return;
-    const key = activeThreadDetailsKey();
-    if (key === null) return;
-    const current = selectThreadDetailsVisibility(threadDetailsVisibilityByContext(), key);
-    if (!current.popoverOpen) return;
-    const next = promotePopoverToInline(untracked(threadDetailsVisibilityByContext), key);
-    threadDetailsVisibilityByContext.set(next);
-    writePersistedThreadDetailsVisibility(next, storage);
-  });
-
-  // Match T3: opening the inspector closes a transient details popover; closing
-  // the inspector promotes an open popover back to inline.
-  let prevInspectorOpen = untracked(inspectorOpen);
-  effect(() => {
-    const nextInspectorOpen = inspectorOpen();
-    if (nextInspectorOpen === prevInspectorOpen) return;
-    const wasOpen = prevInspectorOpen;
-    prevInspectorOpen = nextInspectorOpen;
-    const key = untracked(activeThreadDetailsKey);
-    if (key === null) return;
-    const currentMap = untracked(threadDetailsVisibilityByContext);
-    const nextMap = syncThreadDetailsWithInspectorTransition(
-      currentMap,
-      key,
-      wasOpen,
-      nextInspectorOpen,
-    );
-    if (nextMap !== currentMap) {
-      threadDetailsVisibilityByContext.set(nextMap);
-      writePersistedThreadDetailsVisibility(nextMap, storage);
-    }
-  });
-
-  effect(() => {
-    if (
-      activeMainPage() !== "chat" ||
-      layout().chatColumnMaximizedAway ||
-      registry.activeThreadId() === null
-    ) {
-      measuredChatCanvasSize.set(null);
-    }
+  const {
+    measuredChatCanvasSize,
+    threadDetailsLayout,
+    threadDetailsOpen,
+    toggleThreadDetailsInline,
+    setThreadDetailsPopoverOpen,
+  } = createThreadDetailsVisibility({
+    registry,
+    storage,
+    layout,
+    effectiveViewportWidth,
+    inspectorOpen,
+    viewportWidthOverridden: props.viewportWidthOverride !== undefined,
   });
 
   const resetSidebarWidth = () => {
