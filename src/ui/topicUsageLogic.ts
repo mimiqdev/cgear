@@ -5,6 +5,8 @@ import type {
 import {
   effectiveTotalTokens,
   formatExactCount,
+  formatPercent,
+  formatTokenCount,
   tokenShare,
 } from "./usageStats";
 
@@ -37,6 +39,40 @@ export interface ComputedTopicUsageSummary {
 
 export function pluralize(count: number, singular: string, plural = `${singular}s`): string {
   return `${formatExactCount(count)} ${count === 1 ? singular : plural}`;
+}
+
+export function formatSplitSideValue(tokens: number, runs: number, unknown: number): string {
+  if (runs === 0 && unknown > 0) return "—";
+  return formatTokenCount(tokens);
+}
+
+export function formatSplitSideMeta(
+  side: { readonly runs: number; readonly share: number; readonly unknown: number },
+  hasTokens: boolean,
+): string {
+  const base = `${formatExactCount(side.runs)}r${
+    side.unknown > 0 ? ` · ${formatExactCount(side.unknown)}?` : ""
+  }`;
+  if (side.runs === 0 && side.unknown > 0) return `(${base})`;
+  return hasTokens ? `(${formatPercent(side.share)} · ${base})` : `(${base})`;
+}
+
+export function formatLeadAutoFootnote(
+  summary: TopicUsageSummaryResponse,
+  totalTokens: number,
+  leadAutoTokens: number,
+  leadAutoShareOfTotal: number,
+): string | null {
+  const known = summary.leadAuto.runCount;
+  const unknown = summary.unknownRuns.leadAuto;
+  if (known === 0 && unknown === 0) return null;
+  if (known === 0) {
+    return `Lead auto-wakes: — (${pluralize(unknown, "unknown run")})`;
+  }
+  const base = `Lead auto-wakes: ${formatTokenCount(leadAutoTokens)} (${pluralize(known, "known run")}${
+    totalTokens > 0 ? ` · ${formatPercent(leadAutoShareOfTotal)} of Topic` : ""
+  })`;
+  return unknown > 0 ? `${base} · ${pluralize(unknown, "unknown run")}` : base;
 }
 
 export function computeTopicUsageSummary(

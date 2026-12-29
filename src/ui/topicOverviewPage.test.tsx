@@ -116,6 +116,22 @@ describe("TopicOverviewPage layout and interactions", () => {
         app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
       );
 
+      // Unknown-only auto bucket displays "—" and omits 0% instead of showing 0.
+      await app.press("id:topic-usage-range-all");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("100"),
+      );
+      const allHumanAutoText = app.texts("id:topic-usage-human-auto-split").join(" ");
+      expect(allHumanAutoText).toContain("Auto —");
+      expect(allHumanAutoText).toContain("(0r · 1?)");
+      expect(allHumanAutoText).not.toContain("Auto 0");
+      expect(allHumanAutoText).not.toContain("(0% · 0r · 1?)");
+      expect(allHumanAutoText).toContain("Lead auto-wakes: — (1 unknown run)");
+      await app.press("id:topic-usage-range-30d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+
       // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
       await app.press("id:fixture-toggle-paused-attention");
       await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));

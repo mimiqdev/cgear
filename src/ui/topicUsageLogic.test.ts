@@ -1,6 +1,11 @@
 import { describe, expect, test } from "nsh/test";
 import type { ProviderInstanceId, TopicUsageSummaryResponse, UsageTotals } from "../contracts";
-import { computeTopicUsageSummary } from "./topicUsageLogic";
+import {
+  computeTopicUsageSummary,
+  formatLeadAutoFootnote,
+  formatSplitSideMeta,
+  formatSplitSideValue,
+} from "./topicUsageLogic";
 
 function totals(partial: Partial<UsageTotals>): UsageTotals {
   return {
@@ -126,5 +131,31 @@ describe("topicUsageLogic", () => {
     expect(computed.hasAnyKnownUsage).toBe(false);
     expect(computed.hasAnyRunsOrUnknown).toBe(false);
     expect(computed.unknownSummaryText).toBeNull();
+  });
+
+  test("renders unknown-only split buckets and lead auto-wakes without showing 0 or 0%", () => {
+    expect(formatSplitSideValue(0, 0, 1)).toBe("—");
+    expect(formatSplitSideMeta({ runs: 0, share: 0, unknown: 1 }, true)).toBe("(0r · 1?)");
+    // Explicit reported zero remains 0 with percentage.
+    expect(formatSplitSideValue(0, 1, 0)).toBe("0");
+    expect(formatSplitSideMeta({ runs: 1, share: 0, unknown: 0 }, true)).toBe("(0% · 1r)");
+
+    const summary: TopicUsageSummaryResponse = {
+      topicId: "topic-auto-unknown",
+      days: 30,
+      includesArchivedWorkers: false,
+      workerCount: 0,
+      archivedWorkerCount: 0,
+      remoteDelegationCount: 0,
+      totals: totals({ inputTokens: 80, outputTokens: 20, totalTokens: 100, runCount: 1, threadCount: 1 }),
+      lead: totals({ inputTokens: 80, outputTokens: 20, totalTokens: 100, runCount: 1, threadCount: 1 }),
+      workers: totals({}),
+      human: totals({ inputTokens: 80, outputTokens: 20, totalTokens: 100, runCount: 1, threadCount: 1 }),
+      auto: totals({}),
+      leadAuto: totals({}),
+      unknownRuns: { total: 1, lead: 1, workers: 0, human: 0, auto: 1, leadAuto: 1 },
+      byModel: [],
+    };
+    expect(formatLeadAutoFootnote(summary, 100, 0, 0)).toBe("Lead auto-wakes: — (1 unknown run)");
   });
 });

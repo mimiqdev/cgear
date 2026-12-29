@@ -10,7 +10,13 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { describeError } from "./logic";
-import { computeTopicUsageSummary, pluralize } from "./topicUsageLogic";
+import {
+  computeTopicUsageSummary,
+  formatLeadAutoFootnote,
+  formatSplitSideMeta,
+  formatSplitSideValue,
+  pluralize,
+} from "./topicUsageLogic";
 import {
   USAGE_RANGE_OPTIONS,
   formatExactCount,
@@ -45,12 +51,6 @@ function SplitRow(props: {
 }) {
   const leftGrow = computed(() => Math.max(0, props.left().share * 100));
   const rightGrow = computed(() => Math.max(0, props.right().share * 100));
-  const formatMeta = (side: SplitSideData, hasTokens: boolean) => {
-    const base = `${formatExactCount(side.runs)}r${
-      side.unknown > 0 ? ` · ${formatExactCount(side.unknown)}?` : ""
-    }`;
-    return hasTokens ? `(${formatPercent(side.share)} · ${base})` : `(${base})`;
-  };
 
   return (
     <View class="min-w-0 flex flex-col gap-1.5" testID={props.testID}>
@@ -75,19 +75,25 @@ function SplitRow(props: {
         <View class="flex-row items-center gap-1.5 min-w-0">
           <View class={`size-2 shrink-0 rounded-full ${props.leftBarClass}`} />
           <Text class="text-[11px] text-foreground tabular-nums">
-            {() => `${props.left().label} ${formatTokenCount(props.left().tokens)}`}
+            {() => {
+              const s = props.left();
+              return `${s.label} ${formatSplitSideValue(s.tokens, s.runs, s.unknown)}`;
+            }}
           </Text>
           <Text class="text-[11px] text-muted-foreground tabular-nums">
-            {() => formatMeta(props.left(), props.hasTokens())}
+            {() => formatSplitSideMeta(props.left(), props.hasTokens())}
           </Text>
         </View>
         <View class="flex-row items-center gap-1.5 min-w-0">
           <View class={`size-2 shrink-0 rounded-full ${props.rightBarClass}`} />
           <Text class="text-[11px] text-foreground tabular-nums">
-            {() => `${props.right().label} ${formatTokenCount(props.right().tokens)}`}
+            {() => {
+              const s = props.right();
+              return `${s.label} ${formatSplitSideValue(s.tokens, s.runs, s.unknown)}`;
+            }}
           </Text>
           <Text class="text-[11px] text-muted-foreground tabular-nums">
-            {() => formatMeta(props.right(), props.hasTokens())}
+            {() => formatSplitSideMeta(props.right(), props.hasTokens())}
           </Text>
         </View>
       </View>
@@ -214,15 +220,7 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
     const raw = rawSummary();
     const v = view();
     if (!raw || !v) return null;
-    const known = raw.leadAuto.runCount;
-    const unknown = raw.unknownRuns.leadAuto;
-    if (known === 0 && unknown === 0) return null;
-    const base = `Lead auto-wakes: ${formatTokenCount(v.leadAutoTokens)} (${pluralize(known, "known run")}${
-      v.totalTokens > 0 ? ` · ${formatPercent(v.leadAutoShareOfTotal)} of Topic` : ""
-    })`;
-    return unknown > 0
-      ? `${base} · ${pluralize(unknown, "unknown run")}`
-      : base;
+    return formatLeadAutoFootnote(raw, v.totalTokens, v.leadAutoTokens, v.leadAutoShareOfTotal);
   });
 
   return (

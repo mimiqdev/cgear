@@ -224,6 +224,23 @@ export default function TopicOverviewPageFixture() {
     if (query?.days === 90) {
       throw new Error("90d usage failed");
     }
+    if (query?.days === undefined) {
+      return {
+        topicId,
+        includesArchivedWorkers: false,
+        workerCount: 0,
+        archivedWorkerCount: 0,
+        remoteDelegationCount: 0,
+        totals: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 100, runCount: 1, threadCount: 1 },
+        lead: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 100, runCount: 1, threadCount: 1 },
+        workers: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, runCount: 0, threadCount: 0 },
+        human: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 100, runCount: 1, threadCount: 1 },
+        auto: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, runCount: 0, threadCount: 0 },
+        leadAuto: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, runCount: 0, threadCount: 0 },
+        unknownRuns: { total: 1, lead: 1, workers: 0, human: 0, auto: 1, leadAuto: 1 },
+        byModel: [],
+      };
+    }
     const isWeek = query?.days === 7;
     return {
       topicId,
