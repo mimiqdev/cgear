@@ -55,8 +55,10 @@ import {
   type MediaKind,
   type MediaUrlState,
 } from "./attachmentMedia";
+import { extensionOf, normalizeMimeType } from "./composerAttachments";
 import { UiIcon } from "./icons";
 import { formatBytes } from "./logic";
+import { parseAttachmentApiPath } from "./markdownExtensionsLogic";
 
 export const IMAGE_PREVIEW_MIN_ZOOM = 1;
 export const IMAGE_PREVIEW_MAX_ZOOM = 8;
@@ -531,6 +533,29 @@ export function triggerBrowserDownload(url: string, fileName: string): boolean {
   return true;
 }
 
+export function isHtmlPreviewItem(item: Pick<MediaPreviewItem, "mimeType" | "name">): boolean {
+  const mime = normalizeMimeType(item.mimeType);
+  if (mime === "text/html" || mime === "application/xhtml+xml") return true;
+  const ext = extensionOf(item.name);
+  return ext === "html" || ext === "htm" || ext === "xhtml";
+}
+
+/**
+ * Only embed HTTP(S) `/api/attachments/<id>` URLs in `<WebView>` for HTML preview,
+ * where the server enforces `Content-Security-Policy: sandbox`.
+ */
+export function canEmbedSandboxedHtmlPreview(src: string | null | undefined): boolean {
+  if (!src) return false;
+  const trimmed = src.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parseAttachmentApiPath(parsed.pathname) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
   const activeIndex = signal(0);
   const zoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
@@ -546,6 +571,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     error: string | null;
   } | null>(null);
   const tableMode = signal<"table" | "raw">("table");
+  const htmlMode = signal<"preview" | "raw">("preview");
   const tableSort = signal<DataTableSort | null>(null);
 
   let scrollRef: ScrollRef | undefined;
@@ -569,6 +595,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     naturalSize.set(null);
     copyState.set("idle");
     tableMode.set("table");
+    htmlMode.set("preview");
     tableSort.set(null);
     clearCopyTimer();
     scrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
@@ -649,6 +676,14 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
   const effectiveMediaLoading = computed<boolean>(
     () => effectiveMediaState().status === "loading",
   );
+  const canPreviewHtml = computed<boolean>(() => {
+    const item = currentItem();
+    return (
+      item !== null &&
+      isHtmlPreviewItem(item) &&
+      canEmbedSandboxedHtmlPreview(effectiveMediaSrc())
+    );
+  });
 
   // Load text content for code/markdown/text/table items, and fallback bytes for pinned media.
   effect(() => {
@@ -1063,6 +1098,53 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   <Separator orientation="vertical" class="mx-0.5 h-4" />
                 </If>
 
+                <If when={canPreviewHtml()}>
+                  <ButtonGroup accessibilityLabel="HTML view mode">
+                    <Button
+                      variant={htmlMode() === "preview" ? "default" : "ghost"}
+                      size="xs"
+                      label="Preview"
+                      onPress={() => htmlMode.set("preview")}
+                      testID="attachment-preview-html-mode"
+                      class="h-7 px-2 text-xs"
+                    />
+                    <Button
+                      variant={htmlMode() === "raw" ? "default" : "ghost"}
+                      size="xs"
+                      label="Source"
+                      onPress={() => htmlMode.set("raw")}
+                      testID="attachment-preview-html-raw-mode"
+                      class="h-7 px-2 text-xs"
+                    />
+                  </ButtonGroup>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        icon="external-link"
+                        accessibilityLabel="Open sandboxed HTML in new tab"
+                        onPress={() => {
+                          const url = effectiveMediaSrc();
+                          const win = (
+                            globalThis as {
+                              open?: (u: string, target?: string, features?: string) => unknown;
+                            }
+                          ).open;
+                          if (url && typeof win === "function") {
+                            win(url, "_blank", "noopener,noreferrer");
+                          }
+                        }}
+                        testID="attachment-preview-html-open-tab"
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Open in new tab" />
+                  </Tooltip>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
+                </If>
+
                 <If when={currentKind() === "table" && delimitedTable() !== null}>
                   <ButtonGroup accessibilityLabel="Table view mode">
                     <Button
@@ -1399,10 +1481,31 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
               {/* TEXT / CODE / MARKDOWN / TABLE */}
               <If
                 when={
-                  currentKind() === "markdown" ||
-                  currentKind() === "code" ||
-                  currentKind() === "table" ||
-                  currentKind() === "text"
+                  currentKind() === "code" &&
+                  canPreviewHtml() &&
+                  htmlMode() === "preview"
+                }
+              >
+                <View
+                  class="overflow-hidden rounded-lg border border-border/70 bg-background"
+                  style={{ width: viewportSize().width, height: viewportSize().height }}
+                >
+                  <WebView
+                    testID="attachment-preview-html"
+                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                    incognito
+                    src={effectiveMediaSrc()!}
+                  />
+                </View>
+              </If>
+
+              <If
+                when={
+                  (currentKind() === "markdown" ||
+                    currentKind() === "code" ||
+                    currentKind() === "table" ||
+                    currentKind() === "text") &&
+                  !(currentKind() === "code" && canPreviewHtml() && htmlMode() === "preview")
                 }
               >
                 <If when={activeTextState()?.loading === true}>

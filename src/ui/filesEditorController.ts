@@ -30,7 +30,9 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import {
   bytesToBase64,
+  inferAttachmentMimeFromId,
   isEnvironmentPinned,
+  resolveAttachmentImageUrlState,
   resolveWorkspaceRawFileUrlState,
   type AttachmentMediaRegistry,
   type MediaUrlState,
@@ -79,7 +81,9 @@ import {
   type StoredFileView,
 } from "./filesSelection";
 import {
+  isAttachmentApiPath,
   isSafeMarkdownLinkUrl,
+  parseAttachmentApiPath,
   resolveMarkdownImageTarget,
   type HtmlPreviewRequest,
 } from "./markdownExtensionsLogic";
@@ -259,7 +263,12 @@ export interface FilesEditorController {
   insertQuoteRange: () => void;
   closeQuoteStrip: () => void;
   resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
-  openMarkdownImagePreview: (image: { url: string; alt: string; path?: string }) => void;
+  openMarkdownImagePreview: (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => void;
   handleMarkdownFileLink: (url: string) => void;
 }
 
@@ -1542,13 +1551,24 @@ export function createFilesEditorController(
   const resolveMarkdownImage = (target: string) => {
     const file = openedFile();
     const isDirect =
-      /^(?:https?:|data:|blob:|javascript:|vbscript:|file:)/i.test(target.trim());
+      /^(?:https?:|data:|blob:|javascript:|vbscript:|file:)/i.test(target.trim()) ||
+      isAttachmentApiPath(target);
     const resolvedTarget =
       !isDirect && file !== null
         ? resolveMarkdownRelativePath(file.path, target) ?? target
         : target;
     return resolveMarkdownImageTarget(resolvedTarget, {
       workspaceRoot: workspaceRoot(),
+      resolveAttachmentState: (attachmentId) => {
+        const env = environmentId();
+        if (env === null) return { status: "unavailable", url: null };
+        return resolveAttachmentImageUrlState(
+          registry,
+          env,
+          attachmentId,
+          inferAttachmentMimeFromId(attachmentId) ?? "image/png",
+        );
+      },
       resolveWorkspaceFileState: (relativePath) => {
         const env = environmentId();
         const tid = threadId();
@@ -1558,14 +1578,24 @@ export function createFilesEditorController(
     });
   };
 
-  const openMarkdownImagePreview = (image: { url: string; alt: string; path?: string }) => {
+  const openMarkdownImagePreview = (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => {
     markdownPreviewImage.set({
-      id: `files-md-img:${image.path ?? image.url}`,
-      name: image.alt || (image.path ? fileBaseName(image.path) : "Image"),
-      ...(image.path !== undefined ? { mimeType: mimeTypeForPreviewPath(image.path) } : {}),
+      id: `files-md-img:${image.attachmentId ?? image.path ?? image.url}`,
+      name: image.alt || (image.path ? fileBaseName(image.path) : image.attachmentId ?? "Image"),
+      ...(image.path !== undefined
+        ? { mimeType: mimeTypeForPreviewPath(image.path) }
+        : image.attachmentId !== undefined
+          ? { mimeType: inferAttachmentMimeFromId(image.attachmentId) ?? "image/png" }
+          : {}),
       src: image.url,
       downloadUrl: image.url,
       ...(image.path !== undefined ? { filePath: image.path } : {}),
+      ...(image.attachmentId !== undefined ? { attachmentId: image.attachmentId } : {}),
       environmentId: environmentId(),
       threadId: threadId(),
     });
@@ -1574,6 +1604,20 @@ export function createFilesEditorController(
   const handleMarkdownFileLink = (url: string) => {
     const trimmed = url.trim();
     if (trimmed === "" || !isSafeMarkdownLinkUrl(trimmed)) return;
+    if (isAttachmentApiPath(trimmed)) {
+      const attachmentId = parseAttachmentApiPath(trimmed);
+      if (attachmentId === null) return;
+      const inferredMime = inferAttachmentMimeFromId(attachmentId);
+      markdownPreviewImage.set({
+        id: `files-md-att:${attachmentId}`,
+        name: attachmentId,
+        ...(inferredMime !== undefined ? { mimeType: inferredMime } : {}),
+        attachmentId,
+        environmentId: environmentId(),
+        threadId: threadId(),
+      });
+      return;
+    }
     if (/^https?:\/\//i.test(trimmed)) {
       const win = (
         globalThis as { open?: (u: string, target?: string, features?: string) => unknown }

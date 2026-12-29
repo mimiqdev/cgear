@@ -369,7 +369,12 @@ export interface TimelineMarkdownProps {
   onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
   onCopyText?: CopyTextFn;
   resolveImageUrl?: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewImage?: (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => void;
   textViewRef?: (ref: TextViewRef) => void;
   onSelectionChange?: (event: TextViewSelectionEvent) => void;
   searchMatches?: TextViewRange[];
@@ -383,7 +388,12 @@ export interface TimelineMarkdownProps {
 function InlineMarkdownImage(props: {
   image: TextViewImage;
   resolveImageUrl: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewImage?: (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => void;
 }) {
   const failedUrl = signal<string | null>(null);
   const label = () => (props.image.alt ?? "").trim();
@@ -392,7 +402,10 @@ function InlineMarkdownImage(props: {
   );
   const currentUrl = computed<string | null>(() => {
     const res = resolved();
-    return res.kind === "external" || res.kind === "data" || res.kind === "workspace"
+    return res.kind === "external" ||
+      res.kind === "data" ||
+      res.kind === "attachment" ||
+      res.kind === "workspace"
       ? res.url
       : null;
   });
@@ -443,8 +456,15 @@ function InlineMarkdownImage(props: {
               if (res.kind === "blocked" || res.kind === "loading") return;
               props.onPreviewImage?.({
                 url: res.url,
-                alt: label() || (res.kind === "workspace" ? res.path : "Image"),
+                alt:
+                  label() ||
+                  (res.kind === "workspace"
+                    ? res.path
+                    : res.kind === "attachment"
+                      ? res.attachmentId
+                      : "Image"),
                 ...(res.kind === "workspace" ? { path: res.path } : {}),
+                ...(res.kind === "attachment" ? { attachmentId: res.attachmentId } : {}),
               });
             }}
             class="overflow-hidden rounded-lg border border-border/70 bg-muted/30"
