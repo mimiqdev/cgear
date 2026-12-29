@@ -808,3 +808,502 @@ async fn cross_topic_ask_archived_rejected_paused_queued_and_budget_enforced() {
     assert_eq!(b_runs_after_resume.len(), 2, "both queued asks must dispatch on resume");
     assert_eq!(TopicStatus::Archived, h.orch.get_topic_shell(&topic_c).unwrap().unwrap().status);
 }
+
+#[derive(Clone)]
+struct RecordingAskAdapter {
+    instance_id: ProviderInstanceId,
+    enforcement: cgear_contracts::LeadEnforcementLevel,
+    opens: std::sync::Arc<tokio::sync::Mutex<Vec<cgear_contracts::ProviderOpenSessionInput>>>,
+}
+
+#[async_trait::async_trait]
+impl cgear_contracts::ProviderAdapter for RecordingAskAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+    fn driver(&self) -> cgear_contracts::ProviderDriverKind {
+        cgear_contracts::ProviderDriverKind::Codex
+    }
+    fn capabilities(&self) -> cgear_contracts::ProviderCapabilities {
+        cgear_contracts::ProviderCapabilities {
+            sessions: cgear_contracts::ProviderSessionCapabilities {
+                supports_model_switch_in_session: true,
+                supports_runtime_mode_switch_in_session: true,
+                can_resume_after_restart: true,
+            },
+            turns: cgear_contracts::ProviderTurnCapabilities {
+                supports_interrupt: true,
+                supports_active_steering: true,
+                supports_queued_messages: true,
+                emits_turn_started: true,
+                emits_turn_completed: true,
+            },
+            streaming: cgear_contracts::ProviderStreamingCapabilities {
+                streams_assistant_text: true,
+                streams_reasoning: false,
+                streams_tool_output: false,
+            },
+            tools: cgear_contracts::ProviderToolCapabilities {
+                emits_tool_started: true,
+                emits_tool_completed: true,
+                supports_mcp_tools: true,
+            },
+            approvals: cgear_contracts::ProviderApprovalCapabilities {
+                supports_command_approval: true,
+                supports_file_change_approval: true,
+                supports_structured_questions: true,
+            },
+            runtime_policy_enforcement: cgear_contracts::RuntimePolicyEnforcement::Native,
+            lead_enforcement: self.enforcement,
+        }
+    }
+    async fn list_models(
+        &self,
+    ) -> Result<Vec<cgear_contracts::ProviderModelInfo>, cgear_contracts::ProviderAdapterError> {
+        Ok(Vec::new())
+    }
+    async fn open_session(
+        &self,
+        input: cgear_contracts::ProviderOpenSessionInput,
+        events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, cgear_contracts::ProviderAdapterError> {
+        self.opens.lock().await.push(input.clone());
+        drop(events);
+        Ok(cgear_contracts::ProviderOpenSessionOutput {
+            native_thread_id: format!("native-{}", input.session_id),
+            disposition: cgear_contracts::SessionOpenDisposition::Created,
+        })
+    }
+    async fn start_turn(
+        &self,
+        _input: cgear_contracts::ProviderStartTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        Ok(())
+    }
+    async fn steer_turn(
+        &self,
+        _input: cgear_contracts::ProviderSteerTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        Ok(())
+    }
+    async fn interrupt_turn(
+        &self,
+        _input: cgear_contracts::ProviderInterruptTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        Ok(())
+    }
+    async fn respond_to_request(
+        &self,
+        _input: cgear_contracts::ProviderRespondRequestInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        Ok(())
+    }
+    async fn close_session(
+        &self,
+        _session_id: &cgear_contracts::SessionId,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_mcp() {
+    let tmp = TestTempDir::new();
+    let db = Database::open_in_memory().expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+
+    // Seed an enabled external MCP server that MUST be stripped on incoming ask runs.
+    {
+        let db = orch.db().lock().unwrap();
+        cgear_core::SettingsStore::upsert_mcp_server(
+            db.connection(),
+            &cgear_contracts::McpServerConfig {
+                id: "ext_srv".to_owned(),
+                name: "External".to_owned(),
+                transport: cgear_contracts::McpTransport::Http {
+                    url: "http://127.0.0.1:9/mcp".to_owned(),
+                    headers: std::collections::BTreeMap::new(),
+                },
+                enabled: true,
+                created_at: IsoDateTime::now(),
+                updated_at: IsoDateTime::now(),
+            },
+        )
+        .unwrap();
+    }
+
+    let registry = ProviderRegistry::new();
+    let enforced = RecordingAskAdapter {
+        instance_id: ProviderInstanceId::new("enforced"),
+        enforcement: cgear_contracts::LeadEnforcementLevel::Enforced,
+        opens: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    };
+    registry.register(std::sync::Arc::new(enforced.clone()), "Enforced", true);
+
+    let proj_root = tmp.path().join("repo");
+    std::fs::create_dir_all(&proj_root).unwrap();
+    let proj_id = ProjectId::new("proj_full");
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: proj_id.clone(),
+        title: "Full Repo".to_owned(),
+        workspace_root: proj_root.to_string_lossy().into_owned(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("enforced"),
+        model: "m".to_owned(),
+        options: Vec::new(),
+    };
+    let topic_a = TopicId::new("topic_src");
+    let lead_a = ThreadId::new("lead_src");
+    let topic_b = TopicId::new("topic_full");
+    let lead_b = ThreadId::new("lead_full");
+    let scratch_b = ProjectId::new("scratch_full");
+
+    for (tid, lid, sid, mode, projects) in [
+        (
+            topic_a.clone(),
+            lead_a.clone(),
+            ProjectId::new("scratch_src"),
+            TopicLeadMode::ReadOnly,
+            Vec::new(),
+        ),
+        (
+            topic_b.clone(),
+            lead_b.clone(),
+            scratch_b.clone(),
+            TopicLeadMode::Full,
+            vec![TopicProjectLinkInput {
+                project_id: proj_id.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        ),
+    ] {
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: tid.clone(),
+            slug: tid.to_string(),
+            title: tid.to_string(),
+            brief_md: String::new(),
+            lead_thread_id: lid,
+            scratch_project_id: sid,
+            provider_instance_id: ProviderInstanceId::new("enforced"),
+            model_selection: model.clone(),
+            lead_mode: mode,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects,
+        })
+        .await
+        .unwrap();
+    }
+
+    orch.create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    let run_a = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_a.clone(),
+        run_id: run_a.clone(),
+        text: "Ask full target".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: true,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+
+    let outcome = orch
+        .submit_topic_ask(&topic_a, &lead_a, &run_a, &topic_b, "What is the API?")
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        cgear_core::orchestrator::TopicAskSubmitOutcome::Dispatched { .. }
+    ));
+
+    let worker = cgear_core::EffectWorker::start(orch.clone(), registry);
+    // Wait for the real EffectWorker loop to open target B's session.
+    let mut b_open_opt = None;
+    for _ in 0..100 {
+        let opens = enforced.opens.lock().await;
+        if let Some(found) = opens.iter().find(|o| o.thread_id == lead_b).cloned() {
+            b_open_opt = Some(found);
+            break;
+        }
+        drop(opens);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let b_open = b_open_opt.expect("target B open_session must be recorded");
+    assert_eq!(
+        b_open.runtime_policy.lead_gating,
+        Some(cgear_contracts::LeadGatingPolicy::CoordinatorReadOnly)
+    );
+    assert!(b_open.runtime_policy.isolate_external_mcp);
+    assert!(b_open.extra_mcp_servers.is_empty());
+    let b_scratch_id = orch
+        .get_topic_shell(&topic_b)
+        .unwrap()
+        .unwrap()
+        .scratch_project_id;
+    let expected_cwd = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_project_shell(db.connection(), &b_scratch_id)
+            .unwrap()
+            .unwrap()
+            .workspace_root
+    };
+    assert_eq!(b_open.runtime_policy.cwd.as_deref(), Some(expected_cwd.as_str()));
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_topic_ask_resuming_multiple_queued_asks_starts_only_one_and_preserves_budgets() {
+    let h = TestHarness::new().await;
+    // Budget=1 on BOTH A and B:
+    // - A's single ask uses A's 1 slot; when A's answer wakes A later, it must NOT double-charge.
+    // - B's multiple incoming asks must NOT exhaust B's budget or pause B.
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 1).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 1).await;
+    let (topic_c, lead_c, _) = h.create_topic("topic_c", "gamma", "Gamma", "Brief C", 15).await;
+
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+    h.orch
+        .create_topic_ask_grant(&topic_c, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    // Pause B so two asks queue up together.
+    h.orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: Some(1),
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask Beta once").await;
+    let (_run_c, token_c) = h.start_human_turn(&lead_c, "Ask Beta too").await;
+
+    let (_, r1) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Q1" }))
+        .await;
+    assert!(!is_mcp_error(&r1));
+    let (_, r2) = h
+        .mcp_call(&token_c, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Q2" }))
+        .await;
+    assert!(!is_mcp_error(&r2));
+
+    // Resume B -> exactly ONE run may be Running and the other MUST be Queued.
+    let b_rev = h.orch.get_topic_shell(&topic_b).unwrap().unwrap().revision;
+    h.orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: Some(b_rev),
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(false),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+
+    let (running, queued, first_run, second_run) = {
+        let db = h.orch.db().lock().unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &lead_b).unwrap();
+        let running: Vec<_> = runs.iter().filter(|r| r.status == cgear_contracts::RunStatus::Running).collect();
+        let queued: Vec<_> = runs.iter().filter(|r| r.status == cgear_contracts::RunStatus::Queued).collect();
+        (running.len(), queued.len(), running[0].id.clone(), queued[0].id.clone())
+    };
+    assert_eq!(running, 1, "must never spawn two simultaneous Running runs on resume");
+    assert_eq!(queued, 1, "second resumed ask must remain Queued");
+
+    // Settle first run with a huge provider failure? Wait: settle with success and check second promotes queued -> running!
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead_b.clone(),
+            run_id: first_run.clone(),
+            native_turn_id: None,
+            summary: Some("Answer 1".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    // Asking Topic A (budget=1) must NOT be paused when Answer 1 wakes A!
+    assert!(!h.orch.get_topic_shell(&topic_a).unwrap().unwrap().automation_paused);
+    // Target Topic B (budget=1) must NOT be paused after promoting second incoming ask!
+    assert!(!h.orch.get_topic_shell(&topic_b).unwrap().unwrap().automation_paused);
+    let second_ask = h
+        .orch
+        .list_topic_asks(&topic_c, 10)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.target_run_id.as_ref() == Some(&second_run))
+        .expect("second ask must link to second_run");
+    assert_eq!(second_ask.status, TopicAskStatus::Running, "promoted ask must transition queued -> running");
+
+    // Fail the second run with a 10,250-byte provider diagnostic; Topic A/C must only see a bounded generic message.
+    let huge_diag = "SENSITIVE_DIAG_".repeat(700);
+    assert!(huge_diag.len() > 10_000);
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnFailed {
+            thread_id: lead_b.clone(),
+            run_id: second_run.clone(),
+            native_turn_id: None,
+            message: huge_diag.clone(),
+            code: None,
+            retryable: false,
+            failed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    let failed_ask = h.orch.get_topic_ask(&second_ask.id).unwrap().unwrap();
+    assert_eq!(failed_ask.status, TopicAskStatus::Failed);
+    let err_msg = failed_ask.error.unwrap();
+    assert!(!err_msg.contains("SENSITIVE_DIAG_"));
+    assert!(err_msg.len() < 200);
+    let c_items = {
+        let db = h.orch.db().lock().unwrap();
+        ProjectionStore::list_context_items(db.connection(), &lead_c).unwrap()
+    };
+    assert!(!c_items.iter().any(|item| format!("{item:?}").contains("SENSITIVE_DIAG_")));
+}
+
+#[tokio::test]
+async fn cross_topic_ask_interruption_settles_failed_and_result_recovery_blocks_ask_tool() {
+    let h = TestHarness::new().await;
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 15).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 15).await;
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask Beta").await;
+    let (_, resp) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Interrupt test" }))
+        .await;
+    assert!(!is_mcp_error(&resp));
+    let ask_id_str = serde_json::from_str::<Value>(&mcp_text(&resp)).unwrap()["askId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask_id = cgear_contracts::TopicAskId::new(ask_id_str);
+    let b_run = h.orch.get_topic_ask(&ask_id).unwrap().unwrap().target_run_id.unwrap();
+
+    // Interrupt target run -> ask settles to Failed immediately (not stuck Running).
+    let int_receipt = h
+        .orch
+        .dispatch(OrchestrationCommand::RunInterrupt {
+            command_id: CommandId::generate(),
+            thread_id: lead_b.clone(),
+            run_id: Some(b_run.clone()),
+            reason: Some("secret internal stop reason".to_owned()),
+            hold_queue: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(int_receipt.status, CommandReceiptStatus::Accepted);
+    let after_interrupt = h.orch.get_topic_ask(&ask_id).unwrap().unwrap();
+    assert_eq!(after_interrupt.status, TopicAskStatus::Failed);
+    assert!(!after_interrupt.error.unwrap_or_default().contains("secret internal stop reason"));
+
+    // Verify ResultRecovery run blocks cgear_topic_ask via MCP allowlist.
+    let rec_run = RunId::generate();
+    {
+        let mut db = h.orch.db().lock().unwrap();
+        let rec = cgear_contracts::RunRecord {
+            id: rec_run.clone(),
+            thread_id: lead_a.clone(),
+            ordinal: 99,
+            status: cgear_contracts::RunStatus::Running,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            parent_run_id: None,
+            delegated_task_id: None,
+            requested_at: IsoDateTime::now(),
+            started_at: Some(IsoDateTime::now()),
+            completed_at: None,
+            error: None,
+            attachments: Vec::new(),
+            usage: None,
+            queue_order: None,
+            follows_thread_selection: true,
+            fresh_context: false,
+            output_schema: None,
+            structured_output: None,
+            delegation_grant: None,
+        };
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_run(tx, &rec)?;
+            let mut lead_shell = ProjectionStore::get_thread_shell(tx, &lead_a)?.unwrap();
+            lead_shell.active_run_id = Some(rec_run.clone());
+            ProjectionStore::upsert_thread(tx, &lead_shell)?;
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::UserMessage {
+                    id: TurnItemId::generate(),
+                    thread_id: lead_a.clone(),
+                    run_id: Some(rec_run.clone()),
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    notification: Some(cgear_contracts::DelegatedNotification::ResultRecovery {
+                        results: Vec::new(),
+                    }),
+                    text: "Re-summarize".to_owned(),
+                    attachments: Vec::new(),
+                    created_at: IsoDateTime::now(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let rec_token = h.mcp_token(&lead_a, &rec_run).await;
+    let (_, rec_ask) = h
+        .mcp_call(
+            &rec_token,
+            "cgear_topic_ask",
+            json!({ "targetTopicId": topic_b, "question": "Must be blocked in result recovery" }),
+        )
+        .await;
+    assert!(is_mcp_error(&rec_ask), "ResultRecovery must block cgear_topic_ask: {rec_ask}");
+    assert!(mcp_text(&rec_ask).contains("re-summarizing"));
+}

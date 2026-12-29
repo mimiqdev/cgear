@@ -2339,8 +2339,15 @@ fn reconcile_interrupted_state(
             events.push(PendingEvent {
                 aggregate_kind: AggregateKind::Thread,
                 stream_id: run.thread_id.to_string(),
-                event: OrchestrationEvent::RunUpdated { run },
+                event: OrchestrationEvent::RunUpdated { run: run.clone() },
             });
+            crate::topic_asks::settle_target_run_failed_tx(
+                tx,
+                &run.id,
+                crate::topic_asks::TopicAskFailureKind::Restart,
+                &now,
+                &mut events,
+            )?;
             summary.interrupted_runs += 1;
         }
 
@@ -2898,6 +2905,7 @@ async fn execute_effect(
                 ProjectionStore::run_input_origin(db.connection(), thread_id, run_id)?
             };
             let delegated_wake = matches!(&notification, Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }));
+            let is_topic_ask_turn = matches!(&notification, Some(cgear_contracts::DelegatedNotification::TopicAsk { .. }));
             let start_result = async {
                 if let Some(setup) = orchestrator.worktree_setup() {
                     setup.prepare(thread_id).await?;
@@ -3012,42 +3020,56 @@ async fn execute_effect(
                 let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
 
                 // Topic Lead enforcement check (covers startup, switch, resume, rollover).
+                // Incoming cross-Topic ask runs ALWAYS force enforced read-only gating and
+                // external MCP isolation regardless of the target Topic's `lead_mode`.
                 let requested_lead_mode = lead_topic_context
                     .as_ref()
                     .map(|(detail, _, _)| detail.topic.lead_mode);
+                let enforcement_level = target_registered
+                    .as_ref()
+                    .map(|reg| reg.adapter.capabilities().lead_enforcement)
+                    .unwrap_or(cgear_contracts::LeadEnforcementLevel::Unsupported);
                 let assembled_lead_prompt = if let Some((ref detail, ref bound_projects, _)) =
                     lead_topic_context
                 {
-                    let enforcement_level = target_registered
-                        .as_ref()
-                        .map(|reg| reg.adapter.capabilities().lead_enforcement)
-                        .unwrap_or(cgear_contracts::LeadEnforcementLevel::Unsupported);
-                    if detail.topic.lead_mode == cgear_contracts::TopicLeadMode::ReadOnly {
+                    let effective_lead_mode = if is_topic_ask_turn {
+                        cgear_contracts::TopicLeadMode::ReadOnly
+                    } else {
+                        detail.topic.lead_mode
+                    };
+                    let effective_strict_enforcement =
+                        is_topic_ask_turn || detail.topic.strict_enforcement;
+                    if effective_lead_mode == cgear_contracts::TopicLeadMode::ReadOnly {
                         if enforcement_level == cgear_contracts::LeadEnforcementLevel::Unsupported {
                             anyhow::bail!(
                                 "Provider `{}` does not support Topic Lead coordination mode",
                                 run.provider_instance_id
                             );
                         }
-                        if detail.topic.strict_enforcement
+                        if effective_strict_enforcement
                             && enforcement_level != cgear_contracts::LeadEnforcementLevel::Enforced
                         {
                             anyhow::bail!(
-                                "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
+                                "Topic `{}` requires strict read-only enforcement{}, but provider `{}` only supports {:?} mode",
                                 detail.topic.title,
+                                if is_topic_ask_turn {
+                                    " for incoming cross-Topic asks"
+                                } else {
+                                    ""
+                                },
                                 run.provider_instance_id,
                                 enforcement_level
                             );
                         }
-                        // Read-only Lead sessions never mount external user-configured MCP servers.
+                        // Read-only Lead and incoming ask sessions never mount external MCP servers.
                         extra_mcp_servers.clear();
                     }
                     let facts = crate::topic_prompt::LeadPromptFacts {
                         topic_id: detail.topic.id.clone(),
                         topic_title: detail.topic.title.clone(),
                         topic_revision: detail.topic.revision,
-                        lead_mode: detail.topic.lead_mode,
-                        strict_enforcement: detail.topic.strict_enforcement,
+                        lead_mode: effective_lead_mode,
+                        strict_enforcement: effective_strict_enforcement,
                         enforcement_level,
                         brief_markdown: detail.topic.brief_md.clone(),
                         bound_projects: bound_projects.clone(),
@@ -3060,7 +3082,16 @@ async fn execute_effect(
                         crate::topic_prompt::assemble_lead_prompt(&facts),
                     ))
                 } else {
-                    if thread.context_policy == cgear_contracts::ThreadContextPolicy::Blind {
+                    if is_topic_ask_turn {
+                        if enforcement_level != cgear_contracts::LeadEnforcementLevel::Enforced {
+                            anyhow::bail!(
+                                "Incoming cross-Topic ask requires enforced read-only gating, but provider `{}` only supports {:?} mode",
+                                run.provider_instance_id,
+                                enforcement_level
+                            );
+                        }
+                        extra_mcp_servers.clear();
+                    } else if thread.context_policy == cgear_contracts::ThreadContextPolicy::Blind {
                         // Blind context-policy Workers never mount external user-configured MCP servers.
                         extra_mcp_servers.clear();
                     }
@@ -3085,9 +3116,11 @@ async fn execute_effect(
                     .as_ref()
                     .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch);
                 let is_read_only_lead =
-                    requested_lead_mode == Some(cgear_contracts::TopicLeadMode::ReadOnly);
+                    is_topic_ask_turn
+                        || requested_lead_mode == Some(cgear_contracts::TopicLeadMode::ReadOnly);
                 let is_full_lead =
-                    requested_lead_mode == Some(cgear_contracts::TopicLeadMode::Full);
+                    !is_read_only_lead
+                        && requested_lead_mode == Some(cgear_contracts::TopicLeadMode::Full);
                 let cwd = if is_full_lead {
                     lead_topic_context
                         .as_ref()
@@ -3173,7 +3206,7 @@ async fn execute_effect(
                         &run.provider_instance_id,
                         run_id,
                         &thread.model_selection,
-                        run.fresh_context,
+                        run.fresh_context || is_topic_ask_turn,
                         target_registered,
                         open_input,
                     )

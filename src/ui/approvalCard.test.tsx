@@ -110,6 +110,23 @@ describe("ApprovalBar unified card redesign", () => {
     }
   });
 
+  test("shows both source and target Topic names plus question preview for cross-Topic ask approval", async () => {
+    const app = await openFixture(960, 760);
+    try {
+      await app.press("id:scenario-topic-ask-approval");
+      await app.waitFor("id:approval-topic-switcher");
+      expect(app.texts("id:approval-topic-switcher-title")[0]).toBe("Alpha → Beta");
+      const preview = app.texts("id:approval-bar-ask-preview").join(" ");
+      expect(preview).toContain("What API contract did Beta finalize for pagination?");
+      expect(preview).toContain("Target Topic is paused");
+
+      await app.press("id:approval-bar-ask-allow-once");
+      await app.waitUntil(() => app.texts("id:last-decision")[0] === "ask:allow_once");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("fits cleanly without horizontal overflow at 390px and 320px across C-Gear and Clean themes", async () => {
     for (const width of [390, 320]) {
       const app = await openFixture(width, 760);

@@ -119,6 +119,45 @@ pub fn is_topic_ask_run(conn: &Connection, thread_id: &ThreadId, run_id: &RunId)
     ))
 }
 
+/// Whether `run_id` is either an incoming cross-Topic ask on the target Lead or
+/// an outgoing answer-delivery wake on the asking Lead. Both are exempt from
+/// generic auto-turn promotion budget charges because the asking Topic's budget
+/// is charged deterministically once at ask submission time.
+pub fn is_budget_exempt_topic_ask_run(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+) -> Result<bool> {
+    Ok(matches!(
+        ProjectionStore::run_input_origin(conn, thread_id, run_id)?.1,
+        Some(
+            DelegatedNotification::TopicAsk { .. }
+                | DelegatedNotification::TopicAskAnswer { .. }
+        )
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicAskFailureKind {
+    Failed,
+    Interrupted,
+    Cancelled,
+    Restart,
+    Archived,
+}
+
+impl TopicAskFailureKind {
+    pub const fn generic_message(self) -> &'static str {
+        match self {
+            Self::Failed => "Target Topic failed to answer this cross-Topic ask.",
+            Self::Interrupted => "Target Topic run was interrupted before answering.",
+            Self::Cancelled => "Target Topic run was cancelled before answering.",
+            Self::Restart => "Target Topic run was interrupted by a server restart before answering.",
+            Self::Archived => "Target Topic is archived.",
+        }
+    }
+}
+
 pub fn find_active_grant(
     conn: &Connection,
     source_topic_id: &TopicId,
@@ -396,7 +435,8 @@ pub fn list_pending_approval_attention(conn: &Connection) -> Result<Vec<PendingA
     Ok(items)
 }
 
-/// Formats the target Lead's reply into a bounded, UTF-8 safe summary with an opaque reference.
+/// Formats the target Lead's reply into a strictly bounded, UTF-8 safe summary
+/// with an opaque attribution reference.
 pub fn format_bounded_answer(
     raw: &str,
     max_bytes: usize,
@@ -407,18 +447,23 @@ pub fn format_bounded_answer(
 ) -> (String, bool, usize) {
     let trimmed = raw.trim();
     let total_bytes = trimmed.len();
-    let (slice, truncated) = utf8_safe_truncate(trimmed, max_bytes);
-    if !truncated {
-        return (slice.to_owned(), false, total_bytes);
+    if total_bytes <= max_bytes {
+        return (trimmed.to_owned(), false, total_bytes);
     }
     let item_ref = answer_item_id
         .map(|id| format!(", item: {id}"))
         .unwrap_or_default();
     let safe_title = sanitize_inline_field(target_topic_title);
-    let summary = format!(
-        "{slice}\n... [truncated from {total_bytes} bytes; ref ask={ask_id}, source_topic={safe_title} ({target_topic_id}){item_ref}]"
+    let footer = format!(
+        "\n... [truncated from {total_bytes} bytes; ref ask={ask_id}, source_topic={safe_title} ({target_topic_id}){item_ref}]"
     );
-    (summary, true, total_bytes)
+    if max_bytes <= footer.len() {
+        let (slice, _) = utf8_safe_truncate(trimmed, max_bytes);
+        return (slice.to_owned(), true, total_bytes);
+    }
+    let prefix_budget = max_bytes - footer.len();
+    let (slice, _) = utf8_safe_truncate(trimmed, prefix_budget);
+    (format!("{slice}{footer}"), true, total_bytes)
 }
 
 /// Formats the prompt delivered to the target Topic's Lead when answering a cross-Topic ask.
@@ -547,7 +592,14 @@ pub(crate) fn dispatch_ask_to_target_tx(
 
     let run_id = RunId::generate();
     let ordinal = ProjectionStore::next_run_ordinal(tx, &target_lead.id)?;
-    let start_now = target_lead.active_run_id.is_none() && !target_lead.queue_held;
+    let has_running_run: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status = 'running')",
+        [target_lead.id.as_str()],
+        |row| row.get(0),
+    )?;
+    let start_now = target_lead.active_run_id.is_none()
+        && !target_lead.queue_held
+        && !has_running_run;
     let prompt = format_incoming_question_prompt(
         &ask.id,
         &ask.source_topic_id,
@@ -628,6 +680,10 @@ pub(crate) fn dispatch_ask_to_target_tx(
             },
         ));
     }
+    // Persist target_lead immediately so subsequent dispatches in the same transaction
+    // (e.g. resuming multiple queued asks) observe the active run and queue instead of
+    // starting competing simultaneous runs.
+    ProjectionStore::upsert_thread(tx, &target_lead)?;
     events.push(thread_event(
         &target_lead.id.clone(),
         OrchestrationEvent::ThreadUpdated {
@@ -700,9 +756,27 @@ fn latest_assistant_item_for_run(
     }
 }
 
+/// Transitions a queued cross-Topic ask to `running` when its target run starts or is
+/// promoted from the queue. Idempotent and never overwrites terminal ask statuses.
+#[inline(never)]
+pub(crate) fn mark_target_run_started_tx(
+    tx: &Transaction<'_>,
+    target_run_id: &RunId,
+    now: &IsoDateTime,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE topic_asks
+         SET status = 'running', updated_at = ?1
+         WHERE target_run_id = ?2 AND status = 'queued'",
+        params![now.as_str(), target_run_id.as_str()],
+    )?;
+    Ok(())
+}
+
 /// Called from `orchestrator` when a target Topic Lead's run completes.
-/// If the run was answering a cross-Topic ask, truncates the answer safely, updates
-/// `topic_asks`, and delivers the attributed summary back to the asking Topic's Lead.
+/// If the run was answering a cross-Topic ask, truncates the answer strictly within
+/// `MAX_TOPIC_ASK_ANSWER_BYTES`, updates `topic_asks`, and delivers the attributed
+/// summary back to the asking Topic's Lead.
 #[inline(never)]
 pub(crate) fn settle_target_run_completed_tx(
     tx: &Transaction<'_>,
@@ -856,6 +930,7 @@ pub(crate) fn settle_target_run_completed_tx(
                 },
             ));
         }
+        ProjectionStore::upsert_thread(tx, &source_lead)?;
         events.push(thread_event(
             &source_lead.id.clone(),
             OrchestrationEvent::ThreadUpdated {
@@ -891,6 +966,7 @@ pub(crate) fn settle_target_run_completed_tx(
         ));
         source_lead.item_count = ProjectionStore::count_turn_items(tx, &source_lead.id)?;
         source_lead.updated_at = now.clone();
+        ProjectionStore::upsert_thread(tx, &source_lead)?;
         events.push(thread_event(
             &source_lead.id.clone(),
             OrchestrationEvent::ThreadUpdated {
@@ -901,12 +977,15 @@ pub(crate) fn settle_target_run_completed_tx(
     Ok(())
 }
 
-/// Called from `orchestrator` when a target Topic Lead's run fails or is cancelled.
+/// Called from `orchestrator` / `effect_worker` when a target Topic Lead's run fails, is
+/// interrupted, is cancelled, or is stopped by restart recovery.
+/// Idempotent and ALWAYS emits a bounded generic message so raw target provider diagnostics
+/// never cross Topic boundaries.
 #[inline(never)]
 pub(crate) fn settle_target_run_failed_tx(
     tx: &Transaction<'_>,
     target_run_id: &RunId,
-    error_message: &str,
+    failure_kind: TopicAskFailureKind,
     now: &IsoDateTime,
     events: &mut Vec<PendingEvent>,
 ) -> Result<()> {
@@ -919,6 +998,7 @@ pub(crate) fn settle_target_run_failed_tx(
     ) {
         return Ok(());
     }
+    let error_message = failure_kind.generic_message();
     tx.execute(
         "UPDATE topic_asks
          SET status = 'failed', error = ?1, updated_at = ?2
@@ -939,11 +1019,12 @@ pub(crate) fn settle_target_run_failed_tx(
         };
         ProjectionStore::upsert_turn_item(tx, &note)?;
         events.push(thread_event(
-            &source_lead.id,
+            &source_lead.id.clone(),
             OrchestrationEvent::TurnItemUpserted { item: note },
         ));
         source_lead.item_count = ProjectionStore::count_turn_items(tx, &source_lead.id)?;
         source_lead.updated_at = now.clone();
+        ProjectionStore::upsert_thread(tx, &source_lead)?;
         events.push(thread_event(
             &source_lead.id.clone(),
             OrchestrationEvent::ThreadUpdated {
@@ -967,7 +1048,7 @@ mod tests {
 
         let (summary, truncated, total) = format_bounded_answer(
             &long,
-            64,
+            160,
             &ask_id,
             &target_id,
             "Topic B",
@@ -975,6 +1056,7 @@ mod tests {
         );
         assert!(truncated);
         assert_eq!(total, long.len());
+        assert!(summary.len() <= 160, "summary must strictly fit max_bytes: {}", summary.len());
         assert!(summary.contains("truncated from"));
         assert!(summary.contains("ask=tqa_123"));
         assert!(summary.contains("topic_b"));
@@ -982,7 +1064,7 @@ mod tests {
 
         let (short_summary, short_truncated, short_total) = format_bounded_answer(
             "concise answer",
-            64,
+            160,
             &ask_id,
             &target_id,
             "Topic B",

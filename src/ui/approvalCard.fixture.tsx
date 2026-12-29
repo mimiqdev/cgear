@@ -173,6 +173,25 @@ const SUMMARY_INTERRUPTED_ATTENTION: PendingAttentionItem = {
   createdAt: "2026-12-29T12:00:10Z",
 };
 
+const TOPIC_ASK_APPROVAL_ATTENTION: PendingAttentionItem = {
+  threadId: LEAD_ID,
+  topicId: TOPIC.id,
+  requestKind: "topic_ask_approval",
+  requestId: "tqa-preview-1",
+  title: "Allow Alpha to ask Beta?",
+  summary: "What API contract did Beta finalize for pagination?",
+  topicAsk: {
+    askId: "tqa-preview-1",
+    sourceTopicId: TOPIC.id,
+    sourceTopicTitle: "Alpha",
+    targetTopicId: "topic-beta",
+    targetTopicTitle: "Beta",
+    questionPreview: "What API contract did Beta finalize for pagination?",
+    targetPaused: true,
+  },
+  createdAt: "2026-12-29T12:00:15Z",
+};
+
 export default function ApprovalCardFixture() {
   const store = new EnvironmentStore(ENV_ID);
   const registry = new ClientRegistry();
@@ -261,6 +280,25 @@ export default function ApprovalCardFixture() {
   });
   inner.initialized.set(true);
   registry.init = async () => undefined;
+  registry.respondTopicAskApproval = async (_env, _topic, _ask, decision) => {
+    dispatchedCount.update((c) => c + 1);
+    lastDecision.set(`ask:${decision}`);
+    return {
+      id: "tqa-preview-1",
+      sourceTopicId: TOPIC.id,
+      sourceTopicTitle: "Alpha",
+      sourceThreadId: LEAD_ID,
+      sourceRunId: "run-1",
+      targetTopicId: "topic-beta",
+      targetTopicTitle: "Beta",
+      targetThreadId: "th-beta",
+      question: "What API contract did Beta finalize for pagination?",
+      status: decision === "deny" ? "denied" : "queued",
+      answerTruncated: false,
+      createdAt: AT,
+      updatedAt: AT,
+    };
+  };
 
   const setDetails = (leadTasks: DelegatedTaskRecord[], workerRequests: RuntimeRequest[]) => {
     internals.threadDetails.set(LEAD_ID, {
@@ -307,7 +345,9 @@ export default function ApprovalCardFixture() {
     attentionFocus.set(followAttention(base, view));
   };
 
-  const loadScenario = (mode: "same-thread" | "child-on-lead" | "summary-interrupted") => {
+  const loadScenario = (
+    mode: "same-thread" | "child-on-lead" | "summary-interrupted" | "topic-ask-approval",
+  ) => {
     if (mode === "same-thread") {
       setDetails([DELEGATED_TASK], [MULTILINE_REQUEST, SECOND_REQUEST]);
       store.pendingAttention.set([CMD_ATTENTION, PERM_ATTENTION]);
@@ -317,6 +357,12 @@ export default function ApprovalCardFixture() {
     } else if (mode === "child-on-lead") {
       setDetails([DELEGATED_TASK], [MULTILINE_REQUEST, SECOND_REQUEST]);
       store.pendingAttention.set([CMD_ATTENTION, PERM_ATTENTION]);
+      registry.selectEnvironmentProjectThread(ENV_ID, SCRATCH_ID, LEAD_ID);
+      attentionFocus.set(IDLE_ATTENTION_FOCUS);
+      syncFocus();
+    } else if (mode === "topic-ask-approval") {
+      setDetails([], []);
+      store.pendingAttention.set([TOPIC_ASK_APPROVAL_ATTENTION]);
       registry.selectEnvironmentProjectThread(ENV_ID, SCRATCH_ID, LEAD_ID);
       attentionFocus.set(IDLE_ATTENTION_FOCUS);
       syncFocus();
@@ -349,6 +395,7 @@ export default function ApprovalCardFixture() {
         {btn("scenario-same-thread", () => loadScenario("same-thread"))}
         {btn("scenario-child-on-lead", () => loadScenario("child-on-lead"))}
         {btn("scenario-summary-interrupted", () => loadScenario("summary-interrupted"))}
+        {btn("scenario-topic-ask-approval", () => loadScenario("topic-ask-approval"))}
         {btn("theme-cgear-dark", () => applyStyle("cgear", "dark"))}
         {btn("theme-cgear-light", () => applyStyle("cgear", "light"))}
         {btn("theme-clean-dark", () => applyStyle("clean", "dark"))}

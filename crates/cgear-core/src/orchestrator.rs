@@ -4355,6 +4355,7 @@ impl Orchestrator {
                     let mut events = Vec::new();
                     run.status = RunStatus::Running;
                     run.started_at.get_or_insert_with(|| started_at.clone());
+                    topic_asks::mark_target_run_started_tx(tx, &run_id, &started_at)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: run.clone() },
@@ -5133,6 +5134,7 @@ impl Orchestrator {
                         && next_run.created_by == Actor::Agent
                         && let Some(ref topic) = topic_for_settled
                         && thread.id == topic.lead_thread_id
+                        && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &next_run.id)?
                         && !try_consume_topic_auto_turn_budget(
                             tx,
                             topic,
@@ -5163,6 +5165,7 @@ impl Orchestrator {
                         next_run.queue_order = None;
                         next_run.runtime_mode = effective_mode;
                         ProjectionStore::upsert_run(tx, &next_run)?;
+                        topic_asks::mark_target_run_started_tx(tx, &next_run.id, &completed_at)?;
                         events.push(thread_event(
                             &thread_id,
                             OrchestrationEvent::RunUpdated {
@@ -5538,7 +5541,7 @@ impl Orchestrator {
                     topic_asks::settle_target_run_failed_tx(
                         tx,
                         &run_id,
-                        &message,
+                        topic_asks::TopicAskFailureKind::Failed,
                         &failed_at,
                         &mut events,
                     )?;
@@ -6439,6 +6442,13 @@ fn archive_single_thread(
             run.queue_order = None;
             run.completed_at = Some(now.clone());
             ProjectionStore::upsert_run(tx, &run)?;
+            topic_asks::settle_target_run_failed_tx(
+                tx,
+                &run.id,
+                topic_asks::TopicAskFailureKind::Cancelled,
+                now,
+                events,
+            )?;
             events.push(thread_event(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
@@ -6500,6 +6510,13 @@ fn unarchive_single_thread(
         run.completed_at = Some(now.clone());
         run.error = Some("Thread was archived.".to_owned());
         ProjectionStore::upsert_run(tx, &run)?;
+        topic_asks::settle_target_run_failed_tx(
+            tx,
+            &run.id,
+            topic_asks::TopicAskFailureKind::Archived,
+            now,
+            events,
+        )?;
         events.push(thread_event(
             &thread_id,
             OrchestrationEvent::RunUpdated { run },
@@ -9146,6 +9163,13 @@ fn build_command(
                     active_run.completed_at = Some(now.clone());
                     active_run.error = Some("Superseded by new message".to_owned());
                     ProjectionStore::upsert_run(tx, &active_run)?;
+                    topic_asks::settle_target_run_failed_tx(
+                        tx,
+                        &active_run.id,
+                        topic_asks::TopicAskFailureKind::Interrupted,
+                        &now,
+                        &mut pre_events,
+                    )?;
                     pre_events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: active_run },
@@ -9339,6 +9363,7 @@ fn build_command(
                 && created_by == Actor::Agent
                 && let Some(ref topic) = topic_for_send
                 && thread.id == topic.lead_thread_id
+                && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &run_id)?
                 && !try_consume_topic_auto_turn_budget(tx, topic, &now, &mut events)?
             {
                 should_start_now = false;
@@ -9702,6 +9727,13 @@ fn build_command(
                 run.completed_at = Some(now.clone());
                 run.error = reason.clone();
                 ProjectionStore::upsert_run(tx, &run)?;
+                topic_asks::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_asks::TopicAskFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -9874,6 +9906,13 @@ fn build_command(
                 run.completed_at = Some(now.clone());
                 run.error = Some("Force stopped by user".to_owned());
                 ProjectionStore::upsert_run(tx, &run)?;
+                topic_asks::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_asks::TopicAskFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -10096,6 +10135,7 @@ fn build_command(
                 next_run.model_selection = effective_selection.clone();
                 next_run.queue_order = None;
                 next_run.runtime_mode = effective_mode;
+                topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated {
@@ -10323,6 +10363,13 @@ fn build_command(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
             )];
+            topic_asks::settle_target_run_failed_tx(
+                tx,
+                &run_id,
+                topic_asks::TopicAskFailureKind::Cancelled,
+                &now,
+                &mut events,
+            )?;
             if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                 && thread.active_run_id.as_ref() == Some(&run_id)
             {
@@ -12867,7 +12914,13 @@ fn build_command(
                             continue;
                         };
                         if cand_tid == lead_thread_id {
-                            if next_run.created_by == Actor::Agent {
+                            if next_run.created_by == Actor::Agent
+                                && !topic_asks::is_budget_exempt_topic_ask_run(
+                                    tx,
+                                    &cand_tid,
+                                    &next_run.id,
+                                )?
+                            {
                                 let _ = try_consume_topic_auto_turn_budget(
                                     tx,
                                     topic,
@@ -12878,6 +12931,7 @@ fn build_command(
                                 set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
                             }
                         }
+                        topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
                         let effective_selection =
                             queued_run_model_selection(&cand_thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(

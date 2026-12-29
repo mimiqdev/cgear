@@ -990,9 +990,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   testID="approval-topic-switcher-title"
                   class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
                 >
-                  {topicAttentionFocus().focused?.threadTitle ??
-                    topicAttentionFocus().focused?.item.title ??
-                    "Topic attention"}
+                  {topicAttentionFocus().focused?.item.requestKind === "topic_ask_approval" &&
+                  topicAttentionFocus().focused?.item.topicAsk !== undefined
+                    ? `${topicAttentionFocus().focused!.item.topicAsk!.sourceTopicTitle} → ${topicAttentionFocus().focused!.item.topicAsk!.targetTopicTitle}`
+                    : topicAttentionFocus().focused?.threadTitle ??
+                      topicAttentionFocus().focused?.item.title ??
+                      "Topic attention"}
                 </Text>
                 <If when={topicAttentionFocus().focused?.stale === true}>
                   <View class="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5">
@@ -1117,6 +1120,26 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   />
                 </If>
               </View>
+              <If
+                when={
+                  topicAttentionFocus().focused?.item.requestKind === "topic_ask_approval" &&
+                  topicAttentionFocus().focused?.item.topicAsk !== undefined
+                }
+              >
+                <View
+                  testID="approval-bar-ask-preview"
+                  class="w-full min-w-0 flex-col gap-0.5 border-t border-border/50 pt-1.5"
+                >
+                  <Text class="text-xs leading-relaxed text-foreground">
+                    {topicAttentionFocus().focused?.item.topicAsk?.questionPreview ?? ""}
+                  </Text>
+                  <If when={topicAttentionFocus().focused?.item.topicAsk?.targetPaused === true}>
+                    <Text class="text-[11px] text-muted-foreground">
+                      Target Topic is paused — this question will queue until it resumes.
+                    </Text>
+                  </If>
+                </View>
+              </If>
             </View>
           </If>
           <If when={notice() !== null}>

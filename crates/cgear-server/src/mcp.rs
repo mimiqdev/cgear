@@ -899,7 +899,6 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
     "cgear_topic_thread_read",
-    "cgear_topic_ask",
 ];
 
 /// Default-deny allowlist for a target Lead run answering an incoming cross-Topic ask:
