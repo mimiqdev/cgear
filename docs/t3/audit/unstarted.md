@@ -10,7 +10,7 @@
 
 |编号与模块|本地相邻能力|上游能力与缺项|源码依据|
 |---|---|---|---|
-|B02 线程分组与标签|项目树、置顶及状态筛选|命名线程组、图标编辑及标签数据模型|[`C/src/ui/Sidebar.tsx:77`](../../../src/ui/Sidebar.tsx#L77)<br>`T/apps/web/src/components/ThreadGroupDialog.tsx:50`<br>`T/packages/contracts/src/threadTags.ts:7`|
+|B02 线程分组与标签|项目树、置顶及状态筛选|命名线程组、图标编辑及标签数据模型|[`C/src/ui/Sidebar.tsx:245`](../../../src/ui/Sidebar.tsx#L245)<br>`T/apps/web/src/components/ThreadGroupDialog.tsx:50`<br>`T/packages/contracts/src/threadTags.ts:7`|
 |B04 首次使用向导|空状态与手工配对|首次启动门控、代理检测配置、历史会话扫描及导入|[`C/src/ui/Workspace.tsx:2422`](../../../src/ui/Workspace.tsx#L2422)<br>`T/apps/web/src/components/onboarding/FirstRunGate.tsx:109`<br>`T/apps/web/src/components/onboarding/WelcomeAgentSetup.tsx:79`<br>`T/packages/contracts/src/rpc.ts:569`|
 |B05 访客分享|机器配对和对端订阅面向已授权设备|生成访客分享、访问专用只读页面、投递裁剪后的流及附件|[`C/crates/cgear-server/src/http_ws.rs:963`](../../../crates/cgear-server/src/http_ws.rs#L963)<br>`T/apps/server/src/guest/GuestShareService.ts:110`<br>`T/apps/server/src/guest/guestView.ts:9`<br>`T/apps/web/src/routes/guest.tsx:5`|
 |B06 Issue 集成|具备项目与 PR 关联|连接 Jira 和 Linear、绑定项目、筛选列表、详情与模板、创建修改、评论反应、关联线程|[`C/src/runtime/registry.ts:890`](../../../src/runtime/registry.ts#L890)<br>`T/packages/contracts/src/rpc.ts:794`<br>`T/packages/contracts/src/rpc.ts:786`<br>`T/apps/web/src/components/settings/IssueTrackerSettings.tsx:54`|
