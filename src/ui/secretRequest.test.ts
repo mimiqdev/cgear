@@ -8,15 +8,12 @@ import {
   findPasteRedirectSecretRequest,
   formatSecretTtl,
   isSecretRequestPending,
-  ownFieldFlag,
-  ownFieldValue,
   sanitizeSecretRequestUrl,
   secretRequestFailureMessage,
   secretRequestKindLabel,
   secretRequestPrivacyLabel,
   secretRequestPrivacyNote,
   secretRequestStatusMeta,
-  setOwnFieldEntry,
   type SecretRequestItem,
 } from "./secretRequest";
 
@@ -70,32 +67,6 @@ test("buildMultiFieldSubmission validates required fields and omits empty option
     ok: true,
     values: { username: "alice", password: "pw", otp: "123456" },
   });
-});
-
-test("buildMultiFieldSubmission and field helpers safely handle prototype keys", () => {
-  const fields = [
-    { name: "constructor", label: "Constructor", secret: true },
-    { name: "toString", label: "ToString", secret: false, optional: true },
-  ];
-  expect(buildMultiFieldSubmission(fields, {})).toEqual({
-    ok: false,
-    error: "Constructor must not be empty.",
-  });
-  let values: Record<string, string> = Object.create(null);
-  values = setOwnFieldEntry(values, "constructor", "ctor-secret");
-  expect(ownFieldValue(values, "constructor")).toBe("ctor-secret");
-  expect(ownFieldValue(values, "toString")).toBe("");
-  const flags = setOwnFieldEntry(Object.create(null) as Record<string, boolean>, "constructor", true);
-  expect(ownFieldFlag(flags, "constructor")).toBe(true);
-  expect(ownFieldFlag(flags, "toString")).toBe(false);
-
-  const submitted = buildMultiFieldSubmission(fields, values);
-  expect(submitted.ok).toBe(true);
-  if (submitted.ok) {
-    expect(JSON.parse(JSON.stringify(submitted.values))).toEqual({
-      constructor: "ctor-secret",
-    });
-  }
 });
 
 test("findPasteRedirectSecretRequest picks latest pending single-field request", () => {

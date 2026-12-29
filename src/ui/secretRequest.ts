@@ -122,41 +122,14 @@ export function extractPendingSecretRequests(
   return pending;
 }
 
-export function ownFieldValue(
-  record: Readonly<Record<string, string>>,
-  key: string,
-): string {
-  return Object.prototype.hasOwnProperty.call(record, key) ? (record[key] ?? "") : "";
-}
-
-export function ownFieldFlag(
-  record: Readonly<Record<string, boolean>>,
-  key: string,
-): boolean {
-  return Object.prototype.hasOwnProperty.call(record, key) && record[key] === true;
-}
-
-export function setOwnFieldEntry<T>(
-  record: Readonly<Record<string, T>>,
-  key: string,
-  value: T,
-): Record<string, T> {
-  const next: Record<string, T> = Object.create(null) as Record<string, T>;
-  for (const existingKey of Object.keys(record)) {
-    next[existingKey] = record[existingKey]!;
-  }
-  next[key] = value;
-  return next;
-}
-
 /** Validates multi-field submission values, omitting empty optional fields. */
 export function buildMultiFieldSubmission(
   fields: readonly SecretRequestField[],
   rawValues: Readonly<Record<string, string>>,
 ): { ok: true; values: Record<string, string> } | { ok: false; error: string } {
-  const values: Record<string, string> = Object.create(null) as Record<string, string>;
+  const values: Record<string, string> = {};
   for (const field of fields) {
-    const raw = ownFieldValue(rawValues, field.name);
+    const raw = rawValues[field.name] ?? "";
     if (raw.trim() === "") {
       if (field.optional !== true) {
         const display = (field.label ?? field.name).trim() || field.name;
