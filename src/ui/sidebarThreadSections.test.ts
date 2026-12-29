@@ -4,10 +4,13 @@ import type { ProjectShell, ThreadShell } from "../contracts";
 import {
   DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
   SIDEBAR_ORGANIZATION_STORAGE_KEY,
+  buildSidebarProjectGroups,
   loadSidebarOrganizationPreferences,
+  makeSidebarProjectEntry,
   projectIdentityKey,
   sanitizeSidebarOrganizationPreferences,
   saveSidebarOrganizationPreferences,
+  sortSidebarProjectEntries,
   threadIdentityKey,
   type WebStorageLike,
 } from "./sidebarOrganization";
@@ -507,4 +510,95 @@ test("streaming updatedAt mutations do not reorder unified active, pinned, settl
     environments: [makeEnv("env-1", "Local", [proj], [unsettledOld, activeNew])],
   });
   expect(afterUnsettle.active.map((e) => e.thread.id)).toEqual(["a-old", "a-new"]);
+});
+
+test("concurrent streaming updatedAt ticks across projects do not swap Recent project order", () => {
+  const projA = makeProject({
+    id: "p-a",
+    title: "Alpha",
+    createdAt: "2026-12-01T08:00:00.000Z",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  });
+  const projB = makeProject({
+    id: "p-b",
+    title: "Beta",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  });
+  const entries = [
+    makeSidebarProjectEntry("env-1", "Local", "connected", projA),
+    makeSidebarProjectEntry("env-1", "Local", "connected", projB),
+  ];
+
+  const threadA = makeThread({
+    id: "t-a",
+    projectId: "p-a",
+    title: "Alpha Running",
+    status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const threadB = makeThread({
+    id: "t-b",
+    projectId: "p-b",
+    title: "Beta Running",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+
+  const orderFor = (threads: ThreadShell[]) => {
+    const threadsByEnv = new Map([["env-1", threads]]);
+    const groupOrder = buildSidebarProjectGroups({
+      entries,
+      threadsByEnv,
+      preferences: {
+        ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+        projectSortOrder: "updated_at",
+      },
+      activeEnvironmentId: "env-1",
+    }).map((g) => g.representative.project.id);
+    const entryOrder = sortSidebarProjectEntries(entries, threadsByEnv, "updated_at", []).map(
+      (e) => e.project.id,
+    );
+    return { groupOrder, entryOrder };
+  };
+
+  expect(orderFor([threadA, threadB])).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Alpha streams ahead of Beta while both are running -> Beta stays first.
+  expect(
+    orderFor([
+      { ...threadA, updatedAt: "2026-12-01T12:00:00.000Z" },
+      { ...threadB, updatedAt: "2026-12-01T10:05:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Beta then Alpha stream back and forth, including waiting_approval / pendingRequestCount -> still Beta, Alpha.
+  expect(
+    orderFor([
+      { ...threadA, status: "waiting_approval", updatedAt: "2026-12-01T14:00:00.000Z" },
+      { ...threadB, status: "idle", pendingRequestCount: 1, updatedAt: "2026-12-01T11:00:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Once Alpha finishes (idle with no pending requests), its newer updatedAt promotes it as expected.
+  expect(
+    orderFor([
+      { ...threadA, status: "idle", pendingRequestCount: 0, updatedAt: "2026-12-01T15:00:00.000Z" },
+      { ...threadB, status: "running", updatedAt: "2026-12-01T16:00:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-a", "p-b"],
+    entryOrder: ["p-a", "p-b"],
+  });
 });

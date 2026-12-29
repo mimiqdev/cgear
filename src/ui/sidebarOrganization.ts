@@ -455,6 +455,14 @@ export function buildCrossGroupSameTitleHints(
   return result;
 }
 
+function isThreadRunningOrWaiting(thread: ThreadShell): boolean {
+  return (
+    thread.status === "running" ||
+    thread.status === "waiting_approval" ||
+    thread.pendingRequestCount > 0
+  );
+}
+
 function projectActivityTimestamp(
   entry: SidebarProjectEntry,
   threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
@@ -473,7 +481,9 @@ function projectActivityTimestamp(
     const ts =
       sortOrder === "created_at"
         ? toTimestamp(thread.createdAt)
-        : toTimestamp(thread.updatedAt);
+        : isThreadRunningOrWaiting(thread)
+          ? activeThreadAnchorTimestampMs(thread)
+          : toTimestamp(thread.updatedAt);
     if (ts > maxThreadTs) maxThreadTs = ts;
   }
   if (Number.isFinite(maxThreadTs)) return maxThreadTs;
