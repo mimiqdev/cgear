@@ -376,6 +376,17 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:topic-pause-toggle-topic-2");
       expect(app.texts("id:topic-pause-toggle-topic-2")).toContain("Paused");
+      const idleResumeAtRest = frameOf(app, "topic-pause-toggle-topic-2");
+
+      // Hovering paused idle Topic keeps Resume in the exact same right-most slot, with Archive/Pin to its left.
+      await app.hover("id:sidebar-topic-topic-2");
+      await app.waitFor("id:archive-topic-topic-2");
+      const idleResumeHovered = frameOf(app, "topic-pause-toggle-topic-2");
+      const idleArchiveHovered = frameOf(app, "archive-topic-topic-2");
+      const idlePinHovered = frameOf(app, "pin-thread-thread-lead-2");
+      expect(idleResumeHovered).toEqual(idleResumeAtRest);
+      expect(idleArchiveHovered.x + idleArchiveHovered.width <= idleResumeHovered.x).toBe(true);
+      expect(idlePinHovered.x + idlePinHovered.width <= idleResumeHovered.x).toBe(true);
 
       // Pause active running Topic (topic-1) from hover action bar and verify Running + persistent Resume coexist.
       await app.hover("id:sidebar-topic-topic-1");
@@ -397,6 +408,16 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.waitFor("id:topic-status-topic-1");
       expect(app.texts("id:topic-status-topic-1")).toContain("Running");
       expect(app.texts("id:active-thread")).toContain("thread-normal-1");
+      const runningResumeAtRest = frameOf(app, "topic-pause-toggle-topic-1");
+
+      // Hovering paused running Topic keeps Resume pinned at its resting frame, never replaced by Archive.
+      await app.hover("id:sidebar-topic-topic-1");
+      await app.waitFor("id:archive-topic-topic-1");
+      const runningResumeHovered = frameOf(app, "topic-pause-toggle-topic-1");
+      const runningArchiveHovered = frameOf(app, "archive-topic-topic-1");
+      expect(runningResumeHovered).toEqual(runningResumeAtRest);
+      expect(runningArchiveHovered.x + runningArchiveHovered.width <= runningResumeHovered.x).toBe(true);
+      await app.hover("id:thread-thread-normal-1");
 
       // Clicking persistent Resume on topic-2 without hovering resumes with updated expectedRevision (2).
       await app.press("id:topic-pause-toggle-topic-2");
