@@ -1,0 +1,106 @@
+import { expect, test } from "nsh/test";
+
+import { sanitizeStaticSvg } from "./markdownExtensionsLogic";
+
+test("sanitizeStaticSvg encodes clean static SVG and infers dimensions from viewBox", () => {
+  const result = sanitizeStaticSvg(
+    `<svg viewBox="0 0 120 60"><defs><linearGradient id="g"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><rect x="0" y="0" width="120" height="60" fill="url(#g)"/><use href="#shape"/></svg>`,
+  );
+  expect(result.safe).toBe(true);
+  expect(result.reason).toBeNull();
+  expect(result.stripped).toEqual([]);
+  expect(result.svg).toContain('xmlns="http://www.w3.org/2000/svg"');
+  expect(result.svg).toContain('width="120"');
+  expect(result.svg).toContain('height="60"');
+  expect(result.svg).toContain('fill="url(#g)"');
+  expect(result.svg).toContain('href="#shape"');
+  expect(result.dataUrl?.startsWith("data:image/svg+xml;charset=utf-8,")).toBe(true);
+});
+
+test("sanitizeStaticSvg strips active elements, event handlers, foreignObject, and external URLs", () => {
+  const malicious = `
+<svg/onload="alert(1)" width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+  <script>alert('xss')</script>
+  <foreignObject width="50" height="50"><div>hi</div></foreignObject>
+  <iframe src="https://evil.example"></iframe>
+  <object data="https://evil.example/x.swf"></object>
+  <embed src="https://evil.example/x.swf"/>
+  <image href="https://evil.example/pixel.png"/>
+  <style>@import url("https://evil.example/x.css");</style>
+  <rect onclick="steal()" width="80" height="40" fill="url(https://evil.example/grad)" style="background:url(http://evil.example/bg)"/>
+  <a href="javascript:alert(1)" xlink:href="https://evil.example"><text x="10" y="20">Safe</text></a>
+  <use xlink:href="&#106;avascript:alert(2)"/>
+</svg>`;
+  const result = sanitizeStaticSvg(malicious);
+  expect(result.safe).toBe(true);
+  expect(result.svg).not.toBeNull();
+  const svg = result.svg!;
+  expect(svg.toLowerCase()).not.toContain("<script");
+  expect(svg.toLowerCase()).not.toContain("<foreignobject");
+  expect(svg.toLowerCase()).not.toContain("<iframe");
+  expect(svg.toLowerCase()).not.toContain("<object");
+  expect(svg.toLowerCase()).not.toContain("<embed");
+  expect(svg.toLowerCase()).not.toContain("<image");
+  expect(svg.toLowerCase()).not.toContain("onload=");
+  expect(svg.toLowerCase()).not.toContain("onclick=");
+  expect(svg.toLowerCase()).not.toContain("javascript:");
+  expect(svg.toLowerCase()).not.toContain("https://evil.example");
+  expect(svg.toLowerCase()).not.toContain("http://evil.example");
+  expect(svg).toContain("<text x=\"10\" y=\"20\">Safe</text>");
+  expect(result.stripped).toContain("script");
+  expect(result.stripped).toContain("foreignobject");
+  expect(result.stripped).toContain("event handler");
+  expect(result.stripped).toContain("external/unsafe URL");
+});
+
+test("sanitizeStaticSvg rejects empty, non-SVG, DOCTYPE/ENTITY, truncated, and stripped-empty SVGs", () => {
+  expect(sanitizeStaticSvg("").safe).toBe(false);
+  expect(sanitizeStaticSvg("<div>not svg</div>").safe).toBe(false);
+  expect(
+    sanitizeStaticSvg(
+      `<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg><text>&xxe;</text></svg>`,
+    ).safe,
+  ).toBe(false);
+  expect(sanitizeStaticSvg(`<svg width="10" height="10"><rect width="10"`).safe).toBe(false);
+
+  const onlyScript = sanitizeStaticSvg(`<svg><script>alert(1)</script></svg>`);
+  expect(onlyScript.safe).toBe(false);
+  expect(onlyScript.dataUrl).toBeNull();
+  expect(onlyScript.reason).toContain("script");
+});
+
+test("sanitizeStaticSvg blocks CSS escape/comment bypasses, @font-face, image-set, and SMIL animations", () => {
+  const input = `
+<svg width="100" height="40">
+  <style>/*x*/ @\\69mport u\\72l("https://evil.example/a.css");</style>
+  <style>@font-face { font-family: x; src: url(https://evil.example/f.woff2); }</style>
+  <rect width="100" height="40" style="fill: image-set(url(https://evil.example/b.png) 1x)"/>
+  <rect width="100" height="40" style="background: u/**/rl(https://evil.example/c.png)"/>
+  <animate attributeName="href" to="javascript:alert(1)" dur="1s"/>
+  <set attributeName="xlink:href" to="https://evil.example"/>
+  <animateTransform attributeName="transform" type="rotate"/>
+</svg>`;
+  const result = sanitizeStaticSvg(input);
+  expect(result.safe).toBe(true);
+  const svg = result.svg!;
+  expect(svg.toLowerCase()).not.toContain("evil.example");
+  expect(svg.toLowerCase()).not.toContain("javascript:");
+  expect(svg.toLowerCase()).not.toContain("<style");
+  expect(svg.toLowerCase()).not.toContain("<animate");
+  expect(svg.toLowerCase()).not.toContain("<set");
+  expect(svg).not.toContain("image-set");
+  expect(result.stripped).toContain("unsafe style");
+  expect(result.stripped).toContain("animate");
+  expect(result.stripped).toContain("set");
+  expect(result.stripped).toContain("animatetransform");
+});
+
+test("sanitizeStaticSvg keeps safe CSS inside <style> and wraps < or & in CDATA", () => {
+  const result = sanitizeStaticSvg(
+    `<svg width="80" height="40"><style><![CDATA[rect[data-k="a&b"] { fill: #2563eb; } .p > rect { opacity: 0.8; }]]></style><g class="p"><rect data-k="a&amp;b" width="80" height="40"/></g></svg>`,
+  );
+  expect(result.safe).toBe(true);
+  expect(result.stripped).toEqual([]);
+  expect(result.svg).toContain("<![CDATA[");
+  expect(result.svg).toContain("fill: #2563eb");
+});

@@ -719,6 +719,362 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
     assert!(!clone_target.exists(), "rejected clone must not write into scratch");
+
+    // 14. Topic Lead threads may read safe absolute local raster images (e.g. provider
+    //     artifact directories like `.../brain/<id>/render.jpg`), while relative paths,
+    //     non-images, sensitive paths, internal paths, and symlinks remain forbidden.
+    let brain_dir = tmp
+        .path()
+        .join("providers")
+        .join("antigravity")
+        .join("brain")
+        .join("conv-123");
+    std::fs::create_dir_all(&brain_dir).unwrap();
+    let brain_jpg = brain_dir.join("mockup.jpg");
+    let jpg_bytes = b"\xff\xd8\xff\xe0MOCKUP";
+    std::fs::write(&brain_jpg, jpg_bytes).unwrap();
+
+    let raw_jpg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{lead_thread_id}/files/raw?path={}",
+                    brain_jpg.to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_jpg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        raw_jpg_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let raw_jpg_body = axum::body::to_bytes(raw_jpg_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(raw_jpg_body.as_ref(), jpg_bytes);
+
+    // Relative path into topic_scratch remains forbidden with topic_scratch_private.
+    let rel_png_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/files/raw?path=private.txt"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_png_resp.status(), StatusCode::FORBIDDEN);
+    let rel_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(rel_png_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rel_err["code"], json!("topic_scratch_private"));
+
+    // Non-image files, secrets dirs, internal scratch images, and symlinks to sensitive files are 403.
+    let blocked_files = [
+        tmp.path().join("cgear.db"),
+        tmp.path().join("data.sqlite"),
+        tmp.path().join("auth.json"),
+        tmp.path().join(".env"),
+        tmp.path().join("secrets").join("token.png"),
+        std::path::Path::new(&scratch_root).join("scratch.png"),
+    ];
+    for path in &blocked_files {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"secret").unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/threads/{lead_thread_id}/files/raw?path={}",
+                        path.to_string_lossy()
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "lead raw fetch must block {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        let symlink_png = brain_dir.join("evil.png");
+        std::os::unix::fs::symlink(tmp.path().join("auth.json"), &symlink_png).unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/threads/{lead_thread_id}/files/raw?path={}",
+                        symlink_png.to_string_lossy()
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 14b. Leading `~/` expands to HOME before TopicScratchRasterOnly validation,
+    //      allowing safe raster images while keeping non-raster, sensitive, internal,
+    //      symlink, traversal, and malformed `~//` paths forbidden.
+    {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &std::ffi::OsStr) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.prev.take() {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let _home_guard = EnvGuard::set("HOME", tmp.path().as_os_str());
+        let tilde_jpg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/threads/{lead_thread_id}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tilde_jpg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tilde_jpg_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        let tilde_jpg_body = axum::body::to_bytes(tilde_jpg_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(tilde_jpg_body.as_ref(), jpg_bytes);
+
+        let scratch_rel = std::path::Path::new(&scratch_root)
+            .strip_prefix(tmp.path())
+            .expect("scratch under tmp");
+        let scratch_tilde_path = format!("~/{}/scratch.png", scratch_rel.to_string_lossy());
+        let mut blocked_tilde_paths = vec![
+            "~/cgear.db".to_owned(),
+            "~/data.sqlite".to_owned(),
+            "~/auth.json".to_owned(),
+            "~/.env".to_owned(),
+            "~/secrets/token.png".to_owned(),
+            scratch_tilde_path,
+            "~/../outside.png".to_owned(),
+            "~//etc/passwd.png".to_owned(),
+            "~/".to_owned(),
+        ];
+        #[cfg(unix)]
+        blocked_tilde_paths.push(
+            "~/providers/antigravity/brain/conv-123/evil.png".to_owned(),
+        );
+        for tilde_path in &blocked_tilde_paths {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/threads/{lead_thread_id}/files/raw?path={tilde_path}"
+                        ))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "lead raw fetch must block {tilde_path}"
+            );
+        }
+    }
+
+    // 15. Topic Lead MCP sessions are allowed to call visual/attachment tools:
+    //     html_preview, html_render, cgear_attachment_prepare_upload,
+    //     cgear_attachment_discard, cgear_thread_send_attachments.
+    let lead_mcp_call = |id: u64, name: &str, arguments: serde_json::Value| {
+        let req_body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", format!("Bearer {lead_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(req_body.to_string()))
+            .unwrap()
+    };
+
+    let html_resp = app
+        .clone()
+        .oneshot(lead_mcp_call(
+            10,
+            "html_preview",
+            json!({ "title": "Mockup", "html": "<h1>Hello</h1>" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(html_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        html_json["result"]["isError"],
+        json!(true),
+        "expected html_preview to succeed for Topic Lead, got {html_json}"
+    );
+
+    let render_resp = app
+        .clone()
+        .oneshot(lead_mcp_call(
+            11,
+            "html_render",
+            json!({ "html": "<h1>Hello</h1>" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(render_resp.status(), StatusCode::OK);
+    let render_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(render_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let render_text = render_json.to_string();
+    assert!(
+        !render_text.contains("blocked for Topic Lead"),
+        "expected html_render not to be blocked by Topic Lead allowlist, got {render_json}"
+    );
+
+    let upload_resp = app
+        .clone()
+        .oneshot(lead_mcp_call(
+            12,
+            "cgear_attachment_prepare_upload",
+            json!({
+                "name": "diagram.png",
+                "mimeType": "image/png",
+                "dataBase64": cgear_core::attachments::base64_encode(b"\x89PNG\r\n\x1a\n")
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(upload_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        upload_json["result"]["isError"],
+        json!(true),
+        "expected cgear_attachment_prepare_upload to succeed for Topic Lead, got {upload_json}"
+    );
+    let uploaded_meta: serde_json::Value = serde_json::from_str(
+        upload_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("upload response text"),
+    )
+    .unwrap();
+    let att_id = uploaded_meta["attachmentId"].as_str().expect("attachmentId");
+
+    let discard_resp = app
+        .clone()
+        .oneshot(lead_mcp_call(
+            13,
+            "cgear_attachment_discard",
+            json!({ "attachmentId": att_id }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(discard_resp.status(), StatusCode::OK);
+    let discard_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(discard_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        discard_json["result"]["isError"],
+        json!(true),
+        "expected cgear_attachment_discard to succeed for Topic Lead, got {discard_json}"
+    );
+
+    let send_att_resp = app
+        .clone()
+        .oneshot(lead_mcp_call(
+            14,
+            "cgear_thread_send_attachments",
+            json!({ "attachments": [] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(send_att_resp.status(), StatusCode::OK);
+    let send_att_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(send_att_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !send_att_json.to_string().contains("blocked for Topic Lead"),
+        "expected cgear_thread_send_attachments not to be blocked by Topic Lead allowlist, got {send_att_json}"
+    );
 }
 
 #[tokio::test]
