@@ -1,4 +1,4 @@
-// Upstream reference: /tmp/t3code@739704f1
+// Upstream reference: /tmp/t3code@ac5b1a90 (earlier baseline @739704f1)
 // - apps/web/src/components/CommandPalette.tsx
 // - apps/web/src/components/CommandPaletteContent.tsx
 // - apps/web/src/components/CommandPaletteResults.tsx
@@ -35,6 +35,7 @@ import type {
 import type { ClientRegistry, ThemePreference } from "../runtime";
 import { THEME_MODE_OPTIONS, WIREFRAME_PALETTES } from "./appearanceSettingsLogic";
 import {
+  COMMAND_PALETTE_THREADS_TOGGLE_ID,
   CrossEnvMessageSearchCoordinator,
   activeSubmenuView,
   applyShownOrder,
@@ -50,6 +51,7 @@ import {
   formatMessageSectionLabel,
   getThreadActionAvailability,
   isActionsOnlyQuery,
+  isDefaultVisiblePaletteThread,
   nextShownOrder,
   reducePaletteSearchState,
   resolveCommandShortcutLabel,
@@ -165,6 +167,7 @@ type PaletteEntry = CommandPaletteAdapterEntry & {
   readonly run: () => void;
 } & (
     | { readonly kind: "submenu-action"; readonly item: PaletteActionItem }
+    | { readonly kind: "threads-toggle"; readonly count: () => number; readonly expanded: () => boolean }
     | { readonly kind: "thread"; readonly item: PaletteThreadItem }
     | { readonly kind: "message"; readonly item: AttributedSearchHit }
     | { readonly kind: "project"; readonly item: PaletteProjectItem }
@@ -293,6 +296,26 @@ function renderPaletteEntry(entry: PaletteEntry | undefined) {
       return renderActionRow(entry.item, true);
     case "action":
       return renderActionRow(entry.item, false);
+    case "threads-toggle":
+      return (
+        <View
+          testID="command-palette-threads-toggle"
+          class="w-full min-w-0 flex-row items-center gap-2"
+        >
+          <If when={entry.expanded()}>
+            <UiIcon name="chevronDown" class="size-3.5 shrink-0 tint-muted-foreground" />
+          </If>
+          <If when={!entry.expanded()}>
+            <UiIcon name="chevronRight" class="size-3.5 shrink-0 tint-muted-foreground" />
+          </If>
+          <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
+            {() => `Threads (${entry.count()})`}
+          </Text>
+          <Text class="shrink-0 text-[11px] text-muted-foreground/70">
+            {() => (entry.expanded() ? "Hide" : "Show")}
+          </Text>
+        </View>
+      );
     case "thread": {
       const item = entry.item;
       return (
@@ -445,6 +468,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const statusMessage = signal<string | null>(null);
   const actionBusy = signal<string | null>(null);
   const hasInteractedWithResults = signal(false);
+  const threadsExpanded = signal(false);
   const searchSnapshot = signal<CrossEnvSearchSnapshot>(emptyCrossEnvSnapshot());
   const shownOrder = signal<ShownOrderState | null>(null);
 
@@ -467,6 +491,9 @@ export function CommandPalette(props: CommandPaletteProps) {
   );
   const foldedQuery = computed(() => foldSearchQuery(effectiveQuery()));
   const trimmedSearchQuery = computed(() => effectiveQuery().trim());
+  const isEmptyRootQuery = computed(
+    () => !isInSubmenu() && !actionsOnly() && foldedQuery() === "",
+  );
 
   const focusCommand = () => {
     queueMicrotask(() => {
@@ -516,6 +543,9 @@ export function CommandPalette(props: CommandPaletteProps) {
   const currentTheme = computed(() => props.registry.theme());
   const environmentEntries = computed(() => props.registry.allEnvironmentEntries());
   const environmentCount = computed(() => environmentEntries().length);
+  const hasAnyThread = computed(() =>
+    environmentEntries().some((entry) => entry.store.threads().length > 0),
+  );
 
   const keybindingRules = computed(() => activeKeybindings.rules());
   const paletteShortcutLabel = computed(() =>
@@ -1305,6 +1335,11 @@ export function CommandPalette(props: CommandPaletteProps) {
         entry.store.projects().map((project) => [project.id, project.title] as const),
       );
       for (const thread of entry.store.threads()) {
+        const isCurrent =
+          entry.environmentId === activeEnvId && thread.id === activeThreadId;
+        if (q === "" && !isDefaultVisiblePaletteThread(thread, { isCurrent })) {
+          continue;
+        }
         const projectTitle = projectTitles.get(thread.projectId) ?? "";
         const branch = thread.workspace?.branch ?? null;
         const score = scoreSearchTerms(
@@ -1327,8 +1362,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           status: threadStatusMeta(thread.status),
           pinned: thread.pinnedAt !== undefined && thread.pinnedAt !== null,
           unread: props.registry.isThreadUnread(entry.environmentId, thread.id),
-          isCurrent:
-            entry.environmentId === activeEnvId && thread.id === activeThreadId,
+          isCurrent,
           score: score ?? { quality: 0, score: 0, wholeName: false },
         });
       }
@@ -1418,19 +1452,52 @@ export function CommandPalette(props: CommandPaletteProps) {
     const entries: PaletteEntry[] = [];
     const threads = threadItems();
     if (threads.length > 0) {
-      const group = `Threads (${threads.length})`;
-      for (const item of threads) {
+      if (isEmptyRootQuery()) {
+        const expanded = threadsExpanded();
         entries.push({
-          id: `thread:${item.key}`,
-          kind: "thread",
-          item,
-          label: item.title,
-          keywords: splitCommandKeywords(item.projectTitle, item.environmentName, item.branch),
-          group,
+          id: COMMAND_PALETTE_THREADS_TOGGLE_ID,
+          kind: "threads-toggle",
+          count: () => threadItems().length,
+          expanded: () => threadsExpanded(),
+          label: `Threads (${threads.length})`,
+          keywords: ["threads", "conversations", "expand", "collapse", "show", "hide"],
+          group: null,
           disabled: false,
-          checked: item.isCurrent,
-          run: () => selectThread(item),
+          run: () => {
+            threadsExpanded.update((prev) => !prev);
+            focusCommand();
+          },
         });
+        if (expanded) {
+          for (const item of threads) {
+            entries.push({
+              id: `thread:${item.key}`,
+              kind: "thread",
+              item,
+              label: item.title,
+              keywords: splitCommandKeywords(item.projectTitle, item.environmentName, item.branch),
+              group: null,
+              disabled: false,
+              checked: item.isCurrent,
+              run: () => selectThread(item),
+            });
+          }
+        }
+      } else {
+        const group = `Threads (${threads.length})`;
+        for (const item of threads) {
+          entries.push({
+            id: `thread:${item.key}`,
+            kind: "thread",
+            item,
+            label: item.title,
+            keywords: splitCommandKeywords(item.projectTitle, item.environmentName, item.branch),
+            group,
+            disabled: false,
+            checked: item.isCurrent,
+            run: () => selectThread(item),
+          });
+        }
       }
     }
 
@@ -1564,6 +1631,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     actionError.set(null);
     statusMessage.set(null);
     hasInteractedWithResults.set(false);
+    threadsExpanded.set(false);
     shownOrder.set(null);
     searchSnapshot.set(searchCoordinator.cancel());
     if (shouldRestore) {
@@ -1584,6 +1652,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       actionError.set(null);
       statusMessage.set(null);
       hasInteractedWithResults.set(false);
+      threadsExpanded.set(false);
       shownOrder.set(null);
       focusCommand();
     } else if (!open && wasOpen) {
@@ -1900,7 +1969,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 when={
                   !isInSubmenu() &&
                   query().trim() === "" &&
-                  threadItems().length === 0 &&
+                  !hasAnyThread() &&
                   projectItems().length === 0 &&
                   paletteList().items.length > 0
                 }
