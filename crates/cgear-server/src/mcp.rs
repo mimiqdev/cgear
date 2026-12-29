@@ -5520,17 +5520,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "projectId": { "type": "string", "description": "Target project id (bound Topic project or remote peer project)." },
                     "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." },
                     "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." },
-                    "acceptance": {
-                        "type": "object",
-                        "description": "Optional. Makes acceptance a separate decision from delivery: the Worker must submit evidence, the server checks it against the result's checkpoint, and only `acceptor` can accept with cgear_task_accept. Omit for informational tasks.",
-                        "properties": {
-                            "resultSchema": { "type": "object", "description": "JSON Schema the Worker's `result` must match (shape only)." },
-                            "requiredArtifacts": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths that must exist in the result." },
-                            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Requirements the acceptor checks." },
-                            "acceptor": { "type": "string", "enum": ["lead", "user", "reviewer"], "description": "Who decides (default lead). `reviewer` means a later blind task started with reviewsTaskId." }
-                        },
-                        "additionalProperties": false
-                    },
+                    "acceptance": delegate_acceptance_schema(),
                     "reviewsTaskId": { "type": "string", "description": "With contextPolicy `blind`: review this task's checked result. The reviewer's submitted verdict becomes the task's acceptance decision." }
                 },
                 "required": ["task"],
@@ -6395,6 +6385,39 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
         }
         other => rpc_error(id, -32601, format!("Method not found: {other}")),
     }
+}
+
+
+/// `delegate_task.acceptance`, kept out of the tool list's `json!` call for its recursion limit.
+fn delegate_acceptance_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional. Makes acceptance a separate decision from delivery: the Worker must submit evidence, the server checks it against the result's checkpoint, and only `acceptor` can accept with cgear_task_accept. Omit for informational tasks.",
+        "properties": {
+            "resultSchema": { "type": "object", "description": "JSON Schema the Worker's `result` must match (shape only)." },
+            "requiredArtifacts": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths that must exist in the result." },
+            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Requirements the acceptor checks, in your own words." },
+            "fromRequest": {
+                "type": "array",
+                "description": "Topic Leads: requirements this task must meet, quoted word for word from the user's request or later messages to you. The server rejects a quote it cannot find and records which message each came from. When the request has a labeled requirements section (such as `Done:` or `Acceptance criteria:`, or a `- [ ]` checklist), cite at least one of its lines or pass `waive`.",
+                "items": {
+                    "type": "object",
+                    "properties": { "quote": { "type": "string" } },
+                    "required": ["quote"],
+                    "additionalProperties": false
+                }
+            },
+            "waive": {
+                "type": "object",
+                "description": "Why this task covers none of the request's labeled requirements, such as an investigation that precedes the work. The user sees the reason next to the waived lines.",
+                "properties": { "reason": { "type": "string" } },
+                "required": ["reason"],
+                "additionalProperties": false
+            },
+            "acceptor": { "type": "string", "enum": ["lead", "user", "reviewer"], "description": "Who decides (default lead). `reviewer` means a later blind task started with reviewsTaskId." }
+        },
+        "additionalProperties": false
+    })
 }
 
 #[cfg(test)]

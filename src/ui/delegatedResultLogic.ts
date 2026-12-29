@@ -1,4 +1,4 @@
-import type { DelegatedAcceptor, DelegatedTaskRecord } from "../contracts";
+import type { DelegatedAcceptor, DelegatedTaskRecord, TurnItemId } from "../contracts";
 
 export type ResultTone = "neutral" | "success" | "warning" | "destructive";
 export type EvidenceRowState = "ok" | "missing" | "failed" | "unknown";
@@ -10,6 +10,14 @@ export interface EvidenceRow {
   state: EvidenceRowState;
 }
 
+/** One requirement the acceptor checks, and where its words came from. */
+export interface RequirementRow {
+  text: string;
+  origin: string;
+  /** Lead-thread message the text is quoted from; `null` for the Lead's own wording. */
+  sourceItemId: TurnItemId | null;
+}
+
 /** What the Topic result card shows for one delegated task with an acceptance policy. */
 export interface ResultCardView {
   headline: string;
@@ -17,6 +25,9 @@ export interface ResultCardView {
   outcome: string | null;
   revision: string | null;
   evidence: EvidenceRow[];
+  requirements: RequirementRow[];
+  /** Why the Lead waived the request's labeled requirements, and the lines it waived. */
+  waiver: { reason: string; lines: string[] } | null;
   unverified: string[];
   missing: string[];
   notChecked: string | null;
@@ -132,12 +143,28 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
     }
   }
 
+  const requirements: RequirementRow[] = [];
+  for (const criterion of acceptance.policy.fromRequest ?? []) {
+    const source = criterion.source;
+    requirements.push({
+      text: criterion.quote.trim(),
+      origin: source?.role === "correction" ? "From your later message" : "From your request",
+      sourceItemId: source?.itemId ?? null,
+    });
+  }
+  for (const criterion of acceptance.policy.criteria ?? []) {
+    requirements.push({ text: criterion, origin: "Added by the Lead", sourceItemId: null });
+  }
+  const waive = acceptance.policy.waive;
+
   return {
     headline,
     tone,
     outcome: clipOutcome(task.summary),
     revision: evidence?.revision?.slice(0, 8) ?? null,
     evidence: rows,
+    requirements,
+    waiver: waive === undefined ? null : { reason: waive.reason, lines: waive.lines ?? [] },
     unverified: evidence?.unverified ?? [],
     missing: evidence?.missing ?? [],
     notChecked: evidence?.unavailableReason ?? null,

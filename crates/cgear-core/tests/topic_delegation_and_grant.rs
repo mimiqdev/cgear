@@ -1288,3 +1288,111 @@ async fn locked_constraints_over_the_budget_refuse_dispatch_instead_of_dropping_
     assert!(error.contains("`repo-b`") && error.contains("`shared`"), "{error}");
     assert!(orch.get_delegated_task(&refused_task).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn acceptance_quotes_bind_to_the_users_words_and_labeled_requirements_need_a_citation() {
+    use cgear_contracts::{
+        DelegatedAcceptancePolicy, DelegatedRequestCriterion, DelegatedRequestWaiver,
+        DelegationSourceRole,
+    };
+    let (orch, dir) = new_orchestrator();
+    let proj = create_user_project(&orch, "proj_req", dir.path()).await;
+    let (_, lead_tid, _) = create_topic(
+        &orch,
+        "topic_req",
+        "thread_lead_req",
+        "proj_scratch_req",
+        vec![TopicProjectLinkInput { project_id: proj.clone(), is_primary: true, note: String::new() }],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let request = "Speed up the importer.\n\nDone:\n- imports finish under `10s`\n- nothing is dropped\n\nContext: see issue 12.";
+    let human_run = send_human_turn(&orch, &lead_tid, request, RuntimeMode::FullAccess, Some("sess_req")).await;
+    // Sent while the Lead's turn runs, so it reaches tasks delegated from that turn.
+    send_human_turn(&orch, &lead_tid, "Also keep the CLI flags unchanged.", RuntimeMode::FullAccess, Some("sess_req")).await;
+
+    let dispatch = |acceptance: Option<DelegatedAcceptancePolicy>| {
+        let task_id = DelegatedTaskId::generate();
+        let orch = &orch;
+        let (lead_tid, human_run) = (lead_tid.clone(), human_run.clone());
+        async move {
+            let receipt = orch
+                .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                    command_id: CommandId::generate(),
+                    task_id: task_id.clone(),
+                    parent_thread_id: lead_tid,
+                    parent_run_id: human_run,
+                    child_thread_id: ThreadId::generate(),
+                    child_run_id: RunId::generate(),
+                    title: "importer".to_owned(),
+                    task: "make imports faster".to_owned(),
+                    role: None,
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::Auto,
+                    interaction_mode: InteractionMode::Default,
+                    client_request_id: None,
+                    isolation: None,
+                    wake_policy: DelegatedWakePolicy::OnComplete,
+                    target_project_id: None,
+                    target_thread_id: None,
+                    context_policy: None,
+                    preset: None,
+                    acceptance: acceptance.map(Box::new),
+                    reviews_task_id: None,
+                })
+                .await
+                .expect("delegate");
+            (receipt, task_id)
+        }
+    };
+    let quotes = |quotes: &[&str]| DelegatedAcceptancePolicy {
+        from_request: quotes
+            .iter()
+            .map(|q| DelegatedRequestCriterion { quote: (*q).to_owned(), source: None })
+            .collect(),
+        ..Default::default()
+    };
+
+    // The Lead leaves the user's labeled requirements out entirely.
+    let (receipt, task) = dispatch(None).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    let error = receipt.error.unwrap_or_default();
+    assert!(error.contains("- imports finish under `10s`") && error.contains("- nothing is dropped"), "{error}");
+    assert!(orch.get_delegated_task(&task).unwrap().is_none());
+
+    // A quote the user never wrote is refused, even when it resembles their words.
+    let (receipt, _) = dispatch(Some(quotes(&["imports finish under 5s"]))).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(receipt.error.unwrap_or_default().contains("imports finish under 5s"));
+
+    // Quotes bind to the message they came from, whitespace and code marks aside.
+    let (receipt, task) =
+        dispatch(Some(quotes(&["imports  finish under 10s", "keep the CLI flags unchanged"]))).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let sources = context_of(&orch, &task).sources;
+    assert_eq!(sources.len(), 2);
+    let policy = orch.get_delegated_task(&task).unwrap().unwrap().acceptance.unwrap().policy;
+    let bound: Vec<_> = policy
+        .from_request
+        .iter()
+        .map(|c| c.source.as_ref().map(|s| (s.item_id.clone(), s.role)))
+        .collect();
+    assert_eq!(
+        bound,
+        vec![
+            Some((sources[0].item_id.clone(), DelegationSourceRole::Request)),
+            Some((sources[1].item_id.clone(), DelegationSourceRole::Correction)),
+        ]
+    );
+    assert_eq!(policy.waive, None);
+
+    // A waiver records the lines it covers for the user to see.
+    let (receipt, task) = dispatch(Some(DelegatedAcceptancePolicy {
+        waive: Some(DelegatedRequestWaiver { reason: "Profiling only".to_owned(), lines: Vec::new() }),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let waive = orch.get_delegated_task(&task).unwrap().unwrap().acceptance.unwrap().policy.waive.unwrap();
+    assert_eq!(waive.lines, vec!["imports finish under `10s`", "nothing is dropped"]);
+}
