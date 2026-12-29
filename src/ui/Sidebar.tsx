@@ -3061,11 +3061,14 @@ export function Sidebar(props: SidebarProps) {
                     class="relative h-6 w-full flex-row items-center gap-0.5 pr-0.5"
                     style={{ paddingLeft: TOPIC_COMPLETED_ROW_PADDING_LEFT_PX }}
                   >
-                    <View
-                      importantForAccessibility="no"
-                      class="absolute inset-y-0 w-px bg-border/45"
-                      style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
-                    />
+                    <If when={!selectionMode()}>
+                      <View
+                        testID={`topic-completed-tree-guide-${safeDomToken(shelfKey())}`}
+                        importantForAccessibility="no"
+                        class="absolute inset-y-0 w-px bg-border/45"
+                        style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
+                      />
+                    </If>
                     <Button
                       variant="ghost"
                       size="sm"

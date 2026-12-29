@@ -289,4 +289,35 @@ describe("Sidebar shell snapshot hydration", () => {
       app.dispose();
     }
   });
+
+  test("hides the Completed row tree guide in selection mode", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:topic-tree-guide-thread-worker-1");
+      const findGuideId = (prefix: string) => {
+        const pending = [...app.layoutTree()];
+        for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+          if ((node.testID ?? "").startsWith(prefix)) return node.testID!;
+          pending.push(...node.children);
+        }
+        return null;
+      };
+      const completedGuideId = findGuideId("topic-completed-tree-guide-");
+      expect(completedGuideId).not.toBeNull();
+
+      await app.press("id:sidebar-project-scope");
+      await app.waitFor("id:sidebar-scope-select-mode");
+      await app.press("id:sidebar-scope-select-mode");
+
+      expect(app.count("id:topic-tree-guide-thread-worker-1")).toBe(0);
+      expect(app.count(`id:${completedGuideId}`)).toBe(0);
+    } finally {
+      app.dispose();
+    }
+  });
 });
