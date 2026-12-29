@@ -56,6 +56,9 @@ describe("PullRequestsPage row layout", () => {
             expect(boxesOverlap(titleBox, openUrlBox)).toBe(false);
             expect(boxesOverlap(titleBox, reviewBox)).toBe(false);
             expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(contentBox.x + contentBox.width + 1);
+            // Title height stays bounded even when squeezed next to the side preview.
+            expect(titleBox.height).toBeLessThan(60);
+            expect(rowBox.height).toBeLessThan(200);
 
             // Branch metadata never overlaps actions or overflows content/row bounds.
             expect(boxesOverlap(branchBox, actionsBox)).toBe(false);
@@ -67,11 +70,20 @@ describe("PullRequestsPage row layout", () => {
 
         assertRowLayout();
 
-        // Opening the 320px detail preview on desktop also narrows the list column.
-        if (width === 1280) {
+        // Opening the detail preview on desktop, tablet, and narrow widths keeps row height bounded and non-overlapping.
+        if (width === 1280 || width === 768 || width === 480 || width === 390) {
           await app.press("id:pr-inbox-row-248");
           await app.waitFor("id:pr-inbox-detail-preview");
           assertRowLayout();
+          const previewBox = app.layout("id:pr-inbox-detail-preview");
+          const rowBox = app.layout("id:pr-inbox-row-248");
+          expect(previewBox).not.toBeNull();
+          expect(rowBox).not.toBeNull();
+          if (previewBox && rowBox && width < 760) {
+            // Narrow viewports stack the preview below the list rather than crushing row width.
+            expect(previewBox.y).toBeGreaterThanOrEqual(rowBox.y + rowBox.height - 1);
+            expect(previewBox.width).toBeGreaterThanOrEqual(width - 2);
+          }
         }
       } finally {
         app.dispose();

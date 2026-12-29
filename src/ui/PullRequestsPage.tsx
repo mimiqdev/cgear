@@ -97,6 +97,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
   const truncated = signal(false);
   const selectedKey = signal<string | null>(null);
   const creatingKey = signal<string | null>(null);
+  const bodyWidth = signal(0);
+  const stackPreview = computed(() => bodyWidth() > 0 && bodyWidth() < 760);
 
   const activeEnvId = computed<EnvironmentId | null>(() => {
     const active = props.registry.activeEnvironmentId();
@@ -449,8 +451,15 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
       </If>
 
       <If when={isConnected() && visibleEntries().length > 0}>
-        <View class="flex-1 min-h-0 flex-row">
-          <Scroll class="flex-1 min-w-0" contentClass="p-3 gap-3">
+        <View
+          onLayout={({ bounds }) => bodyWidth.set(bounds.size.width)}
+          class="flex-1 min-h-0"
+          classList={{
+            "flex-col": stackPreview(),
+            "flex-row": !stackPreview(),
+          }}
+        >
+          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="p-3 gap-3">
             <Each of={groups()} key={(group) => group.key}>
               {(group) => (
                 <View class="gap-1.5">
@@ -500,7 +509,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
                                   <Text
                                     testID={`pr-inbox-row-title-${item().number}`}
-                                    class="min-w-0 max-w-full shrink text-xs font-medium text-foreground"
+                                    class="min-w-0 max-w-full shrink line-clamp-2 text-xs font-medium text-foreground"
                                   >
                                     {item().title}
                                   </Text>
@@ -613,9 +622,13 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             {(pr) => (
               <View
                 testID="pr-inbox-detail-preview"
-                class="w-[320px] shrink-0 border-l border-border bg-muted/20 p-4 flex-col gap-3"
+                class="shrink-0 border-border bg-muted/20 p-4 flex-col gap-3 overflow-hidden"
+                classList={{
+                  "w-full max-h-[55%] border-t": stackPreview(),
+                  "w-[320px] border-l": !stackPreview(),
+                }}
               >
-                <View class="flex-row items-start justify-between gap-2">
+                <View class="shrink-0 flex-row items-start justify-between gap-2">
                   <View class="flex-1 min-w-0 gap-1">
                     <Text class="text-[11px] font-mono text-muted-foreground">
                       {`${pr().repository}#${pr().number}`}
@@ -630,7 +643,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   />
                 </View>
 
-                <View class="flex-row flex-wrap items-center gap-1.5">
+                <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
                   <UiBadge label={prStateBadge(pr().state).label} tone={prStateBadge(pr().state).tone} />
                   <If when={prReviewBadge(pr().reviewState) !== null}>
                     <UiBadge
@@ -646,56 +659,56 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   </If>
                 </View>
 
-                <Separator />
+                <Separator class="shrink-0" />
 
-                <View class="gap-1.5">
-                  <Text class="text-[11px] font-medium text-muted-foreground">Project</Text>
-                  <Text class="text-xs text-foreground">{pr().projectTitle}</Text>
-                  <Text class="text-[11px] font-medium text-muted-foreground pt-1">Branches</Text>
-                  <Text class="text-xs font-mono text-foreground">{`${pr().headBranch} → ${pr().baseBranch}`}</Text>
-                  <If when={pr().author !== undefined && pr().author !== ""}>
-                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Author</Text>
-                    <Text class="text-xs text-foreground">{`@${pr().author}`}</Text>
-                  </If>
-                  <Text class="text-[11px] font-medium text-muted-foreground pt-1">Checks</Text>
-                  <Text class="text-xs tabular-nums text-foreground">
-                    {`${pr().checksPassed} passed · ${pr().checksFailed} failed · ${pr().checksPending} pending`}
-                  </Text>
-                  <If when={pr().changedFiles !== undefined}>
-                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Diff</Text>
-                    <Text class="text-xs font-mono text-foreground">
-                      {`${pr().changedFiles} files · +${pr().additions ?? 0} / -${pr().deletions ?? 0}`}
-                    </Text>
-                  </If>
-                </View>
-
-                <If when={pr().linkedThreads.length > 0}>
-                  <Separator />
+                <Scroll class="flex-1 min-h-0" contentClass="gap-3">
                   <View class="gap-1.5">
-                    <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
-                    <Each of={pr().linkedThreads} key={(t) => t.threadId}>
-                      {(thread) => (
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          label={thread().title}
-                          leading={<UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                          onPress={() => {
-                            const env = activeEnvId();
-                            if (env !== null) {
-                              props.onOpenThread(env, pr().projectId, thread().threadId);
-                            }
-                          }}
-                          class="h-7 w-full justify-start px-2 text-xs"
-                        />
-                      )}
-                    </Each>
+                    <Text class="text-[11px] font-medium text-muted-foreground">Project</Text>
+                    <Text class="text-xs text-foreground">{pr().projectTitle}</Text>
+                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Branches</Text>
+                    <Text class="text-xs font-mono text-foreground">{`${pr().headBranch} → ${pr().baseBranch}`}</Text>
+                    <If when={pr().author !== undefined && pr().author !== ""}>
+                      <Text class="text-[11px] font-medium text-muted-foreground pt-1">Author</Text>
+                      <Text class="text-xs text-foreground">{`@${pr().author}`}</Text>
+                    </If>
+                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Checks</Text>
+                    <Text class="text-xs tabular-nums text-foreground">
+                      {`${pr().checksPassed} passed · ${pr().checksFailed} failed · ${pr().checksPending} pending`}
+                    </Text>
+                    <If when={pr().changedFiles !== undefined}>
+                      <Text class="text-[11px] font-medium text-muted-foreground pt-1">Diff</Text>
+                      <Text class="text-xs font-mono text-foreground">
+                        {`${pr().changedFiles} files · +${pr().additions ?? 0} / -${pr().deletions ?? 0}`}
+                      </Text>
+                    </If>
                   </View>
-                </If>
 
-                <View class="flex-1" />
+                  <If when={pr().linkedThreads.length > 0}>
+                    <Separator />
+                    <View class="gap-1.5">
+                      <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
+                      <Each of={pr().linkedThreads} key={(t) => t.threadId}>
+                        {(thread) => (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            label={thread().title}
+                            leading={<UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />}
+                            onPress={() => {
+                              const env = activeEnvId();
+                              if (env !== null) {
+                                props.onOpenThread(env, pr().projectId, thread().threadId);
+                              }
+                            }}
+                            class="h-7 w-full justify-start px-2 text-xs"
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </Scroll>
 
-                <View class="flex-row items-center gap-2">
+                <View class="shrink-0 flex-row items-center gap-2">
                   <Button
                     variant="default"
                     size="sm"
