@@ -81,30 +81,40 @@ function isNetworkFailure(error: unknown): boolean {
   return error instanceof TypeError || /network|fetch|timed? ?out|ECONNREFUSED|unreachable/i.test(errorMessage(error));
 }
 
+function unreachableOutcome(
+  steps: LinkedConnectSteps,
+  reach: "unreachable" | "mismatch",
+  prefill: LinkedPairingPrefill | null,
+): LinkedConnectOutcome {
+  return {
+    type: "unreachable",
+    prefill,
+    message:
+      reach === "mismatch"
+        ? `Another server answers at ${steps.baseUrl}, not ${steps.label}. Connect to ${steps.label}'s network, then try again.`
+        : `This device can't reach ${steps.label} at ${steps.baseUrl}. Connect to the network ${steps.label} is on, then try again.`,
+  };
+}
+
 /**
- * Connects this device to the host a linked thread runs on, in the order T3 Code uses: reuse a
- * working connection, check the device can reach the host, then get a one-time code through the
- * link when allowed, else leave a manual pairing with the host's address filled in. It never
- * answers the request the user came for; that stays a separate, explicit action.
+ * Connects this device to the host a linked thread runs on: reuse a working connection, get a
+ * one-time code through the link when allowed, check the device can reach the host, then pair.
+ * Without a code it leaves a manual pairing with the host's address filled in. T3 Code checks
+ * reachability first; C-Gear asks for the code first because that request is how the link
+ * vouches for a web client's origin, and the host only answers a browser on another origin
+ * after that. An unused code expires on its own within a minute. It never answers the request
+ * the user came for; that stays a separate, explicit action.
  */
 export async function connectLinkedEnvironment(steps: LinkedConnectSteps): Promise<LinkedConnectOutcome> {
   if (steps.connected()) return { type: "connected" };
   const address = parseLinkedBaseUrl(steps.baseUrl);
   const prefill: LinkedPairingPrefill | null =
     address === null ? null : { environmentId: steps.environmentId, label: steps.label, ...address };
-  const reach = await steps.reaches();
-  if (reach !== "ok" || prefill === null) {
-    return {
-      type: "unreachable",
-      prefill,
-      message:
-        reach === "mismatch"
-          ? `Another server answers at ${steps.baseUrl}, not ${steps.label}. Connect to ${steps.label}'s network, then try again.`
-          : `This device can't reach ${steps.label} at ${steps.baseUrl}. Connect to the network ${steps.label} is on, then try again.`,
-    };
-  }
+  if (prefill === null) return unreachableOutcome(steps, "unreachable", null);
   const blocker = steps.pairingBlocker();
   if (blocker !== null) {
+    const reach = await steps.reaches();
+    if (reach !== "ok") return unreachableOutcome(steps, reach, prefill);
     return {
       type: "manual",
       reason: blocker,
@@ -141,6 +151,8 @@ export async function connectLinkedEnvironment(steps: LinkedConnectSteps): Promi
           : `Couldn't get a pairing code through the link (${errorMessage(error)}). Pair with a code from ${steps.label}.`,
     };
   }
+  const reach = await steps.reaches();
+  if (reach !== "ok") return unreachableOutcome(steps, reach, prefill);
   try {
     await steps.pair(grant, prefill);
   } catch (error) {

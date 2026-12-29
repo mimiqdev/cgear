@@ -130,7 +130,7 @@ fn parse_iso(value: &str) -> Option<DateTime<chrono::FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
 
-fn is_expired(expires_at: &str, now: &str) -> bool {
+pub(crate) fn is_expired(expires_at: &str, now: &str) -> bool {
     // Fail closed when either timestamp cannot be parsed as RFC 3339.
     match (parse_iso(expires_at), parse_iso(now)) {
         (Some(exp), Some(now)) => exp <= now,

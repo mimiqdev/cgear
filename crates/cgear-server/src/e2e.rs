@@ -822,9 +822,13 @@ pub fn finish_ws_handshake(
 }
 
 /// Validates and dispatches a decrypted inner HTTP request against `inner_router`.
+/// Runs a decrypted request through the API router. The browser `Origin` of the outer
+/// request replaces any `origin` the sealed request names, so handlers that act on the
+/// caller's web origin see the one the browser vouched for.
 pub async fn dispatch_inner_http(
     inner_router: Router,
     inner: InnerHttpRequest,
+    outer_origin: Option<HeaderValue>,
 ) -> Result<InnerHttpResponse, String> {
     let uri = validate_inner_path(&inner.path)?;
     let method = Method::from_bytes(inner.method.trim().as_bytes())
@@ -844,7 +848,7 @@ pub async fn dispatch_inner_http(
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in inner.headers {
         let lower = name.to_ascii_lowercase();
-        if is_hop_by_hop_or_managed_header(&lower) || lower == "host" {
+        if is_hop_by_hop_or_managed_header(&lower) || lower == "host" || lower == "origin" {
             continue;
         }
         let header_name = HeaderName::from_bytes(lower.as_bytes())
@@ -854,6 +858,9 @@ pub async fn dispatch_inner_http(
         builder = builder.header(header_name, header_value);
     }
 
+    if let Some(origin) = outer_origin {
+        builder = builder.header(axum::http::header::ORIGIN, origin);
+    }
     let request = builder
         .body(Body::from(body_bytes))
         .map_err(|e| format!("Failed to construct inner request: {e}"))?;

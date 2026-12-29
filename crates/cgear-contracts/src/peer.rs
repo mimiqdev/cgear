@@ -114,6 +114,10 @@ pub struct PeerClientPairingRequest {
     pub max_runtime_mode: RuntimeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The web origin the person's client runs on, when it is a browser. The linked host then
+    /// lets that origin call it directly while this link stays active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_origin: Option<String>,
 }
 
 /// One-time client pairing code minted by the linked host for a person viewing one of its

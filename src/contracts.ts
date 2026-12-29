@@ -949,6 +949,7 @@ export interface PeerClientPairingRequest {
   scopes: AuthScope[];
   maxRuntimeMode: RuntimeMode;
   label?: string;
+  webOrigin?: string;
 }
 
 export interface PeerClientPairingGrant {
