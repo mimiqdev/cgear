@@ -9,7 +9,6 @@ import {
   FieldDescription,
   FieldLabel,
   Progress,
-  Select,
   Separator,
   Spinner,
 } from "nsh-shadcn";
@@ -20,7 +19,7 @@ import type {
   DesktopUpdater,
 } from "../runtime/desktopUpdater";
 import { UiIcon } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 import type { Tone } from "./logic";
 
 const UPDATE_CHANNEL_ITEMS: Array<{ value: DesktopUpdateChannel; title: string }> = [
@@ -278,7 +277,7 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
           <FieldLabel label="Update channel" />
           <FieldDescription label="Choose between Stable releases and Nightly preview builds on this device." />
         </FieldContent>
-        <Select
+        <UiSelect
           items={UPDATE_CHANNEL_ITEMS}
           value={state().channel}
           disabled={isBusy() || isUnsupported()}

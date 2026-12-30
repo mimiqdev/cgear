@@ -2,6 +2,7 @@ import { Storage } from "nsh";
 import { draftKey, draftPrefix } from "../runtime/storage";
 
 import type { ChatAttachment, EnvironmentId, ThreadId } from "../contracts";
+import { formatPromptPreviewWithCitations } from "./assistantCitations";
 import {
   type AttachmentUploadStatus,
   MAX_COMPOSER_ATTACHMENTS,
@@ -376,11 +377,8 @@ export function stashEntryImageCount(entry: ComposerStashEntry): number {
 }
 
 export function stashEntrySnippet(entry: ComposerStashEntry): string {
-  const collapsed = entry.prompt.replace(/\s+/g, " ").trim();
-  if (collapsed.length > 0) {
-    if (collapsed.length <= STASH_SNIPPET_MAX_CHARS) return collapsed;
-    return `${collapsed.slice(0, STASH_SNIPPET_MAX_CHARS).trimEnd()}…`;
-  }
+  const summary = formatPromptPreviewWithCitations(entry.prompt, STASH_SNIPPET_MAX_CHARS, "");
+  if (summary.length > 0) return summary;
   const imageCount =
     stashEntryImageCount(entry) +
     stashEntryMissingImageCount(entry) +

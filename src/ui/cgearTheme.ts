@@ -1,4 +1,4 @@
-import type { Theme } from "nsh";
+import { signal, type Theme } from "nsh";
 
 import type { ThemeStyle } from "../runtime";
 import { formatTokenCount } from "./tokenUsageFormat";
@@ -86,6 +86,18 @@ export const CGEAR_THEME: Theme = {
 /** The theme `setTheme` should show for a style: `null` restores nsh.json's Clean theme. */
 export function themeForStyle(style: ThemeStyle): Theme | null {
   return style === "cgear" ? CGEAR_THEME : null;
+}
+
+const _activeThemeStyle = signal<ThemeStyle>("clean");
+
+/** Reactive active theme style mirrored from the app shell for shared UI primitives. */
+export function activeThemeStyle(): ThemeStyle {
+  return _activeThemeStyle();
+}
+
+/** Updates the reactive active theme style mirrored by shared UI primitives. */
+export function setActiveThemeStyle(style: ThemeStyle): void {
+  if (_activeThemeStyle() !== style) _activeThemeStyle.set(style);
 }
 
 /** Colors of the frame, the LCD rows and the neon clusters, which no theme token covers. */

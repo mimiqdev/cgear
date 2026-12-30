@@ -9,7 +9,7 @@ import {
   createAssistantCitationFromMessage,
   type AssistantCitation,
 } from "./assistantCitations";
-import { themeForStyle } from "./cgearTheme";
+import { setActiveThemeStyle, themeForStyle } from "./cgearTheme";
 
 function makeCitation(comment?: string): AssistantCitation {
   const base = createAssistantCitationFromMessage({
@@ -94,6 +94,7 @@ function Fixture() {
 
   const applyStyle = (style: ThemeStyle, appearance: "dark" | "light") => {
     themeStyle.set(style);
+    setActiveThemeStyle(style);
     setTheme(themeForStyle(style));
     setColorScheme(appearance);
   };

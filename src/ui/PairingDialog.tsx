@@ -22,7 +22,6 @@ import {
   FieldGroup,
   FieldLabel,
   Input,
-  Select,
   Spinner,
   Switch,
   Tabs,
@@ -38,6 +37,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
+import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import {
   HoverCollapsibleTrigger,
   HoverTabsTrigger,
@@ -48,6 +48,7 @@ import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
   UiButton,
+  UiSelect,
 } from "./primitives";
 import {
   RUNTIME_MODES,
@@ -619,20 +620,35 @@ export function PairingDialog(props: PairingDialogProps) {
             }}
           >
             <TabsList
-              class={`w-full h-8 ${COMPACT_TABS_LIST_CLASS}`}
+              style={cgearChamferStyle(activeThemeStyle(), 5)}
+              class={
+                activeThemeStyle() === "cgear"
+                  ? `w-full h-8 ${COMPACT_TABS_LIST_CLASS.replace("rounded-md", "rounded-none")}`
+                  : `w-full h-8 ${COMPACT_TABS_LIST_CLASS}`
+              }
               accessibilityLabel="Pairing sections"
             >
               <HoverTabsTrigger
                 value="pair"
                 label="Pair server"
                 testID="pairing-tab-pair"
-                class={`flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`}
+                style={cgearChamferStyle(activeThemeStyle(), 4)}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? `flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS.replace("rounded-[5px]", "rounded-none")}`
+                    : `flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`
+                }
               />
               <HoverTabsTrigger
                 value="peer-links"
                 label="Peer links"
                 testID="pairing-tab-peer-links"
-                class={`flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`}
+                style={cgearChamferStyle(activeThemeStyle(), 4)}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? `flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS.replace("rounded-[5px]", "rounded-none")}`
+                    : `flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`
+                }
               />
             </TabsList>
           </Tabs>
@@ -1058,7 +1074,7 @@ export function PairingDialog(props: PairingDialogProps) {
                   <If when={brokerableTargets().length > 0}>
                     <Field class="gap-1.5">
                       <FieldLabel label="Target server" />
-                      <Select
+                      <UiSelect
                         items={peerTargetItems()}
                         value={effectivePeerTargetChoice()}
                         onValueChange={({ value }) => {
@@ -1084,7 +1100,7 @@ export function PairingDialog(props: PairingDialogProps) {
 
                   <Field class="gap-1.5">
                     <FieldLabel label="Maximum permission" />
-                    <Select
+                    <UiSelect
                       items={PEER_MODE_ITEMS}
                       value={peerMode()}
                       onValueChange={({ value }) => {

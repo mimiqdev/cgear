@@ -15,6 +15,11 @@ import {
 } from "nsh-shadcn";
 
 import type { ClientRegistry } from "../runtime";
+import {
+  assistantCitationChipLabel,
+  extractAssistantCitationPreview,
+} from "./assistantCitations";
+import { cgearChamferFrameStyles } from "./cgearTheme";
 import type { ComposerAttachmentsController } from "./composerAttachmentsController";
 import {
   type ComposerStashEntry,
@@ -120,13 +125,19 @@ export interface ComposerStashPanelProps {
 }
 
 export function ComposerStashPanel(props: ComposerStashPanelProps) {
+  const themeStyle = () => (props.isCGear ? "cgear" : "clean");
+  const cardChamfer = () => cgearChamferFrameStyles(themeStyle(), 8).outer;
+  const rowChamfer = () => cgearChamferFrameStyles(themeStyle(), 5).outer;
+  const chipChamfer = () => cgearChamferFrameStyles(themeStyle(), 4).outer;
+
   return (
     <If when={props.stash.stashPanelOpen()}>
       <Card
         testID="composer-stashed-drafts"
+        style={cardChamfer()}
         class={
           props.isCGear
-            ? "gap-1.5 rounded-[2px] border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
+            ? "gap-1.5 rounded-none border border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
             : "gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
         }
       >
@@ -171,7 +182,12 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
             <Each of={props.stash.stashedDrafts()} key={(entry: ComposerStashEntry) => entry.id}>
               {(entry, index) => (
                 <View
-                  class="flex-row items-center gap-1.5 rounded-lg border px-1.5 py-1"
+                  style={rowChamfer()}
+                  class={
+                    props.isCGear
+                      ? "flex-row items-center gap-1.5 rounded-none border px-1.5 py-1"
+                      : "flex-row items-center gap-1.5 rounded-lg border px-1.5 py-1"
+                  }
                   classList={{
                     "border-ring/60 bg-accent": props.stash.activeStashIndex() === index(),
                     "border-border/70 bg-background/70 hover:bg-accent/50":
@@ -188,9 +204,50 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
                     class="min-w-0 flex-1 justify-start rounded-sm px-1 py-0.5 hover:bg-transparent hover:opacity-85"
                     contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-1.5"
                   >
-                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                      {stashEntrySnippet(entry())}
-                    </Text>
+                    {() => {
+                      const previewParts = () => extractAssistantCitationPreview(entry().prompt);
+                      const hasCitations = () => previewParts().citations.length > 0;
+                      return (
+                        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                          <If when={hasCitations()}>
+                            <Each
+                              of={previewParts().citations.slice(0, 2)}
+                              key={(cit, cIdx) => `${cit.messageId}:${cit.start}:${cIdx}`}
+                            >
+                              {(cit, cIdx) => (
+                                <View
+                                  testID={`stashed-citation-chip-${index()}-${cIdx()}`}
+                                  style={chipChamfer()}
+                                  class={
+                                    props.isCGear
+                                      ? "max-w-36 shrink-0 flex-row items-center gap-1 rounded-none border border-border/75 bg-muted/60 px-1.5 py-0.5"
+                                      : "max-w-36 shrink-0 flex-row items-center gap-1 rounded-sm border border-border/70 bg-muted/60 px-1.5 py-0.5"
+                                  }
+                                >
+                                  <UiIcon
+                                    name="quote"
+                                    class="size-2.5 shrink-0 tint-muted-foreground"
+                                  />
+                                  <Text class="min-w-0 truncate text-[11px] text-muted-foreground">
+                                    {assistantCitationChipLabel(cit(), 28)}
+                                  </Text>
+                                </View>
+                              )}
+                            </Each>
+                            <If when={previewParts().citations.length > 2}>
+                              <Text class="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {`+${previewParts().citations.length - 2}`}
+                              </Text>
+                            </If>
+                          </If>
+                          <If when={!hasCitations() || previewParts().text !== ""}>
+                            <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                              {hasCitations() ? previewParts().text : stashEntrySnippet(entry())}
+                            </Text>
+                          </If>
+                        </View>
+                      );
+                    }}
                     <If when={(entry().pendingImageCount ?? 0) > 0}>
                       <Badge
                         variant="secondary"

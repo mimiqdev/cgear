@@ -22,7 +22,14 @@ import {
 
 import type { ChatAttachment } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import {
+  assistantCitationChipLabel,
+  extractAssistantCitationPreview,
+  joinLeadingAssistantCitations,
+  splitLeadingAssistantCitations,
+} from "./assistantCitations";
 import { classifyMediaKind, mediaKindIconName } from "./attachmentMedia";
+import { cgearChamferFrameStyles, statusMarkStyle } from "./cgearTheme";
 import { isImageAttachment } from "./composerAttachments";
 import type { ComposerAttachmentsController } from "./composerAttachmentsController";
 import { isImeComposingKeyEvent } from "./composerDraftState";
@@ -47,6 +54,11 @@ export interface ComposerQueuedStripProps {
 }
 
 export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
+  const themeStyle = () => (props.isCGear ? "cgear" : "clean");
+  const cardChamfer = () => cgearChamferFrameStyles(themeStyle(), 8).outer;
+  const chipChamfer = () => cgearChamferFrameStyles(themeStyle(), 4).outer;
+  const editInputChamfer = () => cgearChamferFrameStyles(themeStyle(), 5).outer;
+
   return (
     <If
       when={
@@ -59,9 +71,10 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
     >
       <Card
         testID="composer-queued-strip"
+        style={cardChamfer()}
         class={
           props.isCGear
-            ? "gap-1.5 rounded-[2px] border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
+            ? "gap-1.5 rounded-none border border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
             : "gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
         }
       >
@@ -178,7 +191,10 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
             class="flex flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
           >
             <View class="flex-row items-center gap-1.5">
-              <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
+              <View
+                class="size-1.5 shrink-0 rounded-full bg-amber-500"
+                style={statusMarkStyle(themeStyle(), 6)}
+              />
               <AlertTitle title="Queue paused" class="text-xs font-medium text-foreground" />
             </View>
             <UiButton
@@ -253,71 +269,168 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               <View class="gap-1 rounded-lg px-1.5 py-1 hover:bg-accent/40">
                 <View class="flex-row items-center gap-1.5">
                   <If when={props.queue.editingQueuedRunId() === entry().run.id}>
-                    <Input
-                      value={props.queue.editingQueuedText()}
-                      onChange={({ value }) =>
-                        props.queue.updateEditingQueuedText(entry().run.id, value)
-                      }
-                      onCompositionChange={({ composing, text }) => {
-                        const { ended } = props.queue.queuedEditIme.update({ composing, text });
-                        if (ended) {
-                          props.queue.updateEditingQueuedText(
-                            entry().run.id,
-                            untracked(() => props.queue.editingQueuedText()),
-                          );
-                        }
-                      }}
-                      onSubmit={() => {
-                        if (props.queue.queuedEditIme.isComposing()) return;
-                        void props.queue.saveEditQueuedRun(entry().run.id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (
-                          isImeComposingKeyEvent(event, props.queue.queuedEditIme.isComposing())
-                        ) {
-                          return;
-                        }
-                        if (event.key === "Escape") props.queue.cancelEditQueuedRun();
-                      }}
-                      autoFocus
-                      autoCapitalize="sentences"
-                      autoCorrect={false}
-                      submitBehavior="submit"
-                      disabled={props.queue.busyQueuedRunId() !== null}
-                      testID={`queued-edit-input-${entry().run.id}`}
-                      class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-                    />
-                    <If when={props.queue.busyQueuedRunId() === entry().run.id}>
-                      <View class="shrink-0 flex-row items-center gap-1">
-                        <Spinner class="size-3 text-muted-foreground" />
-                        <Text class="text-xs text-muted-foreground">Saving…</Text>
-                      </View>
-                    </If>
-                    <UiIconButton
-                      icon="check"
-                      size="xs"
-                      tone="primary"
-                      accessibilityLabel="Save queued message"
-                      disabled={
-                        props.queue.busyQueuedRunId() !== null ||
-                        props.queue.editingQueuedText().trim() === ""
-                      }
-                      testID={`queued-edit-save-${entry().run.id}`}
-                      onPress={() => void props.queue.saveEditQueuedRun(entry().run.id)}
-                    />
-                    <UiIconButton
-                      icon="x"
-                      size="xs"
-                      accessibilityLabel="Cancel editing queued message"
-                      disabled={props.queue.busyQueuedRunId() !== null}
-                      testID={`queued-edit-cancel-${entry().run.id}`}
-                      onPress={props.queue.cancelEditQueuedRun}
-                    />
+                    {() => {
+                      const splitEdit = () =>
+                        splitLeadingAssistantCitations(props.queue.editingQueuedText());
+                      const editableValue = () =>
+                        splitEdit().canEditBodySeparately
+                          ? splitEdit().body
+                          : props.queue.editingQueuedText();
+                      const updateBody = (nextValue: string) => {
+                        const current = splitEdit();
+                        const combined = current.canEditBodySeparately
+                          ? joinLeadingAssistantCitations(current.rawPrefix, nextValue)
+                          : nextValue;
+                        props.queue.updateEditingQueuedText(entry().run.id, combined);
+                      };
+                      return (
+                        <View class="flex-1 min-w-0 flex-col gap-1">
+                          <If when={splitEdit().canEditBodySeparately && splitEdit().citations.length > 0}>
+                            <View
+                              testID={`queued-edit-citations-${entry().run.id}`}
+                              class="flex-row flex-wrap items-center gap-1"
+                            >
+                              <Each
+                                of={splitEdit().citations}
+                                key={(cit, idx) => `${cit.messageId}:${cit.start}:${idx}`}
+                              >
+                                {(cit) => (
+                                  <View
+                                    style={chipChamfer()}
+                                    class={
+                                      props.isCGear
+                                        ? "max-w-52 flex-row items-center gap-1 rounded-none border border-border/75 bg-background/85 px-1.5 py-0.5"
+                                        : "max-w-52 flex-row items-center gap-1 rounded-sm border border-border/70 bg-background/85 px-1.5 py-0.5"
+                                    }
+                                  >
+                                    <UiIcon
+                                      name="quote"
+                                      class="size-2.5 shrink-0 tint-muted-foreground"
+                                    />
+                                    <Text class="min-w-0 truncate text-[11px] text-muted-foreground">
+                                      {assistantCitationChipLabel(cit(), 36)}
+                                    </Text>
+                                  </View>
+                                )}
+                              </Each>
+                            </View>
+                          </If>
+                          <View class="flex-row items-center gap-1.5">
+                            <Input
+                              value={editableValue()}
+                              onChange={({ value }) => updateBody(value)}
+                              onCompositionChange={({ composing, text }) => {
+                                const { ended } = props.queue.queuedEditIme.update({ composing, text });
+                                if (ended) {
+                                  props.queue.updateEditingQueuedText(
+                                    entry().run.id,
+                                    untracked(() => props.queue.editingQueuedText()),
+                                  );
+                                }
+                              }}
+                              onSubmit={() => {
+                                if (props.queue.queuedEditIme.isComposing()) return;
+                                void props.queue.saveEditQueuedRun(entry().run.id);
+                              }}
+                              onKeyDown={(event) => {
+                                if (
+                                  isImeComposingKeyEvent(event, props.queue.queuedEditIme.isComposing())
+                                ) {
+                                  return;
+                                }
+                                if (event.key === "Escape") props.queue.cancelEditQueuedRun();
+                              }}
+                              autoFocus
+                              autoCapitalize="sentences"
+                              autoCorrect={false}
+                              submitBehavior="submit"
+                              disabled={props.queue.busyQueuedRunId() !== null}
+                              testID={`queued-edit-input-${entry().run.id}`}
+                              style={editInputChamfer()}
+                              class={
+                                props.isCGear
+                                  ? "h-6 flex-1 min-w-0 rounded-none border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                                  : "h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                              }
+                            />
+                            <If when={props.queue.busyQueuedRunId() === entry().run.id}>
+                              <View class="shrink-0 flex-row items-center gap-1">
+                                <Spinner class="size-3 text-muted-foreground" />
+                                <Text class="text-xs text-muted-foreground">Saving…</Text>
+                              </View>
+                            </If>
+                            <UiIconButton
+                              icon="check"
+                              size="xs"
+                              tone="primary"
+                              accessibilityLabel="Save queued message"
+                              disabled={
+                                props.queue.busyQueuedRunId() !== null ||
+                                props.queue.editingQueuedText().trim() === ""
+                              }
+                              testID={`queued-edit-save-${entry().run.id}`}
+                              onPress={() => void props.queue.saveEditQueuedRun(entry().run.id)}
+                            />
+                            <UiIconButton
+                              icon="x"
+                              size="xs"
+                              accessibilityLabel="Cancel editing queued message"
+                              disabled={props.queue.busyQueuedRunId() !== null}
+                              testID={`queued-edit-cancel-${entry().run.id}`}
+                              onPress={props.queue.cancelEditQueuedRun}
+                            />
+                          </View>
+                        </View>
+                      );
+                    }}
                   </If>
                   <If when={props.queue.editingQueuedRunId() !== entry().run.id}>
-                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                      {entry().preview}
-                    </Text>
+                    <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-1.5">
+                      <If when={extractAssistantCitationPreview(entry().rawText).citations.length > 0}>
+                        <Each
+                          of={extractAssistantCitationPreview(entry().rawText).citations}
+                          key={(cit, idx) => `${cit.messageId}:${cit.start}:${idx}`}
+                        >
+                          {(cit, idx) => (
+                            <View
+                              testID={`queued-citation-chip-${entry().run.id}-${idx()}`}
+                              style={chipChamfer()}
+                              class={
+                                props.isCGear
+                                  ? "max-w-44 shrink-0 flex-row items-center gap-1 rounded-none border border-border/75 bg-background/85 px-1.5 py-0.5"
+                                  : "max-w-44 shrink-0 flex-row items-center gap-1 rounded-sm border border-border/70 bg-background/85 px-1.5 py-0.5"
+                              }
+                            >
+                              <UiIcon
+                                name="quote"
+                                class="size-2.5 shrink-0 tint-muted-foreground"
+                              />
+                              <Text class="min-w-0 truncate text-[11px] text-muted-foreground">
+                                {assistantCitationChipLabel(cit(), 36)}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </If>
+                      <If
+                        when={
+                          extractAssistantCitationPreview(entry().rawText).citations.length === 0 ||
+                          extractAssistantCitationPreview(entry().rawText).text !== ""
+                        }
+                      >
+                        <Text
+                          class={
+                            extractAssistantCitationPreview(entry().rawText).citations.length > 0
+                              ? "min-w-0 flex-1 truncate text-xs text-foreground"
+                              : "flex-1 min-w-0 truncate text-xs text-foreground"
+                          }
+                        >
+                          {extractAssistantCitationPreview(entry().rawText).citations.length > 0
+                            ? extractAssistantCitationPreview(entry().rawText).text
+                            : entry().preview}
+                        </Text>
+                      </If>
+                    </View>
                     <If when={entry().run.followsThreadSelection === false}>
                       <Text
                         testID={`queued-model-badge-${entry().run.id}`}

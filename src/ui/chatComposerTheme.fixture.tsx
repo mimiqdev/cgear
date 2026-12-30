@@ -20,7 +20,7 @@ import {
   createAssistantCitationFromMessage,
   type AssistantCitation,
 } from "./assistantCitations";
-import { themeForStyle } from "./cgearTheme";
+import { setActiveThemeStyle, themeForStyle } from "./cgearTheme";
 import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
 import { composerContextKey, getComposerSnapshot } from "./composerDraftState";
 
@@ -320,6 +320,7 @@ function ChatComposerThemeFixture() {
 
   const applyStyle = (style: ThemeStyle, appearance: "dark" | "light") => {
     registry.themeStyle.set(style);
+    setActiveThemeStyle(style);
     setTheme(themeForStyle(style));
     setColorScheme(appearance);
   };

@@ -7,7 +7,6 @@ import {
   Badge,
   Card,
   CardContent,
-  Select,
   Spinner,
 } from "nsh-shadcn";
 
@@ -17,8 +16,9 @@ import type {
   SecretRequestRespondResponse,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { cgearChamferFrameStyles } from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 import {
   buildMultiFieldSubmission,
   extractUrlHost,
@@ -251,11 +251,18 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   };
 
   const suffix = props.testIDSuffix ?? "";
+  const themeStyle = () => props.registry.themeStyle();
+  const isCGear = () => themeStyle() === "cgear";
 
   return (
     <Card
       testID={`secret-request-card-${requestId()}${suffix}`}
-      class="gap-0 overflow-hidden rounded-xl border border-amber-500/35 bg-card p-1 shadow-none"
+      style={cgearChamferFrameStyles(themeStyle(), 8).outer}
+      class={
+        isCGear()
+          ? "gap-0 overflow-hidden rounded-none border border-amber-500/35 bg-card p-1 shadow-none"
+          : "gap-0 overflow-hidden rounded-xl border border-amber-500/35 bg-card p-1 shadow-none"
+      }
     >
       <View class="flex-row min-h-9 min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
         <UiIcon name="keyRound" class="size-4 shrink-0 text-amber-500" />
@@ -266,10 +273,22 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           <Badge
             label={kindLabel() ?? ""}
             variant="secondary"
-            class="h-5 rounded-full border border-border/60 px-1.5 text-xs font-medium"
+            style={cgearChamferFrameStyles(themeStyle(), 4).outer}
+            class={
+              isCGear()
+                ? "h-5 rounded-none border border-border/60 px-1.5 text-xs font-medium"
+                : "h-5 rounded-full border border-border/60 px-1.5 text-xs font-medium"
+            }
           />
         </If>
-        <View class="flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/50 px-2 py-0.5">
+        <View
+          style={cgearChamferFrameStyles(themeStyle(), 4).outer}
+          class={
+            isCGear()
+              ? "flex-row items-center gap-1 rounded-none border border-border/60 bg-muted/50 px-2 py-0.5"
+              : "flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/50 px-2 py-0.5"
+          }
+        >
           <UiIcon name="shieldCheck" class="size-3 shrink-0 text-muted-foreground" />
           <Text class="text-xs text-muted-foreground">
             {privacyLabel()}
@@ -277,7 +296,14 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
         </View>
       </View>
 
-      <CardContent class="gap-2.5 rounded-lg border border-border bg-background px-2.5 py-2.5">
+      <CardContent
+        style={cgearChamferFrameStyles(themeStyle(), 6).outer}
+        class={
+          isCGear()
+            ? "gap-2.5 rounded-none border border-border bg-background px-2.5 py-2.5"
+            : "gap-2.5 rounded-lg border border-border bg-background px-2.5 py-2.5"
+        }
+      >
         <View class="gap-1">
           <Text class="text-sm text-muted-foreground select-text">
             {props.item().reason}
@@ -310,10 +336,11 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           <View class="flex-row min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5">
             <UiIcon name="lock" class="size-3.5 shrink-0 text-muted-foreground" />
             <View class="flex-1 min-w-40">
-              <Select
+              <UiSelect
                 items={savedSecretItems()}
                 value={selectedSecretId()}
                 disabled={submitting()}
+                themeStyle={themeStyle()}
                 placeholder="Use a saved secret…"
                 accessibilityLabel="Select a saved secret from vault"
                 onValueChange={({ value: next }) => {

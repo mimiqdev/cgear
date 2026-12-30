@@ -25,7 +25,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ThemeStyle } from "../runtime";
-import { statusMarkStyle } from "./cgearTheme";
+import { cgearChamferStyle, statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
 import { HoverView, UiIcon, UiIconButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
@@ -378,6 +378,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 {(task) => (
                   <DelegatedResultCard
                     task={task}
+                    themeStyle={props.themeStyle}
                     busy={() => props.acceptanceBusyTaskId() !== null}
                     onDecide={(state) => props.onRecordUserAcceptance(task(), state)}
                     onOpenSource={props.onOpenLeadMessage}
@@ -630,10 +631,18 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
         {/* Lead Mode segmented toggle */}
         <View class="flex-row items-center justify-between gap-3 py-0.5">
           <Text class="text-xs text-foreground">Lead Mode</Text>
-          <View class={COMPACT_SEGMENT_TRACK_CLASS}>
+          <View
+            style={cgearChamferStyle(props.themeStyle(), 5)}
+            class={
+              props.themeStyle() === "cgear"
+                ? COMPACT_SEGMENT_TRACK_CLASS.replace("rounded-md", "rounded-none")
+                : COMPACT_SEGMENT_TRACK_CLASS
+            }
+          >
             <UiButton
               variant="ghost"
               size="xs"
+              chamferPx={props.themeStyle() === "cgear" ? 4 : undefined}
               selected={props.topic().leadMode === "read_only"}
               label="Read-only"
               disabled={props.scopeBusy()}
@@ -651,6 +660,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
             <UiButton
               variant="ghost"
               size="xs"
+              chamferPx={props.themeStyle() === "cgear" ? 4 : undefined}
               selected={props.topic().leadMode === "full"}
               label="Full"
               disabled={props.scopeBusy()}

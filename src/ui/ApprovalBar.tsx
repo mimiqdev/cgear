@@ -40,7 +40,7 @@ import type {
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { resolveApprovalPresentation } from "./approvalPresentation";
-import { statusMarkStyle } from "./cgearTheme";
+import { cgearChamferFrameStyles, statusMarkStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton, HoverView, HoverDropdownMenuTrigger } from "./icons";
 import {
   attentionNotice,
@@ -958,7 +958,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
           <If when={showStandaloneTopicSwitcher()}>
             <View
               testID="approval-topic-switcher"
-              class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
+              style={cgearChamferFrameStyles(themeStyle(), 8).outer}
+              class={
+                themeStyle() === "cgear"
+                  ? "min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-none border border-border/75 bg-card px-3 py-2 shadow-none"
+                  : "min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
+              }
             >
               <View
                 testID="approval-topic-switcher-left"
@@ -1136,7 +1141,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
           <If when={notice() !== null}>
             <View
               testID="approval-attention-notice"
-              class="min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
+              style={cgearChamferFrameStyles(themeStyle(), 8).outer}
+              class={
+                themeStyle() === "cgear"
+                  ? "min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-none border border-border/75 bg-card px-3 py-2 shadow-none"
+                  : "min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
+              }
             >
               <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
                 <View
@@ -1260,7 +1270,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
               {(task) => {
                 const envId = activeEnvId();
                 return (
-                  <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs">
+                  <View
+                    style={cgearChamferFrameStyles(themeStyle(), 8).outer}
+                    class={
+                      themeStyle() === "cgear"
+                        ? "min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-none border border-border/75 bg-card px-3 py-2 shadow-none"
+                        : "min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
+                    }
+                  >
                     <View class="flex-1 min-w-0 flex-row items-center gap-2">
                       <View
                         class="size-2 shrink-0 rounded-full bg-amber-500"
@@ -2056,7 +2073,12 @@ function RequestCard(props: RequestCardProps) {
       onFocusIn={() => {
         props.tracker.focusedCardKey.set(targetKey);
       }}
-      class="min-w-0 gap-0 overflow-hidden rounded-xl border border-border/75 bg-card py-0 shadow-xs"
+      style={cgearChamferFrameStyles(themeStyle(), 8).outer}
+      class={
+        themeStyle() === "cgear"
+          ? "min-w-0 gap-0 overflow-hidden rounded-none border border-border/75 bg-card py-0 shadow-none"
+          : "min-w-0 gap-0 overflow-hidden rounded-xl border border-border/75 bg-card py-0 shadow-xs"
+      }
     >
       <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2">
         <View

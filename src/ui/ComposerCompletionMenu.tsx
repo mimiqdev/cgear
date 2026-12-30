@@ -4,6 +4,7 @@ import { Scroll, Text, View, type ScrollRef } from "nsh";
 import { Card, Separator, Spinner } from "nsh-shadcn";
 
 import type { CompletionEntry, ComposerCompletionController } from "./composerCompletionController";
+import { cgearChamferFrameStyles } from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 
 export interface ComposerCompletionMenuProps {
@@ -12,13 +13,16 @@ export interface ComposerCompletionMenuProps {
 }
 
 export function ComposerCompletionMenu(props: ComposerCompletionMenuProps) {
+  const themeStyle = () => (props.isCGear ? "cgear" : "clean");
+
   return (
     <If when={props.controller.mentionMenuOpen()}>
       <Card
         testID="composer-mention-list"
+        style={cgearChamferFrameStyles(themeStyle(), 8).outer}
         class={
           props.isCGear
-            ? "gap-0.5 rounded-[2px] border-border/85 bg-popover p-1 shadow-md"
+            ? "gap-0.5 rounded-none border border-border/85 bg-popover p-1 shadow-md"
             : "gap-0.5 rounded-xl border-border/80 bg-popover p-1 shadow-md"
         }
       >

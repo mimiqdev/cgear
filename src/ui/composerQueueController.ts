@@ -11,6 +11,7 @@ import type {
   ThreadShell,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
+import { formatPromptPreviewWithCitations } from "./assistantCitations";
 import {
   composerContextKey,
   createImeCompositionTracker,
@@ -285,13 +286,7 @@ export function createComposerQueueController(
         );
         const rawText =
           message !== undefined && message.type === "user_message" ? message.text : "";
-        const collapsed = rawText.replace(/\s+/g, " ").trim();
-        const preview =
-          collapsed === ""
-            ? "Queued message"
-            : collapsed.length > 120
-              ? `${collapsed.slice(0, 117)}…`
-              : collapsed;
+        const preview = formatPromptPreviewWithCitations(rawText, 120, "Queued message");
         const attachments = run.attachments ?? [];
         const resultRecovery =
           message?.type === "user_message" && isResultRecoveryInput(message);
@@ -317,13 +312,7 @@ export function createComposerQueueController(
       if (entry.run.id === editingId) continue;
       const draftEntry = saved[entry.run.id];
       if (draftEntry === undefined) continue;
-      const collapsed = draftEntry.text.replace(/\s+/g, " ").trim();
-      const preview =
-        collapsed === ""
-          ? "Empty draft"
-          : collapsed.length > 80
-            ? `${collapsed.slice(0, 77)}…`
-            : collapsed;
+      const preview = formatPromptPreviewWithCitations(draftEntry.text, 80, "Empty draft");
       list.push({ runId: entry.run.id, preview, saved: draftEntry });
     }
     return list;

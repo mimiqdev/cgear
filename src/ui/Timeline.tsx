@@ -1,3 +1,4 @@
+import { activeThemeStyle, cgearChamferFrameStyles, cgearChamferStyle } from "./cgearTheme";
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
@@ -3828,13 +3829,23 @@ function MessageAttachments(props: {
                 orientation="vertical"
                 size="sm"
                 state="done"
-                class="w-32 rounded-lg border-border/70 bg-background/85"
+                style={cgearChamferFrameStyles(activeThemeStyle(), 6).outer}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? "w-32 rounded-none border border-border/70 bg-background/85"
+                    : "w-32 rounded-lg border-border/70 bg-background/85"
+                }
               >
                 <AttachmentMedia
                   variant="image"
                   src={entry().src}
                   alt={entry().attachment.name}
-                  class="rounded-md bg-muted/40"
+                  style={cgearChamferStyle(activeThemeStyle(), 4)}
+                  class={
+                    activeThemeStyle() === "cgear"
+                      ? "rounded-none bg-muted/40"
+                      : "rounded-md bg-muted/40"
+                  }
                 />
                 <AttachmentContent>
                   <AttachmentTitle text={entry().attachment.name} />
@@ -3862,7 +3873,12 @@ function MessageAttachments(props: {
                 orientation="horizontal"
                 size="xs"
                 state="done"
-                class="min-w-0 max-w-56 rounded-lg border-border/70 bg-background/80"
+                style={cgearChamferFrameStyles(activeThemeStyle(), 6).outer}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? "min-w-0 max-w-56 rounded-none border border-border/70 bg-background/80"
+                    : "min-w-0 max-w-56 rounded-lg border-border/70 bg-background/80"
+                }
               >
                 <AttachmentMedia variant="icon">
                   <UiIcon
@@ -4008,10 +4024,15 @@ function UserMessageRow(props: {
           <If when={props.item().text !== ""}>
             <Bubble variant="default" align="end">
               <BubbleContent
-                class="rounded-xl border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
+                style={cgearChamferStyle(activeThemeStyle(), 8)}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? "rounded-none border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
+                    : "rounded-xl border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
+                }
                 classList={{
-                  "rounded-tr-md": props.groupedWithPrevious(),
-                  "rounded-br-md": props.groupedWithNext(),
+                  "rounded-tr-md": activeThemeStyle() !== "cgear" && props.groupedWithPrevious(),
+                  "rounded-br-md": activeThemeStyle() !== "cgear" && props.groupedWithNext(),
                 }}
               >
                 <View class="min-w-0 max-w-full gap-1.5" selectable>

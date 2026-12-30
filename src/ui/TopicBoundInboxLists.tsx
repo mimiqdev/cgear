@@ -27,6 +27,7 @@ import type {
   PullRequestState,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   ALL_PROJECTS_SENTINEL,
@@ -285,7 +286,12 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
               axis="horizontal"
               accessibilityLabel="Filter topic issues by state"
               testID="topic-issues-state-filter"
-              class={COMPACT_SEGMENT_TRACK_CLASS}
+              style={cgearChamferStyle(activeThemeStyle(), 5)}
+              class={
+                activeThemeStyle() === "cgear"
+                  ? COMPACT_SEGMENT_TRACK_CLASS.replace("rounded-md", "rounded-none")
+                  : COMPACT_SEGMENT_TRACK_CLASS
+              }
             >
               <Each of={ISSUE_STATE_OPTIONS} key={(option) => option.value}>
                 {(option) => {
@@ -296,7 +302,12 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
                       testID={`topic-issues-state-${option().value}`}
                       accessibilityLabel={`Show ${option().label} issues`}
                       onChange={() => stateFilter.set(option().value)}
-                      class="h-5 cursor-pointer items-center justify-center rounded-[5px] px-2 text-xs font-medium transition-colors"
+                      style={cgearChamferStyle(activeThemeStyle(), 4)}
+                      class={
+                        activeThemeStyle() === "cgear"
+                          ? "h-5 cursor-pointer items-center justify-center rounded-none px-2 text-xs font-medium transition-colors"
+                          : "h-5 cursor-pointer items-center justify-center rounded-[5px] px-2 text-xs font-medium transition-colors"
+                      }
                       classList={{
                         [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                         "text-muted-foreground hover:text-foreground": !active(),
@@ -620,7 +631,12 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
               axis="horizontal"
               accessibilityLabel="Filter topic pull requests by state"
               testID="topic-prs-state-filter"
-              class={COMPACT_SEGMENT_TRACK_CLASS}
+              style={cgearChamferStyle(activeThemeStyle(), 5)}
+              class={
+                activeThemeStyle() === "cgear"
+                  ? COMPACT_SEGMENT_TRACK_CLASS.replace("rounded-md", "rounded-none")
+                  : COMPACT_SEGMENT_TRACK_CLASS
+              }
             >
               <Each of={PR_STATE_OPTIONS} key={(option) => option.value}>
                 {(option) => {
@@ -631,7 +647,12 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
                       testID={`topic-prs-state-${option().value}`}
                       accessibilityLabel={`Show ${option().label} pull requests`}
                       onChange={() => stateFilter.set(option().value)}
-                      class="h-5 cursor-pointer items-center justify-center rounded-[5px] px-2 text-xs font-medium transition-colors"
+                      style={cgearChamferStyle(activeThemeStyle(), 4)}
+                      class={
+                        activeThemeStyle() === "cgear"
+                          ? "h-5 cursor-pointer items-center justify-center rounded-none px-2 text-xs font-medium transition-colors"
+                          : "h-5 cursor-pointer items-center justify-center rounded-[5px] px-2 text-xs font-medium transition-colors"
+                      }
                       classList={{
                         [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                         "text-muted-foreground hover:text-foreground": !active(),

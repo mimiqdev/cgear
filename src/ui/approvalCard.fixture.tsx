@@ -15,7 +15,7 @@ import type {
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
 import { ApprovalBar } from "./ApprovalBar";
-import { themeForStyle } from "./cgearTheme";
+import { setActiveThemeStyle, themeForStyle } from "./cgearTheme";
 import {
   anchorAttention,
   followAttention,
@@ -376,6 +376,7 @@ export default function ApprovalCardFixture() {
 
   const applyStyle = (style: "clean" | "cgear", appearance: "dark" | "light") => {
     registry.themeStyle.set(style);
+    setActiveThemeStyle(style);
     setTheme(themeForStyle(style));
     setColorScheme(appearance);
   };

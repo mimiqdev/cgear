@@ -13,11 +13,14 @@ import {
   FieldDescription,
   FieldLabel,
   Input,
+  Select,
   Switch,
   Textarea,
   Tooltip,
 } from "nsh-shadcn";
 
+import type { ThemeStyle } from "../runtime";
+import { activeThemeStyle, cgearChamferFrameStyles, cgearChamferStyle } from "./cgearTheme";
 import { createIconHover, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import type { Tone } from "./logic";
 
@@ -228,6 +231,8 @@ export interface UiButtonProps {
   ref?: (el: ViewRef | null) => void;
   variant?: ButtonVariant;
   size?: ButtonSize;
+  /** Optional chamfer corner cut in px (defaults to `CHAMFER_PX_BY_SIZE[size]`). */
+  chamferPx?: number;
   label?: string;
   leading?: JSX.Element;
   trailing?: JSX.Element;
@@ -274,7 +279,7 @@ export function UiButton(props: UiButtonProps) {
       fill,
       width: box?.width ?? null,
       height: box?.height ?? null,
-      chamferPx: CHAMFER_PX_BY_SIZE[size],
+      chamferPx: props.chamferPx ?? CHAMFER_PX_BY_SIZE[size],
       fallbackHeight: BUTTON_HEIGHT_BY_SIZE[size],
     });
   });
@@ -602,6 +607,7 @@ export interface CompactSelectProps {
   size?: "xs" | "sm";
   disabled?: boolean;
   mono?: boolean;
+  themeStyle?: ThemeStyle;
   accessibilityLabel?: string | null;
   testID?: string;
   class?: string;
@@ -620,10 +626,13 @@ const COMPACT_SELECT_GROUP_CLASS =
  * Compact desktop-IDE Select built on `nsh/base`'s native `Select`.
  * Matches T3's borderless soft-pill toolbar dropdown (`h-6`/`h-7`, `text-xs`)
  * instead of `nsh-shadcn` 0.1.5's hardcoded `h-8 text-sm border-input` form trigger.
+ * Under C-Gear, applies the unified 45° top-left + bottom-right chamfer (`c = 5px`).
  */
 export function CompactSelect(props: CompactSelectProps) {
   const ownValue = signal<string | null>(props.defaultValue ?? null);
   const triggerHover = createIconHover(() => props.disabled === true);
+  const effectiveThemeStyle = () => props.themeStyle ?? activeThemeStyle();
+  const isCGear = () => effectiveThemeStyle() === "cgear";
   const currentValue = computed(() =>
     props.value !== undefined ? props.value : ownValue(),
   );
@@ -639,7 +648,8 @@ export function CompactSelect(props: CompactSelectProps) {
     props.size === "sm" ? "h-7 gap-1.5 px-2.5 text-xs" : "h-6 gap-1 px-2 text-xs";
   const triggerClass = () =>
     [
-      "flex-row items-center justify-between rounded-md font-medium transition outline-none",
+      "flex-row items-center justify-between font-medium transition outline-none",
+      isCGear() ? "rounded-none" : "rounded-md",
       "bg-muted/85 text-foreground/90 hover:bg-accent active:opacity-85",
       "dark:bg-secondary dark:hover:bg-accent",
       "focus-visible:ring-2 focus-visible:ring-ring/50",
@@ -688,6 +698,7 @@ export function CompactSelect(props: CompactSelectProps) {
       trigger={
         <View
           class={triggerClass()}
+          style={cgearChamferStyle(effectiveThemeStyle(), 5)}
           onMouseEnter={triggerHover.onMouseEnter}
           onMouseLeave={triggerHover.onMouseLeave}
         >
@@ -713,6 +724,153 @@ export function CompactSelect(props: CompactSelectProps) {
         props.onValueChange?.({ value });
       }}
     />
+  );
+}
+
+export interface UiSelectProps {
+  items?: readonly SelectItem[];
+  value?: string | null;
+  defaultValue?: string | null;
+  placeholder?: string | null;
+  size?: "default" | "sm";
+  disabled?: boolean;
+  invalid?: boolean;
+  themeStyle?: ThemeStyle;
+  accessibilityLabel?: string | null;
+  testID?: string;
+  class?: string;
+  contentClass?: string | null;
+  onValueChange?: (event: { value: string | null }) => void;
+  onOpenChange?: (event: { open: boolean }) => void;
+}
+
+const UI_SELECT_POPUP_BASE =
+  "relative z-50 min-w-[9.5rem] rounded-md border border-border bg-popover text-popover-foreground shadow-md";
+const UI_SELECT_ITEM_CLASS =
+  "group relative flex-row w-full cursor-default items-center justify-between gap-2 rounded-sm py-1.5 px-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
+
+/**
+ * Form-density Select matching `nsh-shadcn` `Select` (`h-9`/`h-8`, `text-sm`, bordered).
+ * In Clean theme, renders `nsh-shadcn`'s `<Select>` directly (preserving default shadow,
+ * menu min-width, icon size, animation, and responsive sheet presentation on mobile).
+ * In C-Gear theme, uses a custom trigger with the unified 45° top-left + bottom-right
+ * open-notch chamfer (`c = 5px`).
+ */
+export function UiSelect(props: UiSelectProps) {
+  const ownValue = signal<string | null>(props.defaultValue ?? null);
+  const triggerHover = createIconHover(() => props.disabled === true);
+  const effectiveThemeStyle = () => props.themeStyle ?? activeThemeStyle();
+  const isCGear = () => effectiveThemeStyle() === "cgear";
+  const currentValue = computed(() =>
+    props.value !== undefined ? props.value : ownValue(),
+  );
+  const selectedTitle = computed(() => {
+    const val = currentValue();
+    if (val === null || val === undefined) return null;
+    const match = (props.items ?? []).find((item) => item.value === val);
+    return match?.title ?? null;
+  });
+  const sizeClass = () =>
+    props.size === "sm" ? "h-8 gap-1.5 px-2.5 text-sm" : "h-9 gap-2 px-3 text-sm";
+  const triggerClass = () =>
+    [
+      "flex-row items-center justify-between rounded-none border bg-transparent shadow-none outline-none transition",
+      "dark:bg-input/30 dark:hover:bg-input/50",
+      props.invalid === true ? "border-destructive" : "border-input",
+      "focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40",
+      "disabled:opacity-50",
+      sizeClass(),
+      props.class ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  const popupClass = () =>
+    props.contentClass
+      ? `${UI_SELECT_POPUP_BASE} ${props.contentClass}`
+      : UI_SELECT_POPUP_BASE;
+
+  return (
+    <If
+      when={isCGear()}
+      else={
+        <Select
+          items={props.items ? [...props.items] : undefined}
+          {...(props.value !== undefined ? { value: props.value } : {})}
+          defaultValue={props.value === undefined ? ownValue() : props.defaultValue}
+          placeholder={props.placeholder}
+          size={props.size}
+          disabled={props.disabled}
+          invalid={props.invalid}
+          accessibilityLabel={props.accessibilityLabel}
+          testID={props.testID}
+          class={props.class}
+          contentClass={props.contentClass}
+          onValueChange={(event) => {
+            if (props.value === undefined) ownValue.set(event.value);
+            props.onValueChange?.(event);
+          }}
+          onOpenChange={props.onOpenChange}
+        />
+      }
+    >
+      <BaseSelect
+        items={[...(props.items ?? [])]}
+        {...(props.value !== undefined ? { value: props.value } : {})}
+        defaultValue={props.value === undefined ? ownValue() : (props.defaultValue ?? null)}
+        placeholder={props.placeholder ?? null}
+        disabled={props.disabled === true}
+        accessibilityLabel={props.accessibilityLabel ?? null}
+        testID={props.testID}
+        presentation="popover"
+        placement="bottom"
+        align="start"
+        offset={4}
+        popupClass={popupClass()}
+        listClass="p-1"
+        groupClass={COMPACT_SELECT_GROUP_CLASS}
+        itemClass={UI_SELECT_ITEM_CLASS}
+        onOpenChange={props.onOpenChange}
+        renderItem={(entry: SelectEntry) => (
+          <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+            <Text class="min-w-0 flex-1 truncate text-sm text-popover-foreground">
+              {entry.title}
+            </Text>
+            <UiIcon
+              name="check"
+              class="size-3.5 shrink-0 tint-muted-foreground opacity-0 group-selected:opacity-100"
+            />
+          </View>
+        )}
+        trigger={
+          <View
+            class={triggerClass()}
+            style={cgearChamferFrameStyles("cgear", 5).outer}
+            onMouseEnter={triggerHover.onMouseEnter}
+            onMouseLeave={triggerHover.onMouseLeave}
+          >
+            <IconHoverScope hover={triggerHover.hovered}>
+              <Text
+                class="min-w-0 flex-1 truncate text-sm"
+                classList={{
+                  "text-muted-foreground": selectedTitle() === null,
+                  "text-foreground": selectedTitle() !== null,
+                }}
+              >
+                {selectedTitle() ?? props.placeholder ?? ""}
+              </Text>
+              <UiIcon
+                name="chevronDown"
+                class="size-3.5 shrink-0 tint-muted-foreground opacity-65"
+              />
+            </IconHoverScope>
+          </View>
+        }
+        onChange={({ value }) => {
+          if (props.value === undefined) ownValue.set(value);
+          props.onValueChange?.({ value });
+        }}
+      />
+    </If>
   );
 }
 

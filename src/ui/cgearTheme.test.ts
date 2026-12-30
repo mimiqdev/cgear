@@ -2,6 +2,7 @@ import { setTheme } from "nsh";
 import { describe, expect, test } from "nsh/test";
 
 import {
+  activeThemeStyle,
   CGEAR_CHROME,
   CGEAR_THEME,
   cgearChamferFrameStyles,
@@ -13,6 +14,7 @@ import {
   formatLcdClock,
   formatThreadCountsTooltip,
   litSegments,
+  setActiveThemeStyle,
   themeForStyle,
 } from "./cgearTheme";
 
@@ -65,6 +67,13 @@ describe("C-Gear theme", () => {
       clipPath: chamferClipPath(4),
     });
     expect(cgearChamferStyle("clean", 4)).toEqual({});
+  });
+
+  test("activeThemeStyle tracks clean and cgear switches reactively", () => {
+    setActiveThemeStyle("cgear");
+    expect(activeThemeStyle()).toBe("cgear");
+    setActiveThemeStyle("clean");
+    expect(activeThemeStyle()).toBe("clean");
   });
 });
 

@@ -26,6 +26,7 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
+import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton, HoverView } from "./icons";
 import { CompactSelect, UiButton } from "./primitives";
 import {
@@ -1030,7 +1031,12 @@ export function ModelPicker(props: ModelPickerProps) {
                           </View>
                         </View>
                         <View
-                          class="flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
+                          style={cgearChamferStyle(activeThemeStyle(), 5)}
+                          class={
+                            activeThemeStyle() === "cgear"
+                              ? "flex-row items-center gap-0.5 rounded-none bg-muted p-0.5 dark:bg-secondary"
+                              : "flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
+                          }
                           classList={{
                             "flex-wrap": !compactRow(),
                           }}
@@ -1043,6 +1049,7 @@ export function ModelPicker(props: ModelPickerProps) {
                               <UiButton
                                 variant="ghost"
                                 size="xs"
+                                chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
                                 selected={choice().selected}
                                 disabled={
                                   props.disabled === true ||
@@ -1162,7 +1169,12 @@ export function ModelPicker(props: ModelPickerProps) {
                     <ToggleGroup
                       axis="horizontal"
                       disabled={props.disabled === true || props.onSelectEffort === undefined}
-                      class="flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
+                      style={cgearChamferStyle(activeThemeStyle(), 5)}
+                      class={
+                        activeThemeStyle() === "cgear"
+                          ? "flex-row items-center gap-0.5 rounded-none bg-muted p-0.5 dark:bg-secondary"
+                          : "flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
+                      }
                       classList={{
                         "flex-wrap": optionsState().legacyEffort!.values.length > 6,
                       }}
@@ -1184,7 +1196,12 @@ export function ModelPicker(props: ModelPickerProps) {
                               accessibilityLabel={thinkingLabel(level())}
                               onChange={() => handleLegacyEffortSelect(scopeKey, level())}
                               testID={`model-picker-effort-${level()}`}
-                              class="h-6 min-w-0 cursor-pointer items-center justify-center rounded px-2 text-xs transition focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              style={cgearChamferStyle(activeThemeStyle(), 4)}
+                              class={
+                                activeThemeStyle() === "cgear"
+                                  ? "h-6 min-w-0 cursor-pointer items-center justify-center rounded-none px-2 text-xs transition focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                  : "h-6 min-w-0 cursor-pointer items-center justify-center rounded px-2 text-xs transition focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              }
                               classList={{
                                 "flex-1": compactRow(),
                                 "shrink-0": !compactRow(),
