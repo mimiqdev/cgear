@@ -97,6 +97,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
   const truncated = signal(false);
   const selectedKey = signal<string | null>(null);
   const creatingKey = signal<string | null>(null);
+  const bodyWidth = signal(0);
+  const stackPreview = computed(() => bodyWidth() > 0 && bodyWidth() < 760);
 
   const activeEnvId = computed<EnvironmentId | null>(() => {
     const active = props.registry.activeEnvironmentId();
@@ -449,8 +451,15 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
       </If>
 
       <If when={isConnected() && visibleEntries().length > 0}>
-        <View class="flex-1 min-h-0 flex-row">
-          <Scroll class="flex-1 min-w-0" contentClass="p-3 gap-3">
+        <View
+          onLayout={({ bounds }) => bodyWidth.set(bounds.size.width)}
+          class="flex-1 min-h-0"
+          classList={{
+            "flex-col": stackPreview(),
+            "flex-row": !stackPreview(),
+          }}
+        >
+          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="p-3 gap-3">
             <Each of={groups()} key={(group) => group.key}>
               {(group) => (
                 <View class="gap-1.5">
@@ -493,15 +502,18 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 "bg-accent/60": isSelected(),
                               }}
                             >
-                              <View class="pt-0.5">
+                              <View class="pt-0.5 shrink-0">
                                 <UiIcon name={iconInfo().icon} class={iconInfo().tintClass} />
                               </View>
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-xs font-medium text-foreground">
+                              <View testID={`pr-inbox-row-content-${item().number}`} class="flex-1 min-w-0 overflow-hidden gap-1">
+                                <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
+                                  <Text
+                                    testID={`pr-inbox-row-title-${item().number}`}
+                                    class="min-w-0 max-w-full shrink line-clamp-2 text-xs font-medium text-foreground"
+                                  >
                                     {item().title}
                                   </Text>
-                                  <Text class="text-xs font-mono text-muted-foreground">
+                                  <Text class="shrink-0 text-xs font-mono text-muted-foreground">
                                     {`#${item().number}`}
                                   </Text>
                                   <UiBadge label={item().projectTitle} tone="neutral" />
@@ -516,17 +528,20 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   </If>
                                 </View>
 
-                                <View class="flex-row flex-wrap items-center gap-2">
-                                  <Text class="text-[11px] font-mono text-muted-foreground">
+                                <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-2">
+                                  <Text
+                                    testID={`pr-inbox-row-branch-${item().number}`}
+                                    class="min-w-0 max-w-full shrink truncate text-[11px] font-mono text-muted-foreground"
+                                  >
                                     {`${item().headBranch} → ${item().baseBranch}`}
                                   </Text>
                                   <If when={item().author !== undefined && item().author !== ""}>
-                                    <Text class="text-[11px] text-muted-foreground">
+                                    <Text class="shrink-0 text-[11px] text-muted-foreground">
                                       {`@${item().author}`}
                                     </Text>
                                   </If>
                                   <If when={item().additions !== undefined || item().deletions !== undefined}>
-                                    <View class="flex-row items-center gap-1">
+                                    <View class="shrink-0 flex-row items-center gap-1">
                                       <Text class="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
                                         {`+${item().additions ?? 0}`}
                                       </Text>
@@ -536,7 +551,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                     </View>
                                   </If>
                                   <If when={updated() !== ""}>
-                                    <Text class="text-[11px] text-muted-foreground">
+                                    <Text class="shrink-0 text-[11px] text-muted-foreground">
                                       {updated()}
                                     </Text>
                                   </If>
@@ -568,7 +583,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 </If>
                               </View>
 
-                              <View class="shrink-0 flex-row items-center gap-1">
+                              <View testID={`pr-inbox-row-actions-${item().number}`} class="shrink-0 flex-row items-center gap-1">
                                 <UiIconButton
                                   icon="externalLink"
                                   size="xs"
@@ -607,9 +622,13 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             {(pr) => (
               <View
                 testID="pr-inbox-detail-preview"
-                class="w-[320px] shrink-0 border-l border-border bg-muted/20 p-4 flex-col gap-3"
+                class="shrink-0 border-border bg-muted/20 p-4 flex-col gap-3 overflow-hidden"
+                classList={{
+                  "w-full max-h-[55%] border-t": stackPreview(),
+                  "w-[320px] border-l": !stackPreview(),
+                }}
               >
-                <View class="flex-row items-start justify-between gap-2">
+                <View class="shrink-0 flex-row items-start justify-between gap-2">
                   <View class="flex-1 min-w-0 gap-1">
                     <Text class="text-[11px] font-mono text-muted-foreground">
                       {`${pr().repository}#${pr().number}`}
@@ -624,7 +643,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   />
                 </View>
 
-                <View class="flex-row flex-wrap items-center gap-1.5">
+                <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
                   <UiBadge label={prStateBadge(pr().state).label} tone={prStateBadge(pr().state).tone} />
                   <If when={prReviewBadge(pr().reviewState) !== null}>
                     <UiBadge
@@ -640,56 +659,56 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   </If>
                 </View>
 
-                <Separator />
+                <Separator class="shrink-0" />
 
-                <View class="gap-1.5">
-                  <Text class="text-[11px] font-medium text-muted-foreground">Project</Text>
-                  <Text class="text-xs text-foreground">{pr().projectTitle}</Text>
-                  <Text class="text-[11px] font-medium text-muted-foreground pt-1">Branches</Text>
-                  <Text class="text-xs font-mono text-foreground">{`${pr().headBranch} → ${pr().baseBranch}`}</Text>
-                  <If when={pr().author !== undefined && pr().author !== ""}>
-                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Author</Text>
-                    <Text class="text-xs text-foreground">{`@${pr().author}`}</Text>
-                  </If>
-                  <Text class="text-[11px] font-medium text-muted-foreground pt-1">Checks</Text>
-                  <Text class="text-xs tabular-nums text-foreground">
-                    {`${pr().checksPassed} passed · ${pr().checksFailed} failed · ${pr().checksPending} pending`}
-                  </Text>
-                  <If when={pr().changedFiles !== undefined}>
-                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Diff</Text>
-                    <Text class="text-xs font-mono text-foreground">
-                      {`${pr().changedFiles} files · +${pr().additions ?? 0} / -${pr().deletions ?? 0}`}
-                    </Text>
-                  </If>
-                </View>
-
-                <If when={pr().linkedThreads.length > 0}>
-                  <Separator />
+                <Scroll class="flex-1 min-h-0" contentClass="gap-3">
                   <View class="gap-1.5">
-                    <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
-                    <Each of={pr().linkedThreads} key={(t) => t.threadId}>
-                      {(thread) => (
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          label={thread().title}
-                          leading={<UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                          onPress={() => {
-                            const env = activeEnvId();
-                            if (env !== null) {
-                              props.onOpenThread(env, pr().projectId, thread().threadId);
-                            }
-                          }}
-                          class="h-7 w-full justify-start px-2 text-xs"
-                        />
-                      )}
-                    </Each>
+                    <Text class="text-[11px] font-medium text-muted-foreground">Project</Text>
+                    <Text class="text-xs text-foreground">{pr().projectTitle}</Text>
+                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Branches</Text>
+                    <Text class="text-xs font-mono text-foreground">{`${pr().headBranch} → ${pr().baseBranch}`}</Text>
+                    <If when={pr().author !== undefined && pr().author !== ""}>
+                      <Text class="text-[11px] font-medium text-muted-foreground pt-1">Author</Text>
+                      <Text class="text-xs text-foreground">{`@${pr().author}`}</Text>
+                    </If>
+                    <Text class="text-[11px] font-medium text-muted-foreground pt-1">Checks</Text>
+                    <Text class="text-xs tabular-nums text-foreground">
+                      {`${pr().checksPassed} passed · ${pr().checksFailed} failed · ${pr().checksPending} pending`}
+                    </Text>
+                    <If when={pr().changedFiles !== undefined}>
+                      <Text class="text-[11px] font-medium text-muted-foreground pt-1">Diff</Text>
+                      <Text class="text-xs font-mono text-foreground">
+                        {`${pr().changedFiles} files · +${pr().additions ?? 0} / -${pr().deletions ?? 0}`}
+                      </Text>
+                    </If>
                   </View>
-                </If>
 
-                <View class="flex-1" />
+                  <If when={pr().linkedThreads.length > 0}>
+                    <Separator />
+                    <View class="gap-1.5">
+                      <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
+                      <Each of={pr().linkedThreads} key={(t) => t.threadId}>
+                        {(thread) => (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            label={thread().title}
+                            leading={<UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />}
+                            onPress={() => {
+                              const env = activeEnvId();
+                              if (env !== null) {
+                                props.onOpenThread(env, pr().projectId, thread().threadId);
+                              }
+                            }}
+                            class="h-7 w-full justify-start px-2 text-xs"
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </Scroll>
 
-                <View class="flex-row items-center gap-2">
+                <View class="shrink-0 flex-row items-center gap-2">
                   <Button
                     variant="default"
                     size="sm"
