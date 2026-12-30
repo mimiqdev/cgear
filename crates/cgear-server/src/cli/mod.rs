@@ -2,6 +2,7 @@
 
 pub mod doctor;
 pub mod readonly_db;
+pub mod update;
 
 use std::path::Path;
 use std::process::ExitCode;

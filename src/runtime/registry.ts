@@ -98,6 +98,9 @@ import type {
   ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   SecretRequestRespondRequest,
+  ServerUpdateRequest,
+  ServerUpdateResponse,
+  ServerUpdateStatus,
   SecretRequestRespondResponse,
   ServerSettings,
   SessionId,
@@ -212,6 +215,8 @@ import {
   EnvironmentIdentityMismatchError,
   exchangePairingCode,
   fetchAdvertisedEndpoints as fetchAdvertisedEndpointsHttp,
+  fetchServerUpdateStatus as fetchServerUpdateStatusHttp,
+  triggerServerUpdate as triggerServerUpdateHttp,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
@@ -4021,6 +4026,28 @@ export class ClientRegistry {
     return fetchAdvertisedEndpointsHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
+    );
+  }
+
+  async fetchServerUpdateStatus(
+    environmentId: EnvironmentId,
+  ): Promise<ServerUpdateStatus> {
+    const connection = this.requireConnection(environmentId);
+    return fetchServerUpdateStatusHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async triggerServerUpdate(
+    environmentId: EnvironmentId,
+    body?: ServerUpdateRequest,
+  ): Promise<ServerUpdateResponse> {
+    const connection = this.requireConnection(environmentId);
+    return triggerServerUpdateHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
     );
   }
 

@@ -118,6 +118,9 @@ import type {
   SecretRequestRespondRequest,
   SecretRequestRespondResponse,
   ServerSettings,
+  ServerUpdateRequest,
+  ServerUpdateResponse,
+  ServerUpdateStatus,
   SessionId,
   ShellStreamMessage,
   StorageCleanupReport,
@@ -649,6 +652,7 @@ async function requestE2eTunnel(
   serverPublicKey: string,
   init: RequestInit,
   allowSessionRetry = true,
+  timeoutMs = HTTP_TIMEOUT_MS,
 ): Promise<E2eHttpResponse> {
   if (!isE2eCryptoAvailable()) {
     throw new E2eCryptoUnavailableError();
@@ -686,6 +690,7 @@ async function requestE2eTunnel(
           assertSameOriginResponse(tunnelUrl, res);
           return { response: res, outerText: await res.text() };
         },
+        timeoutMs,
       );
       if (!response.ok) {
         const httpErr = buildHttpError(response.status, response.statusText, outerText);
@@ -697,7 +702,7 @@ async function requestE2eTunnel(
           response.status === 409 &&
           (httpErr.code === "e2e_session_unknown" || httpErr.code === "e2e_session_expired")
         ) {
-          return requestE2eTunnel(parsedUrl, serverPublicKey, init, false);
+          return requestE2eTunnel(parsedUrl, serverPublicKey, init, false, timeoutMs);
         }
         throw httpErr;
       }
@@ -732,6 +737,7 @@ async function requestE2eTunnel(
       assertSameOriginResponse(tunnelUrl, res);
       return { response: res, outerText: await res.text() };
     },
+    timeoutMs,
   );
   if (!response.ok) {
     throw buildHttpError(response.status, response.statusText, outerText);
@@ -749,7 +755,11 @@ async function requestE2eTunnel(
   return result.response;
 }
 
-async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  init: RequestInit,
+  timeoutMs = HTTP_TIMEOUT_MS,
+): Promise<T> {
   let parsedUrl: URL | null = null;
   try {
     parsedUrl = new URL(url);
@@ -763,7 +773,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
     serverPublicKey !== undefined &&
     shouldTunnelHttp(parsedUrl.pathname, init.method ?? "GET")
   ) {
-    const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, init);
+    const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, init, true, timeoutMs);
     const bodyText =
       innerResp.bodyEncoding === "base64"
         ? utf8Decoder.decode(base64Decode(innerResp.body))
@@ -788,6 +798,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
       assertSameOriginResponse(url, res);
       return { response: res, text: await res.text() };
     },
+    timeoutMs,
   );
   if (!response.ok) {
     throw buildHttpError(response.status, response.statusText, text);
@@ -3235,6 +3246,34 @@ export async function fetchAdvertisedEndpoints(
     getInit(token),
   );
   return expectRecord<AdvertisedEndpointsResponse>(payload, "advertised endpoints");
+}
+
+const SERVER_UPDATE_CHECK_TIMEOUT_MS = 30_000;
+const SERVER_UPDATE_INSTALL_TIMEOUT_MS = 240_000;
+
+export async function fetchServerUpdateStatus(
+  baseUrl: string,
+  token: string,
+): Promise<ServerUpdateStatus> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/server/update"),
+    getInit(token),
+    SERVER_UPDATE_CHECK_TIMEOUT_MS,
+  );
+  return expectRecord<ServerUpdateStatus>(payload, "server update status");
+}
+
+export async function triggerServerUpdate(
+  baseUrl: string,
+  token: string,
+  body?: ServerUpdateRequest,
+): Promise<ServerUpdateResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/server/update"),
+    postJsonInit(token, body ?? {}),
+    SERVER_UPDATE_INSTALL_TIMEOUT_MS,
+  );
+  return expectRecord<ServerUpdateResponse>(payload, "server update response");
 }
 
 export async function updateEnvironmentName(

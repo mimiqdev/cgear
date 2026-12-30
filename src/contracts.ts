@@ -2691,6 +2691,25 @@ export interface AdvertisedEndpointsResponse {
   endpoints: AdvertisedEndpoint[];
 }
 
+export interface ServerUpdateStatus {
+  currentVersion: string;
+  latestVersion?: string | null;
+  updateAvailable: boolean;
+  canSelfRestart: boolean;
+  target: string;
+}
+
+export interface ServerUpdateRequest {
+  version?: string;
+}
+
+export interface ServerUpdateResponse {
+  previousVersion: string;
+  targetVersion: string;
+  updated: boolean;
+  restarting: boolean;
+}
+
 // --- settings.rs ---
 
 export interface ServerSettings {

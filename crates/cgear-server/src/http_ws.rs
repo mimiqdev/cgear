@@ -87,6 +87,8 @@ pub struct AppState {
     pub identity: Arc<ServerIdentity>,
     pub e2e_replay_cache: Arc<E2eReplayCache>,
     pub http_e2e_sessions: Arc<HttpE2eSessionStore>,
+    pub update_lock: Arc<crate::updater::UpdateLock>,
+    pub self_update_policy: crate::updater::SelfUpdatePolicy,
 }
 
 impl AppState {
@@ -223,7 +225,14 @@ impl AppState {
             identity,
             e2e_replay_cache: Arc::new(E2eReplayCache::default()),
             http_e2e_sessions: Arc::new(HttpE2eSessionStore::default()),
+            update_lock: Arc::new(crate::updater::UpdateLock::new()),
+            self_update_policy: crate::updater::SelfUpdatePolicy::default(),
         }
+    }
+
+    pub fn with_self_update_policy(mut self, policy: crate::updater::SelfUpdatePolicy) -> Self {
+        self.self_update_policy = policy;
+        self
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
@@ -2424,10 +2433,138 @@ async fn get_environment_endpoints(
     Ok(Json(response))
 }
 
+async fn get_server_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<cgear_contracts::ServerUpdateStatus> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let config = state
+        .self_update_policy
+        .resolve_config(
+            &state.version,
+            state.state_dir.as_deref(),
+            state.web_dir.as_deref(),
+        )
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    let can_self_restart = state.self_update_policy.can_self_restart();
+    let result = crate::updater::check_for_update(config, None)
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "update_check_failed",
+                format!("{err:#}"),
+                true,
+            )
+        })?;
+    Ok(Json(cgear_contracts::ServerUpdateStatus {
+        current_version: result.current_version,
+        latest_version: result.latest_version,
+        update_available: result.update_available,
+        can_self_restart,
+        target: result.target,
+    }))
+}
+
+async fn post_server_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<cgear_contracts::ServerUpdateResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    if session.max_runtime_mode != RuntimeMode::FullAccess
+        || state.orchestrator.config().host_max_runtime_mode != RuntimeMode::FullAccess
+    {
+        return Err(ApiError::from_auth(AuthError::Forbidden));
+    }
+
+    let req: cgear_contracts::ServerUpdateRequest =
+        if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+            cgear_contracts::ServerUpdateRequest::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|err| {
+                ApiError::bad_request(format!("Invalid update request body: {err}"))
+            })?
+        };
+    if let Some(ref version) = req.version {
+        crate::updater::validate_version_tag(version)
+            .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    }
+
+    let Some(guard) = state.update_lock.try_acquire_owned() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update_in_progress",
+            "A server update is already in progress.",
+            true,
+        ));
+    };
+
+    let config = state
+        .self_update_policy
+        .resolve_config(
+            &state.version,
+            state.state_dir.as_deref(),
+            state.web_dir.as_deref(),
+        )
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+
+    let can_self_restart = state.self_update_policy.can_self_restart();
+    let spawn_restart = state.self_update_policy.spawn_restart;
+    let requested_version = req.version;
+
+    let (result, restarting) = tokio::task::spawn_blocking(move || {
+        // Hold the lock inside the blocking task so client disconnects cannot
+        // release it while the install is running; when restarting, move it into
+        // the delayed-restart thread so the 1.5s grace window stays locked too.
+        let result = crate::updater::perform_update_blocking(
+            &config,
+            requested_version.as_deref(),
+        )?;
+        let mut restarting = result.updated && can_self_restart;
+        if restarting
+            && spawn_restart
+            && let Err(err) = crate::updater::schedule_delayed_restart(guard)
+        {
+            tracing::warn!(error = %err, "update installed but failed to schedule delayed restart");
+            restarting = false;
+        }
+        Ok::<_, anyhow::Error>((result, restarting))
+    })
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update_failed",
+            format!("update install task panicked: {err}"),
+            false,
+        )
+    })?
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update_failed",
+            format!("{err:#}"),
+            false,
+        )
+    })?;
+
+    Ok(Json(cgear_contracts::ServerUpdateResponse {
+        previous_version: result.previous_version,
+        target_version: result.target_version,
+        updated: result.updated,
+        restarting,
+    }))
+}
+
 fn build_inner_router(state: AppState) -> Router {
     Router::new()
         .route("/api/environment", get(get_environment).patch(patch_environment))
         .route("/api/environment/endpoints", get(get_environment_endpoints))
+        .route(
+            "/api/server/update",
+            get(get_server_update).post(post_server_update),
+        )
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route(
             "/api/rpc/dispatch",

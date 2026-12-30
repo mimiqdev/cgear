@@ -56,6 +56,8 @@ enum Commands {
     Revoke(RevokeArgs),
     /// Pair this server with a remote peer using a single-use invite code.
     PeerPair(PeerPairArgs),
+    /// Check for or install a verified cgear server release update.
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -172,6 +174,22 @@ struct PeerPairArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Release tag to check or install (e.g. v0.2.0). Defaults to latest GitHub Release.
+    #[arg(long)]
+    version: Option<String>,
+    /// Check for an available update without downloading or replacing files.
+    #[arg(long)]
+    check: bool,
+    /// Restart managed systemd user `cgear.service` after replacing the binary.
+    #[arg(long)]
+    restart: bool,
+    /// Emit machine-readable JSON to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
 fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, String> {
     runtime_mode_from_str(raw).ok_or_else(|| {
         format!(
@@ -261,6 +279,13 @@ fn main() -> ExitCode {
             };
             from_result(rt.block_on(run_peer_pair(data_dir, args)))
         }
+        Commands::Update(args) => cli::update::run_update(
+            &data_dir,
+            args.version.as_deref(),
+            args.check,
+            args.restart,
+            args.json,
+        ),
     };
     outcome.into_exit_code()
 }
