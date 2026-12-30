@@ -17,7 +17,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import { UiIcon, HoverButton } from "./icons";
-import { CompactSelect, UiErrorBanner } from "./primitives";
+import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
 import { buildAutoTurnBudgetItems, isTopicArchived } from "./topicOverviewHelpers";
 import {
   formatLeadModeLabel,
@@ -501,12 +501,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                           </Text>
                         </View>
                       </View>
-                      <Button
-                        variant="ghost"
+                      <UiButton
+                        variant="danger"
                         size="xs"
                         label="Revoke"
                         disabled={props.scopeBusy()}
-                        class="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                        class="px-2.5"
                         testID={`topic-ask-grant-revoke-${grant().id}`}
                         onPress={() => props.onRevokeAskGrant?.(grant().id)}
                       />

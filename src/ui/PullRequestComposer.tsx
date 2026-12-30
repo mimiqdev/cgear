@@ -18,7 +18,7 @@ import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
   GHOST_TOOLBAR_BUTTON_CLASS,
-  PRIMARY_ACTION_BUTTON_CLASS,
+  UiButton,
   UiErrorBanner,
   UiTooltip,
 } from "./primitives";
@@ -207,19 +207,20 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                   onPress={() => open.set(false)}
                 />
-                <Button
+                <UiButton
                   size="xs"
-                  variant="default"
+                  variant="primary"
+                  leading={
+                    submitting() ? (
+                      <Spinner class="size-3" accessibilityLabel="Posting comment" />
+                    ) : undefined
+                  }
                   label={submitting() ? "Posting…" : "Post comment"}
                   disabled={!canSubmitComment()}
                   testID="pr-comment-submit"
-                  class={`h-6 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
+                  class="px-2.5"
                   onPress={() => void submitComment()}
-                >
-                  <If when={submitting()}>
-                    <Spinner class="size-3" accessibilityLabel="Posting comment" />
-                  </If>
-                </Button>
+                />
               </View>
             </View>
           </If>
@@ -269,19 +270,20 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                     class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                     onPress={() => open.set(false)}
                   />
-                  <Button
+                  <UiButton
                     size="xs"
-                    variant="default"
+                    variant="primary"
+                    leading={
+                      submitting() ? (
+                        <Spinner class="size-3" accessibilityLabel="Submitting review" />
+                      ) : undefined
+                    }
                     label={submitting() ? "Submitting…" : "Submit review"}
                     disabled={!canSubmitReview()}
                     testID="pr-review-submit"
-                    class={`h-6 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
+                    class="px-2.5"
                     onPress={() => void submitReview()}
-                  >
-                    <If when={submitting()}>
-                      <Spinner class="size-3" accessibilityLabel="Submitting review" />
-                    </If>
-                  </Button>
+                  />
                 </View>
               </View>
             </View>

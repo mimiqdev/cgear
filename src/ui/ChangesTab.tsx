@@ -136,8 +136,8 @@ import {
   COMPACT_TABS_TRIGGER_CLASS,
   CompactSelect,
   GHOST_TOOLBAR_BUTTON_CLASS,
-  PRIMARY_ACTION_BUTTON_CLASS,
   UiBadge,
+  UiButton,
   UiErrorBanner,
   UiTooltip,
 } from "./primitives";
@@ -3065,14 +3065,14 @@ export function ChangesTab(props: ChangesTabProps) {
                   testID="vcs-new-branch-input"
                   class={`flex-1 min-w-0 font-mono ${COMPACT_INPUT_CLASS}`}
                 />
-                <Button
+                <UiButton
                   size="xs"
-                  variant="default"
+                  variant="primary"
                   label={branchBusy() ? "Creating…" : "Create"}
                   disabled={branchBusy() || newBranchName().trim() === ""}
                   onPress={() => void createBranch()}
                   testID="vcs-new-branch-submit"
-                  class={`h-7 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
+                  class="h-7 px-2.5"
                 />
               </View>
             </If>
@@ -3293,9 +3293,18 @@ export function ChangesTab(props: ChangesTabProps) {
                         class="min-w-[116px] max-w-[172px]"
                       />
                       <View class="flex-1" />
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="default"
+                        variant="primary"
+                        leading={
+                          commitBusy() ? (
+                            <UiIcon
+                              name="refresh"
+                              motion="spin"
+                              class="size-3 shrink-0 tint-sky-700 dark:tint-sky-300"
+                            />
+                          ) : undefined
+                        }
                         label={stackedActionLabel(stackedAction(), commitBusy())}
                         disabled={
                           commitBusy() ||
@@ -3304,12 +3313,8 @@ export function ChangesTab(props: ChangesTabProps) {
                         }
                         onPress={() => void runStackedAction()}
                         testID="vcs-commit-submit"
-                        class={`h-6 px-3 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
-                      >
-                        <If when={commitBusy()}>
-                          <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-primary-foreground" />
-                        </If>
-                      </Button>
+                        class="px-3"
+                      />
                     </View>
                     <If when={hasFeatureSelection()}>
                       <Button

@@ -1,11 +1,14 @@
 import type { JSX, StyleProp, ViewStyle } from "nsh";
-import { computed, signal, Text, View } from "nsh";
-import { Select as BaseSelect, type SelectEntry, type SelectItem } from "nsh/base";
+import { colorScheme, computed, Image, signal, Text, untracked, View } from "nsh";
+import {
+  Button as BaseButton,
+  Select as BaseSelect,
+  type SelectEntry,
+  type SelectItem,
+} from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
-  type ButtonVariant as ShadcnButtonVariant,
   Field,
   FieldDescription,
   FieldLabel,
@@ -45,35 +48,159 @@ export const COMPACT_TABS_TRIGGER_CLASS =
 export const COMPACT_INPUT_CLASS =
   "h-7 rounded-md border border-border bg-background px-2.5 py-1 text-xs md:text-xs text-foreground shadow-none placeholder:text-muted-foreground/80 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/35 dark:bg-secondary/50";
 
-/** Shared primary action button polish: crisp monochrome ink enabled, clean neutral muted disabled. */
+/** Shared primary action button polish: borderless low-opacity soft sky fill, calm disabled state. */
 export const PRIMARY_ACTION_BUTTON_CLASS =
-  "border border-transparent bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 active:opacity-85 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100";
+  "rounded-none border-0 border-transparent bg-sky-600/12 text-sky-700 shadow-none hover:bg-sky-600/20 active:opacity-85 disabled:bg-muted/70 disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100 dark:bg-sky-400/16 dark:text-sky-300 dark:hover:bg-sky-400/24";
+
+/** Shared success/merge action button polish: borderless low-opacity soft emerald fill. */
+export const SUCCESS_ACTION_BUTTON_CLASS =
+  "rounded-none border-0 border-transparent bg-emerald-600/12 text-emerald-700 shadow-none hover:bg-emerald-600/20 active:opacity-85 disabled:bg-muted/70 disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100 dark:bg-emerald-500/16 dark:text-emerald-300 dark:hover:bg-emerald-500/24";
+
+/** Shared danger action button polish: borderless low-opacity soft red fill. */
+export const DANGER_ACTION_BUTTON_CLASS =
+  "rounded-none border-0 border-transparent bg-red-600/10 text-red-700 shadow-none hover:bg-red-600/18 active:opacity-85 disabled:bg-muted/70 disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100 dark:bg-red-500/14 dark:text-red-300 dark:hover:bg-red-500/22";
 
 /** Shared calm toolbar ghost button classes (secondary chrome stays muted until hover). */
 export const GHOST_TOOLBAR_BUTTON_CLASS =
-  "border-transparent bg-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground active:opacity-80";
+  "border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground active:opacity-80";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+export type ButtonVariant = "primary" | "success" | "secondary" | "ghost" | "danger";
+export type ChamferedButtonVariant = "primary" | "success" | "danger";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";
 
-function mapButtonVariant(variant: ButtonVariant | undefined): ShadcnButtonVariant {
+export const CHAMFER_PX_BY_SIZE: Readonly<Record<ButtonSize, number>> = {
+  xs: 5,
+  sm: 6,
+  md: 7,
+  lg: 8,
+};
+
+export const BUTTON_HEIGHT_BY_SIZE: Readonly<Record<ButtonSize, number>> = {
+  xs: 24,
+  sm: 28,
+  md: 32,
+  lg: 36,
+};
+
+export interface ChamferFillPalette {
+  readonly rest: string;
+  readonly hover: string;
+  readonly disabled: string;
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function isChamferedButtonVariant(
+  variant: ButtonVariant | undefined,
+): variant is ChamferedButtonVariant {
+  return variant === "primary" || variant === "success" || variant === "danger";
+}
+
+/**
+ * 45° diagonal chamfer polygon (top-left + bottom-right cuts) for a pixel box.
+ * Clamps the chamfer inset to half the shortest dimension so tiny buttons never self-intersect.
+ */
+export function diagonalChamferPoints(
+  width: number,
+  height: number,
+  chamferPx: number,
+): string {
+  const w = Math.max(1, round1(width));
+  const h = Math.max(1, round1(height));
+  const c = Math.max(0, round1(Math.min(chamferPx, w / 2, h / 2)));
+  return `${c},0 ${w},0 ${w},${round1(h - c)} ${round1(w - c)},${h} 0,${h} 0,${c}`;
+}
+
+export function resolveChamferFillPalette(
+  variant: ChamferedButtonVariant,
+  scheme: "light" | "dark",
+): ChamferFillPalette {
+  if (scheme === "dark") {
+    switch (variant) {
+      case "primary":
+        return {
+          rest: "rgba(56, 189, 248, 0.16)",
+          hover: "rgba(56, 189, 248, 0.24)",
+          disabled: "rgba(161, 161, 170, 0.12)",
+        };
+      case "success":
+        return {
+          rest: "rgba(16, 185, 129, 0.16)",
+          hover: "rgba(16, 185, 129, 0.24)",
+          disabled: "rgba(161, 161, 170, 0.12)",
+        };
+      case "danger":
+        return {
+          rest: "rgba(239, 68, 68, 0.14)",
+          hover: "rgba(239, 68, 68, 0.22)",
+          disabled: "rgba(161, 161, 170, 0.12)",
+        };
+    }
+  }
   switch (variant) {
     case "primary":
-      return "default";
+      return {
+        rest: "rgba(2, 132, 199, 0.12)",
+        hover: "rgba(2, 132, 199, 0.20)",
+        disabled: "rgba(113, 113, 122, 0.10)",
+      };
+    case "success":
+      return {
+        rest: "rgba(5, 150, 105, 0.12)",
+        hover: "rgba(5, 150, 105, 0.20)",
+        disabled: "rgba(113, 113, 122, 0.10)",
+      };
     case "danger":
-      return "destructive";
-    case "ghost":
-      return "ghost";
-    case "secondary":
-    case undefined:
-      return "outline";
+      return {
+        rest: "rgba(220, 38, 38, 0.10)",
+        hover: "rgba(220, 38, 38, 0.18)",
+        disabled: "rgba(113, 113, 122, 0.10)",
+      };
   }
+}
+
+export function diagonalChamferSvgUri(options: {
+  fill: string;
+  width?: number | null;
+  height?: number | null;
+  chamferPx?: number;
+  fallbackWidth?: number;
+  fallbackHeight?: number;
+}): string {
+  const measured =
+    typeof options.width === "number" &&
+    options.width > 0 &&
+    typeof options.height === "number" &&
+    options.height > 0;
+  const w = measured ? options.width! : (options.fallbackWidth ?? 96);
+  const h = measured ? options.height! : (options.fallbackHeight ?? 28);
+  const c = options.chamferPx ?? 6;
+  const points = diagonalChamferPoints(w, h, c);
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${round1(w)} ${round1(h)}' preserveAspectRatio='none'><polygon points='${points}' fill='${options.fill}'/></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+export function resolveUiButtonTextColorClass(
+  variant: ButtonVariant | undefined,
+  disabled: boolean,
+  selected: boolean,
+): string {
+  if (disabled && isChamferedButtonVariant(variant)) return "text-muted-foreground";
+  if (variant === "primary") return "text-sky-700 dark:text-sky-300";
+  if (variant === "success") return "text-emerald-700 dark:text-emerald-300";
+  if (variant === "danger") return "text-red-700 dark:text-red-300";
+  if (selected) return "text-foreground";
+  if (variant === "ghost") return "text-muted-foreground group-hover:text-foreground";
+  return "text-foreground";
 }
 
 export interface UiButtonProps {
   variant?: ButtonVariant;
   size?: ButtonSize;
   label?: string;
+  leading?: JSX.Element;
   children?: JSX.Element;
   onPress?: () => void;
   disabled?: boolean;
@@ -89,17 +216,90 @@ export interface UiButtonProps {
 export function UiButton(props: UiButtonProps) {
   const isDisabled = () => Boolean(props.disabled || props.busy);
   const iconHover = createIconHover(isDisabled);
-  const baseClass = () =>
-    props.class
-      ? `flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45 ${props.class}`
-      : "flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45";
+  const measuredSize = signal<{ width: number; height: number } | null>(null);
+  const resolvedSize = (): ButtonSize => props.size ?? "md";
+  const chamfered = () => isChamferedButtonVariant(props.variant);
+
+  const chamferSvg = computed(() => {
+    const variant = props.variant;
+    if (!isChamferedButtonVariant(variant)) return "";
+    const palette = resolveChamferFillPalette(variant, colorScheme());
+    const fill = isDisabled()
+      ? palette.disabled
+      : iconHover.hovered()
+        ? palette.hover
+        : palette.rest;
+    const size = resolvedSize();
+    const box = measuredSize();
+    return diagonalChamferSvgUri({
+      fill,
+      width: box?.width ?? null,
+      height: box?.height ?? null,
+      chamferPx: CHAMFER_PX_BY_SIZE[size],
+      fallbackHeight: BUTTON_HEIGHT_BY_SIZE[size],
+    });
+  });
+
+  const textSizeClass = () => {
+    const size = resolvedSize();
+    if (size === "xs" || size === "sm") return "text-xs";
+    return "text-sm";
+  };
+
+  const sizeClass = () => {
+    switch (resolvedSize()) {
+      case "xs":
+        return "h-6 gap-1 px-2 text-xs";
+      case "sm":
+        return "h-7 gap-1.5 px-2.5 text-xs";
+      case "md":
+        return "h-8 gap-1.5 px-3 text-sm";
+      case "lg":
+        return "h-9 gap-2 px-4 text-sm";
+    }
+  };
+
+  const variantClass = () => {
+    const variant = props.variant;
+    if (isChamferedButtonVariant(variant)) {
+      return `rounded-none border-0 border-transparent bg-transparent shadow-none disabled:opacity-100 ${resolveUiButtonTextColorClass(variant, isDisabled(), props.selected === true)}`;
+    }
+    if (props.selected === true) {
+      return "rounded-md border-0 border-transparent bg-accent text-foreground shadow-none disabled:opacity-45";
+    }
+    if (variant === "ghost") {
+      return "rounded-md border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground disabled:opacity-45";
+    }
+    return "rounded-md border-0 border-transparent bg-muted/70 text-foreground shadow-none hover:bg-accent disabled:opacity-45";
+  };
+
+  const rootClass = () =>
+    [
+      "group relative shrink-0 flex-row items-center justify-center font-medium transition select-none active:opacity-85 outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+      sizeClass(),
+      variantClass(),
+      props.mono === true ? "font-mono" : "",
+      props.class ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+  const labelClass = () =>
+    [
+      "leading-none font-medium whitespace-nowrap",
+      textSizeClass(),
+      props.mono === true ? "font-mono" : "",
+      resolveUiButtonTextColorClass(props.variant, isDisabled(), props.selected === true),
+    ]
+      .filter(Boolean)
+      .join(" ");
+
   return (
-    <Button
-      variant={mapButtonVariant(props.variant)}
-      size={props.size === "lg" ? "lg" : props.size === "xs" ? "xs" : "sm"}
-      label={props.label}
+    <BaseButton
       disabled={isDisabled()}
-      accessibilityLabel={props.accessibilityLabel}
+      selected={props.selected}
+      busy={props.busy}
+      accessibilityLabel={props.accessibilityLabel ?? props.label ?? null}
       accessibilityState={{
         selected: props.selected,
         busy: props.busy,
@@ -108,38 +308,43 @@ export function UiButton(props: UiButtonProps) {
       onPress={props.onPress}
       onMouseEnter={iconHover.onMouseEnter}
       onMouseLeave={iconHover.onMouseLeave}
+      onLayout={(event) => {
+        if (!chamfered()) return;
+        const w = Math.round(event.bounds.size.width);
+        const h = Math.round(event.bounds.size.height);
+        const prev = untracked(measuredSize);
+        if (w > 0 && h > 0 && (prev?.width !== w || prev?.height !== h)) {
+          measuredSize.set({ width: w, height: h });
+        }
+      }}
       style={props.style}
       testID={props.testID}
-      class={baseClass()}
-      classList={{
-        "h-6 gap-1 px-2 text-xs": props.size === "xs",
-        "h-7 gap-1.5 px-2.5 text-xs": props.size === "sm",
-        "h-8 gap-1.5 px-3 text-sm": props.size === "md" || props.size === undefined,
-        "h-9 gap-2 px-4 text-sm": props.size === "lg",
-        "font-mono": props.mono === true,
-        "border-transparent shadow-xs disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100":
-          props.variant === "primary",
-        "border-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground":
-          props.variant === "ghost" && props.selected !== true,
-        "border-transparent shadow-xs":
-          props.variant === "danger",
-        "border-border/80 bg-background text-foreground shadow-none hover:bg-accent/70 dark:bg-secondary/70 dark:hover:bg-accent":
-          (props.variant === "secondary" || props.variant === undefined) &&
-          props.selected !== true,
-        "border-transparent bg-accent text-foreground":
-          props.selected === true &&
-          props.variant !== "primary" &&
-          props.variant !== "danger",
-      }}
+      class={rootClass()}
     >
-      <If when={props.children !== undefined}>
-        <IconHoverScope hover={iconHover.hovered}>
-          <View class="flex-row items-center justify-center gap-1.5">
+      <If when={chamfered()}>
+        <Image
+          src={chamferSvg()}
+          importantForAccessibility="no"
+          class="pointer-events-none absolute inset-0"
+          style={{ width: "100%", height: "100%", objectFit: "fill" }}
+        />
+      </If>
+      <IconHoverScope hover={iconHover.hovered}>
+        <If when={props.leading !== undefined}>
+          <View class="relative shrink-0 flex-row items-center justify-center">
+            {props.leading}
+          </View>
+        </If>
+        <If when={props.label !== undefined}>
+          <Text class={`relative ${labelClass()}`}>{props.label}</Text>
+        </If>
+        <If when={props.children !== undefined}>
+          <View class="relative flex-row items-center justify-center gap-1.5">
             {props.children}
           </View>
-        </IconHoverScope>
-      </If>
-    </Button>
+        </If>
+      </IconHoverScope>
+    </BaseButton>
   );
 }
 

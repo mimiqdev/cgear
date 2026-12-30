@@ -38,7 +38,7 @@ import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuick
 import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import { prCiBadge, prReviewBadge, prStateBadge } from "./inboxLogic";
 import { describeError } from "./logic";
-import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import { PullRequestCodeTab } from "./PullRequestCodeTab";
@@ -1034,8 +1034,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           const reviewBadge = () => prReviewBadge(pr().reviewState);
           const activeWatching = () => Boolean(activeLinkedPr()?.watch);
           const updatedLabel = () => formatRelativeTime(pr().updatedAt);
-          const canMerge = () =>
-            canMutatePr() && pr().state === "open" && !isArchived() && !mergeBusy();
+          const showMergeButton = () =>
+            canMutatePr() && pr().state === "open" && !isArchived();
+          const canMerge = () => showMergeButton() && !mergeBusy();
           const hasDiffStat = () =>
             pr().changedFiles !== undefined ||
             pr().additions !== undefined ||
@@ -1140,7 +1141,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                   {/* Right controls: Primary action/state badge + Refresh + Overflow Menu */}
                   <View class="shrink-0 flex-row items-center gap-1">
                     <If
-                      when={canMerge()}
+                      when={showMergeButton()}
                       else={
                         <View
                           class={`h-6 flex-row items-center gap-1 rounded-full border px-2 ${stateVisual().badgeClass}`}
@@ -1153,9 +1154,14 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         </View>
                       }
                     >
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant={mergeConfirmArmed() ? "destructive" : "default"}
+                        variant={mergeConfirmArmed() ? "danger" : "success"}
+                        leading={
+                          mergeBusy() ? (
+                            <Spinner class="size-3" accessibilityLabel="Merging pull request" />
+                          ) : undefined
+                        }
                         label={
                           mergeBusy()
                             ? "Merging…"
@@ -1164,14 +1170,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                               : `${mergeMethodLabel(mergeMethod())} & merge`
                         }
                         disabled={!canMerge()}
+                        busy={mergeBusy()}
                         testID="pr-merge-submit"
-                        class="h-6 px-2.5 text-xs"
+                        class="px-2.5"
                         onPress={() => void triggerMerge()}
-                      >
-                        <If when={mergeBusy()}>
-                          <Spinner class="size-3" accessibilityLabel="Merging pull request" />
-                        </If>
-                      </Button>
+                      />
                     </If>
 
                     <UiTooltip
