@@ -437,7 +437,7 @@ export function PairingDialog(props: PairingDialogProps) {
         maxRuntimeMode: peerMode(),
         ...(peerUseTls() ? { useTls: true } : {}),
         ...(labelValue !== "" ? { label: labelValue } : {}),
-        ...(brokeredTarget !== null && !peerManualOpen()
+        ...(brokeredTarget !== null && !canBrokerSelectedTarget()
           ? { expectedEnvironmentId: brokeredTarget.environmentId }
           : {}),
       });
@@ -1084,6 +1084,8 @@ export function PairingDialog(props: PairingDialogProps) {
                           selectedPeerTarget.set(value);
                           if (value === MANUAL_PEER_CHOICE) {
                             peerManualOpen.set(true);
+                          } else {
+                            peerManualOpen.set(false);
                           }
                         }}
                         accessibilityLabel="Target server to link"
@@ -1114,6 +1116,7 @@ export function PairingDialog(props: PairingDialogProps) {
                     when={
                       selectedBrokeredTarget() !== null &&
                       canBrokerSelectedTarget() &&
+                      !peerManualOpen() &&
                       linkBackOffer() !== null
                     }
                   >

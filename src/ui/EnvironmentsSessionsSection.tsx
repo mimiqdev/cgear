@@ -261,6 +261,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       toast.success(msg);
       if (historyOpen()) {
         props.onRefreshSessions(envId, { includeRevoked: true });
+      } else {
+        historyLoadedEnvId.set(null);
       }
     } catch (error) {
       sessionsActionError.set(describeError(error));
@@ -307,6 +309,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     }
     if (historyOpen()) {
       props.onRefreshSessions(envId, { includeRevoked: true });
+    } else if (revokedIds.size > 0) {
+      historyLoadedEnvId.set(null);
     }
     revokingAll.set(false);
   };
