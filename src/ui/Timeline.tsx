@@ -2804,6 +2804,7 @@ export function Timeline(props: TimelineProps) {
           listRef = node;
         }}
         class="flex-1 min-h-0"
+        smoothWheel
         contentStyle={{ alignItems: "stretch" }}
         each={segments()}
         keyExtractor={(seg) => seg.key}

@@ -41,7 +41,7 @@ curl -fsSL https://github.com/mimiqdev/cgear/releases/latest/download/install.sh
 curl -fsSL https://github.com/mimiqdev/cgear/releases/latest/download/install.sh | sh -s -- --systemd
 ```
 
-The installer verifies `SHA256SUMS`, installs `cgear` to `~/.local/bin/cgear`, and places the bundled Web UI in `~/.local/share/cgear/web` (`cgear serve` auto-detects it when `--web-dir` is omitted).
+The installer verifies `SHA256SUMS`, installs `cgear` to `~/.local/bin/cgear`, and places the bundled Web UI in `~/.local/share/cgear/web` (`cgear serve` auto-detects it when the optional `--web-dir` flag is omitted).
 
 ### Download the Mac app
 
@@ -70,8 +70,12 @@ Open `http://<HOST>:7319` in a browser (or launch the Mac app), enter the host a
 ### Self-update
 
 ```sh
-cgear update --check     # Check GitHub Releases without modifying files
-cgear update --restart   # Download, verify, replace binary, and restart cgear.service
+# Update to the latest release
+cgear update
+# Optional: check GitHub Releases without modifying files
+cgear update --check
+# Optional: download, verify, replace binary, and restart cgear.service
+cgear update --restart
 ```
 
 ## Build from Source & Development
@@ -88,6 +92,8 @@ Packaging the Web UI requires `rustup target add wasm32-unknown-unknown` and LLV
 ### Run locally
 
 ```sh
+./target/release/cgear serve
+# Optional: point to a custom Web UI bundle directory
 ./target/release/cgear serve --web-dir .nsh/out/web/c-gear
 ```
 
@@ -116,7 +122,7 @@ For isolated end-to-end UI and server verification, see [.agents/skills/verify/S
 ## Security & Docs
 
 - **Direct-IP pairing** — Single-use invites (default TTL 600s). Pass `--json` to include `serverPublicKey` for encrypted sessions over plain HTTP/WS.
-- **Scoped sessions & revocation** — Pair and PeerLink sessions stay separate with explicit permission ceilings; clients store credentials locally, so pair only trusted devices. Inspect or revoke access with `cgear status --json`, `cgear doctor --json --strict`, and `cgear revoke <SESSION_ID>`.
+- **Scoped sessions & revocation** — Pair and PeerLink sessions stay separate with explicit permission ceilings; clients store credentials locally, so pair only trusted devices. Inspect or revoke access with `cgear status` (optional `--json`), `cgear doctor` (optional `--json`, `--strict`), and `cgear revoke <SESSION_ID>`.
 - **Host-controlled provider paths** — Saved binary paths are ignored unless started with `--allow-provider-path-refresh` and refreshed explicitly by an admin.
 
 Docs:

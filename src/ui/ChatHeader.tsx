@@ -2,7 +2,7 @@ import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget
 import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
 import type { Accessor, JSX, PressEvent } from "nsh";
 import { batch, cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
-import { Input, TitleBar } from "nsh/base";
+import { Input, Menu, MenuItem, TitleBar } from "nsh/base";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import {
   Alert,
@@ -18,7 +18,6 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuShortcut,
   Field,
   FieldLabel,
   Textarea,
@@ -1415,16 +1414,18 @@ export function ChatHeader(props: ChatHeaderProps) {
           <If when={!editingTitle()}>
             <If when={activeThread()}>
               {(thread) => (
-                <DropdownMenu
+                <Menu
                   open={menuOpen()}
+                  placement="bottom"
                   align="start"
-                  sideOffset={4}
+                  offset={4}
                   onOpenChange={({ open }) => {
                     clearTitleClickTimer();
                     if (open) scheduleTitleMenu();
                     else menuOpen.set(false);
                   }}
-                  contentClass="w-60 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                  popupClass="w-60 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                  class="min-w-0 shrink"
                   trigger={
                     <HoverView
                       role="button"
@@ -1461,27 +1462,26 @@ export function ChatHeader(props: ChatHeaderProps) {
                 >
                   <Each of={threadActions()} key={(item) => item.icon}>
                     {(item) => (
-                      <DropdownMenuItem
+                      <MenuItem
                         testID={`thread-action-${item().icon}`}
                         accessibilityLabel={item().label}
                         disabled={item().disabled}
                         onSelect={() => item().onSelect()}
-                        class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                        class="flex h-7 w-full cursor-default flex-row items-center gap-2 rounded-sm px-2 py-1 text-xs outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
                       >
                         <View class="flex-1 min-w-0 flex-row items-center gap-2">
                           <UiIcon name={item().icon} class="size-3.5 shrink-0 tint-muted-foreground" />
                           <Text class="flex-1 truncate text-xs text-foreground">{item().label}</Text>
                           <If when={item().icon === "command"}>
-                            <DropdownMenuShortcut
-                              keys={resolveCommandShortcutLabel(keybindingsStore.rules(), "commandPalette.toggle") ?? ""}
-                              class="text-[11px]"
-                            />
+                            <Text class="ml-auto text-[11px] tracking-widest text-muted-foreground">
+                              {resolveCommandShortcutLabel(keybindingsStore.rules(), "commandPalette.toggle") ?? ""}
+                            </Text>
                           </If>
                         </View>
-                      </DropdownMenuItem>
+                      </MenuItem>
                     )}
                   </Each>
-                </DropdownMenu>
+                </Menu>
               )}
             </If>
             <If when={activeThread() === null}>

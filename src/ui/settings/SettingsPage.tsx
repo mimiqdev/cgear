@@ -1356,7 +1356,7 @@ export function SettingsPage(props: SettingsPageProps) {
   );
 
   const renderDetailContent = () => (
-    <Scroll class="flex-1 min-w-0 min-h-0 bg-background" contentClass="p-6">
+    <Scroll class="flex-1 min-w-0 min-h-0 bg-background" smoothWheel contentClass="p-6">
       <View class="mx-auto w-full max-w-3xl gap-5">
         <If when={!isDeviceSection() && effectiveScope().fallbackNotice !== null}>
           <SettingsScopeNotice

@@ -377,7 +377,7 @@ function rel(file) {
   const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".tsx"]).filter(
     (file) => !file.endsWith(".test.tsx"),
   );
-  // Every component in nsh-shadcn 0.1.5 with `pub icon: Prop<Option<IconName>>`, plus our Hover* wrappers.
+  // Every component in nsh-shadcn 0.1.9 with `pub icon: Prop<IconSource>`, plus our Hover* wrappers.
   const shadcnIconComponents = new Set([
     "Alert",
     "AlertDialogMedia",
@@ -389,6 +389,7 @@ function rel(file) {
     "BreadcrumbSeparator",
     "Button",
     "ButtonGroupText",
+    "CodeBlockTitle",
     "CollapsibleTrigger",
     "ContextMenuItem",
     "DropdownMenuItem",
@@ -408,6 +409,7 @@ function rel(file) {
     "TabsTrigger",
     "Toggle",
     "ToggleGroupItem",
+    "TraceIcon",
     "HoverCollapsibleTrigger",
     "HoverDropdownMenuTrigger",
     "HoverTabsTrigger",

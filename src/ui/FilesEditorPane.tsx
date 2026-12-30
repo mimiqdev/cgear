@@ -293,6 +293,7 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           >
             <Scroll
               class="min-h-0"
+              smoothWheel
               classList={{
                 "flex-1": editor.conflictDiffActive(),
               }}

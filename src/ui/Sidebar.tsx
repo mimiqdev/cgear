@@ -2950,6 +2950,7 @@ export function Sidebar(props: SidebarProps) {
           sidebarListRef = node;
         }}
         class="flex-1 min-h-0"
+        smoothWheel
         contentStyle={{ paddingHorizontal: 8, paddingVertical: 4, alignItems: "stretch" }}
         each={sidebarListRows()}
         keyExtractor={(row) => row.key}
@@ -3617,6 +3618,7 @@ export function Sidebar(props: SidebarProps) {
           <If when={unifiedArchivedExpanded()}>
             <Scroll
               testID="sidebar-archived-scroll"
+              smoothWheel
               style={{ maxHeight: 220 }}
               contentClass="px-2 pb-1.5 gap-0.5"
             >
