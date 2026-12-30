@@ -1,10 +1,9 @@
 use std::collections::HashSet;
-use std::path::Path;
 
 use anyhow::Result;
 use cgear_contracts::{
     Actor, AggregateKind, CreationSource, InteractionMode, IsoDateTime, LinkOrigin,
-    OrchestrationCommand, OrchestrationEvent, ProjectKind, RuntimeMode,
+    OrchestrationCommand, OrchestrationEvent, RuntimeMode,
     ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
     TopicMemoryAuthor,
     TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction, TopicMemoryHistoryId,
@@ -173,7 +172,6 @@ pub(crate) fn build_topic_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
     fencing_origin: Option<&LinkOrigin>,
-    _topic_scratch_root: Option<&Path>,
     now: IsoDateTime,
 ) -> Result<CommandDecision> {
     let command_type = command.command_type().to_owned();
@@ -185,7 +183,6 @@ pub(crate) fn build_topic_command(
             title,
             brief_md,
             lead_thread_id,
-            scratch_project_id: _,
             provider_instance_id,
             model_selection,
             lead_mode,
@@ -270,20 +267,13 @@ pub(crate) fn build_topic_command(
                 if link.is_primary {
                     primary_count += 1;
                 }
-                let Some(proj) = ProjectionStore::get_project_shell(tx, &link.project_id)? else {
+                let Some(_proj) = ProjectionStore::get_project_shell(tx, &link.project_id)? else {
                     return Ok(reject(
                         &topic_id,
                         command_type,
                         format!("project {} not found", link.project_id),
                     ));
                 };
-                if proj.project_kind != ProjectKind::User {
-                    return Ok(reject(
-                        &topic_id,
-                        command_type,
-                        format!("cannot bind topic_scratch project {} to topic", link.project_id),
-                    ));
-                }
                 bindings.push(TopicProjectBinding {
                     topic_id: topic_id.clone(),
                     project_id: link.project_id,
@@ -356,7 +346,6 @@ pub(crate) fn build_topic_command(
                 brief_md,
                 brief_revision: 1,
                 lead_thread_id,
-                scratch_project_id: None,
                 lead_mode,
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
@@ -690,20 +679,13 @@ pub(crate) fn build_topic_command(
                     format!("topic {topic_id} not found"),
                 ));
             };
-            let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
+            let Some(_project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(reject(
                     &topic_id,
                     command_type,
                     format!("project {project_id} not found"),
                 ));
             };
-            if project.project_kind != ProjectKind::User {
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    format!("cannot bind topic_scratch project {project_id} to topic"),
-                ));
-            }
             if is_primary {
                 for existing in &mut topic.projects {
                     existing.is_primary = false;
@@ -1203,20 +1185,6 @@ pub(crate) fn build_topic_command(
                     &topic_id,
                     command_type,
                     format!("lead thread {thread_id} cannot be attached to another topic"),
-                ));
-            }
-            if thread.project_id.as_ref().is_some_and(|pid| {
-                ProjectionStore::get_project_shell(tx, pid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-            }) {
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    format!(
-                        "thread {thread_id} lives in a private topic scratch workspace and cannot be attached to another topic"
-                    ),
                 ));
             }
             if let Some(task) =

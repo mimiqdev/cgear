@@ -60,7 +60,7 @@ impl TestHarness {
         let tmp = TestTempDir::new();
         let db = Database::open_in_memory().expect("db");
         let orch = Orchestrator::new(db, OrchestratorConfig::default());
-        orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+        orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
         let registry = ProviderRegistry::new();
         let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
@@ -136,7 +136,6 @@ impl TestHarness {
                 title: title.to_owned(),
                 brief_md: brief.to_owned(),
                 lead_thread_id: lead_thread_id.clone(),
-                scratch_project_id: Some(scratch_project_id.clone()),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
                 lead_mode: TopicLeadMode::ReadOnly,
@@ -911,7 +910,7 @@ async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
     // Seed an enabled external MCP server that MUST be stripped on incoming ask runs.
     {
@@ -992,7 +991,6 @@ async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_
             title: tid.to_string(),
             brief_md: String::new(),
             lead_thread_id: lid,
-            scratch_project_id: Some(sid),
             provider_instance_id: ProviderInstanceId::new("enforced"),
             model_selection: model.clone(),
             lead_mode: mode,

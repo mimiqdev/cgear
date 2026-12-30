@@ -289,7 +289,7 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
     // Create a strict Topic pointing at advisory provider -> turn MUST fail (refused, no silent downgrade)
     let topic_id = TopicId::generate();
     let lead_thread_id = ThreadId::generate();
-    let scratch_project_id = ProjectId::generate();
+    let _scratch_project_id = ProjectId::generate();
     let receipt = orch
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
@@ -298,7 +298,6 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
             title: "Strict Topic".into(),
             brief_md: "Initial brief v1".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id),
             provider_instance_id: ProviderInstanceId::new("agy-advisory"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("agy-advisory"),
@@ -578,7 +577,6 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         title: "MCP Topic".into(),
         brief_md: "Brief for MCP".into(),
         lead_thread_id: lead_thread_id.clone(),
-        scratch_project_id: Some(ProjectId::generate()),
         provider_instance_id: ProviderInstanceId::new("codex-enforced"),
         model_selection: ModelSelection {
             instance_id: ProviderInstanceId::new("codex-enforced"),
@@ -724,7 +722,7 @@ impl InterruptedSummary {
         let dir = TempDir::new("cgear-resummarize-mcp");
         let db = Database::open(&dir.path().join("cgear.db")).expect("db");
         let orch = Orchestrator::new(db, OrchestratorConfig::default());
-        orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+        orch.set_topic_cwd_root(dir.path().join("topic-scratch"));
         let registry = ProviderRegistry::new();
         let adapter = Arc::new(RecordingLeadAdapter::new(
             "codex-enforced",
@@ -778,7 +776,6 @@ impl InterruptedSummary {
                 title: "Resummarize".into(),
                 brief_md: String::new(),
                 lead_thread_id: parent.clone(),
-                scratch_project_id: Some(ProjectId::generate()),
                 provider_instance_id: ProviderInstanceId::new("codex-enforced"),
                 model_selection: model.clone(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -1109,7 +1106,7 @@ async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() 
     let dir = TempDir::new("cgear-lead-mode");
     let db = Database::open(&dir.path().join("cgear.db")).expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(dir.path().join("topic-scratch"));
 
     let primary_root = dir.path().join("primary-repo");
     let secondary_root = dir.path().join("secondary-repo");
@@ -1152,7 +1149,7 @@ async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() 
 
     let topic_id = TopicId::generate();
     let lead_thread_id = ThreadId::generate();
-    let scratch_project_id = ProjectId::generate();
+    let _scratch_project_id = ProjectId::generate();
     let create_rec = orch
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
@@ -1161,7 +1158,6 @@ async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() 
             title: "Toggle Mode CWD".into(),
             brief_md: "Coordinate repo work.".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("codex-enforced"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("codex-enforced"),
@@ -1364,7 +1360,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     let dir = TempDir::new("cgear-lead-full-scratch");
     let db = Database::open(&dir.path().join("cgear.db")).expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(dir.path().join("topic-scratch"));
 
     let adapter = Arc::new(RecordingLeadAdapter::new(
         "codex-full",
@@ -1377,7 +1373,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
 
     let topic_id = TopicId::generate();
     let lead_thread_id = ThreadId::generate();
-    let scratch_project_id = ProjectId::generate();
+    let _scratch_project_id = ProjectId::generate();
     let rec = orch
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
@@ -1386,7 +1382,6 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
             title: "Full No Projects".into(),
             brief_md: "".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("codex-full"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("codex-full"),
@@ -1443,7 +1438,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
 
     let db2 = Database::open(&dir.path().join("cgear.db")).expect("reopen db");
     let orch2 = Orchestrator::new(db2, OrchestratorConfig::default());
-    orch2.set_topic_scratch_root(dir.path().join("topic-scratch"));
+    orch2.set_topic_cwd_root(dir.path().join("topic-scratch"));
     ProviderRuntimeRecoveryService::recover_on_startup(&orch2)
         .await
         .expect("startup recovery");
@@ -1521,7 +1516,7 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
     let dir = TempDir::new("cgear-task-context-mcp");
     let db = Database::open(&dir.path().join("cgear.db")).expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(dir.path().join("scratch"));
+    orch.set_topic_cwd_root(dir.path().join("scratch"));
     let registry = ProviderRegistry::new();
     registry.register(
         Arc::new(RecordingLeadAdapter::new(
@@ -1562,7 +1557,6 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
             title: "Context MCP".into(),
             brief_md: "Private brief".into(),
             lead_thread_id: lead.clone(),
-            scratch_project_id: Some(ProjectId::generate()),
             provider_instance_id: ProviderInstanceId::new("codex-enforced"),
             model_selection: model.clone(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

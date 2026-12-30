@@ -28,12 +28,11 @@ import {
   SETTLED_SHELF_PAGE_SIZE,
 } from "./sidebarThreadSections";
 
-function makeProject(id: string, title: string, projectKind: "user" | "topic_scratch" = "user"): ProjectShell {
+function makeProject(id: string, title: string): ProjectShell {
   return {
     id: id as ProjectId,
     title,
     workspaceRoot: `/repos/${id}`,
-    projectKind,
     defaultModelSelection: null,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
@@ -49,7 +48,6 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     briefMd: "Migrate auth flows.",
     briefRevision: 1,
     leadThreadId: "lead-1" as ThreadId,
-    scratchProjectId: "scratch-1" as ProjectId,
     leadMode: "read_only",
     strictEnforcement: true,
     workerRuntimeCeiling: "full-access",

@@ -32,7 +32,6 @@ const BOUND_TOPIC: TopicShell = {
   briefMd: "Inspect PR and Issue panels.",
   briefRevision: 1,
   leadThreadId: LEAD_THREAD_ID,
-  scratchProjectId: SCRATCH_PROJECT_ID,
   leadMode: "read_only",
   strictEnforcement: true,
   workerRuntimeCeiling: "full-access",
@@ -58,7 +57,6 @@ const PROJECTS: ProjectShell[] = [
     id: SCRATCH_PROJECT_ID,
     title: "Topic Scratch Workspace",
     workspaceRoot: "/tmp/topic-scratch-private",
-    projectKind: "topic_scratch",
     defaultModelSelection: null,
     archivedAt: null,
     createdAt: "2026-12-26T10:00:00Z",
@@ -68,7 +66,6 @@ const PROJECTS: ProjectShell[] = [
     id: USER_PROJECT_ID,
     title: "cgear",
     workspaceRoot: "/repo/cgear",
-    projectKind: "user",
     defaultModelSelection: null,
     archivedAt: null,
     createdAt: "2026-12-26T10:00:00Z",
@@ -378,7 +375,7 @@ function TopicLeadPanelsFixture() {
             recorded.set([]);
             hasSeededPr.set(true);
             store.topics.set([]);
-            store.projects.set(PROJECTS.filter((p) => p.projectKind !== "topic_scratch"));
+            store.projects.set(PROJECTS);
             activeTab.set("pr-delayed-topic");
           }}
         >

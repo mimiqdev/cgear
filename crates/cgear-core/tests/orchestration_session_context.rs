@@ -1495,7 +1495,7 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
     };
     let orch = make_orchestrator();
     let scratch = std::env::temp_dir().join(format!("cgear-ctx-prompt-{}", uuid::Uuid::new_v4()));
-    orch.set_topic_scratch_root(scratch.clone());
+    orch.set_topic_cwd_root(scratch.clone());
     let project_id = create_project(&orch, "inst-a").await;
     let topic_id = TopicId::new("topic_prompt_ctx");
     let lead_id = ThreadId::new("thread_lead_prompt_ctx");
@@ -1507,7 +1507,6 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
             title: "Prompt context".to_owned(),
             brief_md: "Ship the login fix this week.".to_owned(),
             lead_thread_id: lead_id.clone(),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_prompt_ctx")),
             provider_instance_id: ProviderInstanceId::new("inst-a"),
             model_selection: model_selection("inst-a"),
             lead_mode: cgear_contracts::TopicLeadMode::Full,

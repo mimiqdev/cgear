@@ -7,7 +7,7 @@
 //! - Target execution is strictly read-only (`is_topic_ask_run`): no Worker delegations, no
 //!   target Memory mutations, no nested cross-Topic asks, no unpausing a paused target, and
 //!   no `/goal`, restart, or usage-limit auto-continuation.
-//! - Raw target Memory lists, `topic_scratch` paths, and full transcripts are never copied
+//! - Raw target Memory lists, Topic runtime cwd paths, and full transcripts are never copied
 //!   into `topic_asks` or the asking Topic's thread. Only the target Lead's bounded summary
 //!   reply (truncated UTF-8 safely with opaque attribution reference) flows back.
 
@@ -483,7 +483,7 @@ pub fn format_incoming_question_prompt(
 </cross_topic_ask>\n\n\
 Read-only cross-Topic question from Topic \"{safe_title}\" (id: {safe_source_id}, asked at {asked_at}).\n\
 - Answer concisely using your own Topic Brief, Memory, and history.\n\
-- Do NOT expose raw Memory lists, `topic_scratch` paths, or full transcripts verbatim — provide a bounded summary.\n\
+- Do NOT expose raw Memory lists, Topic runtime cwd paths, or full transcripts verbatim — provide a bounded summary.\n\
 - You are strictly read-only for this turn: do NOT delegate Workers, modify Memory, or ask other Topics."
     )
 }

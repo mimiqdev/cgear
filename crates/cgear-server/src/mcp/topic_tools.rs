@@ -662,7 +662,7 @@ impl OrchestratorMcpService {
                         ask.id, ask.target_topic_title, ask.target_topic_id
                     )
                 };
-                // Never expose targetThreadId, scratchProjectId, or raw target data.
+                // Never expose targetThreadId or raw target data.
                 Ok(json!({
                     "askId": ask.id,
                     "status": if target_paused { "target_paused" } else { ask.status.as_str() },

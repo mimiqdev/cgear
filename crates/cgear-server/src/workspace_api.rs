@@ -251,63 +251,21 @@ impl CheckpointEngine for WorkspaceCheckpointEngine {
 
 pub(crate) enum RawFileAccess {
     Workspace { root: String },
-    TopicScratchRasterOnly,
-}
-
-enum TopicScratchReadResolution {
-    Bound(String),
-    UnboundTopic,
-    NotTopicLead,
-}
-
-fn resolve_topic_bound_read_root(
-    conn: &rusqlite::Connection,
-    thread_id: &ThreadId,
-) -> Result<TopicScratchReadResolution, ApiError> {
-    let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-    else {
-        return Ok(TopicScratchReadResolution::NotTopicLead);
-    };
-    let mut fallback: Option<String> = None;
-    for binding in &topic.projects {
-        let Some(bound) = ProjectionStore::get_project_shell(conn, &binding.project_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-        else {
-            continue;
-        };
-        if bound.project_kind == cgear_contracts::ProjectKind::TopicScratch {
-            continue;
-        }
-        let root = bound.workspace_root.trim();
-        if root.is_empty() {
-            continue;
-        }
-        if binding.is_primary {
-            return Ok(TopicScratchReadResolution::Bound(root.to_owned()));
-        }
-        if fallback.is_none() {
-            fallback = Some(root.to_owned());
-        }
-    }
-    Ok(match fallback {
-        Some(root) => TopicScratchReadResolution::Bound(root),
-        None => TopicScratchReadResolution::UnboundTopic,
-    })
+    UnboundLeadRasterOnly,
 }
 
 fn resolve_thread_raw_file_access(
     state: &AppState,
     thread_id: &ThreadId,
-    allow_topic_scratch_raster: bool,
+    allow_unbound_lead_raster: bool,
 ) -> Result<RawFileAccess, ApiError> {
-    resolve_thread_raw_file_access_inner(state, thread_id, allow_topic_scratch_raster, false)
+    resolve_thread_raw_file_access_inner(state, thread_id, allow_unbound_lead_raster, false)
 }
 
 fn resolve_thread_raw_file_access_inner(
     state: &AppState,
     thread_id: &ThreadId,
-    allow_topic_scratch_raster: bool,
+    allow_unbound_lead_raster: bool,
     resolve_bound_topic_project: bool,
 ) -> Result<RawFileAccess, ApiError> {
     let db = state
@@ -330,8 +288,8 @@ fn resolve_thread_raw_file_access_inner(
         }
     };
     let Some(project) = effective_project else {
-        if allow_topic_scratch_raster && !resolve_bound_topic_project {
-            return Ok(RawFileAccess::TopicScratchRasterOnly);
+        if allow_unbound_lead_raster && !resolve_bound_topic_project {
+            return Ok(RawFileAccess::UnboundLeadRasterOnly);
         }
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -340,33 +298,6 @@ fn resolve_thread_raw_file_access_inner(
             false,
         ));
     };
-    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
-        if resolve_bound_topic_project {
-            match resolve_topic_bound_read_root(conn, thread_id)? {
-                TopicScratchReadResolution::Bound(root) => {
-                    return Ok(RawFileAccess::Workspace { root });
-                }
-                TopicScratchReadResolution::UnboundTopic => {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "topic_no_bound_project",
-                        "Topic has no bound project. Bind a project first.",
-                        false,
-                    ));
-                }
-                TopicScratchReadResolution::NotTopicLead => {}
-            }
-        }
-        if allow_topic_scratch_raster {
-            return Ok(RawFileAccess::TopicScratchRasterOnly);
-        }
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "topic_scratch_private",
-            "Topic scratch workspace is private and not exposed via thread file endpoints.",
-            false,
-        ));
-    }
     if let Some(root) = thread
         .workspace
         .as_ref()
@@ -392,33 +323,30 @@ fn resolve_thread_raw_file_access_inner(
 ///
 /// Prefers `thread.workspace.root_path`, otherwise falls back to the owning
 /// `project.workspace_root`. Never falls back to a client or server cwd.
-/// Rejects `topic_scratch` projects unconditionally for writes, terminals, and
-/// checkout-specific operations.
+/// Rejects unbound Topic Lead threads with `409 topic_no_bound_project`.
 pub(crate) fn resolve_thread_workspace_root(
     state: &AppState,
     thread_id: &ThreadId,
 ) -> Result<String, ApiError> {
     match resolve_thread_raw_file_access_inner(state, thread_id, false, false)? {
         RawFileAccess::Workspace { root } => Ok(root),
-        RawFileAccess::TopicScratchRasterOnly => unreachable!("disabled above"),
+        RawFileAccess::UnboundLeadRasterOnly => unreachable!("disabled above"),
     }
 }
 
 /// Resolves the authoritative workspace root for read-only project-scoped
 /// thread endpoints (PR, Issue, Files, and VCS/Diff).
 ///
-/// For Topic Lead threads running in a private `topic_scratch` project,
-/// resolves to the Topic's bound primary user project (or first bound user
-/// project when no primary is set), never exposing the scratch workspace.
-/// Rejects with `topic_scratch_private` only when the Topic has no bound user
-/// project or the thread is not a Topic Lead.
+/// For Topic Lead threads, resolves to the Topic's bound primary project
+/// (or first bound project when no primary is set). Rejects with
+/// `409 topic_no_bound_project` when the Topic has no bound project.
 pub(crate) fn resolve_thread_read_workspace_root(
     state: &AppState,
     thread_id: &ThreadId,
 ) -> Result<String, ApiError> {
     match resolve_thread_raw_file_access_inner(state, thread_id, false, true)? {
         RawFileAccess::Workspace { root } => Ok(root),
-        RawFileAccess::TopicScratchRasterOnly => unreachable!("disabled above"),
+        RawFileAccess::UnboundLeadRasterOnly => unreachable!("disabled above"),
     }
 }
 
@@ -948,24 +876,15 @@ pub(crate) async fn get_vcs_branches(
     list_branches_for_root(root, query).await
 }
 
-fn require_user_project(
+fn get_project(
     state: &AppState,
     project_id: &ProjectId,
 ) -> Result<cgear_contracts::ProjectShell, ApiError> {
-    let project = state
+    state
         .orchestrator
         .get_project_shell(project_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
-    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
-        return Err(ApiError::new(
-            axum::http::StatusCode::FORBIDDEN,
-            "topic_scratch_private",
-            "Topic scratch projects cannot be accessed directly via project endpoints.",
-            false,
-        ));
-    }
-    Ok(project)
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))
 }
 
 pub(crate) async fn get_project_folders(
@@ -974,7 +893,7 @@ pub(crate) async fn get_project_folders(
     Path(project_id): Path<String>,
 ) -> ApiResult<cgear_contracts::WorkspaceScanFoldersResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     let result = tokio::task::spawn_blocking(move || {
         cgear_workspace::folders::scan_project_folders(&project.workspace_root)
     })
@@ -996,7 +915,7 @@ pub(crate) async fn get_project_pull_request(
     Query(query): Query<ProjectPullRequestQuery>,
 ) -> ApiResult<PullRequestInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     let pr = tokio::task::spawn_blocking(move || {
         forge::resolve_pull_request(std::path::Path::new(&project.workspace_root), &query.reference)
     })
@@ -1013,7 +932,7 @@ pub(crate) async fn get_project_branches(
     Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     list_branches_for_root(project.workspace_root, query).await
 }
 
@@ -1374,7 +1293,7 @@ pub(crate) async fn get_project_file_read(
     Query(query): Query<FileReadQuery>,
 ) -> ApiResult<FileContent> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     read_file_for_root(&state, project.workspace_root, query).await
 }
 
@@ -1532,7 +1451,6 @@ struct ServerInternalPaths {
     db_path: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
-    topic_scratch_root: Option<PathBuf>,
     topic_cwd_root: Option<PathBuf>,
 }
 
@@ -1542,7 +1460,6 @@ impl ServerInternalPaths {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
-            topic_scratch_root: Some(state.orchestrator.effective_topic_scratch_root()),
             topic_cwd_root: Some(state.orchestrator.effective_topic_cwd_root()),
         }
     }
@@ -1556,13 +1473,6 @@ impl ServerInternalPaths {
         let attachments_dir = canonical_or_lexical(&self.attachments_dir);
         if is_path_within(path, &attachments_dir) {
             return true;
-        }
-
-        if let Some(ref scratch_root) = self.topic_scratch_root {
-            let canonical_scratch = canonical_or_lexical(scratch_root);
-            if is_path_within(path, &canonical_scratch) {
-                return true;
-            }
         }
 
         if let Some(ref cwd_root) = self.topic_cwd_root {
@@ -1751,12 +1661,12 @@ fn expand_leading_tilde(candidate: &str) -> Option<String> {
     home.join(rest).to_str().map(ToOwned::to_owned)
 }
 
-fn ensure_topic_scratch_raster_image(path: &std::path::Path) -> Result<(), ApiError> {
+fn ensure_unbound_lead_raster_image(path: &std::path::Path) -> Result<(), ApiError> {
     if is_sensitive_raw_image_path(path) || !is_safe_raster_image_extension(path) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "path_forbidden",
-            "Topic scratch threads may only read safe local raster image files.",
+            "Unbound Topic Lead threads may only read safe local raster image files.",
             false,
         ));
     }
@@ -1789,9 +1699,16 @@ fn resolve_raw_file_path(
     let input = std::path::Path::new(candidate_str);
     let is_absolute = is_file_url || input.is_absolute();
     let canonical_target = match access {
-        RawFileAccess::TopicScratchRasterOnly => {
-            let expanded_home = if !is_file_url {
-                expand_leading_tilde(candidate_str)
+        RawFileAccess::UnboundLeadRasterOnly => {
+            let expanded_home = if !is_file_url && candidate_str.starts_with("~/") {
+                Some(expand_leading_tilde(candidate_str).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_forbidden",
+                        "Invalid home-relative image path.",
+                        false,
+                    )
+                })?)
             } else {
                 None
             };
@@ -1800,9 +1717,9 @@ fn resolve_raw_file_path(
                 is_file_url || std::path::Path::new(resolved_candidate).is_absolute();
             if !candidate_is_absolute {
                 return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "topic_scratch_private",
-                    "Topic scratch workspace is private and not exposed via thread file endpoints.",
+                    StatusCode::CONFLICT,
+                    "topic_no_bound_project",
+                    "Topic has no bound project. Bind a project first.",
                     false,
                 ));
             }
@@ -1810,13 +1727,13 @@ fn resolve_raw_file_path(
             if internal_ctx.is_internal(&normalized) {
                 return Err(server_internal_error());
             }
-            ensure_topic_scratch_raster_image(&normalized)?;
+            ensure_unbound_lead_raster_image(&normalized)?;
             let target = std::fs::canonicalize(&normalized)
                 .map_err(|err| map_canonicalize_error(err, trimmed))?;
             if internal_ctx.is_internal(&target) {
                 return Err(server_internal_error());
             }
-            ensure_topic_scratch_raster_image(&target)?;
+            ensure_unbound_lead_raster_image(&target)?;
             target
         }
         RawFileAccess::Workspace { root } => {
@@ -2263,19 +2180,11 @@ pub(crate) async fn post_clone_project(
         parsed.destination_dir.as_deref(),
         parsed.name.as_deref(),
     )?;
-    let overlaps_scratch = {
-        let db = state.db();
-        ProjectionStore::has_topic_scratch_project_overlapping_path(
-            db.connection(),
-            &dest.to_string_lossy(),
-        )
-        .map_err(|err| ApiError::internal(err.to_string()))?
-    };
-    if overlaps_scratch || state.orchestrator.overlaps_topic_cwd_root(&dest.to_string_lossy()) {
+    if state.orchestrator.overlaps_topic_cwd_root(&dest.to_string_lossy()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Cannot clone a repository into a private topic scratch workspace.",
+            "Cannot clone a repository into the server-internal Topic runtime cwd directory.",
             false,
         ));
     }
@@ -2376,22 +2285,12 @@ pub(crate) async fn post_create_project_from_thread(
         .orchestrator
         .get_thread_shell(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
-        && (thread.project_id.is_none()
-            || thread.project_id.as_ref().is_some_and(|pid| {
-                state
-                    .orchestrator
-                    .get_project_shell(pid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|proj| {
-                        proj.project_kind == cgear_contracts::ProjectKind::TopicScratch
-                    })
-            }))
+        && thread.project_id.is_none()
     {
         return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Cannot create a user project from a private topic scratch workspace.",
+            StatusCode::CONFLICT,
+            "topic_no_bound_project",
+            "Topic has no bound project. Bind a project first.",
             false,
         ));
     }
@@ -2641,14 +2540,6 @@ fn terminal_location(
                 )
             })?
     };
-    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "topic_scratch_private",
-            "Topic scratch workspace is private and cannot be opened in a terminal.",
-            false,
-        ));
-    }
     let project_root = project.workspace_root.trim();
     if project_root.is_empty() {
         return Err(ApiError::bad_request("Project root is unavailable."));
@@ -3515,7 +3406,7 @@ pub(crate) async fn get_project_pr_activity(
     Query(query): Query<ActivityQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     pull_request_activity_for_root(project.workspace_root, query).await
 }
 
@@ -3578,7 +3469,7 @@ pub(crate) async fn get_project_pr_diff(
     Query(query): Query<PullRequestDiffQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     pull_request_diff_for_root(project.workspace_root, query).await
 }
 
@@ -3634,7 +3525,7 @@ pub(crate) async fn get_project_pr_discussions(
     Query(query): Query<DiscussionQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     pull_request_discussions_for_root(project.workspace_root, query).await
 }
 
@@ -3961,7 +3852,7 @@ pub(crate) async fn get_project_issue_detail(
     if number == 0 {
         return Err(ApiError::bad_request("Issue number must be positive."));
     }
-    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
     issue_detail_for_root(project.workspace_root, number, query, None).await
 }
 
@@ -4059,7 +3950,7 @@ pub(crate) async fn get_project_issues(
 ) -> ApiResult<cgear_contracts::IssueListResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let pid = ProjectId::new(project_id);
-    let project = require_user_project(&state, &pid)?;
+    let project = get_project(&state, &pid)?;
     let list_state = match query.state.as_deref() {
         Some(raw) if !raw.trim().is_empty() => cgear_workspace::forge_issues::IssueListState::parse(raw)
             .map_err(|err| ApiError::bad_request(err.to_string()))?,

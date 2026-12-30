@@ -1,5 +1,7 @@
 # C-Gear `Topic + Lead Agent` 设计规格（封版）
 
+> **2026-12-30 架构更新（#257）**：`topic_scratch` 伪项目已从领域模型、`projects` 表、`topics.scratch_project_id`、`ProjectKind`、`topic_scratch_private` 错误码及 5 条 legacy SQLite 触发器中彻底删除。Topic Lead 线程的 `threads.project_id` 现为 `NULL`（直接归属 Topic）；只读模式 / 0 项目绑定 / `TopicAsk` 回合使用磁盘上的纯运行目录 `<data_dir>/topic-cwd/<topic_id>`（**不注册到 `projects`**，且由 `overlaps_topic_cwd_root` 双向防重叠守卫保护）；有绑定项目时统一通过 `resolve_effective_project(thread)` 解析主项目，0 绑定项目时在项目作用域接口返回 `409 topic_no_bound_project`。下文若保留早期 `topic_scratch` 设计叙述，均属历史背景记录，当前实现以本更新与 [schema.sql](../crates/cgear-core/src/persistence/schema.sql) 为准。
+
 > **核心理念**：围绕一个产品、专题或持续目标，用户只需与**一个常驻的 Lead Agent** 对话。Topic 只维护跨会话的长期身份、项目关联与权威记忆；运行、委派、审批和通知投递**完全复用 C-Gear 既有 Orchestrator**，不另起炉灶，也**不写死**用户的 Git / Review / 合并流程。
 >
 > **存储选型**：坚持沿用 C-Gear 现有单文件 **SQLite（WAL + `foreign_keys = ON`）** 作为唯一 OLTP 权威库（不引入 DuckDB）；未来按需叠加内置 FTS5 或 `sqlite-vec`。

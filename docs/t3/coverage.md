@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+> **2026-12-30 移除 `topic_scratch` 伪项目（#257，PR 2 of 2）**：彻底删除 `ProjectKind`、`projects.project_kind`、`topics.scratch_project_id`、`TopicCreate.scratch_project_id`、`topic_scratch_private`、`TopicScratchReadResolution`、`require_user_project`、`topic_scratch_root` 与 5 条 legacy SQLite 触发器。启动迁移以事务方式删除遗留 `topic_scratch` 行、重建 `projects`/`topics`/`threads`/`scheduled_tasks` 并通过 `PRAGMA foreign_key_check` 后提交。`files/raw` 现以 `UnboundLeadRasterOnly` 支持 0 绑定项目 Lead 读取安全本地绝对路径栅格图片，相对路径返回 `409 topic_no_bound_project`。下文早期记录保留作历史依据。
+
 > **2026-12-29 Kubai Icons Web/HiDPI 缩放修复与 NSH Web `CanvasOp::SetTransform` 限制（#227，关联 PR #221）**：
 >
 > **根因**：`nsh-core` 0.11.1（`src/canvas.rs`）规定 `CanvasOp::SetTransform` 为视图相对坐标（Linux 乘以 `self.base`，iOS 独立维护 `self.state.ctm`），但 **NSH Web 0.11.1**（`nsh-platform-web-0.11.1/src/canvas.rs:213` + `~/.nsh/runtime/web/nsh.js:8549-8552,8653-8655`）在设置 `cx.setTransform(ratio, 0, 0, ratio, 0, 0)` 后，`replayCanvas` 直接调用 HTML5 `cx.setTransform(...args)` 覆盖了 DPR 与缩放基础矩阵（离屏 `renderCanvas` 同样受影响）。`vendor/kubai-icons-nsh/src/draw.rs` 的 `Building::place` 使用 `CanvasOp::SetTransform`，导致 2x Retina 屏上所有 Kubai 图标缩小为 0.5x 并贴在左上角（3x 为 0.33x）。

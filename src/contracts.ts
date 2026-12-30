@@ -1311,7 +1311,6 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
-export type ProjectKind = "user" | "topic_scratch";
 export type ThreadContextPolicy = "normal" | "blind";
 export type TopicLeadMode = "read_only" | "full";
 export type TopicStatus = "active" | "done" | "archived";
@@ -1442,7 +1441,6 @@ export interface TopicShell {
   briefMd: string;
   briefRevision: number;
   leadThreadId: ThreadId;
-  scratchProjectId?: ProjectId | null;
   leadMode: TopicLeadMode;
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
@@ -1537,7 +1535,6 @@ export interface ProjectShell {
   id: ProjectId;
   title: string;
   workspaceRoot: string;
-  projectKind?: ProjectKind;
   defaultModelSelection: ModelSelection | null;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
@@ -2270,7 +2267,6 @@ export type OrchestrationCommand =
       title: string;
       briefMd?: string;
       leadThreadId: ThreadId;
-      scratchProjectId?: ProjectId | null;
       providerInstanceId: ProviderInstanceId;
       modelSelection: ModelSelection;
       leadMode?: TopicLeadMode;

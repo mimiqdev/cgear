@@ -4,7 +4,6 @@ import type {
   LeadEnforcementLevel,
   ModelSelection,
   ProjectId,
-  ProjectKind,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
@@ -438,19 +437,16 @@ export function filterVisibleTopics(
 }
 
 export function visibleUserProjects(projects: readonly ProjectShell[]): ProjectShell[] {
-  return projects.filter((p) => p.projectKind !== "topic_scratch");
+  return [...projects];
 }
 
 export function isTopicLeadScratchThread(input: {
   threadId: string | null | undefined;
-  project?: { projectKind?: ProjectKind } | null;
+  project?: object | null;
   topicByLeadThread?: TopicShell | null;
 }): boolean {
   if (!input.threadId) return false;
-  if (input.topicByLeadThread !== undefined && input.topicByLeadThread !== null) {
-    return true;
-  }
-  return input.project?.projectKind === "topic_scratch";
+  return input.topicByLeadThread !== undefined && input.topicByLeadThread !== null;
 }
 
 /**
@@ -459,43 +455,40 @@ export function isTopicLeadScratchThread(input: {
  */
 export function resolveTopicBoundProjectId(
   topic: Pick<TopicShell, "projects"> | null | undefined,
-  projects?: readonly Pick<ProjectShell, "id" | "projectKind">[],
+  projects?: readonly Pick<ProjectShell, "id">[],
 ): ProjectId | null {
   const bindings = topic?.projects ?? [];
   if (bindings.length === 0) return null;
-  const isUserProject = (projectId: ProjectId): boolean => {
+  const isKnownProject = (projectId: ProjectId): boolean => {
     if (!projects) return true;
-    const match = projects.find((entry) => entry.id === projectId);
-    return match?.projectKind !== "topic_scratch";
+    return projects.some((entry) => entry.id === projectId);
   };
   const primary = bindings.find(
-    (binding) => binding.isPrimary && isUserProject(binding.projectId),
+    (binding) => binding.isPrimary && isKnownProject(binding.projectId),
   );
   if (primary) return primary.projectId;
-  const firstBound = bindings.find((binding) => isUserProject(binding.projectId));
+  const firstBound = bindings.find((binding) => isKnownProject(binding.projectId));
   return firstBound?.projectId ?? null;
 }
 
 /**
  * Resolve the effective user-accessible project ID for a thread.
  *
- * Topic Lead threads run in a private `topic_scratch` project; this maps them
- * to the Topic's primary bound project (or first bound project if unset), or
- * `null` when the Topic has zero bound projects. Normal and Worker threads
- * return their own `thread.projectId`.
+ * Topic Lead threads have `projectId = null`; this maps them to the Topic's
+ * primary bound project (or first bound project if unset), or `null` when the
+ * Topic has zero bound projects. Normal and Worker threads return their own
+ * `thread.projectId`.
  */
 export function resolveEffectiveProjectId(input: {
   thread: Pick<ThreadShell, "id" | "projectId"> | null | undefined;
   topics?: readonly TopicShell[];
   topicByLeadThread?: TopicShell | null;
-  projects?: readonly Pick<ProjectShell, "id" | "projectKind">[];
+  projects?: readonly Pick<ProjectShell, "id">[];
   fallbackProjectId?: ProjectId | null;
 }): ProjectId | null {
   const { thread, projects, fallbackProjectId = null } = input;
   if (!thread) {
-    if (!fallbackProjectId) return null;
-    const fallbackProject = projects?.find((entry) => entry.id === fallbackProjectId);
-    return fallbackProject?.projectKind === "topic_scratch" ? null : fallbackProjectId;
+    return fallbackProjectId ?? null;
   }
   const topic =
     input.topicByLeadThread !== undefined

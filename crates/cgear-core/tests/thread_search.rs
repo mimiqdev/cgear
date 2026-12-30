@@ -10,7 +10,6 @@ fn make_project(id: &str, root: &str, ts: &str) -> ProjectShell {
         id: ProjectId::new(id),
         title: format!("Project {id}"),
         workspace_root: root.to_owned(),
-        project_kind: cgear_contracts::ProjectKind::User,
         default_model_selection: None,
         created_at: IsoDateTime::new(ts),
         updated_at: IsoDateTime::new(ts),

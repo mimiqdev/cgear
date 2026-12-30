@@ -54,6 +54,8 @@ flowchart LR
 
 ## Phase 1：Topic 最小闭环（能建 Topic、写 Brief/Memory、与受门控 Lead 对话）
 
+> **2026-12-30 更新（#257）**：`topic_scratch` 伪项目、`ProjectKind`、`topics.scratch_project_id` 与 5 条 scratch 触发器已彻底移除；Topic Lead 线程现为 `project_id = NULL` 并使用纯磁盘目录 `<data_dir>/topic-cwd/<topic_id>`。下文保留阶段规划历史记录。
+
 ### PR-1A：`feat(core): add Topic aggregate, SQLite schema, dedicated scratch, and versioned Brief/Memory`
 * **目标**：把 Topic 正式接入 `EventSink` 与 `Orchestrator`，补齐全部 DDL 不变量与删除/解绑保护。
 * **涉及模块**：

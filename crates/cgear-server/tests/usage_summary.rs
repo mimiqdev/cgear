@@ -154,7 +154,6 @@ fn seed_project_and_thread(
                     id: pid.clone(),
                     title: project_title.to_owned(),
                     workspace_root: format!("/tmp/{project_id}"),
-                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: ts.clone(),
                     updated_at: ts.clone(),

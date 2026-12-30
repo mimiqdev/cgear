@@ -1395,7 +1395,6 @@ async fn setup_topic_worker_for_restart(
             title: "Restart Grant Topic".to_owned(),
             brief_md: "Test brief".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id),
             provider_instance_id: ProviderInstanceId::new("mock"),
             model_selection: model_selection(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

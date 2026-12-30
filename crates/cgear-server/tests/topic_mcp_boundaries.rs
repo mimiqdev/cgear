@@ -94,7 +94,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
@@ -126,7 +126,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
 
     let topic_id = TopicId::new("topic_mcp_bounds");
     let lead_tid = ThreadId::new("thread_lead_mcp_bounds");
-    let scratch_pid = ProjectId::new("proj_scratch_mcp_bounds");
+    let _scratch_pid = ProjectId::new("proj_scratch_mcp_bounds");
     assert_eq!(
         orch.dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
@@ -135,7 +135,6 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
             title: "MCP Bounds".to_owned(),
             brief_md: "Brief".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: Some(scratch_pid),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -611,7 +610,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             ..Default::default()
         },
     );
-    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(dir.path().join("topic-scratch"));
 
     let proj_root = dir.path().join("proj_blind");
     std::fs::create_dir_all(&proj_root).unwrap();
@@ -634,7 +633,6 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         title: "Blind Test".to_owned(),
         brief_md: "Brief".to_owned(),
         lead_thread_id: lead_tid.clone(),
-        scratch_project_id: Some(ProjectId::new("proj_scratch_blind")),
         provider_instance_id: ProviderInstanceId::new("pi"),
         model_selection: test_model(),
         lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

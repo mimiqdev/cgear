@@ -378,7 +378,7 @@ export class EnvironmentStore {
       const incomingAttention = Array.isArray(msg.pendingAttention)
         ? [...msg.pendingAttention]
         : [];
-      const visibleProjects = msg.projects.filter((p) => p.projectKind !== "topic_scratch");
+      const visibleProjects = [...msg.projects];
       batch(() => {
         this.projects.set(visibleProjects);
         this.topics.set(incomingTopics);
@@ -446,11 +446,9 @@ export class EnvironmentStore {
     switch (msg.type) {
       case "projectUpserted":
         batch(() => {
-          if (msg.project.projectKind !== "topic_scratch") {
-            this.projects.update((projects) =>
-              upsertById(projects, msg.project, (project) => project.id),
-            );
-          }
+          this.projects.update((projects) =>
+            upsertById(projects, msg.project, (project) => project.id),
+          );
           this.shellSeq.set(msg.seq);
         });
         return;

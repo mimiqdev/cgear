@@ -458,55 +458,80 @@ impl Database {
         Ok(())
     }
 
-    /// Idempotent startup migration making `threads.project_id`, `topics.scratch_project_id`,
-    /// and `scheduled_tasks.project_id` nullable and moving existing Topic Lead threads off
-    /// `topic_scratch` pseudo-projects (`project_id = NULL`).
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+        Ok(Self::table_columns(conn, table)?
+            .iter()
+            .any(|name| name == column))
+    }
+
+    fn has_legacy_scratch_triggers(conn: &Connection) -> Result<bool> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name IN (
+                 'trg_topics_scratch_kind_insert',
+                 'trg_topics_scratch_kind_update',
+                 'trg_topic_projects_user_only_insert',
+                 'trg_topic_projects_user_only_update',
+                 'trg_projects_scratch_kind_immutable_update'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Idempotent startup migration removing legacy `topic_scratch` pseudo-projects,
+    /// dropping `projects.project_kind`, `topics.scratch_project_id`, and the 5 legacy
+    /// scratch triggers, and ensuring `threads.project_id` / `scheduled_tasks.project_id`
+    /// are nullable.
     fn migrate_nullable_project_ids(conn: &Connection) -> Result<()> {
         let rebuild_threads = Self::column_is_not_null(conn, "threads", "project_id")?;
-        let rebuild_topics = Self::column_is_not_null(conn, "topics", "scratch_project_id")?;
+        let rebuild_projects = Self::table_has_column(conn, "projects", "project_kind")?;
+        let rebuild_topics = Self::table_has_column(conn, "topics", "scratch_project_id")?;
         let rebuild_scheduled = Self::column_is_not_null(conn, "scheduled_tasks", "project_id")?;
-        let has_scratch_lead_threads: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM threads
-                    WHERE id IN (SELECT lead_thread_id FROM topics)
-                      AND project_id IS NOT NULL
-                      AND project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')
-                )",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
+        let drop_legacy_triggers = Self::has_legacy_scratch_triggers(conn)?;
+        let any_rebuild =
+            rebuild_threads || rebuild_projects || rebuild_topics || rebuild_scheduled;
 
-        if !rebuild_threads && !rebuild_topics && !rebuild_scheduled && !has_scratch_lead_threads {
+        if !any_rebuild && !drop_legacy_triggers {
             return Ok(());
         }
 
-        if rebuild_threads || rebuild_topics || rebuild_scheduled {
-            // SQLite requires foreign_keys=OFF outside a transaction when rebuilding referenced tables.
-            conn.pragma_update(None, "foreign_keys", "OFF")
-                .context("failed to disable foreign_keys for nullable project_id migration")?;
+        if !any_rebuild && drop_legacy_triggers {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_topics_scratch_kind_insert;
+                 DROP TRIGGER IF EXISTS trg_topics_scratch_kind_update;
+                 DROP TRIGGER IF EXISTS trg_topic_projects_user_only_insert;
+                 DROP TRIGGER IF EXISTS trg_topic_projects_user_only_update;
+                 DROP TRIGGER IF EXISTS trg_projects_scratch_kind_immutable_update;",
+            )
+            .context("failed to drop legacy topic scratch triggers")?;
+            return Ok(());
         }
+
+        // SQLite requires foreign_keys=OFF outside a transaction when rebuilding referenced tables.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .context("failed to disable foreign_keys for legacy scratch removal migration")?;
 
         let migration_result = (|| -> Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE;")
-                .context("failed to begin nullable project_id migration transaction")?;
+                .context("failed to begin legacy scratch removal migration transaction")?;
 
             let inner = (|| -> Result<()> {
-                // Drop cross-table triggers referencing `threads`/`topics` before rebuilding either
-                // table; SQLite validates other tables' triggers during `ALTER TABLE ... RENAME TO`.
-                if rebuild_threads || rebuild_topics {
-                    conn.execute_batch(
-                        "DROP TRIGGER IF EXISTS trg_threads_no_attach_lead_update;
-                         DROP TRIGGER IF EXISTS trg_topics_scratch_kind_insert;
-                         DROP TRIGGER IF EXISTS trg_topics_scratch_kind_update;
-                         DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_insert;
-                         DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_update;
-                         DROP TRIGGER IF EXISTS trg_topics_forbid_delete_active;
-                         DROP TRIGGER IF EXISTS trg_projects_scratch_kind_immutable_update;",
-                    )
-                    .context("failed to drop triggers before nullable project_id migration")?;
-                }
+                // Drop cross-table triggers referencing `threads`/`topics`/`projects` before
+                // rebuilding any of them; SQLite validates other tables' triggers during rename.
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS trg_threads_no_attach_lead_update;
+                     DROP TRIGGER IF EXISTS trg_topics_scratch_kind_insert;
+                     DROP TRIGGER IF EXISTS trg_topics_scratch_kind_update;
+                     DROP TRIGGER IF EXISTS trg_topic_projects_user_only_insert;
+                     DROP TRIGGER IF EXISTS trg_topic_projects_user_only_update;
+                     DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_insert;
+                     DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_update;
+                     DROP TRIGGER IF EXISTS trg_topics_forbid_delete_active;
+                     DROP TRIGGER IF EXISTS trg_projects_scratch_kind_immutable_update;",
+                )
+                .context("failed to drop triggers before legacy scratch removal migration")?;
 
                 if rebuild_threads {
                     Self::rebuild_table_preserving_common_columns(
@@ -571,38 +596,6 @@ impl Database {
                     )?;
                 }
 
-                if rebuild_topics {
-                    Self::rebuild_table_preserving_common_columns(
-                        conn,
-                        "topics",
-                        "topics_new_nullable_scratch",
-                        "CREATE TABLE topics_new_nullable_scratch (
-                            id TEXT PRIMARY KEY NOT NULL,
-                            slug TEXT NOT NULL UNIQUE,
-                            title TEXT NOT NULL,
-                            brief_md TEXT NOT NULL DEFAULT '',
-                            brief_revision INTEGER NOT NULL DEFAULT 1,
-                            lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
-                            scratch_project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
-                            lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
-                            strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
-                            worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
-                                CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
-                            automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
-                            automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
-                            max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
-                            default_model_selection_json TEXT,
-                            status TEXT NOT NULL DEFAULT 'active'
-                                CHECK (status IN ('active', 'done', 'archived')),
-                            revision INTEGER NOT NULL DEFAULT 1,
-                            created_at TEXT NOT NULL,
-                            updated_at TEXT NOT NULL,
-                            archived_at TEXT
-                        );",
-                        "",
-                    )?;
-                }
-
                 if rebuild_scheduled {
                     Self::rebuild_table_preserving_common_columns(
                         conn,
@@ -631,83 +624,129 @@ impl Database {
                     )?;
                 }
 
-                if rebuild_threads || rebuild_topics {
-                    conn.execute_batch(
-                        "CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
-                        BEFORE UPDATE OF attached_topic_id ON threads
-                        WHEN NEW.attached_topic_id IS NOT NULL
-                         AND EXISTS (SELECT 1 FROM topics WHERE lead_thread_id = NEW.id)
-                        BEGIN
-                            SELECT RAISE(ABORT, 'lead thread cannot be attached to another topic');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_insert
-                        BEFORE INSERT ON topics
-                        WHEN NEW.scratch_project_id IS NOT NULL
-                         AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
-                        BEGIN
-                            SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_update
-                        BEFORE UPDATE OF scratch_project_id ON topics
-                        WHEN NEW.scratch_project_id IS NOT NULL
-                         AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
-                        BEGIN
-                            SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_insert
-                        BEFORE INSERT ON topics
-                        WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
-                        BEGIN
-                            SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_update
-                        BEFORE UPDATE OF lead_thread_id ON topics
-                        WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
-                        BEGIN
-                            SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active
-                        BEFORE DELETE ON topics
-                        WHEN OLD.status != 'archived'
-                        BEGIN
-                            SELECT RAISE(ABORT, 'archive topic before deletion');
-                        END;
-                        CREATE TRIGGER IF NOT EXISTS trg_projects_scratch_kind_immutable_update
-                        BEFORE UPDATE OF project_kind ON projects
-                        WHEN OLD.project_kind = 'topic_scratch'
-                         AND NEW.project_kind != 'topic_scratch'
-                         AND EXISTS (SELECT 1 FROM topics WHERE scratch_project_id = OLD.id)
-                        BEGIN
-                            SELECT RAISE(ABORT, 'cannot change project_kind of an active topic scratch project');
-                        END;",
-                    )
-                    .context("failed to restore triggers after nullable project_id migration")?;
+                if rebuild_topics {
+                    Self::rebuild_table_preserving_common_columns(
+                        conn,
+                        "topics",
+                        "topics_new_without_scratch",
+                        "CREATE TABLE topics_new_without_scratch (
+                            id TEXT PRIMARY KEY NOT NULL,
+                            slug TEXT NOT NULL UNIQUE,
+                            title TEXT NOT NULL,
+                            brief_md TEXT NOT NULL DEFAULT '',
+                            brief_revision INTEGER NOT NULL DEFAULT 1,
+                            lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
+                            lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
+                            strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
+                            worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
+                                CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+                            automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+                            automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
+                            max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
+                            default_model_selection_json TEXT,
+                            status TEXT NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'done', 'archived')),
+                            revision INTEGER NOT NULL DEFAULT 1,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            archived_at TEXT
+                        );",
+                        "",
+                    )?;
                 }
 
-                if has_scratch_lead_threads {
+                if rebuild_projects {
                     conn.execute(
                         "UPDATE threads
                          SET project_id = NULL
-                         WHERE id IN (SELECT lead_thread_id FROM topics)
-                           AND project_id IS NOT NULL
-                           AND project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')",
+                         WHERE project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')",
                         [],
                     )
-                    .context("failed to detach Topic Lead threads from topic_scratch projects")?;
+                    .context("failed to detach threads from legacy topic scratch projects")?;
+                    conn.execute(
+                        "UPDATE scheduled_tasks
+                         SET project_id = NULL
+                         WHERE project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')",
+                        [],
+                    )
+                    .context("failed to detach scheduled_tasks from legacy topic scratch projects")?;
+                    let has_memory_table: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'topic_memory_entries')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if has_memory_table {
+                        conn.execute(
+                            "UPDATE topic_memory_entries
+                             SET project_id = NULL
+                             WHERE project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')",
+                            [],
+                        )
+                        .context("failed to clear legacy scratch project_id on topic_memory_entries")?;
+                    }
+                    conn.execute(
+                        "DELETE FROM projects WHERE project_kind = 'topic_scratch'",
+                        [],
+                    )
+                    .context("failed to delete legacy topic scratch project rows")?;
+
+                    Self::rebuild_table_preserving_common_columns(
+                        conn,
+                        "projects",
+                        "projects_new_without_kind",
+                        "CREATE TABLE projects_new_without_kind (
+                            id TEXT PRIMARY KEY,
+                            title TEXT NOT NULL,
+                            workspace_root TEXT NOT NULL,
+                            default_model_selection_json TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            archived_at TEXT
+                        );",
+                        "CREATE INDEX IF NOT EXISTS idx_projects_updated_at
+                            ON projects(archived_at, updated_at DESC);",
+                    )?;
                 }
 
-                if rebuild_threads || rebuild_topics || rebuild_scheduled {
-                    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
-                    let violations: Vec<(String, i64, String, i64)> = stmt
-                        .query_map([], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                        })?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    if !violations.is_empty() {
-                        anyhow::bail!(
-                            "foreign key check failed during nullable project_id migration: {violations:?}"
-                        );
-                    }
+                conn.execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
+                    BEFORE UPDATE OF attached_topic_id ON threads
+                    WHEN NEW.attached_topic_id IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM topics WHERE lead_thread_id = NEW.id)
+                    BEGIN
+                        SELECT RAISE(ABORT, 'lead thread cannot be attached to another topic');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_insert
+                    BEFORE INSERT ON topics
+                    WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+                    BEGIN
+                        SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_update
+                    BEFORE UPDATE OF lead_thread_id ON topics
+                    WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+                    BEGIN
+                        SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active
+                    BEFORE DELETE ON topics
+                    WHEN OLD.status != 'archived'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'archive topic before deletion');
+                    END;",
+                )
+                .context("failed to restore triggers after legacy scratch removal migration")?;
+
+                let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+                let violations: Vec<(String, i64, String, i64)> = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if !violations.is_empty() {
+                    anyhow::bail!(
+                        "foreign key check failed during legacy scratch removal migration: {violations:?}"
+                    );
                 }
 
                 Ok(())
@@ -716,7 +755,7 @@ impl Database {
             match inner {
                 Ok(()) => {
                     conn.execute_batch("COMMIT;")
-                        .context("failed to commit nullable project_id migration")?;
+                        .context("failed to commit legacy scratch removal migration")?;
                     Ok(())
                 }
                 Err(err) => {
@@ -726,10 +765,8 @@ impl Database {
             }
         })();
 
-        if rebuild_threads || rebuild_topics || rebuild_scheduled {
-            conn.pragma_update(None, "foreign_keys", "ON")
-                .context("failed to re-enable foreign_keys after nullable project_id migration")?;
-        }
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .context("failed to re-enable foreign_keys after legacy scratch removal migration")?;
         migration_result?;
         Ok(())
     }
@@ -1169,8 +1206,19 @@ mod tests {
             let conn = db.connection();
 
             assert!(!Database::column_is_not_null(conn, "threads", "project_id").unwrap(), "pass {pass}");
-            assert!(!Database::column_is_not_null(conn, "topics", "scratch_project_id").unwrap(), "pass {pass}");
+            assert!(!Database::table_has_column(conn, "projects", "project_kind").unwrap(), "pass {pass}");
+            assert!(!Database::table_has_column(conn, "topics", "scratch_project_id").unwrap(), "pass {pass}");
             assert!(!Database::column_is_not_null(conn, "scheduled_tasks", "project_id").unwrap(), "pass {pass}");
+            assert!(!Database::has_legacy_scratch_triggers(conn).unwrap(), "pass {pass}");
+
+            let projects_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(projects_count, 1, "pass {pass} legacy scratch project must be removed");
+            let remaining_project: String = conn
+                .query_row("SELECT id FROM projects", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining_project, "p_user", "pass {pass}");
 
             let lead_project: Option<String> = conn
                 .query_row("SELECT project_id FROM threads WHERE id = 't_lead'", [], |r| r.get(0))

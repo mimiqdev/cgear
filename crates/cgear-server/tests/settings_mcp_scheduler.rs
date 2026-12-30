@@ -1168,7 +1168,6 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
             title: "Sched Unbound".to_owned(),
             brief_md: String::new(),
             lead_thread_id: unbound_lead_id.clone(),
-            scratch_project_id: None,
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

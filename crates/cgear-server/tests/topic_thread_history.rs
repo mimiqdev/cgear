@@ -46,7 +46,7 @@ async fn fixture() -> Fixture {
         Database::open_in_memory().unwrap(),
         OrchestratorConfig::default(),
     );
-    orch.set_topic_scratch_root(scratch.join("topic-scratch"));
+    orch.set_topic_cwd_root(scratch.join("topic-scratch"));
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
         .with_binary_path("/bin/false".to_owned());
@@ -86,7 +86,6 @@ async fn fixture() -> Fixture {
             title: "History".to_owned(),
             brief_md: "Brief".to_owned(),
             lead_thread_id: lead.clone(),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_history")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: model.clone(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

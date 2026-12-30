@@ -102,7 +102,6 @@ const PROJECT: ProjectShell = {
   id: PROJECT_ID,
   title: "cgear",
   workspaceRoot: "/repo/cgear",
-  projectKind: "user",
   defaultModelSelection: null,
   archivedAt: null,
   createdAt: AT,

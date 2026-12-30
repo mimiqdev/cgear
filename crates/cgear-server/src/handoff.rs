@@ -559,33 +559,16 @@ async fn receive_transfer(
         .ok_or_else(|| {
             ApiError::not_found(format!("Target project {target_project_id} not found."))
         })?;
-    if target_project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "handoff_scratch_forbidden",
-            format!(
-                "Cannot receive handoff into private topic scratch project {target_project_id}."
-            ),
-            false,
-        ));
-    }
     if let Some(ref existing) = existing_thread
-        && existing.project_id.as_ref().is_some_and(|pid| {
-            state
-                .orchestrator
-                .get_project_shell(pid)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch)
-        })
+        && ProjectionStore::get_topic_by_lead_thread_id(state.db().connection(), &existing.id)
+            .ok()
+            .flatten()
+            .is_some()
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "handoff_scratch_forbidden",
-            format!(
-                "Cannot receive handoff into private topic scratch thread {}.",
-                existing.id
-            ),
+            "handoff_lead_forbidden",
+            format!("Cannot receive handoff into topic lead thread {}.", existing.id),
             false,
         ));
     }

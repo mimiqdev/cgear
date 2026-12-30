@@ -47,7 +47,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
-    orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orchestrator.set_topic_cwd_root(tmp.path().join("topic-cwd"));
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
         .with_binary_path("/bin/false".to_owned());
@@ -128,7 +128,6 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             title: "HTTP Topic".to_owned(),
             brief_md: "Coordinate the HTTP security guards and direct-access boundaries across bound repositories.".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -475,7 +474,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         "expected unrelated thread to be forbidden from reading scratch project, got {other_json}"
     );
 
-    // 7. POST /api/threads/{lead_thread_id}/create-project MUST be forbidden (cannot re-register scratch as user project).
+    // 7. POST /api/threads/{lead_thread_id}/create-project returns 409 (Lead has no project_id).
     let create_proj_resp = app
         .clone()
         .oneshot(
@@ -489,7 +488,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         )
         .await
         .unwrap();
-    assert_eq!(create_proj_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(create_proj_resp.status(), StatusCode::CONFLICT);
 
     // 8. MCP create_threads targeting scratch_project_id MUST be forbidden.
     let launch_body = json!({
@@ -621,7 +620,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(lead_pr_resp.status(), StatusCode::OK);
 
-    // Other read-only PR/Issue/File/VCS endpoints on a bound Lead must never fail with topic_scratch_private.
+    // Other read-only PR/Issue/File/VCS endpoints on a bound Lead must resolve via primary project.
     for uri in [
         format!(
             "/api/threads/{lead_thread_id}/pull-request/diff?forge=github&repo=a/b&number=1"
@@ -682,7 +681,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(lead_abs_scratch_resp.status(), StatusCode::FORBIDDEN);
 
-    // Unbound Topic Lead MUST still reject read-only thread endpoints with topic_scratch_private.
+    // Unbound Topic Lead MUST still reject read-only thread endpoints with 409 topic_no_bound_project.
     let unbound_lead_id = ThreadId::new("thread_lead_unbound_http");
     let unbound_receipt = orchestrator
         .dispatch(OrchestrationCommand::TopicCreate {
@@ -692,7 +691,6 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             title: "Unbound HTTP Topic".to_owned(),
             brief_md: "Verify unbound Topic Lead rejects project-scoped thread reads.".to_owned(),
             lead_thread_id: unbound_lead_id.clone(),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_unbound_http")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -766,14 +764,14 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(abs_read_resp.status(), StatusCode::FORBIDDEN);
 
-    // 11. GET /api/fs/browse on topic-scratch root and POST /api/threads/{lead}/terminals MUST be 403 Forbidden.
+    // 11. GET /api/fs/browse on topic-cwd root and POST /api/threads/{lead}/terminals MUST be rejected.
     let browse_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!(
                     "/api/fs/browse?path={}",
-                    tmp.path().join("topic-scratch").to_string_lossy()
+                    tmp.path().join("topic-cwd").to_string_lossy()
                 ))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
@@ -912,7 +910,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(raw_jpg_body.as_ref(), jpg_bytes);
 
-    // Relative path into unbound topic runtime cwd is rejected with topic_scratch_private.
+    // Relative path on unbound Topic Lead is rejected with 409 topic_no_bound_project.
     let rel_png_resp = app
         .clone()
         .oneshot(
@@ -924,14 +922,14 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         )
         .await
         .unwrap();
-    assert_eq!(rel_png_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(rel_png_resp.status(), StatusCode::CONFLICT);
     let rel_err: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(rel_png_resp.into_body(), 1024 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(rel_err["code"], json!("topic_scratch_private"));
+    assert_eq!(rel_err["code"], json!("topic_no_bound_project"));
 
     // Non-image files, secrets dirs, internal scratch images, and symlinks to sensitive files are 403.
     let blocked_files = [
@@ -989,7 +987,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
-    // 14b. Leading `~/` expands to HOME before TopicScratchRasterOnly validation,
+    // 14b. Leading `~/` expands to HOME before UnboundLeadRasterOnly validation,
     //      allowing safe raster images while keeping non-raster, sensitive, internal,
     //      symlink, traversal, and malformed `~//` paths forbidden.
     {
@@ -1355,7 +1353,7 @@ async fn starter_suggestions_http_cases_404_409_fallback_and_generated() {
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
-    orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orchestrator.set_topic_cwd_root(tmp.path().join("topic-cwd"));
     let fake = FakeAdapter {
         id: ProviderInstanceId::new("pi"),
         open_count: Arc::new(AtomicUsize::new(0)),
@@ -1442,7 +1440,6 @@ async fn starter_suggestions_http_cases_404_409_fallback_and_generated() {
             title: id.to_owned(),
             brief_md: brief.to_owned(),
             lead_thread_id: ThreadId::new(format!("lead_{id}")),
-            scratch_project_id: Some(ProjectId::new(format!("scratch_{id}"))),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: model.clone(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -1493,8 +1490,8 @@ async fn starter_suggestions_http_cases_404_409_fallback_and_generated() {
         let db = state.orchestrator.db().lock().expect("db lock");
         db.connection()
             .execute(
-                "INSERT INTO projects (id, title, workspace_root, project_kind, created_at, updated_at)
-                 VALUES ('proj_wrong_lead', 'Wrong', '/tmp/wrong-lead', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+                 VALUES ('proj_wrong_lead', 'Wrong', '/tmp/wrong-lead', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
                 [],
             )
             .expect("insert wrong project");
