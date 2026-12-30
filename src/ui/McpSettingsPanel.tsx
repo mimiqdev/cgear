@@ -17,7 +17,6 @@ import {
   EmptyMedia,
   EmptyTitle,
   FieldLabel,
-  Select,
   Separator,
   Spinner,
   Switch,
@@ -59,15 +58,15 @@ import {
   type McpVariableDraft,
 } from "./mcpServerForm";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 
 type FocusableEl = { focus?: () => void } | null;
 
 const SHADCN_INPUT_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 const SHADCN_INPUT_INVALID_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
+  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
 
 const MCP_TRANSPORT_ITEMS = [
   { value: "stdio", title: "stdio" },
@@ -272,7 +271,7 @@ export function McpServerForm(props: McpServerFormProps) {
 
         <View class="gap-1.5 shrink-0">
           <FieldLabel label="Transport" />
-          <Select
+          <UiSelect
             items={MCP_TRANSPORT_ITEMS}
             value={props.draft.kind}
             disabled={isFormDisabled()}
@@ -979,13 +978,13 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
   const addDirty = computed(() => isMcpDraftDirty(addDraft(), { kind: "add" }));
 
   const configuredContent = () => (
-    <Card class="gap-0 overflow-hidden pb-0">
+    <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none">
       <CardHeader class="pb-4">
         <CardTitle title={`Configured Servers (${serverList().length})`} />
         <CardDescription description="Toggle servers on or off without removing their configuration. Secret values stay masked." />
       </CardHeader>
 
-      <Separator />
+      <Separator class="bg-border/50" />
 
       <If
         when={serverList().length > 0}
@@ -1003,7 +1002,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           {(server, index) => (
             <View>
               <If when={index() > 0}>
-                <Separator />
+                <Separator class="bg-border/50" />
               </If>
               <View class="gap-3 px-6 py-4">
                 <View class="flex-row items-center justify-between gap-4">
@@ -1145,7 +1144,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                   })()}
                 >
                   {(result) => (
-                    <View class="rounded-md border border-border bg-muted/25 px-3 py-2 gap-2" testID={`mcp-server-probe-tools-${server().id}`}>
+                    <View class="gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-2" testID={`mcp-server-probe-tools-${server().id}`}>
                       <View class="flex-row items-center justify-between gap-2">
                         <Text class="text-xs font-medium text-foreground">
                           {`Discovered ${result().toolCount} ${result().toolCount === 1 ? "tool" : "tools"} (${result().latencyMs}ms)`}
@@ -1214,7 +1213,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                 </If>
 
                 <If when={editingId() === server().id}>
-                  <View class="mt-1 rounded-lg border border-border bg-muted/30 p-4">
+                  <View class="mt-1 rounded-lg border border-border/50 bg-muted/20 p-4">
                     <McpServerForm
                       mode={{ kind: "edit", server: editingBaseline() ?? server() }}
                       draft={editDraft()}
@@ -1250,10 +1249,10 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           !serverList().some((item) => item.id === editingId())
         }
       >
-        <Separator />
+        <Separator class="bg-border/50" />
         <View
           testID={`mcp-edit-orphaned-${editingId()}`}
-          class="bg-muted/30 p-6"
+          class="bg-muted/20 p-6"
         >
           <McpServerForm
             mode={{ kind: "edit", server: editingBaseline()! }}
@@ -1280,12 +1279,13 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
   );
 
   const addContent = () => (
-    <Card>
-      <CardHeader>
+    <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 shadow-none">
+      <CardHeader class="pb-4">
         <CardTitle title="Add MCP Server" />
         <CardDescription description="Configure a local stdio process or a remote HTTP endpoint for this environment." />
       </CardHeader>
-      <CardContent>
+      <Separator class="bg-border/50" />
+      <CardContent class="pt-5">
         <McpServerForm
           mode={{ kind: "add" }}
           draft={addDraft()}
@@ -1343,7 +1343,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       <If
         when={props.environmentId !== null}
         else={
-          <Card>
+          <Card class="border border-border/50 bg-card/50 shadow-none">
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>

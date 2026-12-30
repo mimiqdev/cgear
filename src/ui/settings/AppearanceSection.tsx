@@ -128,7 +128,7 @@ export function AppearanceSection(props: AppearanceSectionProps) {
         highlighted={props.highlightedTargetId === "notifications"}
         onTargetRef={props.onTargetRef}
       >
-        <View class="rounded-xl border border-border p-3">
+        <View class="rounded-xl border border-border/50 bg-card/50 p-4">
           <NotificationOptions
             preferences={props.notifications.preferences()}
             permissionState={props.notifications.permission()}

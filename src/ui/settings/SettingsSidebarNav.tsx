@@ -41,11 +41,11 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
   return (
     <View
       testID="settings-sidebar-nav"
-      class={`shrink-0 flex-col bg-sidebar ${props.fullWidth ? "flex-1 min-w-0" : "border-r border-sidebar-border"}`}
+      class={`shrink-0 flex-col bg-sidebar ${props.fullWidth ? "flex-1 min-w-0" : "border-r border-sidebar-border/60"}`}
       style={props.fullWidth ? undefined : { width: 240 }}
     >
       <View class="gap-3 p-3 pb-2">
-        <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-border bg-background px-2.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/35">
+        <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-border/60 bg-background/80 px-2.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/35">
           <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
           <BaseInput
             ref={(el) => {
@@ -116,7 +116,7 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
             />
           </If>
         </View>
-        <Separator class="opacity-60" />
+        <Separator class="bg-sidebar-border/60" />
       </View>
 
       <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-2.5 pb-4 pt-1">
@@ -319,7 +319,7 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
 
       <If when={props.footerHostLabel !== null}>
         {(label) => (
-          <View class="shrink-0 border-t border-sidebar-border/80 px-3.5 py-2.5">
+          <View class="shrink-0 border-t border-sidebar-border/60 px-3.5 py-2.5">
             <Text class="truncate font-mono text-[11px] text-muted-foreground">
               {label()}
             </Text>

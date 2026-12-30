@@ -8,7 +8,6 @@ import {
   CardContent,
   FieldLabel,
   Input,
-  Select,
   Separator,
   Spinner,
   Textarea,
@@ -34,7 +33,7 @@ import {
   formatTimestamp,
 } from "./SettingsPrimitives";
 import { UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 
 const SCHEDULE_KIND_ITEMS = [
   { value: "cron", title: "Cron expression" },
@@ -137,7 +136,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                   {(task, index) => (
                     <View>
                       <If when={index() > 0}>
-                        <Separator />
+                        <Separator class="bg-border/50" />
                       </If>
                       <View class="gap-3 px-6 py-4">
                         <View class="flex-row items-start justify-between gap-4">
@@ -255,7 +254,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                         </View>
 
                         <If when={tasks.editingId() === task().id}>
-                          <View class="mt-1 gap-3 rounded-lg border border-border bg-muted/30 p-4">
+                          <View class="mt-1 gap-3 rounded-lg border border-border/50 bg-muted/20 p-4">
                             <View class="flex-row flex-wrap items-start gap-3">
                               <View class="flex-1 min-w-0 gap-1.5">
                                 <FieldLabel label="Task name" />
@@ -268,7 +267,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                               </View>
                               <View class="gap-1.5">
                                 <FieldLabel label="Schedule mode" />
-                                <Select
+                                <UiSelect
                                   items={SCHEDULE_KIND_ITEMS}
                                   value={tasks.edit.scheduleKind()}
                                   onValueChange={({ value }) => {
@@ -306,7 +305,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                             <View class="flex-row flex-wrap items-start gap-3">
                               <View class="gap-1.5">
                                 <FieldLabel label="Thread strategy" />
-                                <Select
+                                <UiSelect
                                   items={SCHEDULED_THREAD_STRATEGY_ITEMS}
                                   value={tasks.edit.threadStrategy()}
                                   onValueChange={({ value }) => {
@@ -320,7 +319,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                               </View>
                               <View class="gap-1.5">
                                 <FieldLabel label="Runtime mode" />
-                                <Select
+                                <UiSelect
                                   items={OPTIONAL_RUNTIME_MODE_ITEMS}
                                   value={tasks.edit.runtimeMode() ?? DEFAULT_OVERRIDE_VALUE}
                                   onValueChange={({ value }) => {
@@ -336,7 +335,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                               </View>
                               <View class="gap-1.5">
                                 <FieldLabel label="Workspace mode" />
-                                <Select
+                                <UiSelect
                                   items={OPTIONAL_WORKSPACE_MODE_ITEMS}
                                   value={tasks.edit.workspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
                                   onValueChange={({ value }) => {
@@ -406,7 +405,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                 title="Project"
                 description="Project context for the scheduled run."
                 control={
-                  <Select
+                  <UiSelect
                     items={projectItems()}
                     value={tasks.draft.projectId()}
                     onValueChange={({ value }) => tasks.draft.projectId.set(value)}
@@ -436,7 +435,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                 title="Schedule mode"
                 description="Choose a recurring cron expression or a one-shot timestamp."
                 control={
-                  <Select
+                  <UiSelect
                     items={SCHEDULE_KIND_ITEMS}
                     value={tasks.draft.scheduleKind()}
                     onValueChange={({ value }) => {
@@ -481,7 +480,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                 title="Thread strategy"
                 description="Reuse the same thread across runs or create a fresh thread each time."
                 control={
-                  <Select
+                  <UiSelect
                     items={SCHEDULED_THREAD_STRATEGY_ITEMS}
                     value={tasks.draft.threadStrategy()}
                     onValueChange={({ value }) => {
@@ -504,7 +503,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                 title="Runtime mode"
                 description="Optional permission mode override for scheduled runs."
                 control={
-                  <Select
+                  <UiSelect
                     items={OPTIONAL_RUNTIME_MODE_ITEMS}
                     value={tasks.draft.runtimeMode() ?? DEFAULT_OVERRIDE_VALUE}
                     onValueChange={({ value }) => {
@@ -529,7 +528,7 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                 title="Workspace mode"
                 description="Optional workspace isolation override for scheduled runs."
                 control={
-                  <Select
+                  <UiSelect
                     items={OPTIONAL_WORKSPACE_MODE_ITEMS}
                     value={tasks.draft.workspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
                     onValueChange={({ value }) => {

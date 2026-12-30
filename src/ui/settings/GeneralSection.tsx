@@ -1,6 +1,6 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
-import { Button as BaseButton, NumberInput } from "nsh/base";
+import { NumberInput } from "nsh/base";
 import { Badge, Separator, Spinner } from "nsh-shadcn";
 
 import type {
@@ -276,7 +276,7 @@ export function GeneralSection(props: GeneralSectionProps) {
                     }}
                     onSubmit={({ value }) => props.onCommitFetchInterval(value)}
                     onBlur={() => props.onCommitFetchInterval()}
-                    class="h-9 w-36 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
+                    class="h-9 w-36 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-none focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
                     inputClass="min-w-0 flex-1 bg-transparent px-2 text-center font-mono text-sm text-foreground placeholder:text-muted-foreground outline-none"
                     decrementButtonClass="h-full w-8 shrink-0 items-center justify-center border-r border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
                     incrementButtonClass="h-full w-8 shrink-0 items-center justify-center border-l border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
@@ -382,17 +382,15 @@ export function GeneralSection(props: GeneralSectionProps) {
                     class={badgeToneClass(props.modelInheritance.badgeTone)}
                     testID="settings-project-model-badge"
                   />
-                  <BaseButton
+                  <UiButton
                     ref={(el) => props.onControlRef("project-default-model", el)}
+                    size="sm"
+                    variant="secondary"
+                    label={props.inheritanceExpanded ? "Hide sources" : "Sources"}
                     onPress={props.onToggleInheritanceExpanded}
                     accessibilityLabel="Show default model inheritance details"
                     testID="settings-inheritance-toggle-default-model"
-                    class="h-8 flex-row items-center gap-1 rounded-md border border-input bg-background px-3 text-xs font-medium text-foreground shadow-xs transition hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  >
-                    <Text class="text-xs font-medium">
-                      {props.inheritanceExpanded ? "Hide sources" : "Sources"}
-                    </Text>
-                  </BaseButton>
+                  />
                   <If
                     when={
                       props.scopedProject !== null &&
@@ -484,7 +482,7 @@ export function GeneralSection(props: GeneralSectionProps) {
               <If when={props.inheritanceExpanded}>
                 <View
                   testID="settings-inheritance-panel-default-model"
-                  class="gap-2.5 rounded-lg border border-border bg-muted/30 p-3.5"
+                  class="gap-2.5 rounded-lg border border-border/50 bg-muted/20 p-3.5"
                 >
                   <View class="gap-1">
                     <Each of={props.modelInheritance.layers} key={(layer) => layer.key}>
@@ -528,7 +526,7 @@ export function GeneralSection(props: GeneralSectionProps) {
                   </View>
 
                   <If when={props.modelInheritance.mode === "environment"}>
-                    <Separator />
+                    <Separator class="bg-border/50" />
                     <View class="gap-1.5">
                       <Text class="px-2 text-xs font-medium text-muted-foreground">
                         Overridden by

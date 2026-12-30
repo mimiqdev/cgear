@@ -23,7 +23,7 @@ import {
   EmptyTitle,
   FieldLabel,
   Input,
-  Select,
+  Separator,
   Spinner,
   Switch,
   Textarea,
@@ -41,7 +41,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { UiIcon } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 import {
   currentEffortValue,
   decodeModelValue,
@@ -272,8 +272,8 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
 
   return (
     <View testID="settings-worker-presets-panel" class="gap-4">
-      <Card>
-        <CardHeader>
+      <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none">
+        <CardHeader class="pb-4">
           <CardTitle title={`Worker presets (${presets().length})`} />
           <CardDescription description="Reusable roles a Topic Lead can pick when it delegates. A preset only narrows what the Lead already may do; it grants no access of its own. Editing changes future Workers only." />
           <CardAction>
@@ -289,16 +289,20 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
           </CardAction>
         </CardHeader>
 
-        <CardContent class="gap-3">
-          <If when={loadError() !== null}>
+        <Separator class="bg-border/50" />
+
+        <If when={loadError() !== null}>
+          <View class="px-6 pt-4">
             <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
               <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={loadError() ?? ""} />
             </Alert>
-          </If>
+          </View>
+        </If>
 
-          <If when={props.environmentId === null}>
-            <Empty class="border border-dashed border-border py-8">
+        <If when={props.environmentId === null}>
+          <CardContent class="py-8">
+            <Empty class="border border-dashed border-border/50 py-8">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <UiIcon name="bot" class="size-5 text-muted-foreground" />
@@ -307,24 +311,26 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                 <EmptyDescription description="Connect to an environment to manage its Worker presets." />
               </EmptyHeader>
             </Empty>
-          </If>
+          </CardContent>
+        </If>
 
-          <If when={props.environmentId !== null && loading() && presets().length === 0}>
-            <View class="flex-row items-center justify-center gap-2 py-8">
-              <Spinner class="size-4" />
-              <Text class="text-xs text-muted-foreground">Loading Worker presets…</Text>
-            </View>
-          </If>
+        <If when={props.environmentId !== null && loading() && presets().length === 0}>
+          <View class="flex-row items-center justify-center gap-2 py-8">
+            <Spinner class="size-4" />
+            <Text class="text-xs text-muted-foreground">Loading Worker presets…</Text>
+          </View>
+        </If>
 
-          <If
-            when={
-              props.environmentId !== null &&
-              !loading() &&
-              presets().length === 0 &&
-              loadError() === null
-            }
-          >
-            <Empty class="border border-dashed border-border py-8">
+        <If
+          when={
+            props.environmentId !== null &&
+            !loading() &&
+            presets().length === 0 &&
+            loadError() === null
+          }
+        >
+          <CardContent class="py-8">
+            <Empty class="border border-dashed border-border/50 py-8">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <UiIcon name="bot" class="size-5 text-muted-foreground" />
@@ -344,16 +350,17 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                 </EmptyContent>
               </If>
             </Empty>
-          </If>
+          </CardContent>
+        </If>
 
-          <If when={presets().length > 0}>
-            <View class="gap-2">
-              <Each of={presets()} key={(item) => item.id}>
-                {(item) => (
-                  <View
-                    testID={`worker-preset-row-${item().id}`}
-                    class="flex-row flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card/60 px-3 py-2.5"
-                  >
+        <If when={presets().length > 0}>
+          <View>
+            <Each of={presets()} key={(item) => item.id}>
+              {(item) => (
+                <View
+                  testID={`worker-preset-row-${item().id}`}
+                  class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border/50 px-6 py-3.5 last:border-b-0"
+                >
                     <View class="min-w-0 flex-1 gap-1">
                       <View class="flex-row flex-wrap items-center gap-2">
                         <UiIcon name="bot" class="size-3.5 shrink-0 text-muted-foreground" />
@@ -415,10 +422,9 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                     </If>
                   </View>
                 )}
-              </Each>
-            </View>
-          </If>
-        </CardContent>
+            </Each>
+          </View>
+        </If>
       </Card>
 
       <Dialog
@@ -463,7 +469,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
             <View class="flex-row flex-wrap gap-3">
               <View class="min-w-[200px] flex-1 gap-1.5">
                 <FieldLabel label="Model" />
-                <Select
+                <UiSelect
                   items={modelItems()}
                   value={(() => {
                     const selection = formModel();
@@ -489,7 +495,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
               <If when={effort() !== null}>
                 <View class="w-[160px] gap-1.5">
                   <FieldLabel label={effort()?.label ?? "Thinking"} />
-                  <Select
+                  <UiSelect
                     items={(effort()?.values ?? []).map((value) => ({ value, title: value }))}
                     value={effort()?.value ?? ""}
                     disabled={formSaving()}
@@ -509,7 +515,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
             <View class="flex-row flex-wrap gap-3">
               <View class="min-w-[160px] flex-1 gap-1.5">
                 <FieldLabel label="Permission cap" />
-                <Select
+                <UiSelect
                   items={CAP_ITEMS}
                   value={formCap() ?? UNSET}
                   disabled={formSaving()}
@@ -524,7 +530,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
               </View>
               <View class="min-w-[140px] flex-1 gap-1.5">
                 <FieldLabel label="Mode" />
-                <Select
+                <UiSelect
                   items={INTERACTION_ITEMS}
                   value={formInteraction() ?? UNSET}
                   disabled={formSaving()}
@@ -539,7 +545,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
               </View>
               <View class="min-w-[180px] flex-1 gap-1.5">
                 <FieldLabel label="Workspace" />
-                <Select
+                <UiSelect
                   items={ISOLATION_ITEMS}
                   value={formIsolation() ?? UNSET}
                   disabled={formSaving()}
@@ -554,7 +560,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
               </View>
             </View>
 
-            <View class="flex-row items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
+            <View class="flex-row items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
               <View class="min-w-0 flex-1 gap-0.5">
                 <Text class="text-sm font-medium text-foreground">Blind reviewer</Text>
                 <Text class="text-xs text-muted-foreground">

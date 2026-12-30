@@ -15,7 +15,6 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-  Select,
   Separator,
   Spinner,
 } from "nsh-shadcn";
@@ -37,7 +36,7 @@ import {
   pressureProgressIndicatorClass,
 } from "./hostPressureLogic";
 import { UiIcon, type IconName } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 import { describeError, formatHostPort } from "./logic";
 
 // Upstream reference: /tmp/t3code@739704f1
@@ -205,8 +204,11 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
   });
 
   return (
-    <Card testID="settings-host-resources-card" class="overflow-hidden">
-      <CardHeader class="gap-1.5">
+    <Card
+      testID="settings-host-resources-card"
+      class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none"
+    >
+      <CardHeader class="gap-1.5 pb-4">
         <View class="flex-row flex-wrap items-center gap-2">
           <CardTitle>Host Resources</CardTitle>
           <If when={environments().length === 1 && activeEnv() !== null}>
@@ -233,7 +235,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
         <CardAction>
           <View class="flex-row items-center gap-2">
             <If when={environments().length > 1}>
-              <Select
+              <UiSelect
                 items={environmentSelectItems()}
                 value={effectiveEnvId()}
                 size="sm"
@@ -265,7 +267,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
         </CardAction>
       </CardHeader>
 
-      <Separator />
+      <Separator class="bg-border/50" />
 
       <If when={effectiveEnvId() === null}>
         <CardContent class="py-8">
@@ -328,7 +330,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
                   <AlertDescription>{sample().pressure.summary}</AlertDescription>
                 </Alert>
               </View>
-              <Separator />
+              <Separator class="bg-border/50" />
             </If>
 
             <ResourceMeterRow
@@ -341,7 +343,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
               testID="host-resources-cpu"
             />
 
-            <Separator />
+            <Separator class="bg-border/50" />
 
             <ResourceMeterRow
               icon="activity"
@@ -361,7 +363,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
               testID="host-resources-memory"
             />
 
-            <Separator />
+            <Separator class="bg-border/50" />
 
             <ResourceMeterRow
               icon="hardDrive"
@@ -377,7 +379,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
               testID="host-resources-disk"
             />
 
-            <Separator />
+            <Separator class="bg-border/50" />
 
             <View class="flex-row flex-wrap items-center justify-between gap-4 px-6 py-3">
               <View class="flex-row items-center gap-4">
