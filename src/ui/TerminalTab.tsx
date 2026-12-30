@@ -29,7 +29,7 @@ import {
   createTerminalContextChip,
   type TerminalContextChip,
 } from "./terminalContextChips";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { HoverButton, UiIcon } from "./icons";
 
 export interface TerminalTabProps {
@@ -52,21 +52,43 @@ export function TerminalTab(props: TerminalTabProps) {
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
-  const isTopicLead = computed(() => {
+  const activeThread = computed(() => {
     const tid = threadId();
     const currentStore = store();
-    if (tid === null || currentStore === null) return false;
-    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
-    const project =
-      thread !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
-      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
-    });
+    if (tid === null || currentStore === null) return null;
+    return currentStore.threads().find((entry) => entry.id === tid) ?? null;
   });
+  const activeTopic = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: threadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const effectiveProjectRoot = computed(() => {
+    const thread = activeThread();
+    if (!isTopicLead() && thread?.workspace?.rootPath) return thread.workspace.rootPath;
+    const pid = effectiveProjectId();
+    if (pid === null) return null;
+    return store()?.projects().find((entry) => entry.id === pid)?.workspaceRoot ?? null;
+  });
+  const normalizeRoot = (value: string) => value.replace(/\/+$/, "");
+  const loadedScopeKey = signal<string | null>(null);
+  let refreshGeneration = 0;
   const canOperate = computed(() =>
     props.registry.hasSessionScope(environmentId(), "orchestration:operate"),
   );
@@ -185,8 +207,23 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   });
 
+  const createdInScope = new Set<string>();
+  let refreshedForRequest: string | null = null;
+
+  const filterSessionsForScope = (list: TerminalSessionInfo[]): TerminalSessionInfo[] => {
+    if (!isTopicLead()) return list;
+    const expectedRoot = effectiveProjectRoot();
+    if (expectedRoot === null || expectedRoot === "") return [];
+    const normalizedExpected = normalizeRoot(expectedRoot);
+    return list.filter(
+      (session) =>
+        createdInScope.has(session.id) || normalizeRoot(session.cwd) === normalizedExpected,
+    );
+  };
+
   const refresh = async () => {
-    if (isTopicLead()) {
+    if (needsBoundProject()) {
+      refreshGeneration += 1;
       terminals.set([]);
       activeId.set(null);
       error.set(null);
@@ -195,20 +232,31 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) {
+      refreshGeneration += 1;
       terminals.set([]);
       activeId.set(null);
       return;
     }
+    const mine = ++refreshGeneration;
+    const expectedScope = lastScopeKey;
     try {
-      const list = await props.registry.listTerminals(env, tid);
+      const list = filterSessionsForScope(await props.registry.listTerminals(env, tid));
+      if (mine !== refreshGeneration || expectedScope !== lastScopeKey) return;
       terminals.set(list);
+      loadedScopeKey.set(expectedScope);
+      const req = props.requestedTerminalId ?? null;
+      const requestedMatch = req !== null ? list.find((t) => t.id === req) : undefined;
       const current = activeId();
-      if (current === null || !list.some((t) => t.id === current)) {
+      if (requestedMatch !== undefined) {
+        activeId.set(requestedMatch.id);
+        void props.registry.attachTerminal(env, tid, requestedMatch.id);
+      } else if (current === null || !list.some((t) => t.id === current)) {
         const next = list[0]?.id ?? null;
         activeId.set(next);
         if (next !== null) void props.registry.attachTerminal(env, tid, next);
       }
     } catch (err) {
+      if (mine !== refreshGeneration || expectedScope !== lastScopeKey) return;
       error.set(describeError(err));
     }
   };
@@ -216,17 +264,23 @@ export function TerminalTab(props: TerminalTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const topicLead = isTopicLead();
-    const key = `${env ?? ""}:${tid ?? ""}:${topicLead ? "lead" : "work"}`;
+    const pid = effectiveProjectId();
+    const root = effectiveProjectRoot();
+    const unbound = needsBoundProject();
+    const key = JSON.stringify([env, tid, isTopicLead() ? pid : null, isTopicLead() ? root : null, unbound]);
     if (key !== lastScopeKey) {
       lastScopeKey = key;
+      refreshGeneration += 1;
+      createdInScope.clear();
+      refreshedForRequest = null;
+      loadedScopeKey.set(null);
       error.set(null);
       activeId.set(null);
+      terminals.set([]);
       pendingResize = null;
       lastSentResizeKey = null;
       clearResizeTimer();
-      if (topicLead) {
-        terminals.set([]);
+      if (unbound) {
         return;
       }
       void refresh();
@@ -237,11 +291,20 @@ export function TerminalTab(props: TerminalTabProps) {
     const req = props.requestedTerminalId ?? null;
     const env = environmentId();
     const tid = threadId();
-    if (req === null || env === null || tid === null || isTopicLead()) return;
-    activeId.set(req);
-    void props.registry.attachTerminal(env, tid, req);
+    const loaded = loadedScopeKey();
+    if (req === null || env === null || tid === null || needsBoundProject()) return;
+    const reqKey = `${lastScopeKey}:${req}`;
+    const matching = terminals().some((t) => t.id === req);
+    if (loaded !== lastScopeKey || (!matching && refreshedForRequest !== reqKey)) {
+      refreshedForRequest = reqKey;
+      void refresh();
+      return;
+    }
+    if (!isTopicLead() || matching) {
+      activeId.set(req);
+      void props.registry.attachTerminal(env, tid, req);
+    }
     props.onTerminalOpened?.(req);
-    void refresh();
   });
 
   const selectTerminal = (id: TerminalId) => {
@@ -262,16 +325,27 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const spawnTerminal = async () => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || busy()) return;
+    const expectedScope = lastScopeKey;
+    const expectedGen = refreshGeneration;
     busy.set(true);
     error.set(null);
     try {
       const cols = pendingResize?.cols ?? 100;
       const rows = pendingResize?.rows ?? 28;
       const created = await props.registry.createTerminal(env, tid, { cols, rows });
+      if (
+        expectedScope !== lastScopeKey ||
+        expectedGen !== refreshGeneration ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
+      createdInScope.add(created.id);
       terminals.update((prev) => [...prev.filter((t) => t.id !== created.id), created]);
       clearResizeTimer();
       pendingResize = null;
@@ -282,6 +356,7 @@ export function TerminalTab(props: TerminalTabProps) {
         setTimeout(() => terminalRef()?.focus(), 0);
       }
     } catch (err) {
+      if (expectedScope !== lastScopeKey || expectedGen !== refreshGeneration) return;
       const message = describeError(err);
       error.set(message);
       toast.error(message);
@@ -324,13 +399,13 @@ export function TerminalTab(props: TerminalTabProps) {
   return (
     <View testID="terminal-tab" class="flex-1 min-h-0 flex-col bg-background">
       <If
-        when={!isTopicLead()}
+        when={!needsBoundProject()}
         else={
-          <Empty testID="terminal-topic-lead-empty" class="flex-1 p-6">
+          <Empty testID="terminal-topic-unbound-empty" class="flex-1 p-6">
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
-              <EmptyTitle title="No workspace terminal in Topic Lead" />
-              <EmptyDescription description="Topic Lead runs in read-only coordination mode with no local shell. Open Overview or a Worker thread to run commands." />
+              <EmptyTitle title="Bind a project to this Topic" />
+              <EmptyDescription description="Bind a project to this Topic to open a workspace terminal." />
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>

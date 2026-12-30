@@ -34,8 +34,16 @@ interface Entry {
 // Insertion order is recency order: the oldest entry is evicted first.
 const entries = new Map<string, Entry>();
 
-function entryKey(environmentId: string, threadId: string): string {
-  return JSON.stringify([environmentId, threadId]);
+function entryKey(
+  environmentId: string,
+  threadId: string,
+  projectId?: string | null,
+): string {
+  const parts =
+    projectId !== undefined && projectId !== null && projectId !== ""
+      ? [environmentId, threadId, projectId]
+      : [environmentId, threadId];
+  return JSON.stringify(parts);
 }
 
 export function isDefaultFilesViewState(state: FilesViewState): boolean {
@@ -56,9 +64,10 @@ export function rememberFilesViewState(
   environmentId: string,
   threadId: string,
   state: FilesViewState,
+  projectId?: string | null,
 ): void {
   if (environmentId === "" || threadId === "") return;
-  const key = entryKey(environmentId, threadId);
+  const key = entryKey(environmentId, threadId, projectId);
   entries.delete(key);
   if (isDefaultFilesViewState(state)) return;
   entries.set(key, { environmentId, state });
@@ -72,8 +81,9 @@ export function rememberFilesViewState(
 export function recallFilesViewState(
   environmentId: string,
   threadId: string,
+  projectId?: string | null,
 ): FilesViewState | null {
-  return entries.get(entryKey(environmentId, threadId))?.state ?? null;
+  return entries.get(entryKey(environmentId, threadId, projectId))?.state ?? null;
 }
 
 export function forgetFilesViewEnvironment(environmentId: string): void {

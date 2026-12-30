@@ -43,6 +43,7 @@ import {
 } from "nsh-shadcn";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, HoverButton } from "./icons";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { CompactSelect } from "./primitives";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
 import { resolveSyncedPreview } from "./previewSync";
@@ -519,7 +520,19 @@ export function PreviewPanel(props: {
       return { message: "Preview disconnected. Reconnect to open a page.", rows: [] };
     if (!allowed) return { message: "Preview requires preview:operate permission.", rows: [] };
     const { host, port, sessionId } = profile;
-    return { message: "", rows: [{ env, thread, host, port, key: JSON.stringify([env, thread, host, port, sessionId]) }] };
+    return {
+      message: "",
+      rows: [
+        {
+          env,
+          thread,
+          host,
+          port,
+          // Keep 5-part key matching previewTarget.ts:scriptPreviewRequest().
+          key: JSON.stringify([env, thread, host, port, sessionId]),
+        },
+      ],
+    };
   });
   return (
     <View class="flex-1 min-h-0">
@@ -537,6 +550,32 @@ export function PreviewPanel(props: {
       <Each of={context().rows} key={row => row.key}>
         {row => {
           const { env, thread, host, port } = row();
+          const effectiveProjectId = computed(() => {
+            const store = props.registry.getStore(env);
+            const activeThread =
+              store?.activeThreadDetail()?.thread.id === thread
+                ? store.activeThreadDetail()!.thread
+                : (store?.threads().find((entry) => entry.id === thread) ?? null);
+            const topic = store?.getTopicByLeadThreadId(thread) ?? null;
+            return resolveEffectiveProjectId({
+              thread: activeThread,
+              topicByLeadThread: topic,
+              projects: store?.projects(),
+              fallbackProjectId: null,
+            });
+          });
+          const needsBoundProject = computed(() => {
+            const store = props.registry.getStore(env);
+            const topic = store?.getTopicByLeadThreadId(thread) ?? null;
+            return (
+              isTopicLeadThread({ threadId: thread, topicByLeadThread: topic }) &&
+              effectiveProjectId() === null
+            );
+          });
+          // Track a primitive key so streamed thread-detail updates never abort script fetches.
+          const scriptsScopeKey = computed(() =>
+            needsBoundProject() ? "unbound" : `bound:${effectiveProjectId() ?? ""}`,
+          );
           const controller = new AbortController();
           const address = signal("");
           const error = signal("");
@@ -672,14 +711,24 @@ export function PreviewPanel(props: {
             }, { when: "always", repeat: false }));
           });
 
-          void props.registry.listProjectScripts(env, thread, controller.signal).then(result => {
-            if (controller.signal.aborted) return;
-            const urls = result.scripts.flatMap(script => {
-              const target = script.previewUrl && resolve(script.previewUrl);
-              return target ? [target.url] : [];
+          effect(() => {
+            const scopeKey = scriptsScopeKey();
+            choices.set([]);
+            scriptsError.set(false);
+            if (scopeKey === "unbound") return;
+            const scriptsController = new AbortController();
+            void props.registry.listProjectScripts(env, thread, scriptsController.signal).then(result => {
+              if (controller.signal.aborted || scriptsController.signal.aborted) return;
+              const urls = result.scripts.flatMap(script => {
+                const target = script.previewUrl && resolve(script.previewUrl);
+                return target ? [target.url] : [];
+              });
+              choices.set([...new Set(urls)]);
+            }).catch(() => {
+              if (!controller.signal.aborted && !scriptsController.signal.aborted) scriptsError.set(true);
             });
-            choices.set([...new Set(urls)]);
-          }).catch(() => { if (!controller.signal.aborted) scriptsError.set(true); });
+            cleanup(() => scriptsController.abort());
+          });
 
           void props.registry.fetchThreadPreview(env, thread, controller.signal).catch(() => undefined);
 
@@ -1170,7 +1219,12 @@ export function PreviewPanel(props: {
                       class="text-xs"
                     />
                   </EmptyHeader>
-                  <If when={scriptsError()}>
+                  <If when={needsBoundProject()}>
+                    <Text class="text-[11px] text-muted-foreground" testID="preview-topic-unbound-hint">
+                      Bind a project to this Topic to load project preview addresses.
+                    </Text>
+                  </If>
+                  <If when={!needsBoundProject() && scriptsError()}>
                     <Text class="text-[11px] text-muted-foreground">Project addresses unavailable.</Text>
                   </If>
                   <If when={choices().length > 0}>

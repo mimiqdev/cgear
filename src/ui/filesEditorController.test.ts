@@ -24,10 +24,10 @@ function fileContent(overrides: Partial<FileContent> = {}): FileContent {
   };
 }
 
-function setup(overrides: { isTopicLead?: boolean; pinned?: boolean } = {}) {
+function setup(overrides: { needsBoundProject?: boolean; pinned?: boolean } = {}) {
   const environmentId = signal<string | null>("env-1");
   const threadId = signal<string | null>("thread-1");
-  const isTopicLead = signal(overrides.isTopicLead ?? false);
+  const needsBoundProject = signal(overrides.needsBoundProject ?? false);
   const draftRevision = signal(0);
   let draft = "";
   let epoch = 1;
@@ -84,7 +84,7 @@ function setup(overrides: { isTopicLead?: boolean; pinned?: boolean } = {}) {
     },
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext: (env, tid, e) =>
       e === epoch && environmentId() === env && threadId() === tid,
     getContextEpoch: () => epoch,
@@ -99,7 +99,7 @@ function setup(overrides: { isTopicLead?: boolean; pinned?: boolean } = {}) {
     editor,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     selectedTreeIds,
     expandedAncestors,
     readCalls,
@@ -244,8 +244,22 @@ test("handleMarkdownFileLink rejects unsafe URLs and resolves relative file link
   expect(readCalls[0]?.path).toBe("src/app.ts");
 });
 
-test("isTopicLead suppresses openFile and forgetEnvironment resets only matching environment", async () => {
-  const topic = setup({ isTopicLead: true });
+import { filesContextStorageKey } from "./filesSelection";
+
+test("filesContextStorageKey preserves 2-part keys for ordinary threads and scopes Topic Leads by projectId", () => {
+  const keyA = filesContextStorageKey("env-1", "th-lead", "proj-a");
+  const keyB = filesContextStorageKey("env-1", "th-lead", "proj-b");
+  const keyNull = filesContextStorageKey("env-1", "th-lead", null);
+  const keyLegacy = filesContextStorageKey("env-1", "th-lead");
+  expect(keyNull).toBe(keyLegacy);
+  expect(keyNull).toBe('cgear.files.session.["env-1","th-lead"]');
+  expect(keyA).not.toBe(keyB);
+  expect(keyA).not.toBe(keyLegacy);
+  expect(keyB).not.toBe(keyLegacy);
+});
+
+test("needsBoundProject suppresses openFile and forgetEnvironment resets only matching environment", async () => {
+  const topic = setup({ needsBoundProject: true });
   await topic.editor.openFile("src/app.ts");
   expect(topic.readCalls).toHaveLength(0);
 

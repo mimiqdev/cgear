@@ -810,6 +810,98 @@ test("git, diff, commits, stacked action, and PR CI runtime helpers", async () =
     registry.applyPullRequestStatus("env-1", "t1", { branch: "late", fetchedAt: "2026-12-23T00:00:00Z" });
     await registry.fetchThreadPullRequest("env-1", "t1", true);
     expect(registry.getThreadPullRequest("env-1", "t1")?.branch).toBe("new");
+    // Bound Topic Lead threads cache HTTP PR snapshots and accept newer WS PR updates.
+    const leadStore = new EnvironmentStore("env-lead");
+    leadStore.topics.set([
+      {
+        id: "topic-1",
+        slug: "lead-pr-topic",
+        title: "Lead PR Topic",
+        briefMd: "",
+        briefRevision: 1,
+        status: "active",
+        leadThreadId: "th-lead",
+        leadMode: "read_only",
+        strictEnforcement: false,
+        workerRuntimeCeiling: "full-access",
+        maxAutoTurnsPerHumanTurn: 4,
+        automationPaused: false,
+        projects: [{ topicId: "topic-1", projectId: "p1", isPrimary: true, note: "", addedAt: "2026-12-23T00:00:00Z" }],
+        revision: 1,
+        createdAt: "2026-12-23T00:00:00Z",
+        updatedAt: "2026-12-23T00:00:00Z",
+      },
+    ]);
+    (registry as unknown as { connections: Map<string, unknown> }).connections.set("env-lead", {
+      saved: {
+        environmentId: "env-lead",
+        displayName: "Lead Host",
+        host: "127.0.0.1",
+        port: 8080,
+        scheme: "http",
+        token: "tok",
+        sessionId: "s-lead",
+        maxRuntimeMode: "full-access",
+        scopes: ["orchestration:read", "orchestration:operate"],
+        expiresAt: "2027-01-01T00:00:00Z",
+        lastConnectedAt: null,
+      },
+      store: leadStore,
+      supervisor: { stop: () => {} },
+    });
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      if (String(input).includes("/threads/th-lead/pull-request")) {
+        return new Response(
+          JSON.stringify({ branch: "feat/demo", fetchedAt: "2026-12-24T00:00:00Z" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return savedFetch(input);
+    };
+    const leadHttp = await registry.fetchThreadPullRequest("env-lead", "th-lead");
+    globalThis.fetch = savedFetch;
+    expect(leadHttp.branch).toBe("feat/demo");
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")?.branch).toBe("feat/demo");
+    registry.applyPullRequestStatus("env-lead", "th-lead", {
+      branch: "lead-ws-updated",
+      fetchedAt: "2026-12-25T00:00:00Z",
+    });
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")?.branch).toBe("lead-ws-updated");
+
+    // Switching primary project p1 -> p2 isolates PR cache slots and discards stale in-flight reads.
+    let resolveStaleP1!: (value: Response) => void;
+    const staleP1 = new Promise<Response>((resolve) => {
+      resolveStaleP1 = resolve;
+    });
+    const savedFetch2 = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      if (String(input).includes("/threads/th-lead/pull-request")) return staleP1;
+      return savedFetch2(input);
+    };
+    const pendingP1 = registry.fetchThreadPullRequest("env-lead", "th-lead", true);
+    const currentTopic = leadStore.topics()[0]!;
+    leadStore.topics.set([
+      {
+        ...currentTopic,
+        projects: [{ topicId: "topic-1", projectId: "p2", isPrimary: true, note: "", addedAt: "2026-12-23T00:00:00Z" }],
+        revision: 2,
+      },
+    ]);
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
+    resolveStaleP1(
+      new Response(JSON.stringify({ branch: "stale-p1", fetchedAt: "2026-12-26T00:00:00Z" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await pendingP1;
+    globalThis.fetch = savedFetch2;
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
+
+    await registry.forgetEnvironment("env-lead");
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
+
     await registry.forgetEnvironment("env-1");
     expect(registry.getThreadPullRequest("env-1", "t1")).toBe(null);
   } finally {

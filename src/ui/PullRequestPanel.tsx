@@ -46,7 +46,7 @@ import {
   type PullRequestTimelineStats,
 } from "./PullRequestTimelineTab";
 import type { PullRequestSortOrder } from "./pullRequestTimeline";
-import { isTopicLeadScratchThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 
 export function prCiSummary(pr: PullRequestInfo): string | null {
   if (pr.ciStatus === "none") return null;
@@ -368,20 +368,12 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     if (threadId === null || store === null) return null;
     return store.getTopicByLeadThreadId(threadId);
   });
-  const isTopicLead = computed(() => {
-    const thread = activeThread();
-    const store = activeStore();
-    const threadId = props.registry.activeThreadId();
-    const project =
-      thread !== null && store !== null
-        ? (store.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId,
-      project,
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: props.registry.activeThreadId(),
       topicByLeadThread: activeTopic(),
-    });
-  });
+    }),
+  );
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: activeThread(),
@@ -399,7 +391,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const isArchived = computed(() => (activeThread()?.archivedAt ?? null) !== null);
 
   const prSnapshot = computed(() => {
-    if (isTopicLead()) return null;
+    if (needsBoundProject()) return null;
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
@@ -412,8 +404,10 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       props.targetPullRequest != null &&
       (resolvedTargetPr() !== null || targetLoading() || targetError() !== null),
   );
-  const isForeignLinkedPr = computed(() => resolvedTargetPr() !== null || isTopicLead());
-  const readOnlyProjectId = computed(() => (isTopicLead() ? effectiveProjectId() : null));
+  const isForeignLinkedPr = computed(() => resolvedTargetPr() !== null);
+  const readOnlyProjectId = computed(() =>
+    !needsBoundProject() && isTopicLead() && viewingLinkedPr() ? effectiveProjectId() : null,
+  );
 
   const targetBannerLabel = computed(() => {
     if (targetLoading()) return "Resolving PR…";
@@ -504,7 +498,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     const generation = ++linkedPrGeneration;
-    if (envId === null || threadId === null || isTopicLead()) {
+    if (envId === null || threadId === null || needsBoundProject()) {
       linkedPullRequests.set([]);
       return;
     }
@@ -527,7 +521,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       resolvedTargetPr.set(null);
       targetLoading.set(false);
       targetError.set(
-        isTopicLead() ? null : "No active project available to resolve pull request.",
+        needsBoundProject() ? null : "No active project available to resolve pull request.",
       );
       return;
     }
@@ -585,19 +579,19 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       }
       return;
     }
-    if (isTopicLead()) {
+    if (needsBoundProject()) {
       return;
     }
     const generation = ++prGeneration;
     prRefreshing.set(true);
     try {
       const snapshot = await props.registry.fetchThreadPullRequest(envId, threadId, force);
-      if (generation !== prGeneration || isTopicLead()) return;
+      if (generation !== prGeneration || needsBoundProject()) return;
       seenHead.set(snapshot?.pullRequest?.headSha);
       if (force) activityRevision.update((value) => value + 1);
       void loadLinkedPullRequests();
     } catch (err) {
-      if (generation !== prGeneration || isTopicLead()) return;
+      if (generation !== prGeneration || needsBoundProject()) return;
       prActionError.set(describeError(err));
     } finally {
       if (generation === prGeneration) prRefreshing.set(false);
@@ -605,7 +599,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   };
 
   effect(() => {
-    if (!isTopicLead()) return;
+    if (!needsBoundProject()) return;
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     untracked(() => {
@@ -625,7 +619,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   effect(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    const scope = `${envId ?? ""}:${threadId ?? ""}`;
+    const projectId = effectiveProjectId();
+    const unbound = needsBoundProject();
+    const scope = `${envId ?? ""}:${threadId ?? ""}:${projectId ?? ""}`;
     if (scope === lastThreadScope) return;
     lastThreadScope = scope;
     previousBranch = undefined;
@@ -633,7 +629,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     linkedPullRequests.set([]);
     resetUiState();
     untracked(() => {
-      if (envId !== null && threadId !== null) {
+      if (envId !== null && threadId !== null && !unbound) {
         void refreshPullRequest(false);
         void loadLinkedPullRequests();
       }
@@ -711,7 +707,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (
-      isTopicLead() ||
+      needsBoundProject() ||
       envId === null ||
       threadId === null ||
       isArchived() ||
@@ -827,7 +823,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const loadCiLogs = async () => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (isTopicLead() || envId === null || threadId === null) return;
+    if (needsBoundProject() || envId === null || threadId === null) return;
     const generation = ++ciLogsGeneration;
     const failing = firstFailingCheck();
     ciLogsLoading.set(true);
@@ -854,7 +850,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const rerunFailedCi = async () => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (isTopicLead() || envId === null || threadId === null || ciRerunBusy()) return;
+    if (needsBoundProject() || envId === null || threadId === null || ciRerunBusy()) return;
     const generation = ++prGeneration;
     const failing = firstFailingCheck();
     ciRerunBusy.set(true);
@@ -1152,7 +1148,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         </HoverDropdownMenuTrigger>
                       }
                     >
-                      <If when={!isTopicLead()}>
+                      <If when={!needsBoundProject()}>
                         <DropdownMenuItem
                           label={activeWatching() ? "Stop watching PR" : "Watch PR until merged"}
                           disabled={isArchived() || watchBusyKey() !== null}
@@ -1683,60 +1679,30 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         <If
           when={needsBoundProject()}
           else={
-            <If
-              when={isTopicLead()}
-              else={
-                <Empty class="flex-1 border-0 p-6">
-                  <EmptyHeader class="gap-2">
-                    <EmptyMedia variant="icon" class="size-9 rounded-md">
-                      <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
-                    </EmptyMedia>
-                    <EmptyTitle title="No pull request linked" class="text-sm font-medium" />
-                    <EmptyDescription
-                      description="No pull request is linked to this branch."
-                      class="text-xs"
-                    />
-                  </EmptyHeader>
-                  <If when={props.onCreatePullRequest !== undefined}>
-                    <EmptyContent>
-                      <Button
-                        size="sm"
-                        variant="default"
-                        label="Create pull request…"
-                        testID="pr-empty-create"
-                        class="h-7 px-3 text-xs"
-                        onPress={() => props.onCreatePullRequest?.()}
-                      />
-                    </EmptyContent>
-                  </If>
-                </Empty>
-              }
-            >
-              <Empty class="flex-1 border-0 p-6" testID="pr-topic-lead-empty">
-                <EmptyHeader class="gap-2">
-                  <EmptyMedia variant="icon" class="size-9 rounded-md">
-                    <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
-                  </EmptyMedia>
-                  <EmptyTitle title="No pull request selected" class="text-sm font-medium" />
-                  <EmptyDescription
-                    description="Click a pull request link in chat or open a Worker thread to inspect its pull request."
-                    class="text-xs"
+            <Empty class="flex-1 border-0 p-6">
+              <EmptyHeader class="gap-2">
+                <EmptyMedia variant="icon" class="size-9 rounded-md">
+                  <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
+                </EmptyMedia>
+                <EmptyTitle title="No pull request linked" class="text-sm font-medium" />
+                <EmptyDescription
+                  description="No pull request is linked to this branch."
+                  class="text-xs"
+                />
+              </EmptyHeader>
+              <If when={props.onCreatePullRequest !== undefined}>
+                <EmptyContent>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    label="Create pull request…"
+                    testID="pr-empty-create"
+                    class="h-7 px-3 text-xs"
+                    onPress={() => props.onCreatePullRequest?.()}
                   />
-                </EmptyHeader>
-                <If when={props.onOpenTopicOverview !== undefined}>
-                  <EmptyContent>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label="Open Overview"
-                      testID="pr-topic-lead-open-overview"
-                      class="h-7 px-3 text-xs"
-                      onPress={() => props.onOpenTopicOverview?.()}
-                    />
-                  </EmptyContent>
-                </If>
-              </Empty>
-            </If>
+                </EmptyContent>
+              </If>
+            </Empty>
           }
         >
           <Empty class="flex-1 border-0 p-6" testID="pr-topic-unbound-empty">

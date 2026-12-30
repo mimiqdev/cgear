@@ -259,15 +259,6 @@ fn resolve_thread_raw_file_access(
     thread_id: &ThreadId,
     allow_unbound_lead_raster: bool,
 ) -> Result<RawFileAccess, ApiError> {
-    resolve_thread_raw_file_access_inner(state, thread_id, allow_unbound_lead_raster, false)
-}
-
-fn resolve_thread_raw_file_access_inner(
-    state: &AppState,
-    thread_id: &ThreadId,
-    allow_unbound_lead_raster: bool,
-    resolve_bound_topic_project: bool,
-) -> Result<RawFileAccess, ApiError> {
     let db = state
         .orchestrator
         .db()
@@ -277,18 +268,10 @@ fn resolve_thread_raw_file_access_inner(
     let thread = ProjectionStore::get_thread_shell(conn, thread_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-    let effective_project = if resolve_bound_topic_project {
-        ProjectionStore::resolve_effective_project(conn, &thread)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-    } else {
-        match thread.project_id.as_ref() {
-            Some(pid) => ProjectionStore::get_project_shell(conn, pid)
-                .map_err(|err| ApiError::internal(err.to_string()))?,
-            None => None,
-        }
-    };
+    let effective_project = ProjectionStore::resolve_effective_project(conn, &thread)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let Some(project) = effective_project else {
-        if allow_unbound_lead_raster && !resolve_bound_topic_project {
+        if allow_unbound_lead_raster {
             return Ok(RawFileAccess::UnboundLeadRasterOnly);
         }
         return Err(ApiError::new(
@@ -321,30 +304,16 @@ fn resolve_thread_raw_file_access_inner(
 
 /// Resolves the authoritative workspace root for `thread_id`.
 ///
-/// Prefers `thread.workspace.root_path`, otherwise falls back to the owning
-/// `project.workspace_root`. Never falls back to a client or server cwd.
+/// Prefers `thread.workspace.root_path`, otherwise falls back to the effective
+/// owning project (`ProjectionStore::resolve_effective_project` — so Topic Lead
+/// threads resolve to their bound primary project, or first bound project when
+/// no primary is set). Never falls back to a client or server cwd.
 /// Rejects unbound Topic Lead threads with `409 topic_no_bound_project`.
 pub(crate) fn resolve_thread_workspace_root(
     state: &AppState,
     thread_id: &ThreadId,
 ) -> Result<String, ApiError> {
-    match resolve_thread_raw_file_access_inner(state, thread_id, false, false)? {
-        RawFileAccess::Workspace { root } => Ok(root),
-        RawFileAccess::UnboundLeadRasterOnly => unreachable!("disabled above"),
-    }
-}
-
-/// Resolves the authoritative workspace root for read-only project-scoped
-/// thread endpoints (PR, Issue, Files, and VCS/Diff).
-///
-/// For Topic Lead threads, resolves to the Topic's bound primary project
-/// (or first bound project when no primary is set). Rejects with
-/// `409 topic_no_bound_project` when the Topic has no bound project.
-pub(crate) fn resolve_thread_read_workspace_root(
-    state: &AppState,
-    thread_id: &ThreadId,
-) -> Result<String, ApiError> {
-    match resolve_thread_raw_file_access_inner(state, thread_id, false, true)? {
+    match resolve_thread_raw_file_access(state, thread_id, false)? {
         RawFileAccess::Workspace { root } => Ok(root),
         RawFileAccess::UnboundLeadRasterOnly => unreachable!("disabled above"),
     }
@@ -587,7 +556,7 @@ pub(crate) async fn get_vcs_status(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let snapshot = tokio::task::spawn_blocking(move || vcs::git_status(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -606,7 +575,7 @@ pub(crate) async fn get_vcs_diff(
     Query(query): Query<DiffQuery>,
 ) -> ApiResult<VcsDiffSnapshot> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
     let scope = if let Some(explicit) = query.scope {
         explicit
     } else if query.staged == Some(true) {
@@ -664,7 +633,7 @@ pub(crate) async fn post_review_file_contents(
 ) -> ApiResult<cgear_contracts::ReviewDiffFileContentsResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let result = tokio::task::spawn_blocking(move || vcs::git_review_file_contents(root.as_ref(), &request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -680,7 +649,7 @@ pub(crate) async fn post_vcs_diff_group(
 ) -> ApiResult<cgear_contracts::ReviewDiffGroup> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let result = tokio::task::spawn_blocking(move || vcs::git_diff_group(root.as_ref(), &request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -745,7 +714,7 @@ pub(crate) async fn get_vcs_commits(
     Query(query): Query<CommitsQuery>,
 ) -> ApiResult<GitCommitsSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let limit = query.limit;
     let snapshot = tokio::task::spawn_blocking(move || vcs::git_list_branch_commits(root, limit))
         .await
@@ -872,7 +841,7 @@ pub(crate) async fn get_vcs_branches(
     Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     list_branches_for_root(root, query).await
 }
 
@@ -1266,7 +1235,7 @@ pub(crate) async fn get_files(
     Query(query): Query<FilesListQuery>,
 ) -> ApiResult<Vec<FileEntry>> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let dir = query.dir;
     let entries = tokio::task::spawn_blocking(move || filesystem::list_entries(root, &dir))
         .await
@@ -1282,7 +1251,7 @@ pub(crate) async fn get_file_read(
     Query(query): Query<FileReadQuery>,
 ) -> ApiResult<FileContent> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     read_file_for_root(&state, root, query).await
 }
 
@@ -1728,46 +1697,59 @@ fn resolve_raw_file_path(
 
     let input = std::path::Path::new(candidate_str);
     let is_absolute = is_file_url || input.is_absolute();
+    let resolve_tilde_raster = |candidate: &str| -> Result<PathBuf, ApiError> {
+        let expanded = expand_leading_tilde(candidate).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                "Invalid home-relative image path.",
+                false,
+            )
+        })?;
+        let normalized = validate_absolute_local_path(&expanded)?;
+        if internal_ctx.is_internal(&normalized) {
+            return Err(server_internal_error());
+        }
+        ensure_unbound_lead_raster_image(&normalized)?;
+        let target = std::fs::canonicalize(&normalized)
+            .map_err(|err| map_canonicalize_error(err, trimmed))?;
+        if internal_ctx.is_internal(&target) {
+            return Err(server_internal_error());
+        }
+        ensure_unbound_lead_raster_image(&target)?;
+        Ok(target)
+    };
     let canonical_target = match access {
         RawFileAccess::UnboundLeadRasterOnly => {
-            let expanded_home = if !is_file_url && candidate_str.starts_with("~/") {
-                Some(expand_leading_tilde(candidate_str).ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "path_forbidden",
-                        "Invalid home-relative image path.",
-                        false,
-                    )
-                })?)
+            if !is_file_url && candidate_str.starts_with("~/") {
+                resolve_tilde_raster(candidate_str)?
             } else {
-                None
-            };
-            let resolved_candidate = expanded_home.as_deref().unwrap_or(candidate_str);
-            let candidate_is_absolute =
-                is_file_url || std::path::Path::new(resolved_candidate).is_absolute();
-            if !candidate_is_absolute {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "topic_no_bound_project",
-                    "Topic has no bound project. Bind a project first.",
-                    false,
-                ));
+                if !is_absolute {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "topic_no_bound_project",
+                        "Topic has no bound project. Bind a project first.",
+                        false,
+                    ));
+                }
+                let normalized = validate_absolute_local_path(candidate_str)?;
+                if internal_ctx.is_internal(&normalized) {
+                    return Err(server_internal_error());
+                }
+                ensure_unbound_lead_raster_image(&normalized)?;
+                let target = std::fs::canonicalize(&normalized)
+                    .map_err(|err| map_canonicalize_error(err, trimmed))?;
+                if internal_ctx.is_internal(&target) {
+                    return Err(server_internal_error());
+                }
+                ensure_unbound_lead_raster_image(&target)?;
+                target
             }
-            let normalized = validate_absolute_local_path(resolved_candidate)?;
-            if internal_ctx.is_internal(&normalized) {
-                return Err(server_internal_error());
-            }
-            ensure_unbound_lead_raster_image(&normalized)?;
-            let target = std::fs::canonicalize(&normalized)
-                .map_err(|err| map_canonicalize_error(err, trimmed))?;
-            if internal_ctx.is_internal(&target) {
-                return Err(server_internal_error());
-            }
-            ensure_unbound_lead_raster_image(&target)?;
-            target
         }
         RawFileAccess::Workspace { root } => {
-            if is_absolute {
+            if !is_file_url && candidate_str.starts_with("~/") {
+                resolve_tilde_raster(candidate_str)?
+            } else if is_absolute {
                 // Absolute local paths outside workspaceRoot are allowed read-only,
                 // excluding UNC/network paths, `..` traversal, and server-internal files.
                 let normalized = validate_absolute_local_path(candidate_str)?;
@@ -1969,7 +1951,7 @@ pub(crate) async fn get_file_search(
     Query(query): Query<FileSearchQuery>,
 ) -> ApiResult<FileContentSearchResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.q;
     let case_sensitive = query.case_sensitive;
     let whole_word = query.whole_word;
@@ -2000,7 +1982,7 @@ pub(crate) async fn get_ignored_files(
     Query(query): Query<IgnoredFilesQuery>,
 ) -> ApiResult<IgnoredFilesResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.q;
     let limit = query.limit.unwrap_or(200);
     let result = tokio::task::spawn_blocking(move || {
@@ -2311,19 +2293,6 @@ pub(crate) async fn post_create_project_from_thread(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    if let Some(thread) = state
-        .orchestrator
-        .get_thread_shell(&tid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        && thread.project_id.is_none()
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "topic_no_bound_project",
-            "Topic has no bound project. Bind a project first.",
-            false,
-        ));
-    }
     let raw_root = resolve_thread_workspace_root(&state, &tid)?;
     let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
     let workspace_root = canonical_dir.to_string_lossy().into_owned();
@@ -2414,7 +2383,7 @@ pub(crate) async fn get_file_entries(
     Query(query): Query<FileEntriesQuery>,
 ) -> ApiResult<FileEntrySearchResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.query;
     let limit = query.limit.unwrap_or(80).clamp(1, 500);
     let filter = cgear_contracts::FileEntryFilter { kind: query.kind, image_only: query.image_only };
@@ -2701,7 +2670,7 @@ pub(crate) async fn get_thread_pull_request(
 ) -> ApiResult<ThreadPullRequestSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_read_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid)?;
     let snapshot = state
         .pr_watcher
         .get_snapshot_cached(root, None, query.refresh)
@@ -3339,7 +3308,7 @@ pub(crate) async fn get_thread_pr_ci_logs(
 ) -> ApiResult<CiLogsResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_read_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid)?;
     let max_bytes = query
         .max_bytes
         .unwrap_or(forge::DEFAULT_MAX_CI_LOG_BYTES);
@@ -3425,7 +3394,7 @@ pub(crate) async fn get_thread_pr_activity(
     Query(query): Query<ActivityQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     pull_request_activity_for_root(root, query).await
 }
 
@@ -3488,7 +3457,7 @@ pub(crate) async fn get_thread_pr_diff(
     Query(query): Query<PullRequestDiffQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     pull_request_diff_for_root(root, query).await
 }
 
@@ -3544,7 +3513,7 @@ pub(crate) async fn get_thread_pr_discussions(
     Query(query): Query<DiscussionQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_read_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     pull_request_discussions_for_root(root, query).await
 }
 
@@ -3858,7 +3827,7 @@ pub(crate) async fn get_thread_issue_detail(
     }
     let tid = ThreadId::new(thread_id);
     ensure_thread_exists(&state, &tid)?;
-    let root = resolve_thread_read_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid)?;
     let linked = if query.host.is_none() && query.repository.is_none() {
         state.orchestrator.db().lock().ok().and_then(|db| {
             ProjectionStore::list_thread_issues(db.connection(), &tid)

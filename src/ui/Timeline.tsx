@@ -84,7 +84,7 @@ import {
 } from "./AttachmentPreviewDialog";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
-import { isTopicLeadScratchThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   FileQuickPreviewDialog,
   type FileQuickPreviewTarget,
@@ -865,20 +865,12 @@ export function Timeline(props: TimelineProps) {
     if (tid === null || currentStore === null) return null;
     return currentStore.getTopicByLeadThreadId(tid);
   });
-  const isTopicLead = computed(() => {
-    const tid = targetThreadId();
-    const activeThread = thread();
-    const currentStore = store();
-    const project =
-      activeThread !== null && currentStore !== null
-        ? (currentStore.projects().find((entry) => entry.id === activeThread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: targetThreadId(),
       topicByLeadThread: activeTopic(),
-    });
-  });
+    }),
+  );
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: thread(),
@@ -910,7 +902,7 @@ export function Timeline(props: TimelineProps) {
     return store()?.projects().find((project) => project.id === pid)?.title ?? null;
   });
   const defaultRepo = computed<string | null>(() => {
-    if (isTopicLead()) return null;
+    if (needsBoundProject()) return null;
     const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) return null;
@@ -923,7 +915,7 @@ export function Timeline(props: TimelineProps) {
   ) => {
     const trimmed = path.trim();
     if (trimmed === "") return;
-    if (options?.openInPanel === true && !isTopicLead()) {
+    if (options?.openInPanel === true && !needsBoundProject()) {
       props.onOpenFile?.(trimmed, line);
       return;
     }
@@ -1055,10 +1047,8 @@ export function Timeline(props: TimelineProps) {
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
     }
-    if (isTopicLead()) {
-      return Promise.reject(
-        new Error("Topic Lead cannot edit files directly. Open a Worker thread to edit files."),
-      );
+    if (needsBoundProject()) {
+      return Promise.reject(new Error("Bind a project to this Topic to edit files."));
     }
     return props.registry.writeFile(envId, tid, request);
   };
@@ -3149,7 +3139,7 @@ export function Timeline(props: TimelineProps) {
                           onUnregisterTextView={unregisterAssistantTextView}
                           citationHighlight={citationHighlight}
                           onReadFile={readWorkspaceFile}
-                          onWriteFile={isTopicLead() ? undefined : writeWorkspaceFile}
+                          onWriteFile={needsBoundProject() ? undefined : writeWorkspaceFile}
                           onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
                           resolveImageSrc={resolveAttachmentImageSrc}
                           onPreviewAttachment={openAttachmentPreview}
@@ -3278,7 +3268,7 @@ export function Timeline(props: TimelineProps) {
           onOpenTopicOverview={props.onOpenTopicOverview}
           onClose={() => quickPreviewFile.set(null)}
           onOpenInPanel={
-            isTopicLead() || props.onOpenFile === undefined
+            needsBoundProject() || props.onOpenFile === undefined
               ? undefined
               : (path, line) => props.onOpenFile?.(path, line)
           }

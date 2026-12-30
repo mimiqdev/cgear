@@ -238,41 +238,78 @@ function TopicLeadPanelsFixture() {
     record(`clearThreadPullRequest:${threadId}`);
     baseClearThreadPullRequest(envId, threadId);
   };
-  registry.fetchThreadPullRequest = async () => {
-    record("BAD:fetchThreadPullRequest");
-    throw new Error("topic_scratch_private");
+  registry.fetchThreadPullRequest = async (_env, threadId) => {
+    record(`fetchThreadPullRequest:${threadId}`);
+    return { branch: "main", fetchedAt: "2026-12-30T00:00:00Z" };
   };
-  registry.fetchThreadPullRequests = async () => {
-    record("BAD:fetchThreadPullRequests");
-    throw new Error("topic_scratch_private");
+  registry.fetchThreadPullRequests = async (_env, threadId) => {
+    record(`fetchThreadPullRequests:${threadId}`);
+    return { pullRequests: [] };
   };
-  registry.fetchPullRequestDiscussions = async () => {
-    record("BAD:fetchPullRequestDiscussions");
-    throw new Error("topic_scratch_private");
+  registry.fetchPullRequestDiscussions = async (_env, threadId) => {
+    record(`fetchPullRequestDiscussions:${threadId}`);
+    return { kind: "threads", threads: [], nextCursor: null };
   };
-  registry.fetchPullRequestActivity = async () => {
-    record("BAD:fetchPullRequestActivity");
-    throw new Error("topic_scratch_private");
+  registry.fetchPullRequestActivity = async (_env, threadId, _pr, kind) => {
+    record(`fetchPullRequestActivity:${threadId}:${kind}`);
+    return {
+      number: SAMPLE_PR.number,
+      headBranch: SAMPLE_PR.headBranch,
+      kind,
+      entries: [],
+      nextCursor: null,
+    };
   };
-  registry.fetchPullRequestDiff = async () => {
-    record("BAD:fetchPullRequestDiff");
-    throw new Error("topic_scratch_private");
+  registry.fetchPullRequestDiff = async (_env, threadId) => {
+    record(`fetchPullRequestDiff:${threadId}`);
+    return {
+      forge: "github",
+      repo: SAMPLE_PR.repo,
+      number: SAMPLE_PR.number,
+      files: [],
+      truncated: false,
+      totalFiles: 0,
+      totalAdditions: 0,
+      totalDeletions: 0,
+    };
   };
-  registry.readThreadIssue = async () => {
-    record("BAD:readThreadIssue");
-    throw new Error("topic_scratch_private");
+  registry.readThreadIssue = async (_env, threadId, number) => {
+    record(`readThreadIssue:${threadId}:${number}`);
+    return SAMPLE_ISSUE;
   };
-  registry.watchThreadPullRequest = async () => {
-    record("BAD:watchThreadPullRequest");
-    throw new Error("topic_scratch_private");
+  registry.watchThreadPullRequest = async (_env, threadId) => {
+    record(`watchThreadPullRequest:${threadId}`);
+    return {
+      host: "github.com",
+      repository: SAMPLE_PR.repo,
+      number: SAMPLE_PR.number,
+      url: SAMPLE_PR.url,
+      watching: true,
+      wasWatching: false,
+    };
   };
-  registry.unwatchThreadPullRequest = async () => {
-    record("BAD:unwatchThreadPullRequest");
-    throw new Error("topic_scratch_private");
+  registry.unwatchThreadPullRequest = async (_env, threadId) => {
+    record(`unwatchThreadPullRequest:${threadId}`);
+    return {
+      host: "github.com",
+      repository: SAMPLE_PR.repo,
+      number: SAMPLE_PR.number,
+      url: SAMPLE_PR.url,
+      watching: false,
+      wasWatching: true,
+    };
   };
-  registry.readFile = async () => {
-    record("BAD:readFile");
-    throw new Error("topic_scratch_private");
+  registry.readFile = async (_env, threadId, path) => {
+    record(`readFile:${threadId}:${path}`);
+    return {
+      path,
+      exists: true,
+      binary: false,
+      content: "# C-Gear\nHello from bound project.\n",
+      sha256: "abc123",
+      sizeBytes: 34,
+      truncated: false,
+    };
   };
   registry.readProjectFile = async (_env, projectId, path) => {
     record(`readProjectFile:${projectId}:${path}`);

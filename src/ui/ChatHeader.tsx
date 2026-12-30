@@ -54,7 +54,7 @@ import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
 import type { TopicViewMode } from "../runtime/navigationHistory";
-import { isTopicLeadScratchThread, resolveTopicBoundProjectId } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId, resolveTopicBoundProjectId } from "./topicUiLogic";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -252,8 +252,28 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
     return threads().find((thread) => thread.id === threadId) ?? null;
   });
+  const activeTopic = computed(() => {
+    const threadId = props.registry.activeThreadId();
+    if (threadId === null) return null;
+    return store()?.getTopicByLeadThreadId(threadId) ?? null;
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: props.registry.activeThreadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: projects(),
+      fallbackProjectId: props.registry.activeProjectId(),
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
   const activeProject = computed(() => {
-    const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
+    const projectId = effectiveProjectId();
     if (projectId === null) return null;
     return projects().find((entry) => entry.id === projectId) ?? null;
   });
@@ -299,23 +319,8 @@ export function ChatHeader(props: ChatHeaderProps) {
         ?.maxRuntimeMode === "full-access"
     );
   });
-  const isTopicLead = computed(() => {
-    const threadId = props.registry.activeThreadId();
-    if (threadId === null) return false;
-    const currentStore = store();
-    const thread = activeThread();
-    const project =
-      thread !== null && currentStore !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId,
-      project,
-      topicByLeadThread: currentStore?.getTopicByLeadThreadId(threadId) ?? null,
-    });
-  });
   const prSnapshot = computed(() => {
-    if (isTopicLead()) return null;
+    if (needsBoundProject()) return null;
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
@@ -326,7 +331,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || isTopicLead()) return;
+    if (envId === null || threadId === null || needsBoundProject()) return;
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch {
@@ -497,7 +502,9 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const threadId = props.registry.activeThreadId();
     const envId = props.registry.activeEnvironmentId();
-    const scope = JSON.stringify([envId, threadId]);
+    const projectId = effectiveProjectId();
+    const unbound = needsBoundProject();
+    const scope = JSON.stringify([envId, threadId, projectId]);
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
       clearTitleClickTimer();
@@ -517,11 +524,12 @@ export function ChatHeader(props: ChatHeaderProps) {
         resetPrUiState();
         resetMergeForkState();
       });
-      if (envId !== null && threadId !== null) {
+      if (envId !== null && threadId !== null && !unbound) {
         const timer = setTimeout(() => {
           if (
             props.registry.activeEnvironmentId() === envId &&
-            props.registry.activeThreadId() === threadId
+            props.registry.activeThreadId() === threadId &&
+            effectiveProjectId() === projectId
           ) {
             void refreshPullRequest(false);
           }
@@ -535,10 +543,13 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const env = props.registry.activeEnvironmentId();
     const tid = props.registry.activeThreadId();
+    const _pid = effectiveProjectId();
     const streams = store()?.pullRequestStreams;
-    if (!streams || !env || !tid || lifecycle() === "background" || !remoteAvailable()) return;
+    if (!streams || !env || !tid || needsBoundProject() || lifecycle() === "background" || !remoteAvailable()) return;
     cleanup(streams.watch(tid, snapshot => {
-      if (snapshot) props.registry.applyPullRequestStatus(env, tid, snapshot);
+      if (snapshot && effectiveProjectId() === _pid) {
+        props.registry.applyPullRequestStatus(env, tid, snapshot);
+      }
     }));
   });
 
@@ -563,6 +574,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const scriptThreadScope = computed(() => JSON.stringify([
     props.registry.activeEnvironmentId(),
     props.registry.activeThreadId(),
+    effectiveProjectId(),
     activeThread()?.workspace?.rootPath ?? null,
   ]));
   const scriptsScope = computed(() => JSON.stringify([scriptThreadScope(), scriptsRefresh()]));
@@ -616,6 +628,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     scriptsScope();
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
+    const unbound = needsBoundProject();
     const mine = ++scriptsGeneration;
     batch(() => {
       if (untracked(projectScripts).length > 0) projectScripts.set([]);
@@ -624,10 +637,14 @@ export function ChatHeader(props: ChatHeaderProps) {
       if (untracked(worktreeSetup) !== null) worktreeSetup.set(null);
       if (untracked(retryingSetup)) retryingSetup.set(false);
       if (untracked(scriptsBusy)) scriptsBusy.set(false);
-      const nextLoading = envId !== null && threadId !== null;
+      const nextLoading = envId !== null && threadId !== null && !unbound;
       if (untracked(scriptsLoading) !== nextLoading) scriptsLoading.set(nextLoading);
     });
     if (envId === null || threadId === null) {
+      return;
+    }
+    if (unbound) {
+      scriptWarnings.set(["Bind a project to this Topic to use project scripts."]);
       return;
     }
     const timer = setTimeout(() => {
@@ -1647,7 +1664,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-edit-${script().id}`}
                       accessibilityLabel={`Edit ${script().name}`}
-                      disabled={scriptsSaving()}
+                      disabled={scriptsSaving() || needsBoundProject()}
                       onSelect={() => openEditScriptEditor(script())}
                       class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
                     >
@@ -1672,7 +1689,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-import-${script().id}`}
                       accessibilityLabel={`Import ${script().name}`}
-                      disabled={scriptsSaving()}
+                      disabled={scriptsSaving() || needsBoundProject()}
                       onSelect={() => void importRepositoryScript(script())}
                       class="h-auto gap-2 rounded-sm px-2 py-1.5"
                     >
@@ -1696,7 +1713,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               <DropdownMenuItem
                 testID="project-script-add"
                 accessibilityLabel="Add project script"
-                disabled={scriptsSaving()}
+                disabled={scriptsSaving() || needsBoundProject()}
                 onSelect={openAddScriptEditor}
                 class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
               >

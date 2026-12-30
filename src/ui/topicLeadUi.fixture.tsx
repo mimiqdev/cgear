@@ -119,6 +119,15 @@ const PROJECTS: ProjectShell[] = [
     createdAt: "2026-12-26T10:00:00Z",
     updatedAt: "2026-12-26T10:00:00Z",
   },
+  {
+    id: "proj-user-2" as ProjectId,
+    title: "other-repo",
+    workspaceRoot: "/repo/other",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+  },
 ];
 
 function makeThread(
@@ -171,7 +180,7 @@ const THREADS: ThreadShell[] = [
     LEAD_THREAD_ID,
     SCRATCH_PROJECT_ID,
     "Very Long Topic Lead Coordination Title For Narrow Three Pane Layout Verification",
-    { status: "running" },
+    { status: "running", workspace: undefined },
   ),
   makeThread(WORKER_THREAD_ID, USER_PROJECT_ID, "Worker: Implement API", {
     attachedTopicId: TOPIC.id,
@@ -250,49 +259,84 @@ export default function TopicLeadUiFixture() {
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_THREAD_ID);
 
-  // Instrument workspace HTTP methods to prove Topic Lead skips them completely.
+  // Instrument workspace HTTP methods to record calls cleanly.
   registry.listVcsBranches = async () => {
     recordCall("http:listVcsBranches");
-    throw new Error("topic_scratch_private");
+    return {
+      isRepo: true,
+      hasPrimaryRemote: false,
+      current: "main",
+      branches: [],
+      hasMore: false,
+      refsRevision: 1,
+    };
   };
   registry.fetchVcsStatus = async () => {
     recordCall("http:fetchVcsStatus");
-    throw new Error("topic_scratch_private");
+    return {
+      rootPath: "/repo/cgear",
+      hasPrimaryRemote: false,
+      isDefaultRef: true,
+      hasUpstream: false,
+      aheadOfDefaultCount: 0,
+      branch: "main",
+      entries: [],
+      ahead: 0,
+      behind: 0,
+    };
   };
   registry.fetchVcsDiff = async () => {
     recordCall("http:fetchVcsDiff");
-    throw new Error("topic_scratch_private");
+    return {
+      scope: "working",
+      staged: false,
+      ignoreWhitespace: false,
+      patch: "",
+      truncated: false,
+      binary: false,
+    };
   };
   registry.fetchCheckpoints = async () => {
     recordCall("http:fetchCheckpoints");
-    throw new Error("topic_scratch_private");
+    return [];
   };
   registry.listVcsCommits = async () => {
     recordCall("http:listVcsCommits");
-    throw new Error("topic_scratch_private");
+    return { isRepo: true, commits: [], truncated: false };
   };
   registry.listFiles = async () => {
     recordCall("http:listFiles");
-    throw new Error("topic_scratch_private");
+    return [];
   };
   registry.searchFiles = async () => {
     recordCall("http:searchFiles");
-    throw new Error("topic_scratch_private");
+    return { matches: [], truncated: false };
   };
   registry.searchFileEntries = async () => {
     recordCall("http:searchFileEntries");
-    throw new Error("topic_scratch_private");
+    return { query: "", matches: [], truncated: false };
   };
-  registry.readFile = async () => {
+  registry.readFile = async (_env, _tid, path) => {
     recordCall("http:readFile");
-    throw new Error("topic_scratch_private");
+    return { path, exists: true, binary: false, content: "", sha256: "abc", sizeBytes: 0, truncated: false };
   };
   registry.listTerminals = async () => {
     recordCall("http:listTerminals");
-    throw new Error("topic_scratch_private");
+    return [
+      {
+        id: "term-a" as never,
+        threadId: LEAD_THREAD_ID,
+        cwd: "/repo/mmq-studio",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+        running: true,
+        createdAt: "2026-12-26T10:00:00Z",
+      },
+    ];
   };
-  registry.attachTerminal = async () => {
-    recordCall("http:attachTerminal");
+  registry.attachTerminal = async (_env, _tid, id) => {
+    recordCall(`attachTerminal:${id}`);
     return undefined;
   };
   registry.fetchThreadPullRequest = async () => {
@@ -356,6 +400,33 @@ export default function TopicLeadUiFixture() {
     ]);
   };
 
+  const setLeadBound = (bound: boolean) => {
+    counts.set([]);
+    const current = store.topics()[0]!;
+    store.topics.set([
+      {
+        ...current,
+        projects: bound ? TOPIC.projects : [],
+        revision: current.revision + 1,
+      },
+    ]);
+  };
+
+  const setPrimaryProject = (projectId: ProjectId) => {
+    counts.set([]);
+    const current = store.topics()[0]!;
+    store.topics.set([
+      {
+        ...current,
+        projects: (current.projects ?? []).map((b) => ({
+          ...b,
+          isPrimary: b.projectId === projectId,
+        })),
+        revision: current.revision + 1,
+      },
+    ]);
+  };
+
   return (
     <View class="h-full w-full flex-col bg-background">
       <View class="flex-row flex-wrap gap-2 border-b border-border p-1">
@@ -364,6 +435,20 @@ export default function TopicLeadUiFixture() {
         </View>
         <View role="button" focusable testID="toggle-lead-mode" onPress={toggleLeadMode}>
           <Text class="text-xs">ToggleLeadMode</Text>
+        </View>
+        <View role="button" focusable testID="set-lead-unbound" onPress={() => setLeadBound(false)}>
+          <Text class="text-xs">Unbind</Text>
+        </View>
+        <View role="button" focusable testID="set-lead-bound" onPress={() => setLeadBound(true)}>
+          <Text class="text-xs">Bind</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="set-primary-b"
+          onPress={() => setPrimaryProject("proj-user-2" as ProjectId)}
+        >
+          <Text class="text-xs">PrimaryB</Text>
         </View>
         <View role="button" focusable testID="switch-worker" onPress={() => selectMode("worker")}>
           <Text class="text-xs">Worker</Text>
