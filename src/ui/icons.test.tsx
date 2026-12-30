@@ -68,7 +68,7 @@ describe("kubai icons migration", () => {
     expect(resolveEffectiveIconHover(true, "spin", true)).toBe(false);
   });
 
-  test("propagates hover scope across UiButton, HoverButton, HoverDropdownMenuTrigger, and HoverView", async () => {
+  test("propagates hover scope across UiButton, HoverDropdownMenuTrigger, and HoverView", async () => {
     const app = await open("./icons.fixture.tsx", {
       platform: "linux",
       width: 800,
@@ -106,17 +106,17 @@ describe("kubai icons migration", () => {
       await app.wait(50);
       expect(app.texts("id:probe-uibutton-busy-state")[0]).toBe("false");
 
-      await app.hover("id:probe-hoverbutton");
+      await app.hover("id:probe-uibutton-leading");
       await app.waitUntil(
         () =>
-          app.texts("id:probe-hoverbutton-leading")[0] === "true" &&
-          app.texts("id:probe-hoverbutton-child")[0] === "true",
+          app.texts("id:probe-uibutton-leading-state")[0] === "true" &&
+          app.texts("id:probe-uibutton-child-state")[0] === "true",
       );
       await app.hover("id:fixture-away");
       await app.waitUntil(
         () =>
-          app.texts("id:probe-hoverbutton-leading")[0] === "false" &&
-          app.texts("id:probe-hoverbutton-child")[0] === "false",
+          app.texts("id:probe-uibutton-leading-state")[0] === "false" &&
+          app.texts("id:probe-uibutton-child-state")[0] === "false",
       );
 
       await app.hover("id:probe-dropdown-trigger");

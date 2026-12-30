@@ -72,7 +72,7 @@ import {
   type SearchScore,
   type ShownOrderState,
 } from "./commandPaletteLogic";
-import { UiIcon, type IconName, HoverButton } from "./icons";
+import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   keybindingsStore as defaultKeybindingsStore,
   type KeybindingsStore,
@@ -1849,16 +1849,15 @@ export function CommandPalette(props: CommandPaletteProps) {
           searchPrefix={
             <View class="shrink-0 flex-row items-center gap-2">
               <If when={isInSubmenu()}>
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon="arrowLeft"
+                  size="xs"
                   onPress={() => {
                     popSubmenu();
                   }}
                   accessibilityLabel="Back to command palette"
                   testID="command-palette-back"
-                  class="size-6 shrink-0"
-                ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
                 <Badge
                   variant="secondary"
                   label={currentSubmenu()?.title ?? ""}
@@ -1876,14 +1875,13 @@ export function CommandPalette(props: CommandPaletteProps) {
               <If when={isMessageLoading()}>
                 <Spinner class="size-3 text-muted-foreground" />
               </If>
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="x"
+                size="xs"
                 accessibilityLabel="Close command palette"
                 onPress={() => close()}
                 testID="command-palette-close"
-                class="size-6 shrink-0"
-              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             </View>
           }
           renderGroup={({ heading }) => (

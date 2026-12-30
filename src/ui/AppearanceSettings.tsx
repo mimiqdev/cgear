@@ -1,7 +1,7 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
-import { Alert, AlertDescription, Badge, Button, Spinner } from "nsh-shadcn";
+import { Alert, AlertDescription, Badge, Spinner } from "nsh-shadcn";
 
 import type { ThemePreference } from "../runtime";
 import {
@@ -21,6 +21,7 @@ import {
   type WireframePalette,
 } from "./appearanceSettingsLogic";
 import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 
 function WireframePane(props: { palette: WireframePalette }) {
   const p = () => props.palette;
@@ -408,7 +409,7 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
             <Text class="text-sm font-medium text-foreground">{statusSummary()}</Text>
           </View>
           <View class="shrink-0 flex-row items-center gap-2">
-            <Button
+            <UiButton
               size="sm"
               variant="ghost"
               label="Revert"
@@ -419,9 +420,9 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
               }}
               testID="settings-theme-revert"
             />
-            <Button
+            <UiButton
               size="sm"
-              variant="default"
+              variant="primary"
               label={props.state.saving ? "Applying…" : "Apply"}
               disabled={props.state.saving}
               leading={props.state.saving ? <Spinner class="size-3.5" /> : undefined}
@@ -443,9 +444,9 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
             <View class="flex-row items-center justify-between gap-3">
               <AlertDescription description={error()} class="flex-1" />
               <If when={props.state.failedTheme !== null}>
-                <Button
+                <UiButton
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   label="Retry"
                   onPress={props.onRetry}
                 />
@@ -469,9 +470,9 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
           </Text>
           <View class="shrink-0 flex-row items-center gap-2">
             <If when={undoAvailable()}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 label={`Undo (${themeModeLabel(props.state.undoTheme!)})`}
                 disabled={props.state.saving}
                 onPress={() => {
@@ -483,7 +484,7 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
               />
             </If>
             <If when={shouldShowThemeReset(props.state)}>
-              <Button
+              <UiButton
                 size="sm"
                 variant="ghost"
                 label="Reset to Auto"

@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -52,6 +51,7 @@ import {
   COMPACT_SEGMENT_TRACK_CLASS,
   CompactSelect,
   UiBadge,
+  UiButton,
   UiTooltip,
 } from "./primitives";
 import { issueStateIconClass } from "./threadIssues";
@@ -437,12 +437,11 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
           </EmptyHeader>
           <If when={searchQuery().trim() !== ""}>
             <EmptyContent>
-              <Button
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="xs"
                 label="Clear search"
                 onPress={() => searchQuery.set("")}
-                class="h-6 px-2.5 text-xs"
               />
             </EmptyContent>
           </If>
@@ -776,12 +775,11 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
           </EmptyHeader>
           <If when={searchQuery().trim() !== ""}>
             <EmptyContent>
-              <Button
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="xs"
                 label="Clear search"
                 onPress={() => searchQuery.set("")}
-                class="h-6 px-2.5 text-xs"
               />
             </EmptyContent>
           </If>

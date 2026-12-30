@@ -2,7 +2,6 @@ import type { Bounds, ViewRef } from "nsh";
 import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
 import {
   Badge,
-  Button,
   Card,
   Dialog,
   DialogContent,
@@ -35,7 +34,7 @@ import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
 import { SubagentStatusBar } from "./SubagentStatusBar";
 import { Timeline, type TimelineJumpTarget } from "./Timeline";
 import type { JumpRequest } from "./jumpRequest";
-import { UiIcon, type IconName, HoverButton } from "./icons";
+import { HoverBaseButton, UiIcon, type IconName } from "./icons";
 import {
   describeError,
   dispatchChecked,
@@ -145,14 +144,12 @@ function FocusableIconButton(props: {
     <Tooltip
       side="bottom"
       trigger={
-        <HoverButton
-          variant="ghost"
-          size="icon-xs"
+        <HoverBaseButton
           disabled={props.disabled}
           accessibilityLabel={props.accessibilityLabel}
           onPress={props.onPress}
           testID={props.testID}
-          class={`size-6 shrink-0 rounded-md active:opacity-80 disabled:opacity-35 ${FOCUS_RING_CLASS}`}
+          class={`size-6 shrink-0 items-center justify-center rounded-md active:opacity-80 disabled:opacity-35 ${FOCUS_RING_CLASS}`}
           classList={{
             "hover:bg-red-500/10": props.tone === "danger",
             "hover:bg-accent/80": props.tone !== "danger",
@@ -166,7 +163,7 @@ function FocusableIconButton(props: {
                 : "size-3 shrink-0 tint-muted-foreground"
             }
           />
-        </HoverButton>
+        </HoverBaseButton>
       }
     >
       <TooltipContent text={props.accessibilityLabel} />
@@ -414,15 +411,15 @@ function SubagentsListView(props: {
             />
           </If>
           <If when={headerParentAction() !== null && headerParentAction()!.mode !== "already-active"}>
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               label="Parent"
               leading={<Text class="text-xs leading-none text-muted-foreground">↖</Text>}
               onPress={openHeaderParent}
               accessibilityLabel="Open parent thread in main view"
               testID="subagents-list-open-parent"
-              class={`h-6 shrink-0 gap-1 rounded-md border-border/70 bg-background px-1.5 text-[11px] font-medium ${FOCUS_RING_CLASS}`}
+              class={`gap-1 px-1.5 text-[11px] ${FOCUS_RING_CLASS}`}
             />
           </If>
         </View>
@@ -532,13 +529,11 @@ function SubagentsListView(props: {
                   />
                 </If>
                 <Card class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md border border-border/50 bg-muted/15 px-1.5 py-1 shadow-none hover:bg-accent/40">
-                  <Button
+                  <HoverBaseButton
                     ref={(el) => {
                       if (el) rowRefs.set(entry().id, el);
                       else rowRefs.delete(entry().id);
                     }}
-                    variant="ghost"
-                    size="sm"
                     onPress={() => openSubagent(entry().id)}
                     onFocusIn={() => focusedRowId.set(entry().id)}
                     onFocusOut={() => {
@@ -653,7 +648,7 @@ function SubagentsListView(props: {
                         </View>
                       </If>
                     </View>
-                  </Button>
+                  </HoverBaseButton>
 
                   <View class="shrink-0 flex-row items-center gap-0.5">
                     <If when={showStop()}>
@@ -1109,8 +1104,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
             {sideChatTitle()}
           </Text>
-          <Button
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="xs"
             label="Add to chat"
             disabled={!canAddToChat() || props.onAddToParentChat === undefined}
@@ -1121,7 +1116,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             }
             onPress={handleAddToParentChat}
             testID="side-chat-add-to-chat"
-            class={`h-6 shrink-0 rounded-md border-border/70 px-2 text-xs font-medium ${FOCUS_RING_CLASS}`}
+            class={FOCUS_RING_CLASS}
           />
           <FocusableIconButton
             icon="trash"
@@ -1151,14 +1146,12 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             <Tooltip
               side="bottom"
               trigger={
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <HoverBaseButton
                   onPress={() => props.onBackToSubagents?.()}
                   accessibilityLabel="Back to subagents"
                   testID="subagent-pane-back"
-                  class={`size-6 shrink-0 rounded-md ${FOCUS_RING_CLASS}`}
-                ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+                  class={`size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/70 ${FOCUS_RING_CLASS}`}
+                ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverBaseButton>
               }
             >
               <TooltipContent text="Back to subagents" />

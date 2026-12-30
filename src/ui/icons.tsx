@@ -121,7 +121,7 @@ import {
   X,
 } from "kubai-icons-nsh/line";
 import { Button as BaseButton } from "nsh/base";
-import { Button, CollapsibleTrigger, DropdownMenuTrigger, TabsTrigger } from "nsh-shadcn";
+import { CollapsibleTrigger, DropdownMenuTrigger, TabsTrigger } from "nsh-shadcn";
 import {
   buildRotateSpringSpec,
   firstNumericKeyframeValue,
@@ -396,33 +396,6 @@ export function createIconHover(disabled?: () => boolean): IconHoverState {
   };
 }
 
-export type HoverButtonProps = Parameters<typeof Button>[0];
-
-/** `nsh-shadcn` `Button` that propagates hover state to descendant `UiIcon`s (including `leading`). */
-export function HoverButton(props: HoverButtonProps) {
-  const iconHover = createIconHover(() => Boolean(props.disabled));
-  return (
-    <Button
-      {...props}
-      leading={
-        props.leading !== undefined ? (
-          <IconHoverScope hover={iconHover.hovered}>{props.leading}</IconHoverScope>
-        ) : undefined
-      }
-      onMouseEnter={(e) => {
-        iconHover.onMouseEnter();
-        props.onMouseEnter?.(e);
-      }}
-      onMouseLeave={(e) => {
-        iconHover.onMouseLeave();
-        props.onMouseLeave?.(e);
-      }}
-    >
-      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
-    </Button>
-  );
-}
-
 export type HoverBaseButtonProps = Parameters<typeof BaseButton>[0];
 
 /** `nsh/base` `Button` that propagates hover state to descendant `UiIcon`s. */
@@ -687,18 +660,18 @@ export interface UiIconButtonProps {
 export function UiIconButton(props: UiIconButtonProps) {
   const iconHover = createIconHover(() => Boolean(props.disabled));
   const iconToneClass = () => {
-    if (props.tone === "primary") return "tint-primary-foreground";
+    if (props.tone === "primary") return "tint-sky-700 dark:tint-sky-300";
     if (props.tone === "danger") return "tint-red-600 dark:tint-red-400";
     if (props.active) return "tint-foreground";
     return "tint-muted-foreground";
   };
 
   return (
-    <Button
+    <BaseButton
       ref={props.ref}
-      variant={props.tone === "primary" ? "default" : "ghost"}
-      size={props.size === "xs" ? "icon-xs" : "icon-sm"}
       disabled={props.disabled}
+      selected={props.active}
+      expanded={props.expanded}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityState={
         props.expanded !== undefined
@@ -718,7 +691,7 @@ export function UiIconButton(props: UiIconButtonProps) {
       style={props.style}
       testID={props.testID}
       class={[
-        "items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35",
+        "shrink-0 flex-row items-center justify-center rounded-md border-0 border-transparent outline-none focus-visible:ring-2 focus-visible:ring-ring/50 transition active:opacity-80 disabled:opacity-35",
         props.class ?? "",
       ]
         .filter(Boolean)
@@ -729,6 +702,8 @@ export function UiIconButton(props: UiIconButtonProps) {
         "size-7": (props.size === "sm" || props.size === undefined) && props.segment !== true,
         "h-6 w-7 rounded-[5px]": (props.size === "sm" || props.size === undefined) && props.segment === true,
         "size-8": props.size === "md",
+        "bg-sky-600/12 hover:bg-sky-600/20 dark:bg-sky-400/16 dark:hover:bg-sky-400/24":
+          props.tone === "primary",
         "hover:bg-red-500/10": props.tone === "danger",
         "bg-background text-foreground shadow-xs hover:bg-background dark:bg-accent dark:hover:bg-accent":
           props.tone !== "primary" && props.active === true && props.segment === true,
@@ -747,6 +722,6 @@ export function UiIconButton(props: UiIconButtonProps) {
           class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
         />
       </IconHoverScope>
-    </Button>
+    </BaseButton>
   );
 }

@@ -1,7 +1,6 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Badge,
-  Button,
   Card,
   CardContent,
   CardHeader,
@@ -19,7 +18,7 @@ import {
 import type { PullRequestInfo, PullRequestReviewThread } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { UiErrorBanner } from "./primitives";
+import { UiButton, UiErrorBanner } from "./primitives";
 import { UiIcon } from "./icons";
 
 function appendUnique<T extends { id: string }>(before: T[], after: T[]): T[] {
@@ -205,13 +204,12 @@ export function PullRequestDiscussions(props: {
                 </View>
               </View>
               <View class="shrink-0 flex-row items-center gap-0.5">
-                <Button
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Reply"
                   disabled={props.disabled === true || mutatingThreadId() !== null}
                   testID={`pr-thread-reply-toggle-${row().id}`}
-                  class="h-6 px-2 text-xs"
                   onPress={() => {
                     if (replyingThreadId() === row().id) {
                       replyingThreadId.set(null);
@@ -221,19 +219,18 @@ export function PullRequestDiscussions(props: {
                     }
                   }}
                 />
-                <Button
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label={row().isResolved ? "Reopen" : "Resolve"}
                   disabled={props.disabled === true || mutatingThreadId() !== null}
                   testID={`pr-thread-resolve-${row().id}`}
-                  class="h-6 px-2 text-xs"
                   onPress={() => void toggleResolved(row())}
                 >
                   <If when={mutatingThreadId() === row().id && replyingThreadId() !== row().id}>
                     <Spinner class="size-3" accessibilityLabel="Updating thread" />
                   </If>
-                </Button>
+                </UiButton>
               </View>
             </CardHeader>
             <CardContent class="gap-1.5 px-2.5 py-2">
@@ -257,13 +254,12 @@ export function PullRequestDiscussions(props: {
               </Each>
               <If when={!!row().nextCommentsCursor}>
                 <View class="flex-row pt-0.5">
-                  <Button
+                  <UiButton
                     size="xs"
-                    variant="outline"
+                    variant="secondary"
                     label="More replies"
                     disabled={busy()}
                     testID={`pr-replies-more-${row().id}`}
-                    class="h-6 px-2 text-xs"
                     onPress={() => void load(row().nextCommentsCursor!, row().id)}
                   />
                 </View>
@@ -279,30 +275,28 @@ export function PullRequestDiscussions(props: {
                     class="min-h-14 w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
                   />
                   <View class="flex-row items-center justify-end gap-1.5">
-                    <Button
+                    <UiButton
                       size="xs"
                       variant="ghost"
                       label="Cancel"
                       disabled={mutatingThreadId() !== null}
-                      class="h-6 px-2 text-xs"
                       onPress={() => {
                         replyingThreadId.set(null);
                         replyDraft.set("");
                       }}
                     />
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="default"
+                      variant="primary"
                       label={mutatingThreadId() === row().id ? "Sending…" : "Send reply"}
                       disabled={replyDraft().trim() === "" || mutatingThreadId() !== null}
                       testID={`pr-thread-reply-submit-${row().id}`}
-                      class="h-6 px-2.5 text-xs"
                       onPress={() => void submitReply(row())}
                     >
                       <If when={mutatingThreadId() === row().id}>
                         <Spinner class="size-3" accessibilityLabel="Sending reply" />
                       </If>
-                    </Button>
+                    </UiButton>
                   </View>
                 </View>
               </If>
@@ -336,12 +330,11 @@ export function PullRequestDiscussions(props: {
       </If>
       <If when={!busy() && (!!error() || !!next())}>
         <View class="flex-row justify-center pt-0.5">
-          <Button
+          <UiButton
             size="xs"
-            variant="outline"
+            variant="secondary"
             label={error() ? "Retry" : "More threads"}
             testID="pr-threads-more"
-            class="h-6 px-2.5 text-xs"
             onPress={() => error() ? retry() : void load(next()!)}
           />
         </View>

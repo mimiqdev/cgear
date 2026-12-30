@@ -10,7 +10,6 @@ import {
 import {
   Alert,
   AlertDescription,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -26,7 +25,8 @@ import {
   toast,
 } from "nsh-shadcn";
 
-import { createIconHover, IconHoverScope, UiIcon, HoverButton } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import {
   addLocalDays,
   extractDatePickerDate,
@@ -305,14 +305,14 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                 testID="snooze-target-label"
               />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               accessibilityLabel="Close snooze dialog"
               onPress={handleClose}
               testID="snooze-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <Alert
@@ -332,7 +332,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                 {`Currently snoozed until ${existingWakeText()}`}
               </Text>
               <If when={props.onUnsnooze !== undefined}>
-                <Button
+                <UiButton
                   size="sm"
                   variant="secondary"
                   label="Unsnooze"
@@ -511,7 +511,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                   </View>
 
                   <View class="flex-row flex-wrap items-center gap-2">
-                    <Button
+                    <UiButton
                       size="sm"
                       variant="secondary"
                       label="Today"
@@ -519,7 +519,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                       onPress={() => applyQuickDate(0)}
                       testID="snooze-quick-today"
                     />
-                    <Button
+                    <UiButton
                       size="sm"
                       variant="secondary"
                       label="Tomorrow"
@@ -527,7 +527,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                       onPress={() => applyQuickDate(1)}
                       testID="snooze-quick-tomorrow"
                     />
-                    <Button
+                    <UiButton
                       size="sm"
                       variant="secondary"
                       label="Next week"
@@ -570,11 +570,11 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                     <View class="flex-row items-center gap-1.5" accessibilityLabel="Duration unit">
                       <Each of={DURATION_UNITS} key={(item) => item.id}>
                         {(item) => (
-                          <Button
-                            variant={unit() === item().id ? "default" : "outline"}
+                          <UiButton
+                            variant={unit() === item().id ? "primary" : "secondary"}
+                            selected={unit() === item().id}
                             label={item().label}
                             accessibilityLabel={`Duration unit ${item().label}`}
-                            accessibilityState={{ selected: unit() === item().id }}
                             onPress={() => {
                               unit.set(item().id);
                               error.set(null);
@@ -606,7 +606,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
           <DialogFooter class="sm:justify-between">
             <View class="flex-row items-center gap-2">
               <If when={view() === "custom"}>
-                <Button
+                <UiButton
                   variant="ghost"
                   label="Presets"
                   accessibilityLabel="Back to snooze presets"
@@ -616,15 +616,15 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
               </If>
             </View>
             <View class="flex-row items-center gap-2">
-              <Button
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 label="Cancel"
                 onPress={handleClose}
                 testID="snooze-cancel"
               />
               <If when={view() === "custom"}>
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
                   label="Snooze"
                   onPress={handleSubmitCustom}
                   testID="snooze-confirm"

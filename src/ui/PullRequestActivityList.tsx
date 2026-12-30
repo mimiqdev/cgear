@@ -2,7 +2,6 @@ import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from
 import { TextView } from "nsh/base";
 import {
   Badge,
-  Button,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -29,7 +28,7 @@ import { UiIcon } from "./icons";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { sanitizeHtmlDocument } from "./markdownExtensionsLogic";
-import { UiErrorBanner } from "./primitives";
+import { UiButton, UiErrorBanner } from "./primitives";
 
 function ArtifactBody(props: { entry: PullRequestActivityEntry }) {
   const source = signal(false);
@@ -49,12 +48,11 @@ function ArtifactBody(props: { entry: PullRequestActivityEntry }) {
     <View class="gap-1.5 pt-1">
       <If when={previewable()}>
         <View class="flex-row">
-          <Button
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="xs"
             label={source() ? "Static preview" : "Show source"}
             testID={`pr-artifact-source-${props.entry.id}`}
-            class="h-6 px-2 text-xs"
             onPress={() => source.set(!source())}
           />
         </View>
@@ -288,12 +286,11 @@ export function PullRequestActivityList(props: {
       </If>
       <If when={!props.waitForHead && !busy() && (error() !== null || nextPage() !== undefined)}>
         <View class="flex-row justify-center pt-0.5">
-          <Button
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="xs"
             label={error() ? "Retry" : "Load more"}
             testID="pr-activity-more"
-            class="h-6 px-2.5 text-xs"
             onPress={() => void load(error() ? retryPage : nextPage()!)}
           />
         </View>

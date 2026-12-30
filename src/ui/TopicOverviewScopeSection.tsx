@@ -1,7 +1,7 @@
 import type { Accessor } from "nsh";
 import { computed, Text, View } from "nsh";
 import { Input } from "nsh/base";
-import { Button, Switch } from "nsh-shadcn";
+import { Switch } from "nsh-shadcn";
 
 import type {
   ModelSelection,
@@ -16,7 +16,7 @@ import type {
   TopicProjectBinding,
   TopicShell,
 } from "../contracts";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
 import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
 import { buildAutoTurnBudgetItems, isTopicArchived } from "./topicOverviewHelpers";
 import {
@@ -149,12 +149,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                         </View>
                         <View class="flex-row items-center gap-1 shrink-0">
                           <If when={isMulti() && !binding().isPrimary}>
-                            <Button
+                            <UiButton
                               variant="ghost"
                               size="xs"
                               label="Set Primary"
                               disabled={props.scopeBusy()}
-                              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                              class="px-2 text-[11px]"
                               testID={`topic-overview-set-primary-${binding().projectId}`}
                               onPress={() =>
                                 props.onUpdateProjectBinding(
@@ -165,12 +165,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                               }
                             />
                           </If>
-                          <Button
+                          <UiButton
                             variant="ghost"
                             size="xs"
                             label="Unlink"
                             disabled={props.scopeBusy()}
-                            class="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                            class="px-2 text-[11px] hover:text-destructive"
                             onPress={() => props.onUnlinkProject(binding().projectId)}
                           />
                         </View>
@@ -197,12 +197,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                             }}
                           />
                           <If when={noteDirty()}>
-                            <Button
-                              variant="outline"
+                            <UiButton
+                              variant="primary"
                               size="xs"
                               label="Save"
                               disabled={props.scopeBusy()}
-                              class="h-7 px-2.5 text-xs"
+                              class="h-7 px-2.5"
                               testID={`topic-overview-save-note-${binding().projectId}`}
                               onPress={() =>
                                 props.onUpdateProjectBinding(
@@ -235,12 +235,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                 ...props.unlinkedProjects().map((p) => ({ value: p.id, title: p.title })),
               ]}
             />
-            <Button
+            <UiButton
               size="xs"
-              variant="outline"
+              variant="secondary"
               label="Link Project"
               disabled={props.scopeBusy() || !props.linkProjectId()}
-              class="h-7 px-2.5 text-xs"
+              class="h-7 px-2.5"
               onPress={props.onLinkProject}
             />
           </View>
@@ -536,12 +536,12 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                     .map((t) => ({ value: t.id, title: t.title })),
                 ]}
               />
-              <Button
+              <UiButton
                 size="xs"
-                variant="outline"
+                variant="secondary"
                 label="Allow Always"
                 disabled={props.scopeBusy() || !(props.grantTargetTopicId?.() ?? "")}
-                class="h-7 px-2.5 text-xs"
+                class="h-7 px-2.5"
                 testID="topic-ask-grant-add-always"
                 onPress={() => {
                   const target = props.grantTargetTopicId?.() ?? "";
@@ -566,13 +566,13 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
               Start a fresh Lead session epoch while preserving Topic Brief and Memory.
             </Text>
           </View>
-          <HoverButton
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="xs"
             leading={<UiIcon name="rotateCcw" class="size-3 shrink-0 tint-foreground" />}
             label={props.rolloverBusy() ? "Rolling over…" : "Rollover Session"}
             disabled={!props.canRolloverLead() || props.rolloverBusy()}
-            class="h-7 shrink-0 px-2.5 text-xs"
+            class="h-7 px-2.5"
             testID="topic-rollover-session"
             onPress={props.onRolloverSession}
           />
@@ -589,8 +589,8 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                 : "Write Topic Brief and Memory snapshot to the primary bound project."}
             </Text>
           </View>
-          <HoverButton
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="xs"
             leading={<UiIcon name="download" class="size-3 shrink-0 tint-foreground" />}
             label={
@@ -601,7 +601,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                   : "Export Markdown"
             }
             disabled={props.exportBusy() || props.boundProjects().length === 0}
-            class="h-7 shrink-0 px-2.5 text-xs"
+            class="h-7 px-2.5"
             testID="topic-overview-export-md"
             onPress={props.onExportMarkdown}
           />
@@ -623,24 +623,24 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           <If
             when={archived()}
             else={
-              <HoverButton
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="xs"
                 leading={<UiIcon name="archive" class="size-3 shrink-0 tint-foreground" />}
                 label={props.archiveBusy() ? "Archiving..." : "Archive Topic"}
                 disabled={props.archiveBusy()}
-                class="h-7 shrink-0 px-2.5 text-xs"
+                class="h-7 px-2.5"
                 testID="topic-overview-archive"
                 onPress={props.onArchiveTopic}
               />
             }
           >
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               label={props.restoreBusy() ? "Restoring..." : "Restore Topic"}
               disabled={props.restoreBusy()}
-              class="h-7 shrink-0 px-2.5 text-xs"
+              class="h-7 px-2.5"
               testID="topic-settings-restore"
               onPress={props.onRestoreTopic}
             />

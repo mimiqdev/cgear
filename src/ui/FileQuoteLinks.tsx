@@ -1,7 +1,8 @@
 import { computed, Scroll } from "nsh";
 import { Tooltip, TooltipContent } from "nsh-shadcn";
 import { fileQuoteTargets } from "./filesSelection";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 
 export function FileQuoteLinks(props: {
   text: string;
@@ -18,12 +19,12 @@ export function FileQuoteLinks(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <HoverButton
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="xs"
                   leading={<UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />}
                   label={target()}
-                  class="h-6 max-w-60 justify-start gap-1 rounded-md border-border/60 bg-muted/40 px-2 font-mono text-xs text-foreground hover:bg-accent"
+                  class="max-w-60 justify-start gap-1 px-2 font-mono"
                   testID={`${props.testPrefix}-${index()}`}
                   accessibilityLabel={`Open ${target()} in current workspace`}
                   onPress={() => props.onOpenFile?.(target())}

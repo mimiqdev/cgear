@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   CardDescription,
@@ -28,6 +27,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import { describeError, formatHostPort, type Tone } from "./logic";
 import {
   ALL_MACHINES_SCOPE,
@@ -570,9 +570,9 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
           </View>
           <Text class="text-sm text-muted-foreground">{headerSubtitle()}</Text>
         </View>
-        <Button
-          size="default"
-          variant="outline"
+        <UiButton
+          size="md"
+          variant="secondary"
           label={refreshing() ? "Refreshing…" : "Refresh"}
           disabled={refreshing() || running() !== null || connectedMachines().length === 0}
           leading={refreshing() ? <Spinner class="size-3.5" /> : undefined}
@@ -956,9 +956,9 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                   {`Temp files: ${formatStorageBytes(current().tempBytes)} · Archived clean worktrees: ${current().archivedCleanWorktreeCount}`}
                 </Text>
                 <View class="flex-row items-center gap-2">
-                  <Button
-                    size="default"
-                    variant="outline"
+                  <UiButton
+                    size="md"
+                    variant="secondary"
                     label={
                       running() === "preview"
                         ? "Previewing…"
@@ -971,9 +971,9 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                     onPress={() => void executeCleanup(true)}
                     testID="storage-preview-button"
                   />
-                  <Button
-                    size="default"
-                    variant="default"
+                  <UiButton
+                    size="md"
+                    variant="primary"
                     label={
                       running() === "cleanup"
                         ? "Cleaning…"

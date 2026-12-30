@@ -20,7 +20,6 @@ import { ContextMenu, Menu, MenuItem, MenuSeparator, Tabs } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   Card,
   ContextMenuItem,
   ContextMenuSeparator,
@@ -38,8 +37,8 @@ import type { ClientRegistry } from "../runtime";
 import type { AssistantCitation } from "./assistantCitations";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
-import { UiIcon, UiIconButton, type IconName, HoverButton, HoverView } from "./icons";
-import { UiTooltip } from "./primitives";
+import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverView } from "./icons";
+import { UiButton, UiTooltip } from "./primitives";
 import { describeError, runtimeModeLabel } from "./logic";
 import { isSideChatUnused } from "./sideChat";
 import {
@@ -1205,13 +1204,11 @@ export function RightPanel(props: RightPanelProps) {
                             </View>
                           </If>
                         </View>
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <HoverBaseButton
                           onPress={() => closeSurface(surface().id)}
                           accessibilityLabel={`Close ${label()}`}
                           testID={`inspector-tab-close-${surface().id}`}
-                          class="mr-0.5 size-4 shrink-0 rounded-sm hover:bg-background/80 active:opacity-70"
+                          class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm hover:bg-background/80 active:opacity-70"
                           classList={{
                             "opacity-75 hover:opacity-100": isCloseVisible(),
                             "opacity-0": !isCloseVisible(),
@@ -1222,7 +1219,7 @@ export function RightPanel(props: RightPanelProps) {
                             name="x"
                             class="size-2.5 shrink-0 tint-muted-foreground"
                           />
-                        </HoverButton>
+                        </HoverBaseButton>
                       </View>
                     );
                     return (
@@ -1496,42 +1493,28 @@ export function RightPanel(props: RightPanelProps) {
                 text="Scroll tabs left"
                 side="bottom"
                 trigger={
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="chevronLeft"
+                    size="xs"
                     disabled={!canScrollLeft()}
                     accessibilityLabel="Scroll tabs left"
                     testID="right-panel-tab-scroll-left"
                     onPress={() => scrollTabs(-1)}
-                    class="size-6 shrink-0 rounded-md disabled:opacity-35"
-                  >
-                    <View style={{ rotate: "180deg" }}>
-                      <UiIcon
-                        name="chevronRight"
-                        class="size-3.5 shrink-0 tint-muted-foreground"
-                      />
-                    </View>
-                  </HoverButton>
+                  />
                 }
               />
               <UiTooltip
                 text="Scroll tabs right"
                 side="bottom"
                 trigger={
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="chevronRight"
+                    size="xs"
                     disabled={!canScrollRight()}
                     accessibilityLabel="Scroll tabs right"
                     testID="right-panel-tab-scroll-right"
                     onPress={() => scrollTabs(1)}
-                    class="size-6 shrink-0 rounded-md disabled:opacity-35"
-                  >
-                    <UiIcon
-                      name="chevronRight"
-                      class="size-3.5 shrink-0 tint-muted-foreground"
-                    />
-                  </HoverButton>
+                  />
                 }
               />
             </View>
@@ -1586,24 +1569,22 @@ export function RightPanel(props: RightPanelProps) {
             {`${selectedIds().length} selected`}
           </Text>
           <View class="shrink-0 flex-row items-center gap-1">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               label="Close selected"
               testID="right-panel-selection-close"
               accessibilityLabel="Close selected tabs"
               disabled={selectedIds().length === 0}
               onPress={closeTouchSelected}
-              class="h-6 rounded-md border-border bg-background px-2 text-xs font-medium"
             />
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="x"
+              size="xs"
               testID="right-panel-selection-clear"
               accessibilityLabel="Clear tab selection"
               onPress={clearTouchSelection}
-              class="size-6 rounded-md"
-            ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           </View>
         </View>
       </If>

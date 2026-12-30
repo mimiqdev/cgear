@@ -149,8 +149,12 @@ describe("Sidebar shell snapshot hydration", () => {
       const multiProjectMarker = frameOf(app, "sidebar-topic-projects-topic-2");
       const activeChildNode = findNode((node) => node.testID === "thread-thread-worker-1")!;
       const activeChildTitle = firstTextNode(activeChildNode);
-      const completedLabel = completedHeader.children.find((child) => child.type === "text");
-      const nonTextHeaderChildren = completedHeader.children.filter((child) => child.type !== "text");
+      const completedContent =
+        completedHeader.children.length === 1 && completedHeader.children[0]?.type === "view"
+          ? completedHeader.children[0]
+          : completedHeader;
+      const completedLabel = completedContent.children.find((child) => child.type === "text");
+      const nonTextHeaderChildren = completedContent.children.filter((child) => child.type !== "text");
       if (
         topicsLabel === null ||
         threadsLabel === null ||

@@ -36,7 +36,8 @@ import {
   pressureBadgeVariant,
   pressureProgressIndicatorClass,
 } from "./hostPressureLogic";
-import { UiIcon, type IconName, HoverButton } from "./icons";
+import { UiIcon, type IconName } from "./icons";
+import { UiButton } from "./primitives";
 import { describeError, formatHostPort } from "./logic";
 
 // Upstream reference: /tmp/t3code@739704f1
@@ -247,9 +248,9 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
                 class="w-[180px]"
               />
             </If>
-            <HoverButton
+            <UiButton
               size="sm"
-              variant="outline"
+              variant="secondary"
               label={loading() ? "Refreshing…" : "Refresh"}
               disabled={!isConnected() || loading()}
               leading={

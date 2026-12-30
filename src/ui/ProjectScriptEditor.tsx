@@ -7,7 +7,6 @@ import { Input as BaseInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -27,7 +26,8 @@ import {
 } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectScript, ThreadId } from "../contracts";
-import { HoverButton, HoverView, type IconName, UiIcon } from "./icons";
+import { HoverView, type IconName, UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 export const PROJECT_SCRIPT_ID_PREFIX = "settings:";
 export const PROJECT_SCRIPT_ID_MAX_LENGTH = 100;
@@ -692,15 +692,15 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                 class="text-xs leading-snug"
               />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               accessibilityLabel="Close project script editor"
               disabled={busy()}
               onPress={close}
               testID="project-script-close"
               class="absolute -right-1 -top-1 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <Scroll
@@ -739,29 +739,26 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                     <View class="flex-row flex-wrap gap-1.5" style={{ width: 212 }}>
                       <Each of={PROJECT_SCRIPT_ICONS} key={(option) => option.id}>
                         {(option) => (
-                          <HoverButton
-                            variant={icon() === option().id ? "secondary" : "outline"}
+                          <UiButton
+                            variant="secondary"
+                            selected={icon() === option().id}
                             size="sm"
                             testID={`project-script-icon-${option().id}`}
                             accessibilityLabel={option().label}
-                            accessibilityState={{
-                              selected: icon() === option().id,
-                              pressed: icon() === option().id,
-                            }}
                             onPress={() => {
                               icon.set(option().id);
                               iconPickerOpen.set(false);
                             }}
-                            class="h-auto flex-col items-center justify-center gap-1 rounded-md px-2 py-1.5"
+                            class="h-auto rounded-md px-2 py-1.5"
+                            contentClass="relative flex-col items-center justify-center gap-1"
                             classList={{
-                              "border-primary/70 bg-primary/10": icon() === option().id,
-                              "border-border/70": icon() !== option().id,
+                              "bg-primary/10": icon() === option().id,
                             }}
                             style={{ width: 66 }}
                           >
                             <ScriptIcon icon={option().id} class="size-3.5 tint-foreground" />
                             <Text class="text-[11px] font-normal text-foreground">{option().label}</Text>
-                          </HoverButton>
+                          </UiButton>
                         )}
                       </Each>
                     </View>
@@ -947,19 +944,18 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                 </Alert>
                 <If when={conflict()}>
                   <View class="flex-row justify-end">
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="outline"
+                      variant="secondary"
                       label={reloading() ? "Reloading…" : "Reload"}
                       disabled={busy() || reloading()}
                       onPress={() => void reload()}
                       testID="project-script-editor-reload"
-                      class="h-6 px-2.5 text-xs"
                     >
                       <If when={reloading()}>
                         <Spinner class="size-3" accessibilityLabel="Reloading settings" />
                       </If>
-                    </Button>
+                    </UiButton>
                   </View>
                 </If>
               </View>
@@ -976,28 +972,26 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                   class="text-xs leading-snug text-foreground"
                 />
                 <View class="flex-row flex-wrap justify-end gap-1.5">
-                  <Button
+                  <UiButton
                     size="xs"
                     variant="ghost"
                     label="Cancel"
                     disabled={busy()}
                     onPress={() => deleteConfirmOpen.set(false)}
                     testID="project-script-delete-cancel"
-                    class="h-6 px-2 text-xs"
                   />
-                  <Button
+                  <UiButton
                     size="xs"
-                    variant="destructive"
+                    variant="danger"
                     label={submitting() ? "Deleting…" : "Delete action"}
                     disabled={busy()}
                     onPress={() => void confirmDelete()}
                     testID="project-script-delete-confirm"
-                    class="h-6 px-2.5 text-xs"
                   >
                     <If when={submitting()}>
                       <Spinner class="size-3" accessibilityLabel="Deleting script" />
                     </If>
-                  </Button>
+                  </UiButton>
                 </View>
               </Alert>
             </If>
@@ -1006,30 +1000,28 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
           <DialogFooter class="flex-row flex-wrap items-center gap-2 border-t border-border/60 pt-2.5 sm:justify-between">
             <View>
               <If when={isEditing()}>
-                <Button
+                <UiButton
                   size="sm"
-                  variant="ghost"
+                  variant="danger"
                   label="Delete"
                   disabled={busy()}
                   onPress={() => deleteConfirmOpen.set(true)}
                   testID="project-script-delete"
-                  class="h-7 px-2.5 text-xs text-destructive hover:text-destructive"
                 />
               </If>
             </View>
             <View class="flex-row items-center gap-1.5">
-              <Button
+              <UiButton
                 size="sm"
                 variant="ghost"
                 label="Cancel"
                 disabled={busy()}
                 onPress={close}
                 testID="project-script-cancel"
-                class="h-7 px-2.5 text-xs"
               />
-              <Button
+              <UiButton
                 size="sm"
-                variant="default"
+                variant="primary"
                 label={
                   submitting()
                     ? "Saving…"
@@ -1040,12 +1032,11 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                 disabled={busy()}
                 onPress={() => void submit()}
                 testID="project-script-save"
-                class="h-7 px-3 text-xs"
               >
                 <If when={submitting()}>
                   <Spinner class="size-3" accessibilityLabel="Saving script" />
                 </If>
-              </Button>
+              </UiButton>
             </View>
           </DialogFooter>
         </View>

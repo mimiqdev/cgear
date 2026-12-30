@@ -3,7 +3,6 @@ import { computed, effect, keymap, signal, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import {
   Badge,
-  Button,
   Card,
   Separator,
   Tooltip,
@@ -23,7 +22,7 @@ import {
   type TimelineMinimapItem,
   type TimelineMinimapMark,
 } from "./timelineMinimapLogic";
-import { HoverButton, UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 
 export interface TimelineMinimapProps {
   items: Accessor<readonly TimelineMinimapItem[]>;
@@ -275,9 +274,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
             side="right"
             delayDuration={350}
             trigger={
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <HoverBaseButton
                 disabled={navTargets().previous === null}
                 accessibilityLabel="Previous turn"
                 testID="timeline-minimap-prev"
@@ -297,12 +294,12 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                 onFocusOut={() => {
                   if (focusedControl() === "previous") focusedControl.set(null);
                 }}
-                class="size-5 rounded-sm transition-opacity disabled:opacity-30"
+                class="size-5 shrink-0 items-center justify-center rounded-sm hover:bg-accent/70 transition-opacity disabled:opacity-30"
                 classList={{
                   "opacity-100": showControls(),
                   "opacity-0": !showControls(),
                 }}
-              ><UiIcon name="chevronUp" class="size-3 shrink-0 text-current" /></HoverButton>
+              ><UiIcon name="chevronUp" class="size-3 shrink-0 text-current" /></HoverBaseButton>
             }
           >
             <TooltipContent text="Previous turn" />
@@ -439,9 +436,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
             side="right"
             delayDuration={350}
             trigger={
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <HoverBaseButton
                 disabled={navTargets().next === null}
                 accessibilityLabel="Next turn"
                 testID="timeline-minimap-next"
@@ -461,12 +456,12 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                 onFocusOut={() => {
                   if (focusedControl() === "next") focusedControl.set(null);
                 }}
-                class="size-5 rounded-sm transition-opacity disabled:opacity-30"
+                class="size-5 shrink-0 items-center justify-center rounded-sm hover:bg-accent/70 transition-opacity disabled:opacity-30"
                 classList={{
                   "opacity-100": showControls(),
                   "opacity-0": !showControls(),
                 }}
-              ><UiIcon name="chevronDown" class="size-3 shrink-0 text-current" /></HoverButton>
+              ><UiIcon name="chevronDown" class="size-3 shrink-0 text-current" /></HoverBaseButton>
             }
           >
             <TooltipContent text="Next turn" />

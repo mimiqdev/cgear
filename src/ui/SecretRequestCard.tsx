@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Select,
@@ -18,7 +17,8 @@ import type {
   SecretRequestRespondResponse,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import {
   buildMultiFieldSubmission,
   extractUrlHost,
@@ -323,14 +323,13 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
                 testID={`secret-request-vault-select-${requestId()}${suffix}`}
               />
             </View>
-            <Button
+            <UiButton
               variant="secondary"
               size="sm"
               label={submitting() ? "Sending…" : "Use saved"}
               disabled={!canSubmitSaved()}
               testID={`secret-request-use-saved-${requestId()}${suffix}`}
               onPress={() => void sendResponse("saved")}
-              class="h-8 px-2.5 text-xs"
             />
           </View>
         </If>
@@ -367,35 +366,33 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
                   }}
                   class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
                 />
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon={revealed() ? "eyeOff" : "eye"}
+                  size="xs"
                   disabled={submitting()}
                   testID={`secret-request-toggle-${requestId()}${suffix}`}
                   accessibilityLabel={revealed() ? "Hide secret value" : "Show secret value"}
                   onPress={() => revealed.set(!revealed())}
-                ><UiIcon name={revealed() ? "eyeOff" : "eye"} class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               </View>
 
               <View class="flex-row items-center gap-1.5">
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
                   size="sm"
                   label={submitting() ? "Saving…" : "Save securely"}
                   leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
                   disabled={!canSubmitManual()}
                   testID={`secret-request-submit-${requestId()}${suffix}`}
                   onPress={() => void sendResponse("submit")}
-                  class="h-8 px-3 text-xs"
                 />
-                <Button
+                <UiButton
                   variant="ghost"
                   size="sm"
                   label="Cancel"
                   disabled={submitting()}
                   testID={`secret-request-cancel-${requestId()}${suffix}`}
                   onPress={() => void sendResponse("cancel")}
-                  class="h-8 px-2.5 text-xs text-muted-foreground"
                 />
               </View>
             </View>
@@ -440,16 +437,16 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
                         class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
                       />
                       <If when={isSecretField()}>
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <UiIconButton
+                          icon={isRevealed() ? "eyeOff" : "eye"}
+                          size="xs"
                           disabled={submitting()}
                           testID={`secret-request-field-toggle-${requestId()}-${field().name}${suffix}`}
                           accessibilityLabel={
                             isRevealed() ? `Hide ${displayLabel()}` : `Show ${displayLabel()}`
                           }
                           onPress={() => toggleFieldReveal(field().name)}
-                        ><UiIcon name={isRevealed() ? "eyeOff" : "eye"} class="size-3 shrink-0 text-current" /></HoverButton>
+                        />
                       </If>
                     </View>
                   </View>
@@ -457,24 +454,22 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
               }}
             </Each>
             <View class="flex-row items-center justify-end gap-1.5">
-              <Button
-                variant="default"
+              <UiButton
+                variant="primary"
                 size="sm"
                 label={submitting() ? "Saving…" : "Save securely"}
                 leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
                 disabled={!canSubmitManual()}
                 testID={`secret-request-submit-${requestId()}${suffix}`}
                 onPress={() => void sendResponse("submit")}
-                class="h-8 px-3 text-xs"
               />
-              <Button
+              <UiButton
                 variant="ghost"
                 size="sm"
                 label="Cancel"
                 disabled={submitting()}
                 testID={`secret-request-cancel-${requestId()}${suffix}`}
                 onPress={() => void sendResponse("cancel")}
-                class="h-8 px-2.5 text-xs text-muted-foreground"
               />
             </View>
           </View>

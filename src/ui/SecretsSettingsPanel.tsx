@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -32,7 +31,8 @@ import {
 
 import type { EnvironmentId, SavedSecretSummary } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import { describeError } from "./logic";
 import { deriveEnvVarFromName, isValidEnvVarName } from "./pastedSecretDetection";
 
@@ -217,7 +217,8 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
           <CardTitle title={`Saved Secrets (${secrets().length})`} />
           <CardDescription description="Encrypted at rest with AES-256-GCM using a server-local key (0600). Plaintext values are never returned to clients." />
           <CardAction>
-            <HoverButton
+            <UiButton
+              variant="primary"
               size="sm"
               label="Add secret"
               leading={<UiIcon name="plus" class="size-3.5" />}
@@ -266,9 +267,9 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
               </EmptyHeader>
               <If when={canOperate()}>
                 <EmptyContent>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label="Add your first secret"
                     onPress={openAddDialog}
                     testID="secrets-empty-add-button"
@@ -315,7 +316,7 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
 
                     <If when={canOperate()}>
                       <View class="flex-row items-center gap-1.5 shrink-0">
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label="Edit"
@@ -323,20 +324,19 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
                           onPress={() => openEditDialog(item())}
                           testID={`saved-secret-edit-${item().id}`}
                         />
-                        <HoverButton
+                        <UiButton
                           size="xs"
-                          variant="ghost"
+                          variant="danger"
                           label={deletingId() === item().id ? "Deleting…" : "Delete"}
                           leading={
                             deletingId() === item().id ? (
                               <Spinner class="size-3" />
                             ) : (
-                              <UiIcon name="trash" class="size-3 text-destructive" />
+                              <UiIcon name="trash" class="size-3 text-current" />
                             )
                           }
                           disabled={deletingId() !== null}
                           onPress={() => void handleDelete(item())}
-                          class="text-destructive hover:text-destructive"
                           testID={`saved-secret-delete-${item().id}`}
                         />
                       </View>
@@ -415,14 +415,14 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
                   class={SHADCN_MASKED_INPUT_CLASS}
                   testID="secret-dialog-value"
                 />
-                <HoverButton
-                  variant="ghost"
-                  size="icon-sm"
+                <UiIconButton
+                  icon={formRevealed() ? "eyeOff" : "eye"}
+                  size="sm"
                   disabled={formSaving()}
                   accessibilityLabel={formRevealed() ? "Hide secret value" : "Show secret value"}
                   onPress={() => formRevealed.update((v) => !v)}
                   testID="secret-dialog-toggle-value"
-                ><UiIcon name={formRevealed() ? "eyeOff" : "eye"} class="size-3.5 shrink-0 text-current" /></HoverButton>
+                />
               </View>
             </View>
 
@@ -447,14 +447,15 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
           </View>
 
           <DialogFooter class="flex-row justify-end gap-2">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               label="Cancel"
               disabled={formSaving()}
               onPress={closeDialog}
               testID="secret-dialog-cancel"
             />
-            <Button
+            <UiButton
+              variant="primary"
               label={formSaving() ? "Saving…" : editingSecret() ? "Update secret" : "Save secret"}
               leading={formSaving() ? <Spinner class="size-3.5" /> : undefined}
               disabled={formSaving()}

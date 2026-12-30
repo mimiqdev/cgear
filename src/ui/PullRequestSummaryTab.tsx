@@ -3,7 +3,6 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Badge,
-  Button,
   Card,
   CardContent,
   Collapsible,
@@ -25,10 +24,10 @@ import type {
   PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton, HoverCollapsibleTrigger, HoverDropdownMenuTrigger } from "./icons";
+import { UiIcon, HoverCollapsibleTrigger, HoverDropdownMenuTrigger } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { UiBadge, UiErrorBanner } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { PullRequestChecksSectionBody } from "./PullRequestChecksPopover";
 import {
   buildPullRequestConversations,
@@ -597,7 +596,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 />
               </DropdownMenu>
 
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 testID="pr-comments-sort"
@@ -606,16 +605,12 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                     ? "Show oldest comments first"
                     : "Show newest comments first"
                 }
+                leading={<UiIcon name="arrowUpDown" class="size-3 shrink-0 tint-muted-foreground" />}
+                label={commentOrder() === "newest" ? "Newest first" : "Oldest first"}
                 onPress={() =>
                   commentOrder.update((prev) => (prev === "newest" ? "oldest" : "newest"))
                 }
-                class="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <UiIcon name="arrowUpDown" class="size-3 shrink-0 tint-muted-foreground" />
-                <Text class="text-xs text-muted-foreground">
-                  {commentOrder() === "newest" ? "Newest first" : "Oldest first"}
-                </Text>
-              </HoverButton>
+              />
             </View>
           </View>
 
@@ -758,7 +753,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                                     </View>
                                     <View class="shrink-0 flex-row items-center gap-1">
                                       <If when={resolved()}>
-                                        <Button
+                                        <UiButton
                                           size="xs"
                                           variant="ghost"
                                           label={isExpanded() ? "Hide" : "Show"}
@@ -772,7 +767,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                                         />
                                       </If>
                                       <If when={canMutateThreads()}>
-                                        <Button
+                                        <UiButton
                                           size="xs"
                                           variant="ghost"
                                           label={resolved() ? "Reopen" : "Resolve"}
@@ -781,7 +776,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                                           class="h-5 px-1.5 text-[11px]"
                                           onPress={() => void toggleResolved(row())}
                                         />
-                                        <Button
+                                        <UiButton
                                           size="xs"
                                           variant="ghost"
                                           label="Reply"
@@ -835,24 +830,22 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                                           class="min-h-14 w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground"
                                         />
                                         <View class="flex-row items-center justify-end gap-1.5">
-                                          <Button
+                                          <UiButton
                                             size="xs"
                                             variant="ghost"
                                             label="Cancel"
                                             disabled={isMutating()}
-                                            class="h-6 px-2 text-xs"
                                             onPress={() => {
                                               replyingThreadId.set(null);
                                               replyDraft.set("");
                                             }}
                                           />
-                                          <Button
+                                          <UiButton
                                             size="xs"
-                                            variant="default"
+                                            variant="primary"
                                             label={isMutating() ? "Replying…" : "Reply"}
                                             disabled={isMutating() || replyDraft().trim() === ""}
                                             testID={`pr-thread-reply-submit-${row().id}`}
-                                            class="h-6 px-2.5 text-xs"
                                             onPress={() => void submitReply(row())}
                                           />
                                         </View>
@@ -893,13 +886,13 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                                       )}
                                     </Each>
                                     <If when={row().nextCommentsCursor !== null}>
-                                      <Button
+                                      <UiButton
                                         size="xs"
                                         variant="ghost"
                                         label={loadingMore() ? "Loading replies…" : "Load more replies"}
                                         disabled={loadingMore()}
                                         testID={`pr-replies-more-${row().id}`}
-                                        class="h-6 self-start px-2 text-xs text-muted-foreground"
+                                        class="self-start"
                                         onPress={() => void loadMoreReplies(row())}
                                       />
                                     </If>
@@ -917,24 +910,22 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 <If when={threadsNextCursor() !== null || commentsNextPage() !== undefined}>
                   <View class="flex-row flex-wrap items-center gap-2 pt-1">
                     <If when={threadsNextCursor() !== null}>
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="outline"
+                        variant="secondary"
                         label={loadingMore() ? "Loading…" : "Load more review threads"}
                         disabled={loadingMore()}
                         testID="pr-threads-more"
-                        class="h-6 px-2.5 text-xs"
                         onPress={() => void loadMoreThreads()}
                       />
                     </If>
                     <If when={commentsNextPage() !== undefined}>
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="outline"
+                        variant="secondary"
                         label={loadingMore() ? "Loading…" : "Load more comments"}
                         disabled={loadingMore()}
                         testID="pr-activity-more"
-                        class="h-6 px-2.5 text-xs"
                         onPress={() => void loadMoreComments()}
                       />
                     </If>

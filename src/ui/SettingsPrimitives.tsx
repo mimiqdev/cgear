@@ -7,7 +7,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardDescription,
@@ -30,6 +29,7 @@ import {
 import type { WorkspaceMode } from "../contracts";
 import { RUNTIME_MODES, runtimeModeLabel, type Tone } from "./logic";
 import { type IconName, UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import { MIXED_SETTING_LABEL } from "./settingsScopeLogic";
 import {
   settingsScopeBadgeLabel,
@@ -124,9 +124,9 @@ export function ToneAlert(props: {
             <View class="flex-row items-center justify-between gap-3">
               <AlertDescription description={message()} class="flex-1" />
               <If when={props.actionLabel && props.onAction}>
-                <Button
+                <UiButton
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   label={props.actionLabel}
                   onPress={() => props.onAction?.()}
                 />
@@ -352,9 +352,9 @@ export function SettingsSectionHeading(props: {
         <Text class="text-sm text-muted-foreground">{props.description}</Text>
       </View>
       <If when={props.actionLabel && props.onAction}>
-        <Button
-          size="default"
-          variant="outline"
+        <UiButton
+          size="md"
+          variant="secondary"
           label={props.actionLabel}
           disabled={props.actionDisabled || props.actionBusy}
           leading={
@@ -381,9 +381,9 @@ export function NoServerNotice(props: { onOpenPairing?: () => void }) {
         </EmptyHeader>
         <If when={props.onOpenPairing !== undefined}>
           <EmptyContent>
-            <Button
-              size="default"
-              variant="default"
+            <UiButton
+              size="md"
+              variant="primary"
               label="Pair a server"
               onPress={() => props.onOpenPairing?.()}
               testID="settings-empty-pair"

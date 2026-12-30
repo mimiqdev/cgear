@@ -5,7 +5,6 @@ import type { ViewRef } from "nsh";
 import { computed, Text, View } from "nsh";
 import {
   Badge,
-  Button,
   CardContent,
   FieldLabel,
   Input,
@@ -34,7 +33,8 @@ import {
   badgeToneClass,
   formatTimestamp,
 } from "./SettingsPrimitives";
-import { HoverButton, UiIcon } from "./icons";
+import { UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 const SCHEDULE_KIND_ITEMS = [
   { value: "cron", title: "Cron expression" },
@@ -208,13 +208,14 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                             </If>
                           </View>
                           <View class="shrink-0 flex-row items-center gap-2">
-                            <HoverButton
-                              size="icon-sm"
-                              variant={tasks.editingId() === task().id ? "secondary" : "ghost"}
+                            <UiIconButton
+                              icon="squarePen"
+                              size="sm"
+                              active={tasks.editingId() === task().id}
                               accessibilityLabel={`Edit ${task().name}`}
                               onPress={() => tasks.toggleEdit(task())}
                               testID={`schedule-edit-${task().id}`}
-                            ><UiIcon name="squarePen" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                            />
                             <SettingsSwitch
                               checked={task().enabled}
                               onChange={(checked) => void tasks.toggleEnabled(task(), checked)}
@@ -225,9 +226,9 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                         </View>
 
                         <View class="flex-row items-center gap-2">
-                          <Button
+                          <UiButton
                             size="sm"
-                            variant="outline"
+                            variant="secondary"
                             label={tasks.runningId() === task().id ? "Running…" : "Run now"}
                             disabled={tasks.runningId() !== null}
                             leading={
@@ -238,9 +239,9 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                             onPress={() => void tasks.runNow(task())}
                             testID={`settings-task-run-${task().id}`}
                           />
-                          <Button
+                          <UiButton
                             size="sm"
-                            variant="destructive"
+                            variant="danger"
                             label={tasks.busyId() === task().id ? "Deleting…" : "Delete"}
                             disabled={tasks.busyId() !== null}
                             leading={
@@ -365,16 +366,16 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                             </View>
 
                             <View class="flex-row items-center justify-end gap-2 pt-1">
-                              <Button
-                                size="default"
+                              <UiButton
+                                size="md"
                                 variant="ghost"
                                 label="Cancel"
                                 disabled={tasks.edit.saving()}
                                 onPress={() => tasks.editingId.set(null)}
                               />
-                              <Button
-                                size="default"
-                                variant="default"
+                              <UiButton
+                                size="md"
+                                variant="primary"
                                 label={tasks.edit.saving() ? "Saving…" : "Save changes"}
                                 disabled={tasks.edit.saving()}
                                 leading={tasks.edit.saving() ? <Spinner class="size-3.5" /> : undefined}
@@ -564,9 +565,9 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                     testID="settings-task-new-prompt"
                   />
                   <View class="flex-row items-center justify-end gap-2">
-                    <Button
-                      variant="default"
-                      size="default"
+                    <UiButton
+                      variant="primary"
+                      size="md"
                       label={tasks.creating() ? "Creating…" : "Create task"}
                       disabled={tasks.creating()}
                       leading={tasks.creating() ? <Spinner class="size-3.5" /> : undefined}

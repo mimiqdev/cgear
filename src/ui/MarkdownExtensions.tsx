@@ -13,7 +13,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   ButtonGroup,
   Card,
   Dialog,
@@ -34,7 +33,7 @@ import {
 } from "nsh-shadcn";
 
 import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 import {
   computeInlineMarkdownImageSize,
@@ -158,14 +157,13 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
   };
 
   const renderPreviewButton = () => (
-    <Button
+    <UiButton
       size="xs"
-      variant="outline"
+      variant="secondary"
       label="Preview"
       accessibilityLabel="Preview HTML"
       onPress={openPreview}
       testID="markdown-code-preview"
-      class="h-6 px-2 text-xs"
     />
   );
 
@@ -229,26 +227,26 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
         </View>
         <ButtonGroup accessibilityLabel="Code block actions" class="shrink-0 items-center gap-0.5">
           <If when={meta().kind === "svg" && canPreviewSvg()}>
-            <HoverButton
+            <UiButton
               size="xs"
-              variant={activeSvgMode() === "preview" ? "secondary" : "ghost"}
+              variant="ghost"
+              selected={activeSvgMode() === "preview"}
               label="Preview"
               accessibilityLabel="Show SVG preview"
               onPress={() => svgMode.set("preview")}
               testID="markdown-svg-toggle-preview"
-              class="h-6 px-2 text-xs"
               leading={<UiIcon name="eye" class="size-3 shrink-0 text-current" />}
-             />
-            <HoverButton
+            />
+            <UiButton
               size="xs"
-              variant={activeSvgMode() === "source" ? "secondary" : "ghost"}
+              variant="ghost"
+              selected={activeSvgMode() === "source"}
               label="Source"
               accessibilityLabel="Show SVG source"
               onPress={() => svgMode.set("source")}
               testID="markdown-svg-toggle-source"
-              class="h-6 px-2 text-xs"
               leading={<UiIcon name="code" class="size-3 shrink-0 text-current" />}
-             />
+            />
           </If>
           <If when={meta().canPreviewHtml && props.onOpenHtmlPreview !== undefined}>
             <If when={controlsHovered()} else={renderPreviewButton()}>

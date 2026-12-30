@@ -75,7 +75,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                 : "Attach files"
             }
             onPress={() => props.attachments.attachPanelOpen.update((open) => !open)}
-            style={props.isCGear ? { borderRadius: 2 } : undefined}
             testID="composer-attach"
           />
         }
@@ -106,7 +105,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               }
               onPress={props.stash.toggleStashPanel}
               testID="composer-stash-draft"
-              class={props.isCGear ? "gap-1 rounded-[2px] px-1.5" : "gap-1 px-1.5"}
+              class="gap-1 px-1.5"
             >
               <If when={props.stash.stashedDrafts().length > 0}>
                 <Text
@@ -224,7 +223,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
             busy={props.queue.forceStopping()}
             accessibilityLabel="Force stop generation"
             onPress={() => void props.queue.forceStopRun()}
-            class={props.isCGear ? "rounded-[2px] shadow-none" : undefined}
             testID="composer-force-stop"
           />
         </If>
@@ -240,7 +238,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               accessibilityLabel="Stop generation"
               disabled={props.send.busyAction() !== null}
               onPress={() => void props.queue.stopRun()}
-              style={props.isCGear ? { borderRadius: 2 } : undefined}
               testID="composer-stop"
             />
           }
@@ -273,7 +270,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   ? "composer-steer"
                   : "composer-queue"
               }
-              class="w-7 px-0"
+              class="w-10 px-0"
             >
               <UiIcon
                 name={props.queue.effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
@@ -305,7 +302,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
             busy={props.queue.forceStopping()}
             accessibilityLabel="Force stop generation"
             onPress={() => void props.queue.forceStopRun()}
-            class={props.isCGear ? "rounded-[2px] shadow-none" : undefined}
             testID="composer-force-stop"
           />
         </If>
@@ -320,7 +316,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               accessibilityLabel="Stop generation"
               onPress={() => void props.queue.stopRun()}
               testID="composer-stop"
-              class="w-7 px-0"
+              class="w-10 px-0"
             >
               <UiIcon name="square" motion="pulse" class="size-3 shrink-0 text-current" />
             </UiButton>
@@ -343,7 +339,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               accessibilityLabel={props.send.sendHint().primaryLabel}
               onPress={() => void props.send.runAction("send")}
               testID="composer-send"
-              class="w-7 px-0"
+              class="w-10 px-0"
             >
               <If when={props.send.busyAction() === "send"}>
                 <Spinner class="size-3.5 text-current" />

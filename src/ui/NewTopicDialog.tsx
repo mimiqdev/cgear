@@ -1,7 +1,6 @@
 import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import {
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -30,7 +29,7 @@ import {
   encodeModelValue,
   environmentById,
 } from "./logic";
-import { CompactSelect, UiErrorBanner } from "./primitives";
+import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
 import {
   allowedWorkerCeilingModes,
   formatEnvironmentChoiceLabel,
@@ -533,12 +532,12 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                         </View>
                         {/* Progressive disclosure: Primary toggle appears only when >= 2 projects are bound */}
                         <If when={isMulti() && selected() !== undefined}>
-                          <Button
-                            variant={selected()?.isPrimary ? "default" : "outline"}
+                          <UiButton
+                            variant={selected()?.isPrimary ? "primary" : "secondary"}
+                            selected={selected()?.isPrimary}
                             size="xs"
                             label={selected()?.isPrimary ? "Primary" : "Set Primary"}
                             testID={`new-topic-primary-${project().id}`}
-                            class="h-6 px-2 text-[11px]"
                             onPress={() => {
                               const activeEnv = envId();
                               selectedProjects.set(
@@ -644,8 +643,9 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         </Scroll>
 
         <DialogFooter>
-          <Button variant="outline" label="Cancel" disabled={busy()} onPress={props.onClose} />
-          <Button
+          <UiButton variant="secondary" label="Cancel" disabled={busy()} onPress={props.onClose} />
+          <UiButton
+            variant="primary"
             label={busy() ? "Creating..." : "Create Topic"}
             disabled={busy() || title().trim().length === 0}
             onPress={() => void handleSubmit()}

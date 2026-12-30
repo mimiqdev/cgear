@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -44,7 +43,8 @@ import {
   findSameTitleProjects,
   shouldReusePendingAttempt,
 } from "./AddProjectDialog";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import {
   decodeModelValue,
   describeError,
@@ -315,9 +315,9 @@ function ProjectFolders(props: {
       <CardHeader
         action={
           <CardAction>
-            <Button
+            <UiButton
               label={busy() ? "Scanning…" : error() ? "Retry" : result() ? "Refresh" : "Scan"}
-              variant="outline"
+              variant="secondary"
               size="sm"
               disabled={busy()}
               leading={busy() ? <Spinner class="size-3.5" /> : undefined}
@@ -449,9 +449,9 @@ function NoServerPanelNotice(props: { onOpenPairing?: () => void }) {
         </EmptyHeader>
         <If when={props.onOpenPairing !== undefined}>
           <EmptyContent>
-            <Button
-              size="default"
-              variant="default"
+            <UiButton
+              size="md"
+              variant="primary"
               label="Pair a server"
               onPress={() => props.onOpenPairing?.()}
               testID="settings-empty-pair"
@@ -1067,9 +1067,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                       class="flex-1"
                     />
                     <If when={canRetryError()}>
-                      <Button
+                      <UiButton
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         label="Retry"
                         onPress={retryFailedCommand}
                       />
@@ -1109,9 +1109,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                         />
                       </EmptyHeader>
                       <EmptyContent>
-                        <HoverButton
-                          size="default"
-                          variant="outline"
+                        <UiButton
+                          size="md"
+                          variant="secondary"
                           label="Add project"
                           disabled={props.onOpenAddProject === undefined}
                           onPress={() => {
@@ -1120,7 +1120,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           }}
                           testID="settings-projects-add"
                           leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
-                         />
+                        />
                       </EmptyContent>
                     </Empty>
 
@@ -1136,12 +1136,12 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             class="flex-1"
                           />
                           <If when={listSearchQuery() !== ""}>
-                            <HoverButton
-                              size="icon"
-                              variant="ghost"
+                            <UiIconButton
+                              icon="x"
+                              size="md"
                               accessibilityLabel="Clear project filter"
                               onPress={() => listSearchQuery.set("")}
-                            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                            />
                           </If>
                         </View>
 
@@ -1291,18 +1291,18 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                 />
                               </View>
                               <If when={titleDirty()}>
-                                <Button
+                                <UiButton
                                   variant="ghost"
-                                  size="default"
+                                  size="md"
                                   label="Revert"
                                   disabled={isTitleSaving()}
                                   onPress={revertTitleDraft}
                                   testID="settings-project-title-revert"
                                 />
                               </If>
-                              <Button
-                                variant="default"
-                                size="default"
+                              <UiButton
+                                variant="primary"
+                                size="md"
                                 label={isTitleSaving() ? "Saving…" : "Save"}
                                 disabled={
                                   isTitleSaving() ||
@@ -1355,16 +1355,16 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().workspaceRoot}
                                 </Text>
                               </View>
-                              <HoverButton
-                                variant="outline"
-                                size="default"
+                              <UiButton
+                                variant="secondary"
+                                size="md"
                                 label="Copy"
                                 onPress={() =>
                                   void copyField("workspace path", project().workspaceRoot)
                                 }
                                 testID="settings-project-copy-path"
                                 leading={<UiIcon name="copy" class="size-3.5 shrink-0 text-current" />}
-                               />
+                              />
                             </View>
                           }
                         />
@@ -1387,14 +1387,14 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().id}
                                 </Text>
                               </View>
-                              <HoverButton
-                                variant="outline"
-                                size="default"
+                              <UiButton
+                                variant="secondary"
+                                size="md"
                                 label="Copy"
                                 onPress={() => void copyField("project ID", project().id)}
                                 testID="settings-project-copy-id"
                                 leading={<UiIcon name="copy" class="size-3.5 shrink-0 text-current" />}
-                               />
+                              />
                             </View>
                           }
                         />
@@ -1407,7 +1407,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           control={
                             <View class="flex-row items-center gap-2">
                               <If when={project().defaultModelSelection !== null}>
-                                <Button
+                                <UiButton
                                   variant="ghost"
                                   size="sm"
                                   label="Reset"
@@ -1498,9 +1498,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             <If
                               when={isConfirmingDelete()}
                               else={
-                                <Button
-                                  variant="destructive"
-                                  size="default"
+                                <UiButton
+                                  variant="danger"
+                                  size="md"
                                   label="Delete project"
                                   disabled={isDeleting()}
                                   onPress={() => {
@@ -1513,17 +1513,17 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                               }
                             >
                               <View class="flex-row items-center gap-2">
-                                <Button
+                                <UiButton
                                   variant="ghost"
-                                  size="default"
+                                  size="md"
                                   label="Cancel"
                                   disabled={isDeleting()}
                                   onPress={() => deleteConfirmKey.set(null)}
                                   testID="settings-project-delete-cancel"
                                 />
-                                <Button
-                                  variant="destructive"
-                                  size="default"
+                                <UiButton
+                                  variant="danger"
+                                  size="md"
                                   label={isDeleting() ? "Deleting…" : "Confirm delete?"}
                                   disabled={isDeleting()}
                                   leading={isDeleting() ? <Spinner class="size-3.5" /> : undefined}
@@ -1549,9 +1549,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                 />
               </CardHeader>
               <CardContent>
-                <Button
-                  size="default"
-                  variant="outline"
+                <UiButton
+                  size="md"
+                  variant="secondary"
                   label="Show all projects"
                   onPress={() => props.onSelectProjectScope(null)}
                   testID="settings-project-back-all"

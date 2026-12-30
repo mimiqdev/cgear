@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -22,6 +21,7 @@ import {
 import type { LocalBackendManager, LocalBackendStatus } from "../runtime/localBackendManager";
 import type { Tone } from "./logic";
 import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 
 function localServerStatusMeta(status: LocalBackendStatus): { label: string; tone: Tone } {
   switch (status) {
@@ -107,9 +107,9 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
           <CardAction>
             <View class="flex-row flex-wrap items-center gap-2">
               <If when={!isActive()}>
-                <Button
+                <UiButton
                   size="sm"
-                  variant="default"
+                  variant="primary"
                   label="Start"
                   disabled={busy()}
                   leading={busy() ? <Spinner class="size-3.5" /> : undefined}
@@ -118,9 +118,9 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
                 />
               </If>
               <If when={isActive()}>
-                <Button
+                <UiButton
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   label="Stop"
                   disabled={busy()}
                   leading={busy() ? <Spinner class="size-3.5" /> : undefined}
@@ -128,16 +128,16 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
                   testID="settings-local-server-stop"
                 />
               </If>
-              <Button
+              <UiButton
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 label="Restart"
                 disabled={busy()}
                 leading={busy() ? <Spinner class="size-3.5" /> : undefined}
                 onPress={() => void runAction(() => props.manager.restart())}
                 testID="settings-local-server-restart"
               />
-              <Button
+              <UiButton
                 size="sm"
                 variant="ghost"
                 label={showLogs() ? "Hide Logs" : "View Logs"}
@@ -197,7 +197,7 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
               <Text class="text-sm font-medium text-foreground">
                 {`Logs (${logs().length})`}
               </Text>
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label="Clear"
