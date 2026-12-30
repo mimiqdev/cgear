@@ -5,6 +5,7 @@ import type {
   DelegatedAcceptanceState,
   DelegatedTaskRecord,
   EnvironmentId,
+  ModelSelection,
   ProjectId,
   RuntimeMode,
   ThreadId,
@@ -15,37 +16,46 @@ import type {
   TopicId,
   TopicLeadMode,
   TopicMemoryEntry,
+  TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
   TopicMemoryKind,
   TopicShell,
+  TopicUsageSummaryResponse,
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { UiErrorBanner } from "./primitives";
-import { TopicStatusIndicator } from "./sidebarChrome";
-import type { TopicLeadMeta } from "./sidebarListRows";
 import {
   buildTopicWorkerDag,
   buildTopicWorkerWaveGroups,
 } from "./topicDagLogic";
 import {
-  TopicMemoryDialogs,
-  TopicOverviewBriefSection,
+  isTopicArchived,
+  isWorkerActiveOrNeedsAttention,
+  resolveTopicStatusPill,
+  type TopicOverviewTab,
+} from "./topicOverviewHelpers";
+import {
+  TopicMemoryHistoryDialog,
   TopicOverviewMemorySection,
 } from "./TopicOverviewMemorySection";
 import { TopicOverviewScopeSection } from "./TopicOverviewScopeSection";
+import { TopicOverviewSummaryTab } from "./TopicOverviewSummaryTab";
+import { TopicOverviewUsageSection } from "./TopicOverviewUsageSection";
 import { TopicOverviewWorkersSection } from "./TopicOverviewWorkersSection";
 import {
   allowedWorkerCeilingModes,
   isOptimisticLockConflict,
+  listEligibleLeadModelOptions,
   narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
   slugifyTopicInput,
   sortTopicMemoryEntries,
   visibleUserProjects,
 } from "./topicUiLogic";
+import { effectiveTotalTokens, formatTokenCount } from "./usageStats";
 
 export interface TopicOverviewPageProps {
   registry: ClientRegistry;
@@ -58,10 +68,16 @@ export interface TopicOverviewPageProps {
 }
 
 export function TopicOverviewPage(props: TopicOverviewPageProps) {
+  const activeTab = signal<TopicOverviewTab>("overview");
   const detail = signal<TopicDetail | null>(null);
   const loading = signal(false);
   const loadError = signal<string | null>(null);
 
+  const usage7d = signal<TopicUsageSummaryResponse | null>(null);
+  const usage7dLoading = signal(false);
+  const usage7dError = signal<string | null>(null);
+
+  const briefEditing = signal(false);
   const briefDraft = signal(props.topic.briefMd);
   const briefBaseRevision = signal(props.topic.briefRevision);
   const briefDirty = signal(false);
@@ -69,8 +85,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const briefReloading = signal(false);
   const briefError = signal<string | null>(null);
 
+  const selectedMemoryId = signal<TopicMemoryEntryId | null>(null);
+  const narrowShowMemoryDetail = signal(false);
+  const memorySearchQuery = signal("");
+  const memoryKindFilter = signal<TopicMemoryKind | "all">("all");
   const showSuperseded = signal(false);
-  const memoryDialogOpen = signal(false);
+  const memoryEditorMode = signal<"none" | "create" | "edit">("none");
   const editingEntry = signal<TopicMemoryEntry | null>(null);
   const memSlug = signal("");
   const memKind = signal<TopicMemoryKind>("decision");
@@ -87,12 +107,24 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const historyError = signal<string | null>(null);
 
   const linkProjectId = signal("");
+  const projectNoteDrafts = signal<Record<string, string>>({});
   const grantTargetTopicId = signal("");
   const askGrants = signal<TopicAskGrant[]>([]);
   const scopeBusy = signal(false);
   const scopeError = signal<string | null>(null);
 
+  const measuredWidth = signal<number | null>(null);
+
+  const workersViewMode = signal<"list" | "dag">("list");
+  const acceptanceBusyTaskId = signal<string | null>(null);
+  const rolloverBusy = signal(false);
+  const rolloverError = signal<string | null>(null);
+  const exportBusy = signal(false);
+  const archiveBusy = signal(false);
+  const restoreBusy = signal(false);
+
   let detailRequestSeq = 0;
+  let usage7dRequestSeq = 0;
   let historyRequestSeq = 0;
   let lastIdentityKey = `${props.environmentId}:${props.topic.id}`;
   let lastFetchedKey = "";
@@ -119,9 +151,30 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return props.topic;
   });
 
-  const isArchived = computed(
-    () => liveTopic().status === "archived" || Boolean(liveTopic().archivedAt),
+  const leadThreadShell = computed(() => {
+    const s = store();
+    if (!s) return null;
+    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
+  });
+
+  const topicPendingAttention = computed(() =>
+    props.registry.getTopicPendingAttention(props.environmentId, liveTopic().id),
   );
+
+  const leadWaiting = computed(() => {
+    const lead = leadThreadShell();
+    if (lead !== null && (lead.status === "waiting_approval" || lead.pendingRequestCount > 0)) {
+      return true;
+    }
+    const leadId = liveTopic().leadThreadId;
+    return topicPendingAttention().some(
+      (entry) =>
+        entry.item.threadId === leadId && entry.item.requestKind !== "automation_paused",
+    );
+  });
+
+  const isArchived = computed(() => isTopicArchived(liveTopic()));
+  const statusPill = computed(() => resolveTopicStatusPill(liveTopic(), leadWaiting()));
 
   const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
     narrowRuntimeModeToCeiling(liveTopic().workerRuntimeCeiling, sessionCeiling()),
@@ -135,6 +188,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const projectTitleById = computed(
     () => new Map((store()?.projects() ?? []).map((p) => [p.id, p.title] as const)),
   );
+  const primaryProjectTitle = computed<string | null>(() => {
+    const list = boundProjects();
+    if (list.length === 0) return null;
+    const primary = list.find((p) => p.isPrimary) ?? list[0]!;
+    return projectTitleById().get(primary.projectId) ?? primary.projectId;
+  });
+
   const memoryScopeItems = computed(() => {
     const ids = boundProjects().map((b) => b.projectId);
     const current = memProjectId();
@@ -154,12 +214,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return s.getThreadDetail(liveTopic().leadThreadId);
   });
 
-  const leadThreadShell = computed(() => {
-    const s = store();
-    if (!s) return null;
-    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
-  });
-
   const leadSessionEpoch = computed(
     () => leadThreadDetail()?.thread.sessionEpoch ?? leadThreadShell()?.sessionEpoch ?? 1,
   );
@@ -169,6 +223,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const leadThread = leadThreadDetail()?.thread ?? leadThreadShell();
     if (!s || !leadThread) return null;
     return s.providers().find((p) => p.instanceId === leadThread.providerInstanceId) ?? null;
+  });
+
+  const leadModelOptions = computed(() => {
+    const s = store();
+    if (!s) return [];
+    return listEligibleLeadModelOptions(
+      s.providers(),
+      s.modelsByProvider(),
+      liveTopic().strictEnforcement,
+      liveTopic().leadMode,
+    );
   });
 
   const enforcementBadge = computed(() =>
@@ -185,61 +250,125 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return allUserProjects().filter((p) => !linked.has(p.id));
   });
 
-  const visibleMemories = computed(() => {
-    const entries = detail()?.memoryEntries ?? [];
-    const sorted = sortTopicMemoryEntries(entries);
-    return showSuperseded() ? sorted : sorted.filter((e) => e.status === "active");
-  });
-
-  const topicPendingAttention = computed(() =>
-    props.registry.getTopicPendingAttention(props.environmentId, liveTopic().id),
+  const allSortedMemories = computed(() =>
+    sortTopicMemoryEntries(detail()?.memoryEntries ?? []),
   );
 
-  const topicLeadMeta = computed<TopicLeadMeta>(() => {
-    const topic = liveTopic();
-    const s = store();
-    const threads = s?.threads() ?? [];
-    let isRunning = false;
-    let isWaitingApproval = false;
-    for (const t of threads) {
-      if (t.archivedAt !== undefined && t.archivedAt !== null) continue;
-      const belongs =
-        t.id === topic.leadThreadId ||
-        t.lineage.parentThreadId === topic.leadThreadId ||
-        t.attachedTopicId === topic.id;
-      if (!belongs) continue;
-      if (t.status === "running" || t.activeRunId !== null) {
-        isRunning = true;
-      }
-      if (t.status === "waiting_approval" || t.pendingRequestCount > 0) {
-        isWaitingApproval = true;
-      }
+  const activeMemories = computed(() =>
+    allSortedMemories().filter((e) => e.status === "active"),
+  );
+
+  const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
+    const map = new Map<ThreadId, number>();
+    for (const entry of topicPendingAttention()) {
+      map.set(entry.item.threadId, (map.get(entry.item.threadId) ?? 0) + 1);
     }
-    const pending = topicPendingAttention();
-    let actionableAttentionCount = 0;
-    for (const entry of pending) {
-      if (entry.item.requestKind !== "automation_paused") {
-        actionableAttentionCount += 1;
-      }
-    }
-    return {
-      environmentId: props.environmentId,
-      topic,
-      attentionCount: pending.length,
-      actionableAttentionCount,
-      isRunning,
-      isWaitingApproval,
-      activeActivity: null,
-      isStale: s !== null && s.connectionState() !== "connected",
-    };
+    return map;
   });
 
-  const projectCountLabel = computed(() => {
-    const count = boundProjects().length;
-    if (count === 0) return "No projects";
-    if (count === 1) return "1 project";
-    return `${count} projects`;
+  const workers = computed<DelegatedTaskRecord[]>(() => {
+    const delegated = leadThreadDetail()?.delegatedTasks ?? [];
+    if (delegated.length > 0) return delegated;
+    const s = store();
+    if (!s) return [];
+    const leadId = liveTopic().leadThreadId;
+    return s
+      .threads()
+      .filter(
+        (t) =>
+          (t.archivedAt === undefined || t.archivedAt === null) &&
+          t.id !== leadId &&
+          t.lineage.parentThreadId === leadId,
+      )
+      .map((t) => {
+        const isActive = t.status === "running" || t.status === "waiting_approval";
+        const isFailed = t.status === "error" || t.status === "interrupted";
+        return {
+          taskId: t.id,
+          parentThreadId: leadId,
+          parentRunId: t.latestRunId ?? "",
+          childThreadId: t.id,
+          childRunId: t.latestRunId ?? null,
+          title: t.title,
+          role: "worker",
+          modelSelection: t.modelSelection,
+          runtimeMode: t.runtimeMode,
+          interactionMode: t.interactionMode,
+          status: isActive
+            ? ("running" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          workState: isActive
+            ? ("working" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          hasPendingApproval: t.pendingRequestCount > 0 || t.status === "waiting_approval",
+          hasPendingQuestion: false,
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+          completedAt: null,
+        };
+      });
   });
+
+  const activeWorkersCount = computed(
+    () =>
+      workers().filter((task) =>
+        isWorkerActiveOrNeedsAttention(task, topicAttentionByThread().get(task.childThreadId) ?? 0),
+      ).length,
+  );
+
+  const headerMetaSummary = computed(() => {
+    const parts: string[] = [];
+    const activeW = activeWorkersCount();
+    parts.push(`${activeW} active ${activeW === 1 ? "worker" : "workers"}`);
+    const activeM = activeMemories().length;
+    parts.push(`${activeM} ${activeM === 1 ? "memory" : "memories"}`);
+    const u7 = usage7d();
+    if (u7 !== null && u7.totals.runCount > 0) {
+      parts.push(`${formatTokenCount(effectiveTotalTokens(u7.totals))} 7d`);
+    }
+    parts.push(`Epoch ${leadSessionEpoch()}`);
+    parts.push(`rev ${liveTopic().revision}`);
+    return parts.join(" · ");
+  });
+
+  const refreshUsage7d = async (
+    targetEnvId = props.environmentId,
+    targetTopicId = props.topic.id,
+  ) => {
+    const reqSeq = ++usage7dRequestSeq;
+    usage7dLoading.set(true);
+    usage7dError.set(null);
+    try {
+      const data = await props.registry.fetchTopicUsageSummary(targetEnvId, targetTopicId, {
+        days: 7,
+      });
+      if (
+        reqSeq !== usage7dRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
+      usage7d.set(data);
+    } catch (err) {
+      if (
+        reqSeq !== usage7dRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
+      usage7dError.set(describeError(err));
+    } finally {
+      if (reqSeq === usage7dRequestSeq) {
+        usage7dLoading.set(false);
+      }
+    }
+  };
 
   const refreshDetail = async (
     targetEnvId = props.environmentId,
@@ -306,22 +435,31 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       lastIdentityKey = identityKey;
       lastFetchedKey = "";
       detailRequestSeq += 1;
+      usage7dRequestSeq += 1;
       historyRequestSeq += 1;
       const initialTopic = untracked(liveTopic);
       detail.set(untracked(store)?.getTopicDetail(topicId) ?? null);
+      usage7d.set(null);
+      usage7dError.set(null);
+      briefEditing.set(false);
       briefDraft.set(initialTopic.briefMd);
       briefBaseRevision.set(initialTopic.briefRevision);
       briefDirty.set(false);
       briefSaving.set(false);
       briefReloading.set(false);
       briefError.set(null);
-      memoryDialogOpen.set(false);
+      selectedMemoryId.set(null);
+      narrowShowMemoryDetail.set(false);
+      memorySearchQuery.set("");
+      memoryKindFilter.set("all");
+      memoryEditorMode.set("none");
       editingEntry.set(null);
       historyEntry.set(null);
       historyRecords.set([]);
       historyLoading.set(false);
       historyError.set(null);
       linkProjectId.set("");
+      projectNoteDrafts.set({});
       scopeError.set(null);
       loadError.set(null);
     }
@@ -341,7 +479,23 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
     lastFetchedKey = fetchKey;
     void refreshDetail(envId, topicId);
+    void refreshUsage7d(envId, topicId);
   });
+
+  const handleStartEditBrief = () => {
+    const latest = liveTopic();
+    if (!briefDirty()) {
+      briefDraft.set(latest.briefMd);
+      briefBaseRevision.set(latest.briefRevision);
+    }
+    briefError.set(null);
+    briefEditing.set(true);
+  };
+
+  const handleCancelEditBrief = () => {
+    briefEditing.set(false);
+    briefError.set(null);
+  };
 
   const handleChangeBriefDraft = (value: string) => {
     if (!briefDirty()) {
@@ -358,6 +512,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     briefDraft.set(latest.briefMd);
     briefBaseRevision.set(latest.briefRevision);
     briefDirty.set(false);
+    briefEditing.set(false);
     briefError.set(null);
   };
 
@@ -388,6 +543,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       if (mode === "replace") {
         briefDraft.set(authoritativeTopic.briefMd);
         briefDirty.set(false);
+        briefEditing.set(false);
       } else {
         briefDirty.set(briefDraft() !== authoritativeTopic.briefMd);
       }
@@ -423,6 +579,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       briefBaseRevision.set(expectedBriefRevision + 1);
       if (briefDraft() === savingText) {
         briefDirty.set(false);
+        briefEditing.set(false);
       }
       lastFetchedKey = "";
       await refreshDetail(targetEnvId, targetTopicId);
@@ -432,7 +589,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         const message = describeError(err);
         briefError.set(message);
         if (isOptimisticLockConflict(message)) {
-          // Proactively fetch latest detail without clobbering the user's draft.
           lastFetchedKey = "";
           void refreshDetail(targetEnvId, targetTopicId);
         }
@@ -452,7 +608,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     memLocked.set(false);
     memProjectId.set("");
     memError.set(null);
-    memoryDialogOpen.set(true);
+    memoryEditorMode.set("create");
   };
 
   const openEditMemory = (entry: TopicMemoryEntry) => {
@@ -463,7 +619,34 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     memLocked.set(entry.locked);
     memProjectId.set(entry.projectId ?? "");
     memError.set(null);
-    memoryDialogOpen.set(true);
+    selectedMemoryId.set(entry.id);
+    memoryEditorMode.set("edit");
+  };
+
+  const memoryEditorDirty = computed(() => {
+    const mode = memoryEditorMode();
+    if (mode === "none") return false;
+    if (mode === "create") {
+      return memSlug().trim() !== "" || memContent().trim() !== "";
+    }
+    const editing = editingEntry();
+    if (!editing) return false;
+    return (
+      memKind() !== editing.kind ||
+      memContent() !== editing.content ||
+      memLocked() !== editing.locked ||
+      memProjectId() !== (editing.projectId ?? "")
+    );
+  });
+
+  const handleEditorDirtyWarning = () => {
+    memError.set("Save or cancel your unsaved changes before switching entries.");
+  };
+
+  const cancelEditMemory = () => {
+    memoryEditorMode.set("none");
+    editingEntry.set(null);
+    memError.set(null);
   };
 
   const saveMemory = async () => {
@@ -496,9 +679,21 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             }
           : {}),
       });
-      memoryDialogOpen.set(false);
+      memoryEditorMode.set("none");
+      editingEntry.set(null);
+      if (!editing) {
+        memorySearchQuery.set("");
+        memoryKindFilter.set("all");
+      }
       lastFetchedKey = "";
       await refreshDetail();
+      const created = untracked(allSortedMemories).find((e) => e.slug === slug);
+      if (created) {
+        selectedMemoryId.set(created.id);
+        if (!memoryWideLayout()) {
+          narrowShowMemoryDetail.set(true);
+        }
+      }
       toast.success(editing ? "Memory updated" : "Memory added");
     } catch (err) {
       memError.set(describeError(err));
@@ -598,6 +793,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     strictEnforcement?: boolean;
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
+    maxAutoTurnsPerHumanTurn?: number;
+    defaultModelSelection?: ModelSelection;
+    clearDefaultModel?: boolean;
   }) => {
     scopeBusy.set(true);
     scopeError.set(null);
@@ -691,6 +889,15 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const clearProjectNoteDraft = (projectId: ProjectId) => {
+    projectNoteDrafts.update((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  };
+
   const updateProjectBinding = async (
     projectId: ProjectId,
     isPrimary: boolean,
@@ -706,6 +913,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         isPrimary,
         note: note.trim(),
       });
+      clearProjectNoteDraft(projectId);
       lastFetchedKey = "";
       await refreshDetail();
       toast.success(isPrimary ? "Primary project updated" : "Project role note saved");
@@ -725,6 +933,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         topicId: liveTopic().id,
         projectId,
       });
+      clearProjectNoteDraft(projectId);
       lastFetchedKey = "";
       await refreshDetail();
       toast.success("Project unlinked");
@@ -735,56 +944,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
-  const workers = computed(() => {
-    const delegated = leadThreadDetail()?.delegatedTasks ?? [];
-    if (delegated.length > 0) return delegated;
-    // Cold-start fallback when Overview is opened directly from a Worker thread before
-    // Lead detail has streamed in: project active child threads from the shell store.
-    const s = store();
-    if (!s) return [];
-    const leadId = liveTopic().leadThreadId;
-    return s
-      .threads()
-      .filter(
-        (t) =>
-          (t.archivedAt === undefined || t.archivedAt === null) &&
-          t.id !== leadId &&
-          t.lineage.parentThreadId === leadId,
-      )
-      .map((t) => {
-        const isActive = t.status === "running" || t.status === "waiting_approval";
-        const isFailed = t.status === "error" || t.status === "interrupted";
-        return {
-          taskId: t.id,
-          parentThreadId: leadId,
-          parentRunId: t.latestRunId ?? "",
-          childThreadId: t.id,
-          childRunId: t.latestRunId ?? null,
-          title: t.title,
-          role: "worker",
-          modelSelection: t.modelSelection,
-          runtimeMode: t.runtimeMode,
-          interactionMode: t.interactionMode,
-          status: isActive
-            ? ("running" as const)
-            : isFailed
-              ? ("failed" as const)
-              : ("completed" as const),
-          workState: isActive
-            ? ("working" as const)
-            : isFailed
-              ? ("failed" as const)
-              : ("completed" as const),
-          hasPendingApproval: t.pendingRequestCount > 0 || t.status === "waiting_approval",
-          hasPendingQuestion: false,
-          createdAt: t.createdAt,
-          updatedAt: t.updatedAt,
-          completedAt: null,
-        };
-      });
-  });
-
-  const acceptanceBusyTaskId = signal<string | null>(null);
   const recordUserAcceptance = async (
     task: DelegatedTaskRecord,
     state: Exclude<DelegatedAcceptanceState, "pending">,
@@ -814,12 +973,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
-  const workersViewMode = signal<"list" | "dag">("list");
-  const rolloverBusy = signal(false);
-  const rolloverError = signal<string | null>(null);
-  const exportBusy = signal(false);
-  const restoreBusy = signal(false);
-
   async function handleExportMarkdown(): Promise<void> {
     if (exportBusy()) return;
     exportBusy.set(true);
@@ -830,6 +983,24 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       toast.error(describeError(err));
     } finally {
       exportBusy.set(false);
+    }
+  }
+
+  async function handleArchiveTopic(): Promise<void> {
+    if (archiveBusy()) return;
+    archiveBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicArchive",
+        topicId: liveTopic().id,
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success("Topic archived");
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      archiveBusy.set(false);
     }
   }
 
@@ -870,10 +1041,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     rolloverBusy.set(true);
     rolloverError.set(null);
     try {
+      const defaultModel = liveTopic().defaultModelSelection;
       const receipt = await props.registry.dispatchCommand(props.environmentId, {
         type: "topicLeadRolloverSession",
         commandId: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         topicId: liveTopic().id,
+        ...(defaultModel !== undefined ? { modelSelection: defaultModel } : {}),
       });
       if (receipt.status === "rejected") {
         rolloverError.set(receipt.error ?? "Session rollover rejected");
@@ -900,14 +1073,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return map;
   });
 
-  const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
-    const map = new Map<ThreadId, number>();
-    for (const entry of topicPendingAttention()) {
-      map.set(entry.item.threadId, (map.get(entry.item.threadId) ?? 0) + 1);
-    }
-    return map;
-  });
-
   const workerDag = computed(() =>
     buildTopicWorkerDag({
       topic: liveTopic(),
@@ -918,43 +1083,106 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }),
   );
 
-  const viewportWidth = computed(() => windowSize().width);
-  const showSecondaryMeta = computed(() => viewportWidth() >= 520);
+  const containerWidth = computed(() => measuredWidth() ?? windowSize().width);
+  const showSecondaryMeta = computed(() => containerWidth() >= 520);
+  const overviewWideLayout = computed(() => containerWidth() >= 900);
+  const memoryWideLayout = computed(() => containerWidth() >= 860);
   const workerWaveGroups = computed(() =>
-    buildTopicWorkerWaveGroups(workerDag(), viewportWidth()),
+    buildTopicWorkerWaveGroups(workerDag(), containerWidth()),
   );
+
+  const tabs = computed<{ key: TopicOverviewTab; label: string }[]>(() => [
+    { key: "overview", label: "Overview" },
+    { key: "memory", label: `Memory (${activeMemories().length})` },
+    { key: "workers", label: `Workers & Usage (${workers().length})` },
+    { key: "settings", label: "Settings" },
+  ]);
+
+  const jumpToMemoryEntry = (entryId: TopicMemoryEntryId) => {
+    memorySearchQuery.set("");
+    memoryKindFilter.set("all");
+    if (memoryEditorMode() === "edit" && editingEntry()?.id === entryId) {
+      narrowShowMemoryDetail.set(true);
+      activeTab.set("memory");
+      return;
+    }
+    selectedMemoryId.set(entryId);
+    memoryEditorMode.set("none");
+    narrowShowMemoryDetail.set(true);
+    activeTab.set("memory");
+  };
 
   return (
     <View
       testID="topic-overview-page"
       class="flex-1 min-h-0 flex-col bg-background"
+      onLayout={(event) => {
+        const w = Math.round(event.bounds.size.width);
+        if (w > 0 && w !== untracked(measuredWidth)) {
+          measuredWidth.set(w);
+        }
+      }}
     >
-      {/* Cohesive Page Header */}
+      {/* Compact Fixed Header */}
       <View
         testID="topic-overview-header"
         class="shrink-0 border-b border-border/60 bg-background"
       >
-        <View class="mx-auto w-full max-w-4xl flex-col gap-2 px-6 py-3.5">
-          <View class="min-w-0 w-full flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2 min-w-0">
-              <If when={props.onBackToChat !== undefined}>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                  label="Back to Lead Chat"
-                  class="-ml-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
-                  testID="topic-overview-back"
-                  onPress={props.onBackToChat}
-                />
-              </If>
-              <If when={props.onBackToChat === undefined}>
-                <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Topic Overview
+        <View class="mx-auto w-full max-w-5xl flex-col gap-3 px-6 pt-3.5">
+          <View class="min-w-0 w-full flex-row flex-wrap items-start justify-between gap-3">
+            {/* Left: Title, status pill, primary project chip, 1-line meta */}
+            <View class="min-w-0 flex-1 flex-col gap-1">
+              <View class="flex-row flex-wrap items-center gap-2 min-w-0">
+                <Text
+                  testID="topic-overview-title"
+                  class="min-w-0 truncate text-base font-semibold tracking-tight text-foreground"
+                >
+                  {liveTopic().title}
                 </Text>
-              </If>
+                <View
+                  testID="topic-overview-status"
+                  class="shrink-0 rounded px-1.5 py-0.5"
+                  classList={{
+                    "bg-emerald-500/12": statusPill().tone === "emerald",
+                    "bg-amber-500/12": statusPill().tone === "amber",
+                    "bg-destructive/12": statusPill().tone === "destructive",
+                    "bg-muted": statusPill().tone === "muted",
+                  }}
+                >
+                  <Text
+                    class="text-[10px] font-medium leading-none"
+                    classList={{
+                      "text-emerald-700 dark:text-emerald-400": statusPill().tone === "emerald",
+                      "text-amber-700 dark:text-amber-400": statusPill().tone === "amber",
+                      "text-destructive": statusPill().tone === "destructive",
+                      "text-muted-foreground": statusPill().tone === "muted",
+                    }}
+                  >
+                    {statusPill().label}
+                  </Text>
+                </View>
+                <If when={primaryProjectTitle() !== null}>
+                  <View
+                    testID="topic-overview-primary-project"
+                    class="shrink-0 flex-row items-center gap-1 rounded border border-border/60 bg-muted/30 px-1.5 py-0.5"
+                  >
+                    <UiIcon name="folder" class="size-2.5 shrink-0 tint-muted-foreground" />
+                    <Text class="text-[10px] font-medium leading-none text-foreground/85">
+                      {primaryProjectTitle() ?? ""}
+                    </Text>
+                  </View>
+                </If>
+              </View>
+              <Text
+                testID="topic-overview-meta"
+                class="truncate text-[11px] tabular-nums text-muted-foreground"
+              >
+                {headerMetaSummary()}
+              </Text>
             </View>
-            <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
+
+            {/* Right: Pause/Resume, Restore (if archived), Return to Lead */}
+            <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5 shrink-0">
               <If when={isArchived()}>
                 <Button
                   variant="outline"
@@ -966,135 +1194,228 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                   onPress={() => void handleRestoreTopic()}
                 />
               </If>
-              <Button
-                variant="ghost"
-                size="xs"
-                leading={<UiIcon name="rotateCcw" class="size-3 shrink-0 tint-muted-foreground" />}
-                label={rolloverBusy() ? "Rolling over…" : "Rollover Session"}
-                disabled={!canRolloverLead() || rolloverBusy()}
-                class="h-7 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-                testID="topic-rollover-session"
-                onPress={() => void handleRolloverSession()}
-              />
-              <Button
-                variant="outline"
-                size="xs"
-                leading={<UiIcon name="download" class="size-3 shrink-0 tint-foreground" />}
-                label={
-                  exportBusy()
-                    ? "Exporting..."
-                    : boundProjects().length === 0
-                      ? "Bind a project to export"
-                      : "Export Markdown"
-                }
-                disabled={exportBusy() || boundProjects().length === 0}
-                class="h-7 px-2.5 text-xs"
-                testID="topic-overview-export-md"
-                onPress={() => void handleExportMarkdown()}
-              />
-            </View>
-          </View>
-
-          <View class="flex-col gap-1 min-w-0">
-            <View class="flex-row items-center gap-2 min-w-0">
-              <Text
-                testID="topic-overview-title"
-                class="min-w-0 flex-1 truncate text-base font-semibold tracking-tight text-foreground"
-              >
-                {liveTopic().title}
-              </Text>
-              <If when={isArchived()}>
-                <View class="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5">
-                  <Text class="text-[10px] font-medium leading-none text-amber-700 dark:text-amber-400">
-                    Archived
-                  </Text>
-                </View>
+              <If when={!isArchived()}>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  leading={
+                    <UiIcon
+                      name={liveTopic().automationPaused ? "play" : "pause"}
+                      class="size-3 shrink-0 tint-foreground"
+                    />
+                  }
+                  label={liveTopic().automationPaused ? "Resume" : "Pause"}
+                  disabled={scopeBusy()}
+                  class="h-7 px-2.5 text-xs"
+                  testID="topic-overview-pause-toggle"
+                  onPress={() =>
+                    void updateTopicSetting({ automationPaused: !liveTopic().automationPaused })
+                  }
+                />
+              </If>
+              <If when={props.onBackToChat !== undefined}>
+                <Button
+                  variant="default"
+                  size="xs"
+                  leading={<UiIcon name="arrowLeft" class="size-3 shrink-0 tint-primary-foreground" />}
+                  label="Return to Lead"
+                  class="h-7 px-2.5 text-xs"
+                  testID="topic-overview-back"
+                  onPress={props.onBackToChat}
+                />
               </If>
             </View>
-
-            <View class="flex-row flex-wrap items-center gap-2" testID="topic-overview-meta">
-              <TopicStatusIndicator
-                meta={topicLeadMeta}
-                themeStyle={props.registry.themeStyle()}
-                testID="topic-overview-status"
-              />
-              <Text class="text-[11px] text-muted-foreground/50">·</Text>
-              <Text class="font-mono text-[11px] tabular-nums text-muted-foreground">
-                {`Epoch ${leadSessionEpoch()}`}
-              </Text>
-              <Text class="text-[11px] text-muted-foreground/50">·</Text>
-              <Text class="font-mono text-[11px] tabular-nums text-muted-foreground">
-                {`rev ${liveTopic().revision}`}
-              </Text>
-              <Text class="text-[11px] text-muted-foreground/50">·</Text>
-              <Text class="text-[11px] text-muted-foreground">
-                {projectCountLabel()}
-              </Text>
-            </View>
           </View>
+
+          {/* 4 Horizontal Tabs */}
+          <Scroll
+            horizontal
+            scrollbar={false}
+            class="w-full"
+          >
+            <View
+              testID="topic-overview-tabs"
+              class="flex-row items-center gap-5"
+            >
+              <Each of={tabs()} key={(tab) => tab.key}>
+                {(tab) => {
+                  const selected = () => activeTab() === tab().key;
+                  return (
+                    <View
+                      role="tab"
+                      focusable
+                      accessibilityState={{ selected: selected() }}
+                      testID={`topic-tab-${tab().key}`}
+                      onPress={() => activeTab.set(tab().key)}
+                      class="-mb-px border-b-2 pb-2.5 pt-1 transition-colors shrink-0"
+                      classList={{
+                        "border-primary": selected(),
+                        "border-transparent hover:border-border": !selected(),
+                      }}
+                    >
+                      <Text
+                        class="text-xs font-medium whitespace-nowrap"
+                        classList={{
+                          "text-foreground": selected(),
+                          "text-muted-foreground": !selected(),
+                        }}
+                      >
+                        {tab().label}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </Scroll>
         </View>
       </View>
 
-      <Scroll class="flex-1 min-h-0 bg-background">
-        <View class="mx-auto flex w-full max-w-4xl flex-col gap-6 px-6 py-6">
+      <If when={loadError() !== null || rolloverError() !== null}>
+        <View class="shrink-0 mx-auto w-full max-w-5xl px-6 pt-4 flex-col gap-2">
           <If when={loadError() !== null}>
             <UiErrorBanner message={loadError()} />
           </If>
           <If when={rolloverError() !== null}>
             <UiErrorBanner message={rolloverError()} />
           </If>
+        </View>
+      </If>
 
-          {/* Section 1: Workers (List | Graph DAG) */}
-          <TopicOverviewWorkersSection
+      {/* Tab 1: Overview */}
+      <If when={activeTab() === "overview"}>
+        <Scroll class="flex-1 min-h-0 bg-background">
+          <TopicOverviewSummaryTab
             themeStyle={() => props.registry.themeStyle()}
+            wideLayout={overviewWideLayout}
+            topic={liveTopic}
+            leadWaiting={leadWaiting}
             workers={workers}
-            workersViewMode={workersViewMode}
-            onChangeViewMode={(mode) => workersViewMode.set(mode)}
-            workerWaveGroups={workerWaveGroups}
-            showSecondaryMeta={showSecondaryMeta}
-            multiRepoProjectTitleByThread={multiRepoProjectTitleByThread}
             topicAttentionByThread={topicAttentionByThread}
             acceptanceBusyTaskId={acceptanceBusyTaskId}
             onRecordUserAcceptance={(task, state) => void recordUserAcceptance(task, state)}
             onOpenWorkerThread={props.onOpenWorkerThread}
-            onBackToChat={props.onBackToChat}
             onOpenLeadMessage={props.onOpenLeadMessage}
-          />
-
-          {/* Section 2: Topic Brief */}
-          <TopicOverviewBriefSection
-            briefRevision={() => liveTopic().briefRevision}
-            briefBaseRevision={briefBaseRevision}
+            onBackToChat={props.onBackToChat}
+            onJumpToWorkers={() => activeTab.set("workers")}
+            briefEditing={briefEditing}
             briefDraft={briefDraft}
+            briefBaseRevision={briefBaseRevision}
             briefDirty={briefDirty}
             briefSaving={briefSaving}
             briefReloading={briefReloading}
             briefError={briefError}
             briefRemoteConflict={briefRemoteConflict}
+            onStartEditBrief={handleStartEditBrief}
+            onCancelEditBrief={handleCancelEditBrief}
             onChangeBriefDraft={handleChangeBriefDraft}
             onDiscardBrief={discardBriefLocal}
             onSaveBrief={() => void saveBrief()}
             onReloadBrief={(mode) => void reloadLatestBrief(mode)}
-          />
-
-          {/* Section 3: Topic Memory */}
-          <TopicOverviewMemorySection
-            visibleMemories={visibleMemories}
+            activeMemories={activeMemories}
             projectTitleById={projectTitleById}
-            loading={loading}
-            showSuperseded={showSuperseded}
-            onToggleShowSuperseded={() => showSuperseded.set(!showSuperseded())}
-            onOpenCreateMemory={openCreateMemory}
-            onOpenEditMemory={openEditMemory}
-            onOpenHistory={(entry) => void openHistory(entry)}
-            onToggleLock={(entry) => void toggleMemoryLock(entry)}
-            onSupersedeOrRestore={(entry) => void supersedeOrRestoreMemory(entry)}
+            onJumpToMemory={() => activeTab.set("memory")}
+            onSelectMemoryEntry={jumpToMemoryEntry}
+            scopeBusy={scopeBusy}
+            scopeError={scopeError}
+            effectiveWorkerCeiling={effectiveWorkerCeiling}
+            sessionCeiling={sessionCeiling}
+            allowedCeilings={allowedCeilings}
+            leadModelOptions={leadModelOptions}
+            onUpdateTopicSetting={(patch) => void updateTopicSetting(patch)}
+            onJumpToSettings={() => activeTab.set("settings")}
+            boundProjects={boundProjects}
+            allUserProjects={allUserProjects}
+            unlinkedProjects={unlinkedProjects}
+            linkProjectId={linkProjectId}
+            onChangeLinkProjectId={(value) => linkProjectId.set(value)}
+            onLinkProject={() => void linkProject()}
+            usage7d={usage7d}
+            usage7dLoading={usage7dLoading}
+            usage7dError={usage7dError}
           />
+        </Scroll>
+      </If>
 
-          {/* Section 4: Scope & Sessions */}
+      {/* Tab 2: Memory (Master-Detail) */}
+      <If when={activeTab() === "memory"}>
+        <TopicOverviewMemorySection
+          allMemories={allSortedMemories}
+          projectTitleById={projectTitleById}
+          leadThreadId={() => liveTopic().leadThreadId}
+          loading={loading}
+          wideLayout={memoryWideLayout}
+          selectedMemoryId={selectedMemoryId}
+          onSelectMemoryId={(id) => selectedMemoryId.set(id)}
+          narrowShowDetail={narrowShowMemoryDetail}
+          onChangeNarrowShowDetail={(show) => narrowShowMemoryDetail.set(show)}
+          searchQuery={memorySearchQuery}
+          onChangeSearchQuery={(q) => memorySearchQuery.set(q)}
+          kindFilter={memoryKindFilter}
+          onChangeKindFilter={(kind) => memoryKindFilter.set(kind)}
+          showSuperseded={showSuperseded}
+          onToggleShowSuperseded={() => showSuperseded.set(!showSuperseded())}
+          editorMode={memoryEditorMode}
+          editorDirty={memoryEditorDirty}
+          onEditorDirtyWarning={handleEditorDirtyWarning}
+          editingEntry={editingEntry}
+          memSlug={memSlug}
+          memKind={memKind}
+          memContent={memContent}
+          memLocked={memLocked}
+          memProjectId={memProjectId}
+          memBusy={memBusy}
+          memError={memError}
+          memoryScopeItems={memoryScopeItems}
+          onOpenCreateMemory={openCreateMemory}
+          onOpenEditMemory={openEditMemory}
+          onCancelEditMemory={cancelEditMemory}
+          onChangeSlug={(value) => memSlug.set(value)}
+          onChangeKind={(kind) => memKind.set(kind)}
+          onChangeProjectId={(projectId) => memProjectId.set(projectId)}
+          onChangeContent={(value) => memContent.set(value)}
+          onChangeLocked={(locked) => memLocked.set(locked)}
+          onSaveMemory={() => void saveMemory()}
+          onOpenHistory={(entry) => void openHistory(entry)}
+          onToggleLock={(entry) => void toggleMemoryLock(entry)}
+          onSupersedeOrRestore={(entry) => void supersedeOrRestoreMemory(entry)}
+          onOpenWorkerThread={props.onOpenWorkerThread}
+          onOpenLeadMessage={props.onOpenLeadMessage}
+        />
+      </If>
+
+      {/* Tab 3: Workers & Usage */}
+      <If when={activeTab() === "workers"}>
+        <Scroll class="flex-1 min-h-0 bg-background">
+          <View class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-6 pb-12">
+            <TopicOverviewWorkersSection
+              themeStyle={() => props.registry.themeStyle()}
+              workers={workers}
+              workersViewMode={workersViewMode}
+              onChangeViewMode={(mode) => workersViewMode.set(mode)}
+              workerWaveGroups={workerWaveGroups}
+              showSecondaryMeta={showSecondaryMeta}
+              multiRepoProjectTitleByThread={multiRepoProjectTitleByThread}
+              topicAttentionByThread={topicAttentionByThread}
+              acceptanceBusyTaskId={acceptanceBusyTaskId}
+              onRecordUserAcceptance={(task, state) => void recordUserAcceptance(task, state)}
+              onOpenWorkerThread={props.onOpenWorkerThread}
+              onBackToChat={props.onBackToChat}
+              onOpenLeadMessage={props.onOpenLeadMessage}
+            />
+            <TopicOverviewUsageSection
+              registry={props.registry}
+              environmentId={props.environmentId}
+              topicId={() => liveTopic().id}
+            />
+          </View>
+        </Scroll>
+      </If>
+
+      {/* Tab 4: Settings */}
+      <If when={activeTab() === "settings"}>
+        <Scroll class="flex-1 min-h-0 bg-background">
           <TopicOverviewScopeSection
-            registry={props.registry}
-            environmentId={props.environmentId}
             topic={liveTopic}
             boundProjects={boundProjects}
             allUserProjects={allUserProjects}
@@ -1106,8 +1427,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             effectiveWorkerCeiling={effectiveWorkerCeiling}
             sessionCeiling={sessionCeiling}
             allowedCeilings={allowedCeilings}
+            leadModelOptions={leadModelOptions}
             onChangeLinkProjectId={(value) => linkProjectId.set(value)}
             onLinkProject={() => void linkProject()}
+            projectNoteDrafts={projectNoteDrafts}
+            onChangeProjectNoteDraft={(projectId, value) =>
+              projectNoteDrafts.update((prev) => ({ ...prev, [projectId]: value }))
+            }
             onUpdateProjectBinding={(projectId, isPrimary, note) =>
               void updateProjectBinding(projectId, isPrimary, note)
             }
@@ -1119,28 +1445,20 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             onChangeGrantTargetTopicId={(value) => grantTargetTopicId.set(value)}
             onCreateAskGrant={(targetTopicId, scope) => void createAskGrant(targetTopicId, scope)}
             onRevokeAskGrant={(grantId) => void revokeAskGrant(grantId)}
+            canRolloverLead={canRolloverLead}
+            rolloverBusy={rolloverBusy}
+            exportBusy={exportBusy}
+            archiveBusy={archiveBusy}
+            restoreBusy={restoreBusy}
+            onRolloverSession={() => void handleRolloverSession()}
+            onExportMarkdown={() => void handleExportMarkdown()}
+            onArchiveTopic={() => void handleArchiveTopic()}
+            onRestoreTopic={() => void handleRestoreTopic()}
           />
-        </View>
-      </Scroll>
+        </Scroll>
+      </If>
 
-      <TopicMemoryDialogs
-        memoryDialogOpen={memoryDialogOpen}
-        editingEntry={editingEntry}
-        memSlug={memSlug}
-        memKind={memKind}
-        memContent={memContent}
-        memLocked={memLocked}
-        memProjectId={memProjectId}
-        memBusy={memBusy}
-        memError={memError}
-        memoryScopeItems={memoryScopeItems}
-        onCloseMemoryDialog={() => memoryDialogOpen.set(false)}
-        onChangeSlug={(value) => memSlug.set(value)}
-        onChangeKind={(kind) => memKind.set(kind)}
-        onChangeProjectId={(projectId) => memProjectId.set(projectId)}
-        onChangeContent={(value) => memContent.set(value)}
-        onChangeLocked={(locked) => memLocked.set(locked)}
-        onSaveMemory={() => void saveMemory()}
+      <TopicMemoryHistoryDialog
         historyEntry={historyEntry}
         historyRecords={historyRecords}
         historyLoading={historyLoading}

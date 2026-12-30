@@ -8,8 +8,16 @@ describe("TopicOverviewPage Workers List & Graph", () => {
       height: 920,
     });
     try {
-      // List view is default.
+      // Switch to Workers & Usage tab first.
+      await app.waitFor("id:topic-tab-workers");
+      await app.press("id:topic-tab-workers");
+      // List view is default; active/attention workers show immediately, historical completed are collapsible.
       await app.waitFor("id:topic-workers-list");
+      expect(app.shows("id:topic-workers-active-list")).toBe(true);
+      expect(app.shows("id:topic-workers-completed-toggle")).toBe(true);
+      expect(app.shows("id:topic-worker-row-th-w-seq1")).toBe(false);
+      await app.press("id:topic-workers-completed-toggle");
+      await app.waitFor("id:topic-worker-row-th-w-seq1");
       const listBox = app.layout("id:topic-workers-list");
       const seqRowBox = app.layout("id:topic-worker-row-th-w-seq1");
       expect(listBox).not.toBeNull();
@@ -158,6 +166,8 @@ describe("TopicOverviewPage Workers List & Graph", () => {
         height: 920,
       });
       try {
+        await app.waitFor("id:topic-tab-workers");
+        await app.press("id:topic-tab-workers");
         await app.press("id:topic-workers-view-dag");
         await app.waitFor("id:topic-workers-dag");
 

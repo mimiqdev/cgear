@@ -1,10 +1,10 @@
 import type { Accessor } from "nsh";
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button, Switch } from "nsh-shadcn";
 
 import type {
-  EnvironmentId,
+  ModelSelection,
   ProjectId,
   ProjectShell,
   RuntimeMode,
@@ -16,19 +16,17 @@ import type {
   TopicProjectBinding,
   TopicShell,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { CompactSelect, UiErrorBanner } from "./primitives";
-import { TopicOverviewUsageSection } from "./TopicOverviewUsageSection";
+import { buildAutoTurnBudgetItems, isTopicArchived } from "./topicOverviewHelpers";
 import {
   formatLeadModeLabel,
   formatRuntimeCeilingLabel,
+  type LeadModelOption,
   type TopicEnforcementBadge,
 } from "./topicUiLogic";
 
 export interface TopicOverviewScopeSectionProps {
-  registry: ClientRegistry;
-  environmentId: EnvironmentId;
   topic: Accessor<TopicShell>;
   boundProjects: Accessor<readonly TopicProjectBinding[]>;
   allUserProjects: Accessor<readonly ProjectShell[]>;
@@ -40,8 +38,11 @@ export interface TopicOverviewScopeSectionProps {
   effectiveWorkerCeiling: Accessor<RuntimeMode>;
   sessionCeiling: Accessor<RuntimeMode>;
   allowedCeilings: Accessor<readonly RuntimeMode[]>;
+  leadModelOptions: Accessor<readonly LeadModelOption[]>;
   onChangeLinkProjectId: (value: string) => void;
   onLinkProject: () => void;
+  projectNoteDrafts: Accessor<Readonly<Record<string, string>>>;
+  onChangeProjectNoteDraft: (projectId: ProjectId, value: string) => void;
   onUpdateProjectBinding: (projectId: ProjectId, isPrimary: boolean, note: string) => void;
   onUnlinkProject: (projectId: ProjectId) => void;
   onUpdateTopicSetting: (patch: {
@@ -49,6 +50,9 @@ export interface TopicOverviewScopeSectionProps {
     strictEnforcement?: boolean;
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
+    maxAutoTurnsPerHumanTurn?: number;
+    defaultModelSelection?: ModelSelection;
+    clearDefaultModel?: boolean;
   }) => void;
   askGrants?: Accessor<readonly TopicAskGrant[]>;
   otherTopics?: Accessor<readonly TopicShell[]>;
@@ -56,25 +60,48 @@ export interface TopicOverviewScopeSectionProps {
   onChangeGrantTargetTopicId?: (value: string) => void;
   onCreateAskGrant?: (targetTopicId: TopicId, scope: TopicAskGrantScope) => void;
   onRevokeAskGrant?: (grantId: TopicAskGrantId) => void;
+
+  // Session & Topic maintenance
+  canRolloverLead: Accessor<boolean>;
+  rolloverBusy: Accessor<boolean>;
+  exportBusy: Accessor<boolean>;
+  archiveBusy: Accessor<boolean>;
+  restoreBusy: Accessor<boolean>;
+  onRolloverSession: () => void;
+  onExportMarkdown: () => void;
+  onArchiveTopic: () => void;
+  onRestoreTopic: () => void;
 }
 
 export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps) {
-  return (
-    <View class="min-w-0 flex flex-col gap-5 pb-10" testID="topic-scope-section">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-          Scope &amp; Sessions
-        </Text>
-      </View>
+  const budgetItems = computed(() =>
+    buildAutoTurnBudgetItems(props.topic().maxAutoTurnsPerHumanTurn),
+  );
+  const currentDefaultModelValue = computed(() => {
+    const sel = props.topic().defaultModelSelection;
+    if (!sel) return "";
+    const match = props
+      .leadModelOptions()
+      .find((opt) => opt.instanceId === sel.instanceId && opt.modelId === sel.model);
+    return match?.value ?? "";
+  });
+  const archived = computed(() => isTopicArchived(props.topic()));
 
+  return (
+    <View
+      class="mx-auto flex w-full max-w-4xl flex-col gap-6 px-6 py-6 pb-12"
+      testID="topic-scope-section"
+    >
       <If when={props.scopeError() !== null}>
         <UiErrorBanner message={props.scopeError()} />
       </If>
 
-      {/* Bound Projects — flat hairline-divided list */}
-      <View class="min-w-0 flex flex-col gap-2">
+      {/* Bound Projects — full management */}
+      <View class="min-w-0 flex flex-col gap-2.5 border-b border-border/60 pb-6">
         <View class="flex-row items-center gap-2">
-          <Text class="text-xs font-medium text-foreground">Bound Projects</Text>
+          <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            Bound Projects
+          </Text>
           <Text class="font-mono text-[11px] tabular-nums text-muted-foreground/75">
             {`${props.boundProjects().length}`}
           </Text>
@@ -96,15 +123,9 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                     binding().projectId,
                 );
                 const isMulti = computed(() => props.boundProjects().length >= 2);
-                const noteDraft = signal(binding().note);
-                let lastSyncedNote = binding().note;
-                effect(() => {
-                  const serverNote = binding().note;
-                  if (serverNote !== lastSyncedNote) {
-                    lastSyncedNote = serverNote;
-                    noteDraft.set(serverNote);
-                  }
-                });
+                const noteDraft = computed(
+                  () => props.projectNoteDrafts()[binding().projectId] ?? binding().note,
+                );
                 const noteDirty = computed(() => noteDraft().trim() !== binding().note.trim());
                 return (
                   <View class="min-w-0 flex-col">
@@ -162,7 +183,9 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                             value={noteDraft()}
                             disabled={props.scopeBusy()}
                             testID={`topic-overview-project-note-${binding().projectId}`}
-                            onChange={({ value }) => noteDraft.set(value)}
+                            onChange={({ value }) =>
+                              props.onChangeProjectNoteDraft(binding().projectId, value)
+                            }
                             onSubmit={() => {
                               if (noteDirty() && !props.scopeBusy()) {
                                 props.onUpdateProjectBinding(
@@ -224,16 +247,14 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
         </If>
       </View>
 
-      {/* Topic Usage Summary — display only, honest boundaries */}
-      <TopicOverviewUsageSection
-        registry={props.registry}
-        environmentId={props.environmentId}
-        topicId={() => props.topic().id}
-      />
-
-      {/* Coordination Settings — flat aligned rows matching SettingsDialog rhythm */}
-      <View class="min-w-0 flex flex-col border-t border-border/50 pt-5" testID="topic-coordination-settings">
-        <Text class="pb-2 text-xs font-medium text-foreground">Coordination</Text>
+      {/* Coordination Settings */}
+      <View
+        class="min-w-0 flex flex-col border-b border-border/60 pb-4"
+        testID="topic-coordination-settings"
+      >
+        <Text class="pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Coordination &amp; Enforcement
+        </Text>
 
         {/* Lead Mode */}
         <View class="flex-row items-center justify-between gap-4 py-3">
@@ -269,7 +290,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
         {/* Lead Enforcement */}
         <View class="flex-row items-center justify-between gap-4 py-3">
           <View class="min-w-0 flex-1 flex-col gap-0.5">
-            <Text class="text-xs font-medium text-foreground">Lead Enforcement</Text>
+            <Text class="text-xs font-medium text-foreground">Strict Enforcement</Text>
             <Text
               class="text-[11px] leading-relaxed"
               classList={{
@@ -288,6 +309,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
             <Switch
               checked={props.topic().strictEnforcement}
               disabled={props.scopeBusy() || props.topic().leadMode === "full"}
+              testID="topic-settings-strict-enforcement"
               onCheckedChange={({ checked }) =>
                 props.onUpdateTopicSetting({ strictEnforcement: checked })
               }
@@ -327,6 +349,76 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
 
         <View class="h-px bg-border/40" />
 
+        {/* Auto-advance Budget */}
+        <View class="flex-row items-center justify-between gap-4 py-3">
+          <View class="min-w-0 flex-1 flex-col gap-0.5">
+            <Text class="text-xs font-medium text-foreground">Auto-advance Budget</Text>
+            <Text class="text-[11px] leading-relaxed text-muted-foreground">
+              Maximum autonomous Lead turns allowed per human message before pausing.
+            </Text>
+          </View>
+          <View class="shrink-0">
+            <CompactSelect
+              size="sm"
+              class="w-40"
+              value={String(props.topic().maxAutoTurnsPerHumanTurn)}
+              disabled={props.scopeBusy()}
+              onValueChange={({ value }) => {
+                const parsed = Number.parseInt(value ?? "", 10);
+                if (Number.isFinite(parsed) && parsed > 0) {
+                  props.onUpdateTopicSetting({ maxAutoTurnsPerHumanTurn: parsed });
+                }
+              }}
+              items={budgetItems()}
+            />
+          </View>
+        </View>
+
+        <If when={props.leadModelOptions().length > 0}>
+          <View class="h-px bg-border/40" />
+          <View class="flex-row items-center justify-between gap-4 py-3">
+            <View class="min-w-0 flex-1 flex-col gap-0.5">
+              <Text class="text-xs font-medium text-foreground">Default Lead Model</Text>
+              <Text class="text-[11px] leading-relaxed text-muted-foreground">
+                Default provider and model used for new Lead sessions in this Topic.
+              </Text>
+            </View>
+            <View class="shrink-0">
+              <CompactSelect
+                size="sm"
+                class="w-48"
+                value={currentDefaultModelValue()}
+                disabled={props.scopeBusy()}
+                onValueChange={({ value }) => {
+                  if (!value) {
+                    props.onUpdateTopicSetting({ clearDefaultModel: true });
+                    return;
+                  }
+                  const opt = props.leadModelOptions().find((o) => o.value === value);
+                  if (opt) {
+                    props.onUpdateTopicSetting({
+                      defaultModelSelection: {
+                        instanceId: opt.instanceId,
+                        model: opt.modelId,
+                        options: [],
+                      },
+                    });
+                  }
+                }}
+                items={[
+                  { value: "", title: "Provider default" },
+                  ...props.leadModelOptions().map((opt) => ({
+                    value: opt.value,
+                    title: opt.title,
+                  })),
+                ]}
+              />
+            </View>
+          </View>
+        </If>
+
+        <View class="h-px bg-border/40" />
+
         {/* Automation Paused */}
         <View class="flex-row items-center justify-between gap-4 py-3">
           <View class="min-w-0 flex-1 flex-col gap-0.5">
@@ -350,11 +442,13 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
       {/* Cross-Topic Ask Permissions */}
       <If when={props.askGrants !== undefined}>
         <View
-          class="min-w-0 flex flex-col gap-2 border-t border-border/50 pt-5"
+          class="min-w-0 flex flex-col gap-2 border-b border-border/60 pb-6"
           testID="topic-ask-grants-section"
         >
           <View class="flex-row items-center gap-2">
-            <Text class="text-xs font-medium text-foreground">Cross-Topic Ask Access</Text>
+            <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Cross-Topic Ask Access
+            </Text>
             <Text class="font-mono text-[11px] tabular-nums text-muted-foreground/75">
               {`${(props.askGrants?.() ?? []).filter((g) => !g.revokedAt && (g.scope === "always" || !g.consumedAt)).length}`}
             </Text>
@@ -458,6 +552,101 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           </If>
         </View>
       </If>
+
+      {/* Maintenance & Lifecycle */}
+      <View class="min-w-0 flex flex-col gap-1" testID="topic-maintenance-section">
+        <Text class="pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Session &amp; Maintenance
+        </Text>
+
+        <View class="flex-row items-center justify-between gap-4 py-3">
+          <View class="min-w-0 flex-1 flex-col gap-0.5">
+            <Text class="text-xs font-medium text-foreground">Rollover Lead Session</Text>
+            <Text class="text-[11px] text-muted-foreground">
+              Start a fresh Lead session epoch while preserving Topic Brief and Memory.
+            </Text>
+          </View>
+          <Button
+            variant="outline"
+            size="xs"
+            leading={<UiIcon name="rotateCcw" class="size-3 shrink-0 tint-foreground" />}
+            label={props.rolloverBusy() ? "Rolling over…" : "Rollover Session"}
+            disabled={!props.canRolloverLead() || props.rolloverBusy()}
+            class="h-7 shrink-0 px-2.5 text-xs"
+            testID="topic-rollover-session"
+            onPress={props.onRolloverSession}
+          />
+        </View>
+
+        <View class="h-px bg-border/40" />
+
+        <View class="flex-row items-center justify-between gap-4 py-3">
+          <View class="min-w-0 flex-1 flex-col gap-0.5">
+            <Text class="text-xs font-medium text-foreground">Export Markdown</Text>
+            <Text class="text-[11px] text-muted-foreground">
+              {props.boundProjects().length === 0
+                ? "Bind a project to export Topic Brief and Memory as Markdown."
+                : "Write Topic Brief and Memory snapshot to the primary bound project."}
+            </Text>
+          </View>
+          <Button
+            variant="outline"
+            size="xs"
+            leading={<UiIcon name="download" class="size-3 shrink-0 tint-foreground" />}
+            label={
+              props.exportBusy()
+                ? "Exporting..."
+                : props.boundProjects().length === 0
+                  ? "Bind a project"
+                  : "Export Markdown"
+            }
+            disabled={props.exportBusy() || props.boundProjects().length === 0}
+            class="h-7 shrink-0 px-2.5 text-xs"
+            testID="topic-overview-export-md"
+            onPress={props.onExportMarkdown}
+          />
+        </View>
+
+        <View class="h-px bg-border/40" />
+
+        <View class="flex-row items-center justify-between gap-4 py-3">
+          <View class="min-w-0 flex-1 flex-col gap-0.5">
+            <Text class="text-xs font-medium text-foreground">
+              {archived() ? "Restore Topic" : "Archive Topic"}
+            </Text>
+            <Text class="text-[11px] text-muted-foreground">
+              {archived()
+                ? "Return this Topic and its Lead session to active view."
+                : "Hide this Topic from active lists without deleting history."}
+            </Text>
+          </View>
+          <If
+            when={archived()}
+            else={
+              <Button
+                variant="outline"
+                size="xs"
+                leading={<UiIcon name="archive" class="size-3 shrink-0 tint-foreground" />}
+                label={props.archiveBusy() ? "Archiving..." : "Archive Topic"}
+                disabled={props.archiveBusy()}
+                class="h-7 shrink-0 px-2.5 text-xs"
+                testID="topic-overview-archive"
+                onPress={props.onArchiveTopic}
+              />
+            }
+          >
+            <Button
+              variant="outline"
+              size="xs"
+              label={props.restoreBusy() ? "Restoring..." : "Restore Topic"}
+              disabled={props.restoreBusy()}
+              class="h-7 shrink-0 px-2.5 text-xs"
+              testID="topic-settings-restore"
+              onPress={props.onRestoreTopic}
+            />
+          </If>
+        </View>
+      </View>
     </View>
   );
 }
