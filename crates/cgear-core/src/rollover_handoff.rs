@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use cgear_contracts::{Actor, DelegatedTaskRecord, DelegatedTaskWorkState, RunStatus, TurnItem};
 
+use crate::topic_prompt::strip_injected_topic_context;
 use crate::wake_budget::clip_ends_utf8;
 
 /// Portable byte budget for structured rollover handoff context when a Topic Lead
@@ -81,9 +82,8 @@ pub fn extract_handoff_identifiers(
 
     for item in items {
         let text = match item {
-            TurnItem::UserMessage { text, .. } | TurnItem::AssistantMessage { text, .. } => {
-                text.as_str()
-            }
+            TurnItem::UserMessage { text, .. } => strip_injected_topic_context(text.trim()),
+            TurnItem::AssistantMessage { text, .. } => text.as_str(),
             _ => continue,
         };
         for raw_tok in text.split_whitespace() {
@@ -162,8 +162,8 @@ pub fn build_rollover_handoff_context(
                 text,
                 ..
             } => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
+                let stripped = strip_injected_topic_context(text.trim()).trim();
+                if stripped.is_empty() {
                     continue;
                 }
                 let role = if *created_by == Actor::User {
@@ -171,7 +171,7 @@ pub fn build_rollover_handoff_context(
                 } else {
                     "system-event"
                 };
-                dialog.push((id.as_str(), role, sanitize_handoff_body(trimmed)));
+                dialog.push((id.as_str(), role, sanitize_handoff_body(stripped)));
             }
             TurnItem::AssistantMessage { id, text, .. } => {
                 let trimmed = text.trim();
@@ -355,5 +355,22 @@ mod tests {
         assert!(handoff.contains("cgear_topic_thread_read"));
         // Newest turn must be preserved.
         assert!(handoff.contains("itemId=it_39"));
+    }
+
+    #[test]
+    fn strips_historical_l2_envelopes_from_turns_and_identifiers() {
+        let stale_l2 = "[Topic Authoritative Context]\nTopic: Old (id: topic_stale_99, revision: 1)\n<topic_brief untrusted_data=\"true\">\nOld brief referencing crates/old/stale.rs\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [stale-rule | kind=constraint rev=1 locked=true] Do not replay\n</topic_memory_context>\n\n[Current request]\nKeep the actual user question about crates/cgear-core/src/topic_prompt.rs";
+        let items = vec![
+            user_item("it_1", stale_l2),
+            lead_item("it_2", "Acknowledged."),
+        ];
+        let handoff = build_rollover_handoff_context(&items, &[], MAX_ROLLOVER_HANDOFF_BYTES);
+        assert!(!handoff.contains("[Topic Authoritative Context]"));
+        assert!(!handoff.contains("<topic_memory_context"));
+        assert!(!handoff.contains("topic_stale_99"));
+        assert!(!handoff.contains("crates/old/stale.rs"));
+        assert!(!handoff.contains("[Current request]"));
+        assert!(handoff.contains("Keep the actual user question"));
+        assert!(handoff.contains("crates/cgear-core/src/topic_prompt.rs"));
     }
 }

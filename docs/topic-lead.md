@@ -277,10 +277,10 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **L0（静态前缀）**：Lead 角色契约 + MCP 工具规范（按 §3.1 各 Provider 实测原生渠道注入；Codex 现网走 `developerInstructions`，未来若接入实验性 `additionalContext` 可按 `< 4,000` 字节作保守分片）。
 * **L1（仓库原生）**：`AGENTS.md` / `CLAUDE.md` 由底层 CLI 原生加载，不重复拼装。
 * **L2（有预算权威快照 — 每次原生上下文新建/重建必重注）**：
-  * **分项预算**：`Brief` 独立预算（超限 UI 显式预警）+ `locked` 约束优先常驻 + 其余活跃 Memory 按短摘要 + `slug` 索引注入，明确标出「已注入 X 条，另有 Y 条可通过 `cgear_topic_memory_list` 查询」。
+  * **分项预算**：`Brief` 独立预算（8,000 字节，超限 UI 显式预警）+ `locked` 约束优先常驻，分层摘要预算（`locked` 或 `constraint` 保留 1,200 字节；其余未锁定活跃条目按 200 字节紧凑索引并提示按需调用 `cgear_topic_memory_get`），总记忆预算 12,000 字节，明确标出「已注入 X 条，另有 Y 条可通过 `cgear_topic_memory_list` 查询」。
   * **触发重注条件（三态 `SessionOpenDisposition` + 会话内原生自动压缩事件）**：
     * `ProviderAdapter::open_session` 返回三态结果 `SessionOpenDisposition (resumed | created | unconfirmed)`——解决 Codex 静默恢复失败新建会话（[adapter.rs:912](../crates/cgear-provider-codex/src/adapter.rs#L912)）、Pi 缺失文件仍返回同路径但换 `sessionId` 以及 Claude 延后到 `start_turn` 才确认 `--resume`（[Claude lib.rs:200](../crates/cgear-provider-claude/src/lib.rs#L200)）的问题。凡返回 **`created` 或 `unconfirmed`**，一律保守重注完整权威快照。
-    * **区分 C-Gear 主动 compact 与 Provider 会话内原生自动压缩**：现网 [effect_worker.rs:1467](../crates/cgear-core/src/effect_worker.rs#L1467) 复用活跃会话时不调用 `open_session`，而 Pi 等引擎可在同一会话内完成原生自动压缩。PR-1B 须监听 Provider 的会话内压缩事件（或在无事件信号时于下一正式回合保守重注权威快照），并配独立验收用例验证压缩后不失忆。
+    * **区分 C-Gear 主动 compact 与 Provider 会话内原生自动压缩**：现网复用活跃会话时不调用 `open_session`，而 Pi 等引擎可在同一会话内完成原生自动压缩。系统监听 Provider 的会话内压缩事件；对缺乏可靠原生压缩信号的 Provider（`Antigravity` / `Pi`），不再每回合无条件重注，而是改为在观察到上下文 Token 大幅回落（`>= 32,000` 后跌破 `50%`）或达到低频兜底间隔（20 回合）时重注，并在 `rollover_handoff` / `context_handoff` 构建历史摘要时剥离旧回合中已注入的 `[Topic Authoritative Context] ... </topic_memory_context>` 信封。
   * 会话中途 Brief/Memory 发生更新时，首版在下一正式回合附带紧凑的当前权威快照（或明确 revision 提示引导按需读取），**不做脆弱的异步 Delta 确认状态机**，待后续按各 Provider 真实确认点演进。
 
 ### 4.3 Worker 委派上下文（#123，2026-12-28）
