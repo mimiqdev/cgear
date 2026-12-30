@@ -9,6 +9,7 @@ import {
   setColorScheme,
   signal,
   Text,
+  untracked,
   View,
 } from "nsh";
 import { Badge, toast } from "nsh-shadcn";
@@ -237,7 +238,7 @@ export function SettingsPage(props: SettingsPageProps) {
   const activeSectionItem = computed(() => settingsNavMeta(section()));
   const isDeviceSection = computed(() => isDeviceLocalSection(section()));
 
-  const activeEnvironmentId = computed(() => props.registry.activeEnvironmentId());
+  const hostEnvironmentId = computed(() => props.registry.activeEnvironmentId());
   const environments = computed(() => props.registry.environments());
   const scopeEnvironments = computed<SettingsScopeEnvironment[]>(() =>
     props.registry.allEnvironmentEntries().map((entry) => ({
@@ -260,7 +261,7 @@ export function SettingsPage(props: SettingsPageProps) {
     initialSettingsScope({
       initialSection: initialResolvedSection,
       initialProjectId: props.initialProjectId ?? null,
-      activeEnvironmentId: activeEnvironmentId(),
+      activeEnvironmentId: hostEnvironmentId(),
       environments: scopeEnvironments(),
     }),
   );
@@ -269,9 +270,10 @@ export function SettingsPage(props: SettingsPageProps) {
       requestedScope(),
       section(),
       scopeEnvironments(),
-      activeEnvironmentId(),
+      hostEnvironmentId(),
     ),
   );
+  const activeEnvironmentId = computed(() => effectiveScope().environmentId);
   const isAllMachinesEffective = computed(
     () => effectiveScope().effectiveKind === "all_machines",
   );
@@ -284,7 +286,10 @@ export function SettingsPage(props: SettingsPageProps) {
     if (id === null) return null;
     return environments().find((entry) => entry.environmentId === id) ?? null;
   });
-  const activeStore = computed(() => props.registry.activeStore());
+  const activeStore = computed(() => {
+    const id = activeEnvironmentId();
+    return id === null ? null : props.registry.getStore(id);
+  });
   const appearanceState = signal<AppearanceDraftState>(
     createAppearanceState(props.registry.theme()),
   );
@@ -537,9 +542,6 @@ export function SettingsPage(props: SettingsPageProps) {
     if (key === lastLoadKey) return;
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
-    if (!isInitialOpenLoad && requestedScope().kind !== "all_machines" && envId !== null) {
-      requestedScope.set({ kind: "machine", environmentId: envId });
-    }
     scheduledTasks.editingId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -556,7 +558,10 @@ export function SettingsPage(props: SettingsPageProps) {
       return;
     }
     const defaultTaskProject =
-      props.initialProjectId ?? props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
+      props.initialProjectId ??
+      (envId === hostEnvironmentId() ? props.registry.activeProjectId() : null) ??
+      projects()[0]?.id ??
+      null;
     scheduledTasks.draft.projectId.set(defaultTaskProject);
     if (!isInitialOpenLoad) {
       scopedProjectId.set(null);
@@ -564,15 +569,19 @@ export function SettingsPage(props: SettingsPageProps) {
     loadAll(envId);
   });
 
-  // Jump to initialTarget once mounted.
+  // Jump to initialTarget once per deep-link target without locking section navigation.
+  let lastInitialTarget: SettingsTargetId | undefined;
   effect(() => {
     const target = props.initialTarget;
-    if (target === undefined) return;
+    if (target === undefined || target === lastInitialTarget) return;
+    lastInitialTarget = target;
     const item = SETTINGS_SEARCH_ITEMS.find((entry) => entry.targetId === target);
     if (item) {
-      section.set(item.section);
-      mobileShowDetail.set(true);
-      jumpToSearchResult(item);
+      untracked(() => {
+        section.set(item.section);
+        mobileShowDetail.set(true);
+        jumpToSearchResult(item);
+      });
     }
   });
 
@@ -627,7 +636,7 @@ export function SettingsPage(props: SettingsPageProps) {
         }
         props.onClose();
       },
-      { when: "always", overFocused: true, repeat: false },
+      { when: "notEditing", repeat: false },
     );
   });
 
@@ -689,7 +698,6 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const selectEnvironmentScope = (envId: EnvironmentId) => {
     requestedScope.set({ kind: "machine", environmentId: envId });
-    props.registry.selectEnvironment(envId);
     scopedProjectId.set(null);
     modelInheritanceError.set(null);
     modelInheritanceSuccess.set(null);
@@ -1627,15 +1635,12 @@ export function SettingsPage(props: SettingsPageProps) {
           <StorageResourcesSection
             registry={props.registry}
             environmentId={effectiveScope().environmentId}
-            hostEnvironmentId={activeEnvironmentId()}
+            hostEnvironmentId={hostEnvironmentId()}
             open={section() === "storage"}
             scope={scopeToStorageScope(requestedScope())}
             onScopeChange={(next) => {
               const nextScope = storageScopeToSettingsScope(next);
               requestedScope.set(nextScope);
-              if (nextScope.kind === "machine") {
-                props.registry.selectEnvironment(nextScope.environmentId);
-              }
             }}
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}

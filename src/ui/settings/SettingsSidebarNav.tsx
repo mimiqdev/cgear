@@ -35,6 +35,7 @@ export interface SettingsSidebarNavProps {
 
 export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
   const isSearching = () => props.searchQuery.trim() !== "";
+  let searchInputEl: InputRef | undefined;
   const resultRefs = new Map<SettingsTargetId, ViewRef>();
 
   return (
@@ -47,7 +48,10 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
         <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-border bg-background px-2.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/35">
           <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
           <BaseInput
-            ref={(el) => props.onSearchInputRef(el ?? undefined)}
+            ref={(el) => {
+              searchInputEl = el ?? undefined;
+              props.onSearchInputRef(searchInputEl);
+            }}
             value={props.searchQuery}
             onChange={({ value }) => {
               props.onSearchQueryChange(value);
@@ -60,6 +64,18 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
             }}
             onKeyDown={(event) => {
               if (event.isComposing) return;
+              if (event.key === "Escape") {
+                if (props.searchQuery !== "") {
+                  props.onClearSearch(true);
+                } else {
+                  try {
+                    searchInputEl?.blur();
+                  } catch {
+                    // Ignore blur failures on headless hosts.
+                  }
+                }
+                return;
+              }
               if (props.searchResults.length === 0) return;
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 const delta = event.key === "ArrowDown" ? 1 : -1;

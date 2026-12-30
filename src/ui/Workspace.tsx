@@ -1710,10 +1710,11 @@ export function Workspace(props: WorkspaceProps) {
         )}
       </If>
 
-      <If
-        when={settingsOpen()}
-        else={
-      <ResizablePanelGroup
+      <View
+        class={settingsOpen() ? "hidden" : "flex-1 min-h-0 flex-col"}
+        testID="workspace-main-shell"
+      >
+        <ResizablePanelGroup
         axis="horizontal"
         class="flex-1 min-h-0"
         handleClass="bg-sidebar-border group-hover:bg-ring group-active:bg-primary"
@@ -2269,8 +2270,9 @@ export function Workspace(props: WorkspaceProps) {
           </View>
         </ResizablePanel>
       </ResizablePanelGroup>
-        }
-      >
+      </View>
+
+      <If when={settingsOpen()}>
         <SettingsPage
           notifications={notifications}
           initialTarget={settingsInitialTarget()}
@@ -2371,7 +2373,7 @@ export function Workspace(props: WorkspaceProps) {
         </View>
       </If>
 
-      <If when={layout().overlayInspectorVisible}>
+      <If when={layout().overlayInspectorVisible && !settingsOpen()}>
         <View class="absolute inset-0 z-30 flex-row" testID="inspector-overlay">
           <If when={layout().overlayInspectorWidth < (effectiveViewportWidth() ?? Infinity)}>
             <Button
