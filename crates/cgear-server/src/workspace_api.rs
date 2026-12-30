@@ -1447,36 +1447,50 @@ fn server_internal_error() -> ApiError {
 /// endpoints must never serve, aligned with upstream T3 `serverInternalPaths.ts`
 /// (`/tmp/t3code` @ `739704f1`).
 #[derive(Clone)]
-struct ServerInternalPaths {
+pub(crate) struct ServerInternalPaths {
     db_path: Option<PathBuf>,
     state_dir: Option<PathBuf>,
-    attachments_dir: PathBuf,
+    attachments_dir: Option<PathBuf>,
     topic_cwd_root: Option<PathBuf>,
     legacy_topic_scratch_root: Option<PathBuf>,
 }
 
 impl ServerInternalPaths {
-    fn from_state(state: &AppState) -> Self {
+    pub(crate) fn from_state(state: &AppState) -> Self {
         let cwd_root = state.orchestrator.effective_topic_cwd_root();
         let legacy_topic_scratch_root = cwd_root.parent().map(|parent| parent.join("topic-scratch"));
         Self {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
-            attachments_dir: state.attachment_store.root_dir().to_path_buf(),
+            attachments_dir: Some(state.attachment_store.root_dir().to_path_buf()),
             topic_cwd_root: Some(cwd_root),
             legacy_topic_scratch_root,
         }
     }
 
-    fn is_internal(&self, path: &std::path::Path) -> bool {
+    pub(crate) fn from_orchestrator(orchestrator: &cgear_core::Orchestrator) -> Self {
+        let cwd_root = orchestrator.effective_topic_cwd_root();
+        let legacy_topic_scratch_root = cwd_root.parent().map(|parent| parent.join("topic-scratch"));
+        Self {
+            db_path: None,
+            state_dir: None,
+            attachments_dir: None,
+            topic_cwd_root: Some(cwd_root),
+            legacy_topic_scratch_root,
+        }
+    }
+
+    pub(crate) fn is_internal(&self, path: &std::path::Path) -> bool {
         // macOS does not resolve `/dev/fd/N` to the open file's path.
         if is_path_within(path, std::path::Path::new("/dev/fd")) {
             return true;
         }
 
-        let attachments_dir = canonical_or_lexical(&self.attachments_dir);
-        if is_path_within(path, &attachments_dir) {
-            return true;
+        if let Some(ref attachments_dir) = self.attachments_dir {
+            let attachments_dir = canonical_or_lexical(attachments_dir);
+            if is_path_within(path, &attachments_dir) {
+                return true;
+            }
         }
 
         if let Some(ref cwd_root) = self.topic_cwd_root {

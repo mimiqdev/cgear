@@ -139,6 +139,55 @@ fn validate_run_at_opt(run_at: &Option<String>) -> Result<(), McpToolError> {
     Ok(())
 }
 
+fn is_project_allowed(
+    project_id: &Option<ProjectId>,
+    parent: &ThreadShell,
+    topic: Option<&cgear_contracts::TopicShell>,
+) -> bool {
+    if let Some(topic) = topic {
+        match project_id {
+            None => true,
+            Some(pid) => topic.projects.iter().any(|b| &b.project_id == pid),
+        }
+    } else {
+        project_id == &parent.project_id
+    }
+}
+
+fn is_task_accessible_to_caller(
+    task: &ScheduledTaskRecord,
+    parent: &ThreadShell,
+    topic: Option<&cgear_contracts::TopicShell>,
+) -> bool {
+    if let Some(topic) = topic {
+        match task.project_id {
+            None => task.thread_id.as_ref() == Some(&parent.id),
+            Some(ref pid) => topic.projects.iter().any(|b| &b.project_id == pid),
+        }
+    } else {
+        task.project_id == parent.project_id
+    }
+}
+
+fn effective_scheduler_runtime_ceiling(
+    conn: &rusqlite::Connection,
+    scope: &McpRunScope,
+    caller_topic: Option<&cgear_contracts::TopicShell>,
+) -> Result<RuntimeMode, McpToolError> {
+    let mut ceiling = scope.effective_runtime_mode;
+    if let Some(grant_ceiling) = ProjectionStore::get_run(conn, &scope.parent_run_id)
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .and_then(|r| r.delegation_grant)
+        .map(|g| g.runtime_ceiling)
+    {
+        ceiling = narrow_runtime_mode(ceiling, grant_ceiling);
+    }
+    if let Some(topic) = caller_topic {
+        ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+    }
+    Ok(ceiling)
+}
+
 impl OrchestratorMcpService {
     pub(super) async fn schedule_task(&self, args: &Value) -> Result<Value, McpToolError> {
         let existing_id = optional_str(args, &["scheduledTaskId", "scheduled_task_id", "taskId", "task_id", "id"])?
@@ -182,13 +231,24 @@ impl OrchestratorMcpService {
                         ))
                     })?;
 
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let effective_project_id =
+                ProjectionStore::resolve_effective_project_id(conn, &current_thread)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let effective_ceiling =
+                effective_scheduler_runtime_ceiling(conn, &self.scope, caller_topic.as_ref())?;
+            let settings = SettingsStore::get_server_settings(conn)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+
             if let Some(task_id) = existing_id {
                 let mut existing = SettingsStore::get_scheduled_task(conn, &task_id)
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                     .ok_or_else(|| {
                         McpToolError::not_found(format!("Scheduled task `{task_id}` not found."))
                     })?;
-                if existing.project_id != current_thread.project_id {
+                if !is_task_accessible_to_caller(&existing, &current_thread, caller_topic.as_ref()) {
                     return Err(McpToolError::forbidden(
                         "Scheduled task belongs to a different project.",
                     ));
@@ -223,6 +283,27 @@ impl OrchestratorMcpService {
                 }
                 if let Some(strategy) = strategy_patch {
                     existing.thread_strategy = strategy;
+                }
+                if existing.thread_strategy == ScheduledThreadStrategy::NewThread
+                    && existing.project_id.is_none()
+                {
+                    return Err(McpToolError::invalid(
+                        "Cannot create a `new_thread` scheduled task on a Topic with no bound project. Bind a project first or use `reuse`.",
+                    ));
+                }
+                if existing.thread_strategy == ScheduledThreadStrategy::NewThread {
+                    if let Some(mode) = existing.runtime_mode {
+                        if mode.is_above(effective_ceiling) {
+                            return Err(McpToolError::forbidden(
+                                "Scheduled task runtime mode is above this session's ceiling.",
+                            ));
+                        }
+                    } else {
+                        existing.runtime_mode = Some(narrow_runtime_mode(
+                            settings.default_runtime_mode,
+                            effective_ceiling,
+                        ));
+                    }
                 }
                 if let Some(thread_patch) = requested_thread_patch {
                     existing.thread_id = match thread_patch {
@@ -325,9 +406,10 @@ impl OrchestratorMcpService {
                     Some(None) => {
                         let project_id = match requested_project {
                             Some(raw) => Some(ProjectId::new(raw.trim())),
-                            None => current_thread.project_id.clone(),
+                            None => effective_project_id.clone(),
                         };
-                        if project_id != current_thread.project_id {
+                        if !is_project_allowed(&project_id, &current_thread, caller_topic.as_ref())
+                        {
                             return Err(McpToolError::forbidden(
                                 "Scheduled task creation is restricted to the current project.",
                             ));
@@ -335,20 +417,28 @@ impl OrchestratorMcpService {
                         (project_id, None)
                     }
                     None => {
-                        let project_id = match requested_project {
-                            Some(raw) => Some(ProjectId::new(raw.trim())),
-                            None => current_thread.project_id.clone(),
-                        };
-                        if project_id != current_thread.project_id {
-                            return Err(McpToolError::forbidden(
-                                "Scheduled task creation is restricted to the current project.",
-                            ));
-                        }
                         let tid = if thread_strategy == ScheduledThreadStrategy::NewThread {
                             None
                         } else {
                             Some(self.scope.parent_thread_id.clone())
                         };
+                        let project_id = match requested_project {
+                            Some(raw) => Some(ProjectId::new(raw.trim())),
+                            None if caller_topic.is_some()
+                                && thread_strategy == ScheduledThreadStrategy::Reuse =>
+                            {
+                                // Keep Lead self-reuse tasks unbound to a single project so
+                                // unbinding a repo never strands the Lead's own reminder.
+                                None
+                            }
+                            None => effective_project_id.clone(),
+                        };
+                        if !is_project_allowed(&project_id, &current_thread, caller_topic.as_ref())
+                        {
+                            return Err(McpToolError::forbidden(
+                                "Scheduled task creation is restricted to the current project.",
+                            ));
+                        }
                         (project_id, tid)
                     }
                 };
@@ -377,6 +467,14 @@ impl OrchestratorMcpService {
                 } else {
                     None
                 };
+                let runtime_mode = if thread_strategy == ScheduledThreadStrategy::NewThread {
+                    Some(narrow_runtime_mode(
+                        settings.default_runtime_mode,
+                        effective_ceiling,
+                    ))
+                } else {
+                    None
+                };
                 let record = ScheduledTaskRecord {
                     id: format!("sched_{}", uuid::Uuid::new_v4()),
                     project_id,
@@ -388,7 +486,7 @@ impl OrchestratorMcpService {
                     enabled,
                     thread_strategy,
                     model_selection: None,
-                    runtime_mode: None,
+                    runtime_mode,
                     workspace_mode: None,
                     last_run_at: None,
                     next_run_at,
@@ -407,26 +505,37 @@ impl OrchestratorMcpService {
 
     pub(super) fn list_scheduled_tasks(&self, args: &Value) -> Result<Value, McpToolError> {
         let parent = self.parent_thread()?;
-        let requested_project = optional_str(args, &["projectId", "project_id"])?;
-        if let Some(other) = requested_project
-            && Some(other.trim()) != parent.project_id.as_ref().map(ProjectId::as_str)
-        {
-            return Err(McpToolError::forbidden(
-                "Scheduled task list is restricted to the current project.",
-            ));
-        }
-        let tasks: Vec<ScheduledTaskRecord> = {
+        let requested_project = optional_str(args, &["projectId", "project_id"])?
+            .map(|p| ProjectId::new(p.trim()));
+        let (effective_project_id, tasks): (Option<ProjectId>, Vec<ScheduledTaskRecord>) = {
             let db = self
                 .orchestrator
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let effective_project_id =
+                ProjectionStore::resolve_effective_project_id(conn, &parent)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            if let Some(ref pid) = requested_project
+                && !is_project_allowed(&Some(pid.clone()), &parent, caller_topic.as_ref())
+            {
+                return Err(McpToolError::forbidden(
+                    "Scheduled task list is restricted to the current project.",
+                ));
+            }
             let mut visible = Vec::new();
             for task in SettingsStore::list_scheduled_tasks(conn)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
             {
-                if task.project_id != parent.project_id {
+                if let Some(ref pid) = requested_project {
+                    if task.project_id.as_ref() != Some(pid) {
+                        continue;
+                    }
+                } else if !is_task_accessible_to_caller(&task, &parent, caller_topic.as_ref()) {
                     continue;
                 }
                 if let Some(ref tid) = task.thread_id
@@ -438,10 +547,10 @@ impl OrchestratorMcpService {
                 }
                 visible.push(task);
             }
-            visible
+            (requested_project.or(effective_project_id), visible)
         };
         Ok(json!({
-            "projectId": parent.project_id,
+            "projectId": effective_project_id,
             "tasks": tasks,
         }))
     }
@@ -456,12 +565,15 @@ impl OrchestratorMcpService {
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
             let existing = SettingsStore::get_scheduled_task(conn, &task_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .ok_or_else(|| {
                     McpToolError::not_found(format!("Scheduled task `{task_id}` not found."))
                 })?;
-            if existing.project_id != parent.project_id {
+            if !is_task_accessible_to_caller(&existing, &parent, caller_topic.as_ref()) {
                 return Err(McpToolError::forbidden(
                     "Scheduled task belongs to a different project.",
                 ));
@@ -495,12 +607,15 @@ impl OrchestratorMcpService {
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
             let existing = SettingsStore::get_scheduled_task(conn, &task_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .ok_or_else(|| {
                     McpToolError::not_found(format!("Scheduled task `{task_id}` not found."))
                 })?;
-            if existing.project_id != parent.project_id {
+            if !is_task_accessible_to_caller(&existing, &parent, caller_topic.as_ref()) {
                 return Err(McpToolError::forbidden(
                     "Scheduled task belongs to a different project.",
                 ));
@@ -514,12 +629,22 @@ impl OrchestratorMcpService {
                     "Scheduled task target thread is not accessible to this caller.",
                 ));
             }
-            if let Some(mode) = existing.runtime_mode
-                && mode.is_above(self.scope.effective_runtime_mode)
-            {
-                return Err(McpToolError::forbidden(
-                    "Scheduled task runtime mode is above this session's ceiling.",
-                ));
+            let effective_ceiling =
+                effective_scheduler_runtime_ceiling(conn, &self.scope, caller_topic.as_ref())?;
+            if let Some(mode) = existing.runtime_mode {
+                if mode.is_above(effective_ceiling) {
+                    return Err(McpToolError::forbidden(
+                        "Scheduled task runtime mode is above this session's ceiling.",
+                    ));
+                }
+            } else if existing.thread_strategy == ScheduledThreadStrategy::NewThread {
+                let settings = SettingsStore::get_server_settings(conn)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+                if settings.default_runtime_mode.is_above(effective_ceiling) {
+                    return Err(McpToolError::forbidden(
+                        "Scheduled task runtime mode is above this session's ceiling.",
+                    ));
+                }
             }
             if let Some(ref tid) = existing.thread_id
                 && tid != &self.scope.parent_thread_id
@@ -527,7 +652,7 @@ impl OrchestratorMcpService {
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                 && target
                     .runtime_mode
-                    .is_above(self.scope.effective_runtime_mode)
+                    .is_above(effective_ceiling)
             {
                 return Err(McpToolError::forbidden(
                     "Scheduled task target thread runtime mode is above this session's ceiling.",
