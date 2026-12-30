@@ -190,4 +190,42 @@ describe("createComposerQueueController", () => {
     s.ctrl.reconcileStopRequest();
     expect(s.ctrl.stopRequestedForRunId()).toBeNull();
   });
+
+  test("preserves runningSendMode per context across A -> B -> A transitions", () => {
+    const s = setup();
+    const envId = "env-q" as EnvironmentId;
+    const keyA = composerContextKey(envId, `th-a-${Math.random().toString(36).slice(2)}` as ThreadId);
+    const keyB = composerContextKey(envId, `th-b-${Math.random().toString(36).slice(2)}` as ThreadId);
+
+    // Start in thread A, default steer -> switch to queue.
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    expect(s.ctrl.effectiveRunningMode()).toBe("steer");
+    s.ctrl.runningSendMode.set("queue");
+    expect(s.ctrl.effectiveRunningMode()).toBe("queue");
+
+    // Switch A -> B: B should NOT inherit queue from A; stays steer.
+    s.ctrl.saveContextState(keyA);
+    s.ctrl.restoreFromSnapshot(keyB);
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    expect(s.ctrl.effectiveRunningMode()).toBe("steer");
+
+    // Keep B on steer and switch B -> A: A must restore queue (not B's steer).
+    s.ctrl.runningSendMode.set("steer");
+    s.ctrl.saveContextState(keyB);
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+    expect(s.ctrl.effectiveRunningMode()).toBe("queue");
+
+    // Switch A -> empty context: resets to steer.
+    s.ctrl.saveContextState(keyA);
+    s.ctrl.resetEmpty();
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    expect(s.ctrl.effectiveRunningMode()).toBe("steer");
+
+    // Verify B remained steer after A was saved and reset.
+    s.ctrl.restoreFromSnapshot(keyB);
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    expect(s.ctrl.effectiveRunningMode()).toBe("steer");
+  });
 });

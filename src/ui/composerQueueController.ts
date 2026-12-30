@@ -11,7 +11,11 @@ import type {
   ThreadShell,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
-import { composerContextKey, createImeCompositionTracker } from "./composerDraftState";
+import {
+  composerContextKey,
+  createImeCompositionTracker,
+  getComposerSnapshot,
+} from "./composerDraftState";
 import {
   type QueuedEditDraft,
   type QueuedEditRecoveryNotice,
@@ -344,6 +348,8 @@ export function createComposerQueueController(
     );
 
   const saveContextState = (contextKey: string) => {
+    const snapshot = getComposerSnapshot(registry, contextKey);
+    snapshot.runningSendMode = untracked(() => runningSendMode());
     const qState = getQueuedContextState(registry, contextKey);
     qState.showAll = untracked(() => queueShowAll());
     qState.queueError = untracked(() => queueError());
@@ -367,7 +373,9 @@ export function createComposerQueueController(
   };
 
   const restoreFromSnapshot = (contextKey: string) => {
+    const snapshot = getComposerSnapshot(registry, contextKey);
     const qState = getQueuedContextState(registry, contextKey);
+    runningSendMode.set(snapshot.runningSendMode);
     queueError.set(qState.queueError);
     queueUndoOffer.set(qState.undoOffer);
     queueRecoveryNotice.set(qState.recoveryNotice);
