@@ -607,7 +607,16 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
   effect(() => {
     if (!isTopicLead()) return;
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
     untracked(() => {
+      if (
+        envId !== null &&
+        threadId !== null &&
+        props.registry.getThreadPullRequest(envId, threadId) !== null
+      ) {
+        props.registry.clearThreadPullRequest(envId, threadId);
+      }
       linkedPullRequests.set([]);
       prActionError.set(null);
       prRefreshing.set(false);

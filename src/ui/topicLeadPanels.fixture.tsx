@@ -227,6 +227,20 @@ function TopicLeadPanelsFixture() {
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_THREAD_ID);
 
+  const hasSeededPr = signal(false);
+  const baseGetThreadPullRequest = registry.getThreadPullRequest.bind(registry);
+  registry.getThreadPullRequest = (envId, threadId) => {
+    if (hasSeededPr() && threadId === LEAD_THREAD_ID) {
+      return { branch: "main", fetchedAt: "2026-12-30T00:00:00Z", pullRequest: SAMPLE_PR };
+    }
+    return baseGetThreadPullRequest(envId, threadId);
+  };
+  const baseClearThreadPullRequest = registry.clearThreadPullRequest.bind(registry);
+  registry.clearThreadPullRequest = (envId, threadId) => {
+    hasSeededPr.set(false);
+    record(`clearThreadPullRequest:${threadId}`);
+    baseClearThreadPullRequest(envId, threadId);
+  };
   registry.fetchThreadPullRequest = async () => {
     record("BAD:fetchThreadPullRequest");
     throw new Error("topic_scratch_private");
@@ -362,6 +376,7 @@ function TopicLeadPanelsFixture() {
           testID="tab-pr-delayed-topic"
           onPress={() => {
             recorded.set([]);
+            hasSeededPr.set(true);
             store.topics.set([]);
             store.projects.set(PROJECTS.filter((p) => p.projectKind !== "topic_scratch"));
             activeTab.set("pr-delayed-topic");

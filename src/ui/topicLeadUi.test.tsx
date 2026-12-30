@@ -13,6 +13,7 @@ describe("Topic Lead UI polish", () => {
       expect(app.texts()).toContain("No workspace changes in Topic Lead");
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
       expect(app.texts().some((t) => t.includes("Retry branches"))).toBe(false);
+      expect(app.shows("id:header-pr-link")).toBe(false);
       expect(app.shows("id:branch-toolbar")).toBe(false);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:composer-permission-pill")).toBe(false);

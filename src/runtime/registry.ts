@@ -2107,7 +2107,22 @@ export class ClientRegistry {
     return this.pullRequestsByThread()[JSON.stringify([environmentId, threadId])] ?? null;
   }
 
+  clearThreadPullRequest(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const key = JSON.stringify([environmentId, threadId]);
+    this.prReads.delete(key);
+    this.pullRequestsByThread.update((current) => {
+      if (!(key in current)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  }
+
   applyPullRequestStatus(environmentId: EnvironmentId, threadId: ThreadId, snapshot: ThreadPullRequestSnapshot) {
+    const connection = this.connections.get(environmentId);
+    if (connection !== undefined && connection.store.getTopicByLeadThreadId(threadId) !== null) {
+      return;
+    }
     const key = JSON.stringify([environmentId, threadId]);
     const current = this.getThreadPullRequest(environmentId, threadId);
     // A checkout clears this slot until its new HTTP read returns. Never replay the old branch.
@@ -2133,7 +2148,12 @@ export class ClientRegistry {
       refresh,
       signal,
     );
-    if (!signal?.aborted && this.prReads.get(key) === read && this.connections.get(environmentId) === connection) {
+    if (
+      !signal?.aborted &&
+      this.prReads.get(key) === read &&
+      this.connections.get(environmentId) === connection &&
+      connection.store.getTopicByLeadThreadId(threadId) === null
+    ) {
       const current = this.getThreadPullRequest(environmentId, threadId);
       if (current && Date.parse(current.fetchedAt) > Date.parse(snapshot.fetchedAt)) return current;
       this.pullRequestsByThread.update((current) => ({
