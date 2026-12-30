@@ -99,10 +99,11 @@ export function isChamferedButtonVariant(
 }
 
 /**
- * Single-corner 45° chamfer polygon (bottom-right cut, 3 crisp 90° corners) for a pixel box.
- * Clamps the chamfer inset to half the shortest dimension so tiny buttons never self-intersect.
+ * Diagonal 45° chamfer polygon (top-left + bottom-right cut, crisp 90° top-right and
+ * bottom-left corners) for a pixel box. Clamps the chamfer inset to half the shortest
+ * dimension so tiny buttons never self-intersect.
  */
-export function singleCornerChamferPoints(
+export function diagonalChamferPoints(
   width: number,
   height: number,
   chamferPx: number,
@@ -110,7 +111,7 @@ export function singleCornerChamferPoints(
   const w = Math.max(1, round1(width));
   const h = Math.max(1, round1(height));
   const c = Math.max(0, round1(Math.min(chamferPx, w / 2, h / 2)));
-  return `0,0 ${w},0 ${w},${round1(h - c)} ${round1(w - c)},${h} 0,${h}`;
+  return `${c},0 ${w},0 ${w},${round1(h - c)} ${round1(w - c)},${h} 0,${h} 0,${c}`;
 }
 
 export function resolveChamferFillPalette(
@@ -161,7 +162,7 @@ export function resolveChamferFillPalette(
   }
 }
 
-export function singleCornerChamferSvgUri(options: {
+export function diagonalChamferSvgUri(options: {
   fill: string;
   width?: number | null;
   height?: number | null;
@@ -177,7 +178,7 @@ export function singleCornerChamferSvgUri(options: {
   const w = measured ? options.width! : (options.fallbackWidth ?? 96);
   const h = measured ? options.height! : (options.fallbackHeight ?? 28);
   const c = options.chamferPx ?? 6;
-  const points = singleCornerChamferPoints(w, h, c);
+  const points = diagonalChamferPoints(w, h, c);
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${round1(w)} ${round1(h)}' preserveAspectRatio='none'><polygon points='${points}' fill='${options.fill}'/></svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
@@ -231,7 +232,7 @@ export function UiButton(props: UiButtonProps) {
         : palette.rest;
     const size = resolvedSize();
     const box = measuredSize();
-    return singleCornerChamferSvgUri({
+    return diagonalChamferSvgUri({
       fill,
       width: box?.width ?? null,
       height: box?.height ?? null,

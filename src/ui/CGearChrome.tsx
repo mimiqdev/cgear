@@ -77,10 +77,7 @@ export function CGearFrame(props: CGearFrameProps) {
           clipPath: active() ? chamfer(FRAME_INSET, props.titleBar) : "none",
         }}
       >
-        <View
-          class="flex-1 flex-col bg-background"
-          style={{ clipPath: active() ? chamfer(FRAME_INSET - 1, props.titleBar) : "none" }}
-        >
+        <View class="flex-1 flex-col bg-background">
           <If when={active()}>
             <CGearTopRow
               registry={props.registry}
@@ -110,15 +107,15 @@ export function CGearFrame(props: CGearFrameProps) {
 }
 
 /**
- * Cuts all four corners, like the device's slanted frame. A top corner stays square where the
- * desktop window buttons sit (a title bar inset on that side), since a cut would crowd them.
+ * Cuts the top-left and bottom-right corners at 45 degrees (keeping top-right and bottom-left
+ * crisp 90 degrees). The top-left corner stays square where desktop window controls occupy a
+ * title bar inset on that side, since a cut would crowd them.
  */
 function chamfer(inset: number, titleBar: TitleBarArea): string {
   const c = `${inset}px`;
   const far = `calc(100% - ${inset}px)`;
   const topLeft = titleBar.left > 0 ? "0 0" : `0 ${c}, ${c} 0`;
-  const topRight = titleBar.right > 0 ? "100% 0" : `${far} 0, 100% ${c}`;
-  return `polygon(${topLeft}, ${topRight}, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
+  return `polygon(${topLeft}, 100% 0, 100% ${far}, ${far} 100%, 0 100%)`;
 }
 
 function useThreadCounts(registry: ClientRegistry) {

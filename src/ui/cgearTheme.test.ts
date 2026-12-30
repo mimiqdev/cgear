@@ -34,44 +34,35 @@ describe("C-Gear theme", () => {
     expect(dark).toEqual(light);
   });
 
-  test("chamfer helpers emit single-corner 45-degree cuts only under C-Gear", () => {
+  test("chamfer helpers emit open-notch top-left + bottom-right 45-degree cuts only under C-Gear", () => {
     expect(chamferClipPath(8)).toBe(
-      "polygon(0 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%)",
-    );
-    expect(chamferClipPath(8, "top-left")).toBe(
-      "polygon(8px 0, 100% 0, 100% 100%, 0 100%, 0 8px)",
+      "polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px)",
     );
 
     const cgearFrame = cgearChamferFrameStyles("cgear", 8);
     expect(cgearFrame.outer).toEqual({
-      padding: 1,
+      borderWidth: 1,
       borderRadius: 0,
       clipPath: chamferClipPath(8),
     });
     expect(cgearFrame.inner).toEqual({
       borderRadius: 0,
-      clipPath: chamferClipPath(7.4),
     });
 
-    const topLeftFrame = cgearChamferFrameStyles("cgear", 8, 1, "top-left");
-    expect(topLeftFrame.outer).toEqual({
-      padding: 1,
+    const thickFrame = cgearChamferFrameStyles("cgear", 10, 2);
+    expect(thickFrame.outer).toEqual({
+      borderWidth: 2,
       borderRadius: 0,
-      clipPath: chamferClipPath(8, "top-left"),
+      clipPath: chamferClipPath(10),
     });
-    expect(topLeftFrame.inner).toEqual({
+    expect(thickFrame.inner).toEqual({
       borderRadius: 0,
-      clipPath: chamferClipPath(7.4, "top-left"),
     });
 
     expect(cgearChamferFrameStyles("clean", 8)).toEqual({ outer: {}, inner: {} });
     expect(cgearChamferStyle("cgear", 4)).toEqual({
       borderRadius: 0,
       clipPath: chamferClipPath(4),
-    });
-    expect(cgearChamferStyle("cgear", 4, "top-left")).toEqual({
-      borderRadius: 0,
-      clipPath: chamferClipPath(4, "top-left"),
     });
     expect(cgearChamferStyle("clean", 4)).toEqual({});
   });
