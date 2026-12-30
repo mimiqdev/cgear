@@ -34,10 +34,10 @@ env:
   BUILD_REF: ${{ inputs.git_ref }}
 
 jobs:
-  web-bundle:
+  prepare:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ inputs.channel == 'nightly' && 'nightly-build-web' || format('release-build-web-{0}', inputs.release_tag) }}
+      group: ${{ inputs.channel == 'nightly' && 'nightly-prepare' || format('release-prepare-{0}', inputs.release_tag) }}
       cancel-in-progress: ${{ inputs.channel == 'nightly' }}
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -48,6 +48,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.git_ref }}
+          fetch-depth: 1
 
       - uses: actions/setup-node@v4
         with:
@@ -79,6 +80,21 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Release metadata: channel=${RELEASE_CHANNEL} tag=${RELEASE_TAG} version=${VERSION} sha=${SHORT_SHA} at=${PUBLISHED_AT}"
 
+  web-bundle:
+    needs: prepare
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && 'nightly-build-web' || format('release-build-web-{0}', inputs.release_tag) }}
+      cancel-in-progress: ${{ inputs.channel == 'nightly' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -92,21 +108,51 @@ jobs:
           clang --version
           llvm-ar --version
 
+      - name: Cache NSH CLI
+        id: nsh-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nsh/bin
+            ~/.nsh/runtime
+            ~/.nsh/components
+          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
+
       - name: Install NSH CLI
         env:
           NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
+          NSH_CLI_CACHE_HIT: ${{ steps.nsh-cli-cache.outputs.cache-hit }}
         run: |
-          if ! command -v nsh >/dev/null 2>&1; then
+          export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+          printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          if [ "$NSH_CLI_CACHE_HIT" != "true" ] || ! command -v nsh >/dev/null 2>&1; then
             echo "Installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}..."
             curl -fsSL "${NSH_INSTALL_URL}" | env NSH_VERSION="v${NSH_VERSION#v}" sh
-            export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
-            printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           fi
           if ! command -v nsh >/dev/null 2>&1; then
             echo "::error::nsh CLI is not on PATH after installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}."
             exit 1
           fi
           nsh --version
+
+      - name: Cache NSH web build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nsh/nshms
+            ~/.nsh/cache/rustc
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            .nsh/rust
+            .nsh/rust-describe
+            .nsh/describe-cache.json
+            .nsh/describe-stat-cache.json
+            .nsh/types
+            .nsh/tsc.tsbuildinfo
+          key: ${{ runner.os }}-web-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-web-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Check repository and package Web UI
         run: |
@@ -121,8 +167,8 @@ jobs:
           path: dist/web/c-gear
           if-no-files-found: error
 
-  server-release:
-    needs: web-bundle
+  server-build:
+    needs: prepare
     concurrency:
       group: ${{ inputs.channel == 'nightly' && format('nightly-build-server-{0}', matrix.target) || format('release-build-server-{0}-{1}', inputs.release_tag, matrix.target) }}
       cancel-in-progress: ${{ inputs.channel == 'nightly' }}
@@ -133,81 +179,54 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
-            toolchain_targets: x86_64-unknown-linux-gnu
           - target: linux-aarch64
             os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
-            toolchain_targets: aarch64-unknown-linux-gnu
-          - target: macos-universal
+          - target: macos-aarch64
             os: macos-latest
-            rust_target: universal-apple-darwin
-            toolchain_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            rust_target: aarch64-apple-darwin
+          - target: macos-x86_64
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.web-bundle.outputs.commit_sha }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.toolchain_targets }}
+          targets: ${{ matrix.rust_target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-bundle
-          path: dist/stage/web
+          key: ${{ matrix.target }}-${{ inputs.channel }}
+          cache-on-failure: true
 
       - name: Build cgear release binary
         env:
-          CGEAR_GIT_SHA: ${{ needs.web-bundle.outputs.commit_sha }}
-          CGEAR_BUILD_TIME: ${{ needs.web-bundle.outputs.published_at }}
+          CGEAR_GIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          CGEAR_BUILD_TIME: ${{ needs.prepare.outputs.published_at }}
         run: |
-          mkdir -p dist/bin dist/stage dist/release
-          if [ "${{ matrix.target }}" = "macos-universal" ]; then
-            cargo build --release --locked --bin cgear --target aarch64-apple-darwin
-            cargo build --release --locked --bin cgear --target x86_64-apple-darwin
-            lipo -create \
-              target/aarch64-apple-darwin/release/cgear \
-              target/x86_64-apple-darwin/release/cgear \
-              -output dist/bin/cgear
-            lipo -info dist/bin/cgear
-          else
-            cargo build --release --locked --bin cgear --target "${{ matrix.rust_target }}"
-            cp "target/${{ matrix.rust_target }}/release/cgear" dist/bin/cgear
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            # Keep -O3 + strip = "symbols" while skipping thin LTO for faster nightly builds.
+            export CARGO_PROFILE_RELEASE_LTO=false
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           fi
+          mkdir -p dist/bin
+          cargo build --release --locked --bin cgear --target "${{ matrix.rust_target }}"
+          cp "target/${{ matrix.rust_target }}/release/cgear" dist/bin/cgear
           chmod 0755 dist/bin/cgear
-
-      - name: Package Server tarball
-        env:
-          RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
-        run: |
-          cp dist/bin/cgear dist/stage/cgear
-          chmod 0755 dist/stage/cgear
-          test -f dist/stage/web/index.html
-          ARCHIVE="cgear-${RELEASE_VERSION}-${{ matrix.target }}.tar.gz"
-          tar -C dist/stage -czf "dist/release/${ARCHIVE}" cgear web
-          ls -lh "dist/release/${ARCHIVE}"
-
-      - name: Upload raw universal macOS sidecar binary
-        if: matrix.target == 'macos-universal'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cgear-macos-universal
-          path: dist/bin/cgear
-          if-no-files-found: error
+          ls -lh dist/bin/cgear
 
       - uses: actions/upload-artifact@v4
         with:
-          name: server-${{ matrix.target }}
-          path: dist/release/*.tar.gz
+          name: server-bin-${{ matrix.target }}
+          path: dist/bin/cgear
           if-no-files-found: error
 
-  macos-app:
-    needs: [web-bundle, server-release]
+  macos-app-build:
+    needs: prepare
     runs-on: macos-latest
     concurrency:
       group: ${{ inputs.channel == 'nightly' && 'nightly-build-macos-app' || format('release-build-macos-app-{0}', inputs.release_tag) }}
@@ -215,38 +234,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.web-bundle.outputs.commit_sha }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - uses: actions/download-artifact@v4
+      - name: Cache NSH CLI
+        id: nsh-cli-cache
+        uses: actions/cache@v4
         with:
-          name: cgear-macos-universal
-          path: assets/bin
-
-      - name: Prepare sidecar binary
-        run: |
-          chmod 0755 assets/bin/cgear
-          lipo -info assets/bin/cgear
+          path: |
+            ~/.nsh/bin
+            ~/.nsh/runtime
+            ~/.nsh/components
+          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
 
       - name: Install NSH CLI
         env:
           NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
+          NSH_CLI_CACHE_HIT: ${{ steps.nsh-cli-cache.outputs.cache-hit }}
         run: |
-          if ! command -v nsh >/dev/null 2>&1; then
+          export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+          printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          if [ "$NSH_CLI_CACHE_HIT" != "true" ] || ! command -v nsh >/dev/null 2>&1; then
             echo "Installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}..."
             curl -fsSL "${NSH_INSTALL_URL}" | env NSH_VERSION="v${NSH_VERSION#v}" sh
-            export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
-            printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           fi
           if ! command -v nsh >/dev/null 2>&1; then
             echo "::error::nsh CLI is not on PATH after installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}."
             exit 1
           fi
           nsh --version
-          nsh check
+
+      - name: Cache NSH macOS build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nsh/nshms
+            ~/.nsh/cache/rustc
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            .nsh/rust
+            .nsh/rust-describe
+            .nsh/describe-cache.json
+            .nsh/describe-stat-cache.json
+            .nsh/types
+            .nsh/tsc.tsbuildinfo
+          key: ${{ runner.os }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Import macOS signing certificate (optional)
         env:
@@ -268,12 +306,11 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Package universal macOS app and DMG
+      - name: Package universal macOS app bundle
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
         run: |
-          mkdir -p dist/macos
+          mkdir -p dist/macos-raw
           if [ -n "$MACOS_SIGN_IDENTITY" ]; then
             SIGN_ARG="$MACOS_SIGN_IDENTITY"
           else
@@ -281,50 +318,129 @@ jobs:
             SIGN_ARG="-"
           fi
 
-          nsh package . --target macos --arch universal --sign "$SIGN_ARG" -o dist/macos
+          # nsh check already runs in web-bundle on the same commit_sha.
+          nsh package . --target macos --arch universal --sign "$SIGN_ARG" -o dist/macos-raw
 
           shopt -s nullglob
-          APPS=(dist/macos/*.app)
+          APPS=(dist/macos-raw/*.app)
           if [ ${#APPS[@]} -ne 1 ]; then
-            echo "::error::Expected exactly one .app bundle in dist/macos/, found ${#APPS[@]}."
+            echo "::error::Expected exactly one .app bundle in dist/macos-raw/, found ${#APPS[@]}."
+            exit 1
+          fi
+          APP_NAME="$(basename "${APPS[0]}")"
+          COPYFILE_DISABLE=1 tar -cf dist/macos-app-raw.tar -C dist/macos-raw "$APP_NAME"
+          ls -lh dist/macos-app-raw.tar
+
+      - name: Cleanup temporary signing artifacts
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cgear-signing.keychain-db" "$RUNNER_TEMP/cgear-cert.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-raw
+          path: dist/macos-app-raw.tar
+          if-no-files-found: error
+
+  macos-package:
+    needs: [prepare, server-build, macos-app-build]
+    runs-on: macos-latest
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && 'nightly-package-macos' || format('release-package-macos-{0}', inputs.release_tag) }}
+      cancel-in-progress: ${{ inputs.channel == 'nightly' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-bin-macos-aarch64
+          path: dist/server-bins/arm64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-bin-macos-x86_64
+          path: dist/server-bins/x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-app-raw
+          path: dist/macos-raw-artifact
+
+      - name: Build universal macOS sidecar binary
+        run: |
+          mkdir -p assets/bin
+          lipo -create \
+            dist/server-bins/arm64/cgear \
+            dist/server-bins/x86_64/cgear \
+            -output assets/bin/cgear
+          chmod 0755 assets/bin/cgear
+          lipo -info assets/bin/cgear
+          ls -lh assets/bin/cgear
+
+      - name: Upload universal macOS server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-bin-macos-universal
+          path: assets/bin/cgear
+          if-no-files-found: error
+
+      - name: Import macOS signing certificate (optional)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
+            echo "MACOS_CERT_P12_BASE64 is unset; skipping signing certificate import."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/cgear-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/cgear-cert.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Inject sidecar, sign, and package DMG
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist/macos-raw dist/macos
+          tar -xf dist/macos-raw-artifact/macos-app-raw.tar -C dist/macos-raw
+
+          shopt -s nullglob
+          APPS=(dist/macos-raw/*.app)
+          if [ ${#APPS[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one .app bundle in dist/macos-raw/, found ${#APPS[@]}."
             exit 1
           fi
           APP_PATH="${APPS[0]}"
           APP_NAME="$(basename "$APP_PATH")"
           DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-universal.dmg"
-          SIDECAR_IN_APP="${APP_PATH}/Contents/Resources/nsh/assets/bin/cgear"
 
-          EXISTING_ARCHIVES=(dist/macos/*.tar.gz)
           ARCHIVE_PATH=""
-          if [ ${#EXISTING_ARCHIVES[@]} -gt 1 ]; then
-            echo "::error::Expected at most one .tar.gz update archive in dist/macos/, found ${#EXISTING_ARCHIVES[@]}."
-            exit 1
-          elif [ ${#EXISTING_ARCHIVES[@]} -eq 1 ]; then
-            ARCHIVE_PATH="${EXISTING_ARCHIVES[0]}"
-          elif [ -n "$MACOS_SIGN_IDENTITY" ]; then
-            ARCHIVE_PATH="dist/macos/c-gear-${RELEASE_VERSION}-macos-universal.tar.gz"
-          fi
-
-          SIDECAR_ARGS=()
-          if [ -f "$SIDECAR_IN_APP" ] && [ -x "$SIDECAR_IN_APP" ]; then
-            if [ -n "$MACOS_SIGN_IDENTITY" ] && ! codesign --verify --strict "$SIDECAR_IN_APP" >/dev/null 2>&1; then
-              echo "::warning::Bundled sidecar signature check failed; re-injecting and re-signing sidecar."
-              SIDECAR_ARGS=(--sidecar assets/bin/cgear --sign "$SIGN_ARG")
-            fi
-          else
-            echo "::warning::nsh package did not bundle executable assets/bin/cgear; injecting and signing sidecar."
-            SIDECAR_ARGS=(--sidecar assets/bin/cgear --sign "$SIGN_ARG")
-          fi
-
           ARCHIVE_ARGS=()
-          if [ -n "$ARCHIVE_PATH" ]; then
+          if [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            SIGN_ARG="$MACOS_SIGN_IDENTITY"
+            ARCHIVE_PATH="dist/macos/c-gear-${RELEASE_VERSION}-macos-universal.tar.gz"
             ARCHIVE_ARGS=(--archive "$ARCHIVE_PATH")
+          else
+            echo "::warning::MACOS_SIGN_IDENTITY is unset; building ad-hoc signed macOS app without update archive."
+            SIGN_ARG="-"
           fi
 
           scripts/package-macos-dmg.sh \
             --app "$APP_PATH" \
             --out "$DMG_PATH" \
-            ${SIDECAR_ARGS[@]+"${SIDECAR_ARGS[@]}"} \
+            --sidecar assets/bin/cgear \
+            --sign "$SIGN_ARG" \
             ${ARCHIVE_ARGS[@]+"${ARCHIVE_ARGS[@]}"}
 
           if [ -n "$ARCHIVE_PATH" ]; then
@@ -345,7 +461,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           if [ -z "$MACOS_SIGN_IDENTITY" ]; then
             echo "Unsigned/ad-hoc build; skipping notarization."
@@ -374,14 +490,15 @@ jobs:
             echo "Notarization secrets are unset; skipping notarization."
           fi
 
-      - name: Generate signed update manifest (optional)
+      - name: Check whether signed update manifest is needed
+        id: updater_check
         env:
           NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          COMMIT_SHA: ${{ needs.web-bundle.outputs.commit_sha }}
         run: |
           if [ -z "$NSH_UPDATER_SECRET_KEY" ] || [ -z "$MACOS_SIGN_IDENTITY" ]; then
             echo "NSH_UPDATER_SECRET_KEY or MACOS_SIGN_IDENTITY is unset; skipping latest.json generation."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           HAS_PUBKEY="$(node -e '
@@ -391,14 +508,55 @@ jobs:
           ')"
           if [ "$HAS_PUBKEY" != "yes" ]; then
             echo "nsh.json has no updater.publicKey configured; skipping latest.json generation."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           shopt -s nullglob
           ARCHIVES=(dist/macos/*.tar.gz)
           if [ ${#ARCHIVES[@]} -eq 0 ]; then
             echo "No macOS update archives found in dist/macos/; skipping latest.json generation."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NSH CLI (for update manifest)
+        if: steps.updater_check.outputs.needed == 'true'
+        id: nsh-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nsh/bin
+            ~/.nsh/runtime
+            ~/.nsh/components
+          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
+
+      - name: Install NSH CLI (for update manifest)
+        if: steps.updater_check.outputs.needed == 'true'
+        env:
+          NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
+          NSH_CLI_CACHE_HIT: ${{ steps.nsh-cli-cache.outputs.cache-hit }}
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+          printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          if [ "$NSH_CLI_CACHE_HIT" != "true" ] || ! command -v nsh >/dev/null 2>&1; then
+            echo "Installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}..."
+            curl -fsSL "${NSH_INSTALL_URL}" | env NSH_VERSION="v${NSH_VERSION#v}" sh
+          fi
+          if ! command -v nsh >/dev/null 2>&1; then
+            echo "::error::nsh CLI is not on PATH after installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}."
+            exit 1
+          fi
+          nsh --version
+
+      - name: Generate signed update manifest (optional)
+        if: steps.updater_check.outputs.needed == 'true'
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          shopt -s nullglob
+          ARCHIVES=(dist/macos/*.tar.gz)
           KEY_PATH="$RUNNER_TEMP/cgear-updater.secret"
           mkdir -p dist/manifest
           printf '%s' "$NSH_UPDATER_SECRET_KEY" > "$KEY_PATH"
@@ -430,7 +588,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [web-bundle, server-release, macos-app]
+    needs: [prepare, web-bundle, server-build, macos-package]
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ inputs.channel == 'nightly' && 'nightly-publish' || format('release-publish-{0}', inputs.release_tag) }}
@@ -440,7 +598,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.web-bundle.outputs.commit_sha }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          fetch-depth: 1
 
       - uses: actions/setup-node@v4
         with:
@@ -448,23 +607,45 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: server-*
-          path: dist/publish
-          merge-multiple: true
+          name: web-bundle
+          path: dist/stage/web
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-bin-linux-x86_64
+          path: dist/bins/linux-x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-bin-linux-aarch64
+          path: dist/bins/linux-aarch64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-bin-macos-universal
+          path: dist/bins/macos-universal
 
       - uses: actions/download-artifact@v4
         with:
           name: macos-app
           path: dist/artifacts/macos-app
 
-      - name: Assemble release assets, manifest, and SHA256SUMS
+      - name: Assemble server tarballs, release assets, manifest, and SHA256SUMS
         env:
-          RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
-          SHORT_SHA: ${{ needs.web-bundle.outputs.short_sha }}
-          COMMIT_SHA: ${{ needs.web-bundle.outputs.commit_sha }}
-          PUBLISHED_AT: ${{ needs.web-bundle.outputs.published_at }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
         run: |
-          mkdir -p dist/publish
+          mkdir -p dist/publish dist/stage
+          test -f dist/stage/web/index.html
+          for target in linux-x86_64 linux-aarch64 macos-universal; do
+            cp "dist/bins/${target}/cgear" dist/stage/cgear
+            chmod 0755 dist/stage/cgear
+            ARCHIVE="cgear-${RELEASE_VERSION}-${target}.tar.gz"
+            tar -C dist/stage -czf "dist/publish/${ARCHIVE}" cgear web
+            ls -lh "dist/publish/${ARCHIVE}"
+          done
           find dist/artifacts/macos-app -type f -exec cp {} dist/publish/ \;
           cp scripts/install.sh dist/publish/install.sh
           chmod 0755 dist/publish/install.sh
@@ -491,9 +672,9 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
-          SHORT_SHA: ${{ needs.web-bundle.outputs.short_sha }}
-          COMMIT_SHA: ${{ needs.web-bundle.outputs.commit_sha }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           RELEASE_NOTES="$RUNNER_TEMP/release-notes.md"
