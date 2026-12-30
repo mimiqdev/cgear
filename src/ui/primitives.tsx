@@ -65,7 +65,7 @@ export const GHOST_TOOLBAR_BUTTON_CLASS =
   "border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground active:opacity-80";
 
 export type ButtonVariant = "primary" | "success" | "secondary" | "ghost" | "danger";
-export type ChamferedButtonVariant = "primary" | "success" | "danger";
+export type ChamferedButtonVariant = "primary" | "success" | "danger" | "secondary";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";
 
 export const CHAMFER_PX_BY_SIZE: Readonly<Record<ButtonSize, number>> = {
@@ -92,10 +92,24 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+function resolveButtonVariant(variant?: ButtonVariant): ButtonVariant {
+  return variant ?? "secondary";
+}
+
 export function isChamferedButtonVariant(
   variant: ButtonVariant | undefined,
-): variant is ChamferedButtonVariant {
-  return variant === "primary" || variant === "success" || variant === "danger";
+  selected = false,
+): boolean {
+  return resolveButtonVariant(variant) !== "ghost" || selected;
+}
+
+function resolveChamferPaletteVariant(
+  variant: ButtonVariant | undefined,
+  selected: boolean,
+): ChamferedButtonVariant | null {
+  const effective = resolveButtonVariant(variant);
+  if (effective !== "ghost") return effective;
+  return selected ? "secondary" : null;
 }
 
 /**
@@ -138,6 +152,12 @@ export function resolveChamferFillPalette(
           hover: "rgba(239, 68, 68, 0.22)",
           disabled: "rgba(161, 161, 170, 0.12)",
         };
+      case "secondary":
+        return {
+          rest: "rgba(148, 163, 184, 0.14)",
+          hover: "rgba(148, 163, 184, 0.22)",
+          disabled: "rgba(161, 161, 170, 0.10)",
+        };
     }
   }
   switch (variant) {
@@ -158,6 +178,12 @@ export function resolveChamferFillPalette(
         rest: "rgba(220, 38, 38, 0.10)",
         hover: "rgba(220, 38, 38, 0.18)",
         disabled: "rgba(113, 113, 122, 0.10)",
+      };
+    case "secondary":
+      return {
+        rest: "rgba(15, 23, 42, 0.07)",
+        hover: "rgba(15, 23, 42, 0.13)",
+        disabled: "rgba(113, 113, 122, 0.08)",
       };
   }
 }
@@ -188,12 +214,13 @@ export function resolveUiButtonTextColorClass(
   disabled: boolean,
   selected: boolean,
 ): string {
-  if (disabled && isChamferedButtonVariant(variant)) return "text-muted-foreground";
-  if (variant === "primary") return "text-sky-700 dark:text-sky-300";
-  if (variant === "success") return "text-emerald-700 dark:text-emerald-300";
-  if (variant === "danger") return "text-red-700 dark:text-red-300";
+  const effective = resolveButtonVariant(variant);
+  if (disabled) return "text-muted-foreground";
+  if (effective === "primary") return "text-sky-700 dark:text-sky-300";
+  if (effective === "success") return "text-emerald-700 dark:text-emerald-300";
+  if (effective === "danger") return "text-red-700 dark:text-red-300";
   if (selected) return "text-foreground";
-  if (variant === "ghost") return "text-muted-foreground group-hover:text-foreground";
+  if (effective === "ghost") return "text-muted-foreground group-hover:text-foreground";
   return "text-foreground";
 }
 
@@ -228,11 +255,13 @@ export function UiButton(props: UiButtonProps) {
   const iconHover = createIconHover(isDisabled);
   const measuredSize = signal<{ width: number; height: number } | null>(null);
   const resolvedSize = (): ButtonSize => props.size ?? "md";
-  const chamfered = () => isChamferedButtonVariant(props.variant);
+  const chamferPaletteVariant = () =>
+    resolveChamferPaletteVariant(props.variant, props.selected === true);
+  const chamfered = () => chamferPaletteVariant() !== null;
 
   const chamferSvg = computed(() => {
-    const variant = props.variant;
-    if (!isChamferedButtonVariant(variant)) return "";
+    const variant = chamferPaletteVariant();
+    if (variant === null) return "";
     const palette = resolveChamferFillPalette(variant, colorScheme());
     const fill = isDisabled()
       ? palette.disabled
@@ -271,16 +300,11 @@ export function UiButton(props: UiButtonProps) {
 
   const variantClass = () => {
     const variant = props.variant;
-    if (isChamferedButtonVariant(variant)) {
-      return `rounded-none border-0 border-transparent bg-transparent shadow-none disabled:opacity-100 ${resolveUiButtonTextColorClass(variant, isDisabled(), props.selected === true)}`;
+    const selected = props.selected === true;
+    if (isChamferedButtonVariant(variant, selected)) {
+      return `rounded-none border-0 border-transparent bg-transparent shadow-none disabled:opacity-100 ${resolveUiButtonTextColorClass(variant, isDisabled(), selected)}`;
     }
-    if (props.selected === true) {
-      return "rounded-md border-0 border-transparent bg-accent text-foreground shadow-none disabled:opacity-45";
-    }
-    if (variant === "ghost") {
-      return "rounded-md border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground disabled:opacity-45";
-    }
-    return "rounded-md border-0 border-transparent bg-muted/70 text-foreground shadow-none hover:bg-accent disabled:opacity-45";
+    return "rounded-[2px] border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground disabled:opacity-45";
   };
 
   const rootClass = () =>
@@ -330,7 +354,6 @@ export function UiButton(props: UiButtonProps) {
         props.onMouseLeave?.(e);
       }}
       onLayout={(event) => {
-        if (!chamfered()) return;
         const w = Math.round(event.bounds.size.width);
         const h = Math.round(event.bounds.size.height);
         const prev = untracked(measuredSize);

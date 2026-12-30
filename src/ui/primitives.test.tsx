@@ -1,4 +1,5 @@
 import { describe, expect, open, test } from "nsh/test";
+import type { LayoutTreeNode } from "nsh/test";
 
 import {
   BUTTON_HEIGHT_BY_SIZE,
@@ -13,6 +14,20 @@ import {
   diagonalChamferPoints,
   diagonalChamferSvgUri,
 } from "./primitives";
+
+function findNodeByTestID(nodes: readonly LayoutTreeNode[], testID: string): LayoutTreeNode | null {
+  for (const node of nodes) {
+    if (node.testID === testID) return node;
+    const found = findNodeByTestID(node.children, testID);
+    if (found) return found;
+  }
+  return null;
+}
+
+function hasImageChild(node: LayoutTreeNode | null): boolean {
+  if (!node) return false;
+  return node.children.some((child) => child.type === "image");
+}
 
 describe("chamfered soft-fill button primitives", () => {
   test("computes exact top-left + bottom-right 45-degree chamfer polygon points", () => {
@@ -53,12 +68,14 @@ describe("chamfered soft-fill button primitives", () => {
     expect(isChamferedButtonVariant("primary")).toBe(true);
     expect(isChamferedButtonVariant("success")).toBe(true);
     expect(isChamferedButtonVariant("danger")).toBe(true);
-    expect(isChamferedButtonVariant("secondary")).toBe(false);
+    expect(isChamferedButtonVariant("secondary")).toBe(true);
+    expect(isChamferedButtonVariant(undefined)).toBe(true);
     expect(isChamferedButtonVariant("ghost")).toBe(false);
-    expect(isChamferedButtonVariant(undefined)).toBe(false);
+    expect(isChamferedButtonVariant("ghost", false)).toBe(false);
+    expect(isChamferedButtonVariant("ghost", true)).toBe(true);
 
     for (const scheme of ["dark", "light"] as const) {
-      for (const variant of ["primary", "success", "danger"] as const) {
+      for (const variant of ["primary", "success", "danger", "secondary"] as const) {
         const palette = resolveChamferFillPalette(variant, scheme);
         expect(palette.rest).toMatch(/^rgba\(/);
         expect(palette.hover).toMatch(/^rgba\(/);
@@ -67,13 +84,34 @@ describe("chamfered soft-fill button primitives", () => {
       }
     }
 
+    expect(resolveChamferFillPalette("secondary", "dark")).toEqual({
+      rest: "rgba(148, 163, 184, 0.14)",
+      hover: "rgba(148, 163, 184, 0.22)",
+      disabled: "rgba(161, 161, 170, 0.10)",
+    });
+    expect(resolveChamferFillPalette("secondary", "light")).toEqual({
+      rest: "rgba(15, 23, 42, 0.07)",
+      hover: "rgba(15, 23, 42, 0.13)",
+      disabled: "rgba(113, 113, 122, 0.08)",
+    });
+
     expect(resolveUiButtonTextColorClass("primary", false, false)).toContain("text-sky-700");
     expect(resolveUiButtonTextColorClass("primary", false, false)).toContain("dark:text-sky-300");
     expect(resolveUiButtonTextColorClass("success", false, false)).toContain("text-emerald-700");
     expect(resolveUiButtonTextColorClass("danger", false, false)).toContain("text-red-700");
+    expect(resolveUiButtonTextColorClass("secondary", false, false)).toBe("text-foreground");
+    expect(resolveUiButtonTextColorClass(undefined, false, false)).toBe("text-foreground");
+    expect(resolveUiButtonTextColorClass("ghost", false, false)).toBe(
+      "text-muted-foreground group-hover:text-foreground",
+    );
+    expect(resolveUiButtonTextColorClass("ghost", false, true)).toBe("text-foreground");
     expect(resolveUiButtonTextColorClass("primary", true, false)).toBe("text-muted-foreground");
     expect(resolveUiButtonTextColorClass("success", true, false)).toBe("text-muted-foreground");
     expect(resolveUiButtonTextColorClass("danger", true, false)).toBe("text-muted-foreground");
+    expect(resolveUiButtonTextColorClass("secondary", true, false)).toBe("text-muted-foreground");
+    expect(resolveUiButtonTextColorClass(undefined, true, false)).toBe("text-muted-foreground");
+    expect(resolveUiButtonTextColorClass("ghost", true, true)).toBe("text-muted-foreground");
+    expect(resolveUiButtonTextColorClass("ghost", true, false)).toBe("text-muted-foreground");
   });
 
   test("shared button classes are borderless and avoid pill corners or left accent bars", () => {
@@ -103,8 +141,34 @@ describe("chamfered soft-fill button primitives", () => {
       expect(app.texts("id:btn-success")).toContain("Squash & merge");
       expect(app.texts("id:btn-danger")).toContain("Revoke");
       expect(app.texts("id:btn-secondary")).toContain("Cancel");
+      expect(app.texts("id:btn-default")).toContain("Default");
       expect(app.texts("id:btn-ghost")).toContain("Pause");
+      expect(app.texts("id:btn-ghost-selected")).toContain("Active Ghost");
       expect(app.texts("id:btn-scheme")[0]).toBe("dark");
+
+      const tree = app.layoutTree();
+      for (const chamferedId of [
+        "btn-primary",
+        "btn-success",
+        "btn-danger",
+        "btn-secondary",
+        "btn-default",
+        "btn-ghost-selected",
+        "btn-secondary-disabled",
+      ]) {
+        const node = findNodeByTestID(tree, chamferedId);
+        expect(node).not.toBeNull();
+        expect(hasImageChild(node)).toBe(true);
+        const style = app.viewStyle(`id:${chamferedId}`);
+        expect(style?.cornerRadii ?? null).toBeNull();
+        expect(style?.backgroundColor ?? null).toBeNull();
+      }
+
+      const ghostNode = findNodeByTestID(tree, "btn-ghost");
+      expect(ghostNode).not.toBeNull();
+      expect(hasImageChild(ghostNode)).toBe(false);
+      expect(app.viewStyle("id:btn-ghost")?.backgroundColor ?? null).toBeNull();
+      expect(app.viewStyle("id:btn-ghost")?.cornerRadii).toEqual([2, 2, 2, 2]);
 
       await app.hover("id:btn-primary");
       await app.waitUntil(() => app.texts("id:btn-primary-hover")[0] === "true");
@@ -122,6 +186,7 @@ describe("chamfered soft-fill button primitives", () => {
       expect(app.texts("id:btn-press-count")[0]).toBe("4");
 
       expect(app.enabled("id:btn-primary-disabled")).toBe(false);
+      expect(app.enabled("id:btn-secondary-disabled")).toBe(false);
       expect(app.enabled("id:btn-success-busy")).toBe(false);
       expect(app.texts("id:btn-press-count")[0]).toBe("4");
 

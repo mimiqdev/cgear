@@ -51,6 +51,12 @@ function PrimitivesFixture() {
           onPress={() => trigger("secondary")}
         />
         <UiButton
+          testID="btn-default"
+          size="sm"
+          label="Default"
+          onPress={() => trigger("default")}
+        />
+        <UiButton
           testID="btn-ghost"
           variant="ghost"
           size="sm"
@@ -59,12 +65,28 @@ function PrimitivesFixture() {
           onPress={() => trigger("ghost")}
         />
         <UiButton
+          testID="btn-ghost-selected"
+          variant="ghost"
+          size="sm"
+          label="Active Ghost"
+          selected
+          onPress={() => trigger("ghost-selected")}
+        />
+        <UiButton
           testID="btn-primary-disabled"
           variant="primary"
           size="sm"
           label="Disabled Save"
           disabled
           onPress={() => trigger("disabled")}
+        />
+        <UiButton
+          testID="btn-secondary-disabled"
+          variant="secondary"
+          size="sm"
+          label="Disabled Cancel"
+          disabled
+          onPress={() => trigger("secondary-disabled")}
         />
         <UiButton
           testID="btn-success-busy"
