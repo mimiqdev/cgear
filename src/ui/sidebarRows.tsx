@@ -90,6 +90,21 @@ export const TOPIC_TREE_GUIDE_LEFT_PX = TOPIC_LEAD_PADDING_LEFT_PX + 8;
 export const TOPIC_CHILD_PADDING_LEFT_PX = 28;
 const THREAD_DEPTH_INDENT_PX = 14;
 
+/** Pure typography emphasis for sidebar thread titles (no unread dot or rail). */
+export function resolveSidebarThreadTitleClass(state: {
+  readonly isTopicLead: boolean;
+  readonly active: boolean;
+  readonly unread: boolean;
+}): string {
+  if (state.isTopicLead || state.unread) {
+    return "font-semibold text-sidebar-accent-foreground";
+  }
+  if (state.active) {
+    return "font-medium text-sidebar-accent-foreground";
+  }
+  return "text-sidebar-foreground/75";
+}
+
 function formatRelativeShort(iso: string): string {
   const time = new Date(iso).getTime();
   if (Number.isNaN(time)) return "";
@@ -747,9 +762,6 @@ export function ThreadRow(props: ThreadRowProps) {
     if (isUnifiedInset()) return UNIFIED_ROW_PADDING_LEFT_PX + depthIndentPx();
     return depth() === 0 ? 32 : 30 + depthIndentPx();
   });
-  const unreadDotLeft = computed(() =>
-    isFlatInset() ? Math.max(0, rowPaddingLeft() - 8) : 16 + depthIndentPx(),
-  );
   const threadKey = computed(() => threadIdentityKey(props.environmentId(), thread().id));
   const threadDomId = computed(() => safeDomToken(threadKey()));
   effect(() => {
@@ -1189,15 +1201,6 @@ export function ThreadRow(props: ThreadRowProps) {
           </HoverBaseButton>
         </If>
 
-        <If when={!inSelectionMode() && unread()}>
-          <View
-            testID={`thread-unread-${thread().id}`}
-            accessibilityLabel="Unread thread"
-            class="absolute size-1.5 shrink-0 rounded-full bg-primary"
-            style={{ left: unreadDotLeft() }}
-          />
-        </If>
-
         <If when={hasChildren()}>
           <HoverView
             role="button"
@@ -1247,9 +1250,7 @@ export function ThreadRow(props: ThreadRowProps) {
                   ? selected()
                     ? `Deselect thread ${displayTitle()}`
                     : `Select thread ${displayTitle()}`
-                  : isTopicLead()
-                    ? `Open topic ${displayTitle()}`
-                    : `Open thread ${displayTitle()}`
+                  : `${isTopicLead() ? "Open topic" : "Open thread"} ${displayTitle()}${unread() ? ", unread" : ""}`
               }
               accessibilityState={{ selected: active() || selected() }}
               testID={topicLead() ? `sidebar-topic-${topicLead()!.topic.id}` : `thread-${thread().id}`}
@@ -1260,14 +1261,13 @@ export function ThreadRow(props: ThreadRowProps) {
               >
                 <View class="flex-row items-center gap-1.5 min-w-0">
                   <Text
-                    class="min-w-0 truncate text-[13px]"
-                    classList={{
-                      "flex-1": !isTopicLead(),
-                      shrink: isTopicLead(),
-                      "font-semibold text-sidebar-accent-foreground": isTopicLead(),
-                      "font-medium text-sidebar-accent-foreground": active() && !isTopicLead(),
-                      "text-sidebar-foreground/85": !active() && !isTopicLead(),
-                    }}
+                    class={`min-w-0 truncate text-[13px] ${
+                      isTopicLead() ? "shrink" : "flex-1"
+                    } ${resolveSidebarThreadTitleClass({
+                      isTopicLead: isTopicLead(),
+                      active: active(),
+                      unread: unread(),
+                    })}`}
                   >
                     {displayTitle()}
                   </Text>

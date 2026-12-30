@@ -18,6 +18,7 @@ import {
   threadIdentityKey,
 } from "./sidebarOrganization";
 import { buildOrderedVisibleThreadEntries } from "./sidebarSelection";
+import { resolveSidebarThreadTitleClass } from "./sidebarRows";
 import {
   getVisibleUnifiedEntries,
   partitionSidebarThreadSections,
@@ -1254,4 +1255,28 @@ test("individually archived child of an active Topic appears in Archived dock an
     new Map([[envId, [activeLead, restored, liveWorker]]]),
   ).get(envId);
   expect(afterRestoreIds).toBeUndefined();
+});
+
+test("resolveSidebarThreadTitleClass uses pure typography hierarchy for unread, active, read, and Topic Lead rows", () => {
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: true, active: false, unread: false }),
+  ).toBe("font-semibold text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: true, active: true, unread: false }),
+  ).toBe("font-semibold text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: true, active: false, unread: true }),
+  ).toBe("font-semibold text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: false, active: false, unread: true }),
+  ).toBe("font-semibold text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: false, active: true, unread: true }),
+  ).toBe("font-semibold text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: false, active: true, unread: false }),
+  ).toBe("font-medium text-sidebar-accent-foreground");
+  expect(
+    resolveSidebarThreadTitleClass({ isTopicLead: false, active: false, unread: false }),
+  ).toBe("text-sidebar-foreground/75");
 });
