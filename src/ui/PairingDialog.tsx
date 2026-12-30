@@ -4,10 +4,9 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
-  Card,
-  CardContent,
   Checkbox,
+  Collapsible,
+  CollapsibleContent,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -24,14 +23,10 @@ import {
   FieldLabel,
   Input,
   Select,
-  Separator,
   Spinner,
   Switch,
   Tabs,
   TabsList,
-  TabsTrigger,
-  Tooltip,
-  TooltipContent,
   toast,
 } from "nsh-shadcn";
 
@@ -43,14 +38,23 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
-import { UiIcon, HoverButton } from "./icons";
+import {
+  HoverButton,
+  HoverCollapsibleTrigger,
+  HoverTabsTrigger,
+  UiIcon,
+  UiIconButton,
+} from "./icons";
+import {
+  COMPACT_TABS_LIST_CLASS,
+  COMPACT_TABS_TRIGGER_CLASS,
+} from "./primitives";
 import {
   RUNTIME_MODES,
   connectionMeta,
   describeError,
   describePairingError,
   formatHostPort,
-  parsePairingPayload,
   runtimeModeLabel,
 } from "./logic";
 import {
@@ -62,50 +66,40 @@ import {
   hasReversePeerLink,
   rankRoutableEndpoints,
 } from "./peerLinkPairing";
-
-function statusBadgeProps(tone: ReturnType<typeof connectionMeta>["tone"]): {
-  variant: "secondary" | "destructive" | "outline";
-  class?: string;
-} {
-  if (tone === "success") {
-    return {
-      variant: "outline",
-      class:
-        "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-    };
-  }
-  if (tone === "danger") {
-    return { variant: "destructive" };
-  }
-  if (tone === "warning") {
-    return {
-      variant: "outline",
-      class:
-        "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-    };
-  }
-  if (tone === "info" || tone === "accent") {
-    return {
-      variant: "outline",
-      class: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-    };
-  }
-  return { variant: "secondary" };
-}
+import {
+  GHOST_ACTION_BUTTON_CLASS,
+  MECHA_CHAMFER_STYLE,
+  SOFT_DANGER_BUTTON_CLASS,
+  SOFT_PRIMARY_BUTTON_CLASS,
+  formatParsedPairingSummary,
+  parsePairingInput,
+} from "./sessionsUiLogic";
 
 const PEER_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
   value: mode,
   title: runtimeModeLabel(mode),
 }));
 
-function healthBadgeClass(state: "healthy" | "degraded" | "unknown"): string | undefined {
-  if (state === "healthy") {
-    return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+function statusDotClass(tone: ReturnType<typeof connectionMeta>["tone"]): string {
+  switch (tone) {
+    case "success":
+      return "bg-emerald-500";
+    case "danger":
+      return "bg-red-500";
+    case "warning":
+      return "bg-amber-500";
+    case "info":
+    case "accent":
+      return "bg-sky-500";
+    case "neutral":
+      return "bg-muted-foreground/50";
   }
-  if (state === "degraded") {
-    return "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300";
-  }
-  return undefined;
+}
+
+function healthDotClass(state: "healthy" | "degraded" | "unknown"): string {
+  if (state === "healthy") return "bg-emerald-500";
+  if (state === "degraded") return "bg-red-500";
+  return "bg-muted-foreground/50";
 }
 
 export interface PairingDialogProps {
@@ -125,6 +119,8 @@ export function PairingDialog(props: PairingDialogProps) {
   const code = signal("");
   const serverPublicKey = signal("");
   const deviceLabel = signal(`c-gear (${platform.os})`);
+  const manualOpen = signal(Boolean(props.prefill));
+  const parsedFromPayload = signal(false);
   const busy = signal(false);
   const error = signal<string | null>(null);
   const section = signal<"pair" | "peer-links">("pair");
@@ -145,6 +141,7 @@ export function PairingDialog(props: PairingDialogProps) {
   const peerLabel = signal("");
   const peerMode = signal<RuntimeMode>("approval-required");
   const selectedPeerTarget = signal<string | null>(null);
+  const peerManualOpen = signal(false);
   const alsoLinkBack = signal(false);
   const sourceEndpoints = signal<AdvertisedEndpointsResponse | null>(null);
   const peerBusy = signal(false);
@@ -154,8 +151,21 @@ export function PairingDialog(props: PairingDialogProps) {
   const peerLinksError = signal<string | null>(null);
   const peerLinksLoading = signal(false);
   const revokingId = signal<string | null>(null);
+  const confirmingRevokeId = signal<string | null>(null);
+  const expandedPeerId = signal<string | null>(null);
   const probingId = signal<string | null>(null);
   let peerLinksGeneration = 0;
+
+  const parsedSummary = computed(() =>
+    formatParsedPairingSummary({
+      host: host(),
+      port: port(),
+      useTls: useTls(),
+      serverPublicKey: serverPublicKey(),
+    }),
+  );
+
+  const hasPinnedKey = computed(() => serverPublicKey().trim() !== "");
 
   const isEnvConnected = (envId: EnvironmentId): boolean =>
     props.registry.getStore(envId)?.connectionState() === "connected";
@@ -227,8 +237,6 @@ export function PairingDialog(props: PairingDialogProps) {
     try {
       await props.registry.refreshPeerLinks(env);
       if (mine !== peerLinksGeneration) return;
-      // Fetch source advertised endpoints and other connected servers' links (best-effort)
-      // to evaluate bidirectional link-back offers and direction badges.
       const otherConnected = environments().filter(
         (entry) => entry.environmentId !== env && isEnvConnected(entry.environmentId),
       );
@@ -259,7 +267,17 @@ export function PairingDialog(props: PairingDialogProps) {
       peerMode.set("approval-required");
       peerCode.set("");
       peerWarning.set(null);
+      confirmingRevokeId.set(null);
+      expandedPeerId.set(null);
+      peerManualOpen.set(false);
+      parsedFromPayload.set(false);
       return;
+    }
+    if (props.prefill) {
+      host.set(props.prefill.host);
+      port.set(String(props.prefill.port));
+      useTls.set(props.prefill.useTls);
+      manualOpen.set(true);
     }
     if (section() !== "peer-links") return;
     const env = props.registry.activeEnvironmentId();
@@ -287,12 +305,11 @@ export function PairingDialog(props: PairingDialogProps) {
       rankRoutableEndpoints(null, target);
     if (targetRanked === null) {
       peerError.set(
-        `No LAN or Tailscale address found for ${target.displayName}. Choose "Another server (manual)..." to enter an address.`,
+        `No LAN or Tailscale address found for ${target.displayName}. Open "Manual entry" to enter an address.`,
       );
       return;
     }
 
-    // Mint a short-lived single-use invite directly on the target; never store it in state or log it.
     const forwardInvite = await props.registry.createPairingInvite(target.environmentId, {
       label: `Peer link from ${source.displayName}`,
       maxRuntimeMode: requestedMode,
@@ -374,13 +391,23 @@ export function PairingDialog(props: PairingDialogProps) {
       return;
     }
 
+    const brokeredTarget = selectedBrokeredTarget();
+    const useBrokered = brokeredTarget !== null && canBrokerSelectedTarget();
+
+    if (!useBrokered && !peerManualOpen()) {
+      peerManualOpen.set(true);
+      if (peerCode().trim() === "") {
+        peerError.set("Enter the peer address and a one-time pairing code.");
+        return;
+      }
+    }
+
     peerBusy.set(true);
     peerError.set(null);
     peerWarning.set(null);
     peerSuccess.set(null);
     try {
-      const brokeredTarget = selectedBrokeredTarget();
-      if (brokeredTarget !== null && canBrokerSelectedTarget()) {
+      if (useBrokered && brokeredTarget !== null) {
         await pairPeerBrokered(source, brokeredTarget);
         return;
       }
@@ -448,6 +475,7 @@ export function PairingDialog(props: PairingDialogProps) {
   const revokePeerLink = async (link: PeerLinkRecord) => {
     const env = props.registry.activeEnvironmentId();
     if (env === null || revokingId() !== null) return;
+    confirmingRevokeId.set(null);
     revokingId.set(link.id);
     peerError.set(null);
     peerWarning.set(null);
@@ -459,7 +487,9 @@ export function PairingDialog(props: PairingDialogProps) {
         peerSuccess.set(`Removed ${link.peerName} and ended the remote session.`);
         toast.success(`Removed ${link.peerName}.`);
       } else {
-        peerError.set(`Removed ${link.peerName} locally. Remote sign-out was not confirmed. Revoke this session on ${link.peerName}.`);
+        peerError.set(
+          `Removed ${link.peerName} locally. Remote sign-out was not confirmed. Revoke this session on ${link.peerName}.`,
+        );
         toast.warning(`Removed ${link.peerName} locally.`, {
           description: "Remote sign-out was not confirmed.",
         });
@@ -475,17 +505,20 @@ export function PairingDialog(props: PairingDialogProps) {
     host.set("127.0.0.1");
     port.set("7319");
     useTls.set(false);
+    serverPublicKey.set("");
+    parsedFromPayload.set(false);
     error.set(null);
   };
 
   const applyPairingPayload = (value: string): boolean => {
-    const parsed = parsePairingPayload(value);
+    const parsed = parsePairingInput(value);
     if (parsed === null) return false;
     if (parsed.host !== undefined) host.set(parsed.host);
     if (parsed.port !== undefined) port.set(String(parsed.port));
     if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
     if (parsed.code !== undefined) code.set(parsed.code);
     if (parsed.serverPublicKey !== undefined) serverPublicKey.set(parsed.serverPublicKey);
+    parsedFromPayload.set(true);
     error.set(null);
     return true;
   };
@@ -493,7 +526,20 @@ export function PairingDialog(props: PairingDialogProps) {
   const handleCodeChange = (value: string) => {
     if (!applyPairingPayload(value)) {
       code.set(value);
+      if (value.trim() === "") {
+        parsedFromPayload.set(false);
+      }
     }
+  };
+
+  const handleRePair = (saved: SavedEnvironment) => {
+    host.set(saved.host);
+    port.set(String(saved.port));
+    useTls.set(saved.useTls);
+    code.set("");
+    manualOpen.set(true);
+    error.set(null);
+    section.set("pair");
   };
 
   const submit = async () => {
@@ -509,7 +555,7 @@ export function PairingDialog(props: PairingDialogProps) {
         port: parsedPort,
         useTls: useTls(),
         code: code().trim(),
-        deviceLabel: deviceLabel().trim(),
+        deviceLabel: deviceLabel().trim() || `c-gear (${platform.os})`,
         deviceOs: platform.os,
         deviceType: platform.idiom,
         ...(trimmedServerPublicKey !== "" ? { serverPublicKey: trimmedServerPublicKey } : {}),
@@ -519,6 +565,7 @@ export function PairingDialog(props: PairingDialogProps) {
       });
       code.set("");
       serverPublicKey.set("");
+      parsedFromPayload.set(false);
       toast.success("Server paired and connected.");
       props.onOpenChange(false);
       if (props.prefill) props.onPaired?.(props.prefill.environmentId);
@@ -536,16 +583,18 @@ export function PairingDialog(props: PairingDialogProps) {
     >
       <DialogContent
         showCloseButton={false}
-        class="sm:max-w-2xl p-0 gap-0 overflow-hidden bg-card text-card-foreground"
+        class="sm:max-w-xl p-0 gap-0 overflow-hidden bg-card text-card-foreground"
       >
-        <View class="relative p-5 pb-3">
-          <DialogHeader class="pr-8">
-            <DialogTitle text={props.prefill ? `Pair with ${props.prefill.label}` : "Pair a server"} />
+        <View class="relative px-6 pt-5 pb-3">
+          <DialogHeader class="pr-8 gap-1">
+            <DialogTitle
+              text={props.prefill ? `Pair with ${props.prefill.label}` : "Pair a server"}
+            />
             <DialogDescription
               text={
                 props.prefill
-                  ? `Enter a one-time invite code from ${props.prefill.label}'s Settings → Environments & Sessions. Its address is filled in from the link.`
-                  : "Connect directly to cgear-server by IP address and one-time invite code. No cloud account or relay is used."
+                  ? `Paste a one-time invite from ${props.prefill.label}'s Settings → Environments & Sessions.`
+                  : "Connect directly to a cgear-server by IP address and one-time invite."
               }
             />
           </DialogHeader>
@@ -555,11 +604,13 @@ export function PairingDialog(props: PairingDialogProps) {
             accessibilityLabel="Close pairing dialog"
             onPress={() => props.onOpenChange(false)}
             testID="pairing-close"
-            class="absolute top-3.5 right-4 text-muted-foreground hover:text-foreground"
-          ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            class={`absolute top-4 right-4 ${GHOST_ACTION_BUTTON_CLASS}`}
+          >
+            <UiIcon name="x" class="size-3.5 shrink-0 text-current" />
+          </HoverButton>
         </View>
 
-        <View class="px-5">
+        <View class="px-6 pb-1">
           <Tabs
             orientation="horizontal"
             value={section()}
@@ -569,175 +620,227 @@ export function PairingDialog(props: PairingDialogProps) {
               }
             }}
           >
-            <TabsList class="w-full" accessibilityLabel="Pairing sections">
-              <TabsTrigger
+            <TabsList
+              class={`w-full h-8 ${COMPACT_TABS_LIST_CLASS}`}
+              accessibilityLabel="Pairing sections"
+            >
+              <HoverTabsTrigger
                 value="pair"
                 label="Pair server"
                 testID="pairing-tab-pair"
-                class="flex-1"
+                class={`flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`}
               />
-              <TabsTrigger
+              <HoverTabsTrigger
                 value="peer-links"
                 label="Peer links"
                 testID="pairing-tab-peer-links"
-                class="flex-1"
+                class={`flex-1 h-7 text-xs ${COMPACT_TABS_TRIGGER_CLASS}`}
               />
             </TabsList>
           </Tabs>
         </View>
 
-        <Scroll style={{ maxHeight: 620 }} contentClass="gap-3 p-5 pt-3.5">
+        <Scroll style={{ maxHeight: 620 }} contentClass="gap-5 px-6 pt-4 pb-6">
           <If when={section() === "pair"}>
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                label="Use loopback (127.0.0.1:7319)"
-                onPress={useLoopback}
-                testID="pairing-use-loopback"
-              />
-              <Text class="text-xs text-muted-foreground">
-                Same-machine cgear-server quick start
-              </Text>
-            </View>
-
-            <FieldGroup class="gap-3">
-              <View class="flex-row flex-wrap items-start gap-3">
-                <Field class="flex-1 min-w-0 gap-1.5">
-                  <FieldLabel label="Host IP or address" />
-                  <Input
-                    value={host()}
-                    onChange={({ value }) => host.set(value)}
-                    placeholder="127.0.0.1"
-                    accessibilityLabel="Host IP or address"
-                    testID="pairing-host"
+            <View class="gap-3.5">
+              <Field class="gap-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <FieldLabel label="Paste invite JSON or pairing code" />
+                  <HoverButton
+                    variant="ghost"
+                    size="xs"
+                    label="Use local server (127.0.0.1:7319)"
+                    onPress={useLoopback}
+                    testID="pairing-use-loopback"
+                    class={`h-6 px-2 text-xs font-normal ${GHOST_ACTION_BUTTON_CLASS}`}
                   />
-                </Field>
-                <Field class="w-28 shrink-0 gap-1.5">
-                  <FieldLabel label="Port" />
-                  <Input
-                    value={port()}
-                    onChange={({ value }) => port.set(value)}
-                    placeholder="7319"
-                    accessibilityLabel="Port"
-                    testID="pairing-port"
-                  />
-                </Field>
-              </View>
-
-              <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
-                <View class="flex-row items-center gap-2.5">
-                  <Switch
-                    checked={useTls()}
-                    onCheckedChange={({ checked }) => useTls.set(checked)}
-                    accessibilityLabel="Use TLS"
-                  />
-                  <Text class="text-sm font-medium text-foreground">
-                    Use TLS (https / wss)
-                  </Text>
                 </View>
-                <Badge
-                  variant="outline"
-                  label={`${useTls() ? "https" : "http"}://${host().trim() || "?"}:${port().trim() || "?"}`}
-                />
-              </View>
-
-              <View class="flex-row flex-wrap items-start gap-3">
-                <Field class="flex-1 min-w-0 gap-1.5">
-                  <FieldLabel label="Pairing code" />
-                  <Input
-                    type="password"
-                    value={code()}
-                    onChange={({ value }) => handleCodeChange(value)}
-                    placeholder="One-time invite code or pasted invite JSON"
-                    accessibilityLabel="Pairing code"
-                    onSubmit={() => void submit()}
-                    testID="pairing-code"
-                  />
-                </Field>
-                <Field class="flex-1 min-w-0 gap-1.5">
-                  <FieldLabel label="Device label" />
-                  <Input
-                    value={deviceLabel()}
-                    onChange={({ value }) => deviceLabel.set(value)}
-                    placeholder="My desktop"
-                    accessibilityLabel="Device label"
-                    onSubmit={() => void submit()}
-                    testID="pairing-device-label"
-                  />
-                </Field>
-              </View>
-
-              <Field class="gap-1.5">
-                <FieldLabel label="Server public key (optional)" />
                 <Input
-                  value={serverPublicKey()}
-                  onChange={({ value }) => serverPublicKey.set(value)}
-                  placeholder="X25519 key from invite JSON to pin E2E transport"
-                  accessibilityLabel="Server public key"
+                  value={code()}
+                  onChange={({ value }) => handleCodeChange(value)}
+                  placeholder='{"code":"...","host":"..."} or pairing code'
+                  accessibilityLabel="Paste invite JSON or pairing code"
                   onSubmit={() => void submit()}
-                  testID="pairing-server-public-key"
+                  testID="pairing-code"
+                  class="h-10 font-mono text-sm"
                 />
-                <FieldDescription label="Pin the server's X25519 public key from the invite payload for E2E transport." />
+                <View
+                  testID="pairing-summary"
+                  class="flex-row flex-wrap items-center gap-1.5 px-0.5"
+                >
+                  <UiIcon
+                    name={hasPinnedKey() ? "shieldCheck" : "globe"}
+                    class={`size-3.5 shrink-0 ${
+                      hasPinnedKey()
+                        ? "tint-emerald-600 dark:tint-emerald-400"
+                        : "tint-muted-foreground"
+                    }`}
+                  />
+                  <Text class="font-mono text-xs text-muted-foreground">
+                    {parsedSummary()}
+                  </Text>
+                  <If when={parsedFromPayload()}>
+                    <Text class="text-xs text-emerald-700 dark:text-emerald-400">
+                      · Parsed
+                    </Text>
+                  </If>
+                </View>
               </Field>
-            </FieldGroup>
 
-            <If when={error() !== null}>
-              <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
-                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                <AlertDescription description={error()} />
-              </Alert>
-            </If>
+              <If when={error() !== null}>
+                <Alert variant="destructive" class="flex flex-row items-start gap-2.5 py-2.5">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
+                  <AlertDescription description={error()} class="flex-1 min-w-0 text-xs" />
+                </Alert>
+              </If>
 
-            <View class="flex-row flex-wrap items-center gap-3">
-              <Button
-                variant="default"
-                label={busy() ? "Pairing…" : "Pair and connect"}
-                disabled={busy()}
-                leading={busy() ? <Spinner class="size-4" /> : undefined}
-                onPress={() => void submit()}
-                testID="pairing-submit"
-              />
-              <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
-                {props.registry.credentialStorageCapability.protection === "plaintext"
-                  ? props.registry.credentialStorageCapability.reason
-                  : "The host must be reachable and have an unexpired invite."}
-              </Text>
+              <View class="flex-row flex-wrap items-center justify-between gap-3">
+                <HoverButton
+                  variant="ghost"
+                  label={busy() ? "Pairing…" : "Pair & connect"}
+                  disabled={busy()}
+                  leading={
+                    busy() ? (
+                      <Spinner class="size-3.5" />
+                    ) : (
+                      <UiIcon name="link" class="size-3.5 shrink-0 text-current" />
+                    )
+                  }
+                  onPress={() => void submit()}
+                  testID="pairing-submit"
+                  style={MECHA_CHAMFER_STYLE}
+                  class={`h-9 px-4 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
+                />
+                <Text class="flex-1 min-w-0 text-right text-xs text-muted-foreground">
+                  {props.registry.credentialStorageCapability.protection === "plaintext"
+                    ? "Credentials are stored locally in plain text on this device."
+                    : "Host must be reachable with an unexpired invite."}
+                </Text>
+              </View>
+
+              <Collapsible
+                open={manualOpen()}
+                onOpenChange={({ open }) => manualOpen.set(open)}
+                class="rounded-lg border border-border/70 bg-muted/20"
+              >
+                <HoverCollapsibleTrigger
+                  testID="pairing-manual-toggle"
+                  class="flex-row w-full items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                >
+                  <View class="flex-row items-center gap-2">
+                    <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 text-current" />
+                    <Text class="text-xs font-medium text-current">Manual / Advanced</Text>
+                  </View>
+                  <UiIcon
+                    name={manualOpen() ? "chevronDown" : "chevronRight"}
+                    class="size-3.5 shrink-0 text-current"
+                  />
+                </HoverCollapsibleTrigger>
+                <CollapsibleContent contentClass="gap-3 border-t border-border/60 px-3.5 py-3">
+                  <FieldGroup class="gap-3">
+                    <View class="flex-row flex-wrap items-start gap-3">
+                      <Field class="flex-1 min-w-0 gap-1.5">
+                        <FieldLabel label="Host / IP" />
+                        <Input
+                          value={host()}
+                          onChange={({ value }) => host.set(value)}
+                          placeholder="127.0.0.1"
+                          accessibilityLabel="Host / IP"
+                          testID="pairing-host"
+                          class="font-mono text-sm"
+                        />
+                      </Field>
+                      <Field class="w-28 shrink-0 gap-1.5">
+                        <FieldLabel label="Port" />
+                        <Input
+                          value={port()}
+                          onChange={({ value }) => port.set(value)}
+                          placeholder="7319"
+                          accessibilityLabel="Port"
+                          testID="pairing-port"
+                          class="font-mono text-sm"
+                        />
+                      </Field>
+                    </View>
+
+                    <View class="flex-row items-center justify-between gap-3 py-0.5">
+                      <View class="flex-row items-center gap-2.5">
+                        <Switch
+                          checked={useTls()}
+                          onCheckedChange={({ checked }) => useTls.set(checked)}
+                          accessibilityLabel="Use TLS"
+                        />
+                        <Text class="text-sm text-foreground">Use TLS (https / wss)</Text>
+                      </View>
+                      <Text class="font-mono text-xs text-muted-foreground">
+                        {`${useTls() ? "https" : "http"}://${host().trim() || "?"}:${port().trim() || "?"}`}
+                      </Text>
+                    </View>
+
+                    <Field class="gap-1.5">
+                      <FieldLabel label="Device label" />
+                      <Input
+                        value={deviceLabel()}
+                        onChange={({ value }) => deviceLabel.set(value)}
+                        placeholder={`c-gear (${platform.os})`}
+                        accessibilityLabel="Device label"
+                        onSubmit={() => void submit()}
+                        testID="pairing-device-label"
+                      />
+                    </Field>
+
+                    <Field class="gap-1.5">
+                      <FieldLabel label="Server public key (X25519)" />
+                      <Input
+                        value={serverPublicKey()}
+                        onChange={({ value }) => serverPublicKey.set(value)}
+                        placeholder="Optional key from invite JSON to pin E2E transport"
+                        accessibilityLabel="Server public key"
+                        onSubmit={() => void submit()}
+                        testID="pairing-server-public-key"
+                        class="font-mono text-xs"
+                      />
+                      <FieldDescription label="Automatically filled when pasting an invite JSON payload." />
+                    </Field>
+                  </FieldGroup>
+                </CollapsibleContent>
+              </Collapsible>
             </View>
 
-            <Separator />
-
-            <View class="gap-2.5">
-              <View class="flex-row items-center gap-2">
-                <Text class="flex-1 text-sm font-semibold text-foreground">
+            <View class="gap-2">
+              <View class="flex-row items-center justify-between gap-2 px-0.5">
+                <Text class="text-xs font-medium text-muted-foreground">
                   Paired environments
                 </Text>
-                <Badge
-                  variant="secondary"
-                  label={`${environments().length} saved`}
-                />
+                <Text class="text-xs text-muted-foreground tabular-nums">
+                  {`${environments().length} saved`}
+                </Text>
               </View>
               <If
                 when={environments().length === 0}
                 else={
-                  <View class="gap-2.5">
+                  <View class="overflow-hidden rounded-lg border border-border/80 bg-background/50">
                     <Each of={environments()} key={(saved) => saved.environmentId}>
-                      {(saved) => (
+                      {(saved, index) => (
                         <EnvironmentRow
                           registry={props.registry}
                           saved={saved}
+                          showDivider={index() > 0}
                           onUse={() => props.onOpenChange(false)}
+                          onRePair={() => handleRePair(saved())}
                         />
                       )}
                     </Each>
                   </View>
                 }
               >
-                <Empty class="gap-2 rounded-lg border border-dashed border-border p-4 md:p-4">
-                  <EmptyHeader class="gap-1.5">
-                    <EmptyMedia variant="icon" class="mb-0"><UiIcon name="cloud" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
+                <Empty class="gap-1.5 rounded-lg border border-dashed border-border py-5 px-4 md:p-5">
+                  <EmptyHeader class="gap-1">
+                    <EmptyMedia variant="icon" class="mb-0">
+                      <UiIcon name="cloud" class="size-5 shrink-0 tint-muted-foreground" />
+                    </EmptyMedia>
                     <EmptyTitle title="No servers paired yet" />
-                    <EmptyDescription description="Use loopback or enter the host address and invite code above." />
+                    <EmptyDescription description="Paste an invite payload or use the local server shortcut above." />
                   </EmptyHeader>
                 </Empty>
               </If>
@@ -745,26 +848,28 @@ export function PairingDialog(props: PairingDialogProps) {
           </If>
 
           <If when={section() === "peer-links"}>
-            <View class="gap-4">
-              <View class="flex-row items-center gap-3">
+            <View class="gap-5">
+              <View class="flex-row items-center justify-between gap-3">
                 <View class="flex-1 min-w-0 gap-0.5">
-                  <Text class="text-sm font-semibold text-foreground">Peer links</Text>
+                  <Text class="text-sm font-semibold text-foreground">
+                    {`Linked servers (${peerLinks().length})`}
+                  </Text>
                   <Text class="text-xs text-muted-foreground">
                     {activeEnvironment() !== null
-                      ? `Pair another cgear-server with ${activeEnvironment()?.displayName ?? ""}`
+                      ? `Connected from ${activeEnvironment()?.displayName ?? ""}`
                       : "Select or pair an environment first."}
                   </Text>
                 </View>
                 <HoverButton
                   size="sm"
-                  variant="outline"
+                  variant="ghost"
                   label={peerLinksLoading() ? "Refreshing…" : "Refresh"}
                   disabled={peerLinksLoading()}
                   leading={
                     <UiIcon
                       name="refresh"
                       motion={peerLinksLoading() ? "spin" : undefined}
-                      class="size-3.5 shrink-0 tint-foreground"
+                      class="size-3.5 shrink-0 text-current"
                     />
                   }
                   onPress={() => {
@@ -772,367 +877,386 @@ export function PairingDialog(props: PairingDialogProps) {
                     if (env !== null) void loadPeerLinks(env);
                   }}
                   testID="peer-links-refresh"
+                  class={GHOST_ACTION_BUTTON_CLASS}
                 />
               </View>
 
               <If when={peerLinksError() !== null}>
-                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <Alert variant="destructive" class="flex flex-row items-start gap-2.5 py-2.5">
                   <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                  <AlertDescription description={peerLinksError()} />
+                  <AlertDescription description={peerLinksError()} class="flex-1 min-w-0 text-xs" />
                 </Alert>
               </If>
               <If when={peerError() !== null}>
-                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <Alert variant="destructive" class="flex flex-row items-start gap-2.5 py-2.5">
                   <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                  <AlertDescription description={peerError()} />
+                  <AlertDescription description={peerError()} class="flex-1 min-w-0 text-xs" />
                 </Alert>
               </If>
               <If when={peerWarning() !== null}>
-                <Alert
-                  class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100"
-                >
+                <Alert class="flex flex-row items-start gap-2.5 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100">
                   <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={peerWarning()}
-                    class="text-amber-800 dark:text-amber-200"
+                    class="flex-1 min-w-0 text-xs text-amber-800 dark:text-amber-200"
                   />
                 </Alert>
               </If>
               <If when={peerSuccess() !== null}>
-                <Alert
-                  class="grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
-                >
+                <Alert class="flex flex-row items-start gap-2.5 border-emerald-500/30 bg-emerald-500/10 py-2.5 text-emerald-900 dark:text-emerald-100">
                   <UiIcon name="checkCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={peerSuccess()}
-                    class="text-emerald-800 dark:text-emerald-200"
+                    class="flex-1 min-w-0 text-xs text-emerald-800 dark:text-emerald-200"
                   />
                 </Alert>
               </If>
 
-              <View class="gap-2">
-                <View class="flex-row items-center gap-2">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {`Linked servers (${peerLinks().length})`}
-                  </Text>
-                </View>
-                <If when={peerLinks().length === 0}>
-                  <Empty class="rounded-lg border border-dashed border-border py-5">
-                    <EmptyHeader>
+              <If
+                when={peerLinks().length > 0}
+                else={
+                  <Empty class="rounded-lg border border-dashed border-border py-5 px-4 md:p-5">
+                    <EmptyHeader class="gap-1">
                       <EmptyTitle title="No peer links yet" />
-                      <EmptyDescription description="Link another server below to enable thread handoffs and cross-machine delegation." />
+                      <EmptyDescription description="Link another server below for handoffs and cross-machine delegation." />
                     </EmptyHeader>
                   </Empty>
-                </If>
-                <If when={peerLinks().length > 0}>
-                  <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 pr-1">
-                    <Each of={peerLinks()} key={(link) => link.id}>
-                      {(link) => {
-                        const health = computed(() => classifyPeerLinkHealth(link()));
-                        const bidirectional = computed(() =>
-                          hasReversePeerLink(
-                            props.registry.activeEnvironmentId(),
-                            link(),
-                            (envId) => props.registry.getStore(envId)?.peerLinks() ?? [],
-                          ),
-                        );
-                        const directionLabel = computed(() =>
-                          bidirectional()
-                            ? "Bidirectional ↔"
-                            : `${activeEnvironment()?.displayName ?? "This server"} → ${link().peerName}`,
-                        );
-                        return (
-                          <Card class="py-3 gap-0">
-                            <CardContent class="px-4 flex-row items-center gap-3">
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-sm font-medium text-foreground truncate">
-                                    {link().peerName}
-                                  </Text>
-                                  <Badge
-                                    label={directionLabel()}
-                                    variant="secondary"
-                                  />
-                                  <Badge
-                                    label={runtimeModeLabel(link().maxRuntimeMode)}
-                                    variant="outline"
-                                  />
-                                  <If
-                                    when={health().detail !== null}
-                                    else={
-                                      <Badge
-                                        label={health().label}
-                                        variant="outline"
-                                        class={healthBadgeClass(health().state)}
-                                      />
-                                    }
-                                  >
-                                    <Tooltip
-                                      trigger={
-                                        <View focusable={true}>
-                                          <Badge
-                                            label={health().label}
-                                            variant="outline"
-                                            class={healthBadgeClass(health().state)}
-                                          />
-                                        </View>
-                                      }
-                                    >
-                                      <TooltipContent text={health().detail ?? ""} />
-                                    </Tooltip>
-                                  </If>
-                                </View>
-                                <Text class="text-xs text-muted-foreground truncate">
-                                  {link().peerBaseUrl}
+                }
+              >
+                <View class="overflow-hidden rounded-lg border border-border/80 bg-background/50">
+                  <Each of={peerLinks()} key={(link) => link.id}>
+                    {(link, index) => {
+                      const health = computed(() => classifyPeerLinkHealth(link()));
+                      const bidirectional = computed(() =>
+                        hasReversePeerLink(
+                          props.registry.activeEnvironmentId(),
+                          link(),
+                          (envId) => props.registry.getStore(envId)?.peerLinks() ?? [],
+                        ),
+                      );
+                      const isExpanded = computed(() => expandedPeerId() === link().id);
+                      const isConfirmingRevoke = computed(
+                        () => confirmingRevokeId() === link().id,
+                      );
+                      const isRevoking = computed(() => revokingId() === link().id);
+                      const subtitle = computed(
+                        () =>
+                          `${link().peerBaseUrl} · ${runtimeModeLabel(link().maxRuntimeMode)} · ${health().label}`,
+                      );
+
+                      return (
+                        <View
+                          class="gap-2 px-3.5 py-2.5"
+                          classList={{ "border-t border-border/60": index() > 0 }}
+                        >
+                          <View class="flex-row items-center gap-2.5">
+                            <View
+                              class={`size-2 shrink-0 rounded-full ${healthDotClass(health().state)}`}
+                            />
+                            <View class="flex-1 min-w-0 gap-0.5">
+                              <View class="flex-row items-center gap-1.5">
+                                <Text class="text-sm font-medium text-foreground truncate">
+                                  {link().peerName}
                                 </Text>
-                                <If when={health().detail !== null}>
-                                  <Text class="text-xs text-destructive truncate">
-                                    {health().detail}
-                                  </Text>
-                                </If>
-                                <Text class="text-xs text-muted-foreground truncate">
-                                  {`Token hint: ${link().accessTokenHint}`}
+                                <Text class="text-xs text-muted-foreground">
+                                  {bidirectional() ? "↔" : "→"}
                                 </Text>
                               </View>
-                              <View class="flex-row items-center gap-1.5 shrink-0">
+                              <Text class="text-xs text-muted-foreground truncate">
+                                {subtitle()}
+                              </Text>
+                            </View>
+                            <View class="flex-row items-center gap-1 shrink-0">
+                              <HoverButton
+                                size="xs"
+                                variant="ghost"
+                                label={isExpanded() ? "Hide" : "Details"}
+                                onPress={() =>
+                                  expandedPeerId.set(isExpanded() ? null : link().id)
+                                }
+                                testID={`peer-details-${link().id}`}
+                                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                              />
+                              <UiIconButton
+                                icon="refresh"
+                                iconMotion={probingId() === link().id ? "spin" : undefined}
+                                accessibilityLabel={`Probe ${link().peerName}`}
+                                size="sm"
+                                disabled={
+                                  probingId() !== null || link().revokedAt !== undefined
+                                }
+                                onPress={() => void probePeerLinkRow(link())}
+                                testID={`peer-probe-${link().id}`}
+                              />
+                              <If
+                                when={isConfirmingRevoke()}
+                                else={
+                                  <HoverButton
+                                    size="xs"
+                                    variant="ghost"
+                                    label={isRevoking() ? "Revoking…" : "Revoke"}
+                                    disabled={
+                                      revokingId() !== null || link().revokedAt !== undefined
+                                    }
+                                    onPress={() => confirmingRevokeId.set(link().id)}
+                                    testID={`peer-revoke-${link().id}`}
+                                    class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
+                                  />
+                                }
+                              >
                                 <HoverButton
-                                  size="sm"
-                                  variant="outline"
-                                  label={probingId() === link().id ? "Probing…" : "Probe"}
-                                  disabled={
-                                    probingId() !== null || link().revokedAt !== undefined
-                                  }
+                                  size="xs"
+                                  variant="ghost"
+                                  label="Confirm"
+                                  disabled={revokingId() !== null}
                                   leading={
-                                    <UiIcon
-                                      name="refresh"
-                                      motion={probingId() === link().id ? "spin" : undefined}
-                                      class="size-3.5 shrink-0 tint-foreground"
-                                    />
-                                  }
-                                  onPress={() => void probePeerLinkRow(link())}
-                                  testID={`peer-probe-${link().id}`}
-                                />
-                                <Button
-                                  size="sm"
-                                  variant="destructive"
-                                  label={revokingId() === link().id ? "Revoking…" : "Revoke"}
-                                  disabled={
-                                    revokingId() !== null || link().revokedAt !== undefined
-                                  }
-                                  leading={
-                                    revokingId() === link().id ? (
-                                      <Spinner class="size-3.5" />
-                                    ) : undefined
+                                    isRevoking() ? <Spinner class="size-3" /> : undefined
                                   }
                                   onPress={() => void revokePeerLink(link())}
-                                  testID={`peer-revoke-${link().id}`}
+                                  testID={`peer-revoke-confirm-${link().id}`}
+                                  style={MECHA_CHAMFER_STYLE}
+                                  class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
                                 />
-                              </View>
-                            </CardContent>
-                          </Card>
-                        );
-                      }}
-                    </Each>
-                  </Scroll>
-                </If>
-              </View>
+                                <HoverButton
+                                  size="xs"
+                                  variant="ghost"
+                                  label="Cancel"
+                                  onPress={() => confirmingRevokeId.set(null)}
+                                  class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                                />
+                              </If>
+                            </View>
+                          </View>
 
-              <Card class="py-4 gap-3">
-                <CardContent class="px-4 gap-3">
-                  <Text class="text-sm font-semibold text-foreground">
-                    Link another server
-                  </Text>
-                  <FieldGroup class="gap-3">
-                    <If when={brokerableTargets().length > 0}>
-                      <Field class="gap-1.5">
-                        <FieldLabel label="Target server" />
-                        <Select
-                          items={peerTargetItems()}
-                          value={effectivePeerTargetChoice()}
-                          onValueChange={({ value }) => {
-                            if (value === null) return;
-                            if (value !== effectivePeerTargetChoice()) {
-                              alsoLinkBack.set(false);
-                              peerCode.set("");
-                              peerError.set(null);
-                              peerWarning.set(null);
-                            }
-                            selectedPeerTarget.set(value);
-                          }}
-                          accessibilityLabel="Target server to link"
-                          class="w-full"
-                        />
-                      </Field>
-                    </If>
-
-                    <If
-                      when={
-                        selectedBrokeredTarget() !== null && canBrokerSelectedTarget()
-                      }
-                      else={
-                        <View class="gap-3">
-                          <If
-                            when={
-                              selectedBrokeredTarget() !== null &&
-                              !canBrokerSelectedTarget()
-                            }
-                          >
-                            <Text class="text-xs text-muted-foreground">
-                              {`Your session on ${selectedBrokeredTarget()?.displayName ?? "the target server"} cannot create pairing codes. Enter its address and a one-time invite code manually.`}
+                          <If when={health().detail !== null && !isExpanded()}>
+                            <Text class="pl-4.5 text-xs text-destructive truncate">
+                              {health().detail}
                             </Text>
                           </If>
-                          <View class="flex-row flex-wrap items-start gap-3">
-                            <Field class="flex-1 min-w-0">
-                              <FieldLabel label="Peer host" />
-                              <Input
-                                value={peerHost()}
-                                onChange={({ value }) => peerHost.set(value)}
-                                placeholder="127.0.0.1"
-                                accessibilityLabel="Peer host"
-                                testID="peer-host"
-                              />
-                            </Field>
-                            <Field class="w-28 shrink-0">
-                              <FieldLabel label="Port" />
-                              <Input
-                                value={peerPort()}
-                                onChange={({ value }) => peerPort.set(value)}
-                                placeholder="7319"
-                                accessibilityLabel="Peer port"
-                                testID="peer-port"
-                              />
-                            </Field>
-                          </View>
-                          <View class="flex-row flex-wrap items-start gap-3">
-                            <Field class="flex-1 min-w-0">
-                              <FieldLabel label="Pairing code" />
-                              <Input
-                                type="password"
-                                value={peerCode()}
-                                onChange={({ value }) => peerCode.set(value)}
-                                placeholder="One-time invite from the peer"
-                                accessibilityLabel="Peer pairing code"
-                                onSubmit={() => void pairPeer()}
-                                testID="peer-code"
-                              />
-                            </Field>
-                            <Field class="flex-1 min-w-0">
-                              <FieldLabel label="Label (optional)" />
-                              <Input
-                                value={peerLabel()}
-                                onChange={({ value }) => peerLabel.set(value)}
-                                placeholder="Peer display name"
-                                accessibilityLabel="Peer label"
-                                testID="peer-label"
-                              />
-                            </Field>
-                          </View>
-                          <View class="flex-row items-center gap-2">
-                            <Switch
-                              checked={peerUseTls()}
-                              onCheckedChange={({ checked }) => peerUseTls.set(checked)}
-                              accessibilityLabel="Use TLS for peer link"
-                            />
-                            <Text class="text-sm text-foreground">Use TLS</Text>
-                          </View>
+
+                          <If when={isExpanded()}>
+                            <View class="ml-4.5 gap-1 rounded-md bg-muted/40 px-3 py-2">
+                              <Text class="text-xs text-muted-foreground">
+                                {bidirectional()
+                                  ? `Bidirectional link between ${activeEnvironment()?.displayName ?? "this server"} and ${link().peerName}.`
+                                  : `One-way link: ${activeEnvironment()?.displayName ?? "this server"} → ${link().peerName}.`}
+                              </Text>
+                              <Text class="font-mono text-xs text-muted-foreground select-text">
+                                {`Token hint: ${link().accessTokenHint}`}
+                              </Text>
+                              <If when={health().detail !== null}>
+                                <Text class="text-xs text-destructive select-text">
+                                  {health().detail}
+                                </Text>
+                              </If>
+                            </View>
+                          </If>
                         </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
+
+              <View class="gap-3 rounded-lg border border-border/80 bg-muted/15 p-4">
+                <Text class="text-sm font-semibold text-foreground">
+                  Link another server
+                </Text>
+                <FieldGroup class="gap-3">
+                  <If when={brokerableTargets().length > 0}>
+                    <Field class="gap-1.5">
+                      <FieldLabel label="Target server" />
+                      <Select
+                        items={peerTargetItems()}
+                        value={effectivePeerTargetChoice()}
+                        onValueChange={({ value }) => {
+                          if (value === null) return;
+                          if (value !== effectivePeerTargetChoice()) {
+                            alsoLinkBack.set(false);
+                            peerCode.set("");
+                            peerError.set(null);
+                            peerWarning.set(null);
+                          }
+                          selectedPeerTarget.set(value);
+                          if (value === MANUAL_PEER_CHOICE) {
+                            peerManualOpen.set(true);
+                          }
+                        }}
+                        accessibilityLabel="Target server to link"
+                        class="w-full"
+                      />
+                    </Field>
+                  </If>
+
+                  <Field class="gap-1.5">
+                    <FieldLabel label="Maximum permission" />
+                    <Select
+                      items={PEER_MODE_ITEMS}
+                      value={peerMode()}
+                      onValueChange={({ value }) => {
+                        if (
+                          value !== null &&
+                          RUNTIME_MODES.includes(value as RuntimeMode)
+                        ) {
+                          peerMode.set(value as RuntimeMode);
+                        }
+                      }}
+                      accessibilityLabel="Maximum permission for peer link"
+                      class="w-full"
+                    />
+                  </Field>
+
+                  <If
+                    when={
+                      selectedBrokeredTarget() !== null &&
+                      canBrokerSelectedTarget() &&
+                      linkBackOffer() !== null
+                    }
+                  >
+                    <If
+                      when={linkBackOffer()?.offered === true}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          {`One-way only: ${
+                            linkBackOffer()?.offered === false
+                              ? (linkBackOffer() as { offered: false; reason: string }).reason
+                              : ""
+                          }`}
+                        </Text>
                       }
                     >
-                      <View class="gap-2 rounded-md border border-border bg-muted/30 p-3">
-                        <Text class="text-xs text-muted-foreground">
-                          {`This client will automatically mint a short-lived (60s) one-time invite on ${selectedBrokeredTarget()?.displayName ?? "the target server"} and pass it directly. The code is never displayed, stored, or logged.`}
+                      <View class="flex-row items-center gap-2.5">
+                        <Checkbox
+                          checked={alsoLinkBack()}
+                          disabled={peerBusy()}
+                          onCheckedChange={({ checked }) => alsoLinkBack.set(checked)}
+                          accessibilityLabel="Also link back"
+                          testID="peer-also-link-back"
+                        />
+                        <Text class="text-sm text-foreground">
+                          Also link back (bidirectional)
                         </Text>
-                        <Field class="gap-1.5">
+                      </View>
+                    </If>
+                  </If>
+
+                  <If
+                    when={
+                      selectedBrokeredTarget() !== null && canBrokerSelectedTarget()
+                    }
+                  >
+                    <Text class="text-xs text-muted-foreground">
+                      {`Mints a 60s one-time invite on ${selectedBrokeredTarget()?.displayName ?? "the target"} without exposing or storing the code.`}
+                    </Text>
+                  </If>
+
+                  <If
+                    when={
+                      selectedBrokeredTarget() !== null && !canBrokerSelectedTarget()
+                    }
+                  >
+                    <Text class="text-xs text-muted-foreground">
+                      {`Your session on ${selectedBrokeredTarget()?.displayName ?? "the target"} cannot mint invites. Use Manual entry below.`}
+                    </Text>
+                  </If>
+
+                  <Collapsible
+                    open={peerManualOpen()}
+                    onOpenChange={({ open }) => peerManualOpen.set(open)}
+                    class="rounded-md border border-border/60 bg-background/60"
+                  >
+                    <HoverCollapsibleTrigger
+                      testID="peer-manual-toggle"
+                      class="flex-row w-full items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <Text class="text-xs font-medium text-current">Manual entry</Text>
+                      <UiIcon
+                        name={peerManualOpen() ? "chevronDown" : "chevronRight"}
+                        class="size-3.5 shrink-0 text-current"
+                      />
+                    </HoverCollapsibleTrigger>
+                    <CollapsibleContent contentClass="gap-3 border-t border-border/60 px-3 py-3">
+                      <View class="flex-row flex-wrap items-start gap-3">
+                        <Field class="flex-1 min-w-0 gap-1.5">
+                          <FieldLabel label="Peer host" />
+                          <Input
+                            value={peerHost()}
+                            onChange={({ value }) => peerHost.set(value)}
+                            placeholder="127.0.0.1"
+                            accessibilityLabel="Peer host"
+                            testID="peer-host"
+                            class="font-mono text-sm"
+                          />
+                        </Field>
+                        <Field class="w-28 shrink-0 gap-1.5">
+                          <FieldLabel label="Port" />
+                          <Input
+                            value={peerPort()}
+                            onChange={({ value }) => peerPort.set(value)}
+                            placeholder="7319"
+                            accessibilityLabel="Peer port"
+                            testID="peer-port"
+                            class="font-mono text-sm"
+                          />
+                        </Field>
+                      </View>
+                      <View class="flex-row flex-wrap items-start gap-3">
+                        <Field class="flex-1 min-w-0 gap-1.5">
+                          <FieldLabel label="Pairing code" />
+                          <Input
+                            value={peerCode()}
+                            onChange={({ value }) => peerCode.set(value)}
+                            placeholder="One-time invite from the peer"
+                            accessibilityLabel="Peer pairing code"
+                            onSubmit={() => void pairPeer()}
+                            testID="peer-code"
+                            class="font-mono text-sm"
+                          />
+                        </Field>
+                        <Field class="flex-1 min-w-0 gap-1.5">
                           <FieldLabel label="Label (optional)" />
                           <Input
                             value={peerLabel()}
                             onChange={({ value }) => peerLabel.set(value)}
-                            placeholder={
-                              selectedBrokeredTarget()?.displayName ?? "Peer display name"
-                            }
+                            placeholder="Peer display name"
                             accessibilityLabel="Peer label"
                             testID="peer-label"
                           />
                         </Field>
                       </View>
-                    </If>
+                      <View class="flex-row items-center gap-2">
+                        <Switch
+                          checked={peerUseTls()}
+                          onCheckedChange={({ checked }) => peerUseTls.set(checked)}
+                          accessibilityLabel="Use TLS for peer link"
+                        />
+                        <Text class="text-sm text-foreground">Use TLS</Text>
+                      </View>
+                    </CollapsibleContent>
+                  </Collapsible>
+                </FieldGroup>
 
-                    <Field class="gap-1.5">
-                      <FieldLabel label="Maximum permission" />
-                      <Select
-                        items={PEER_MODE_ITEMS}
-                        value={peerMode()}
-                        onValueChange={({ value }) => {
-                          if (
-                            value !== null &&
-                            RUNTIME_MODES.includes(value as RuntimeMode)
-                          ) {
-                            peerMode.set(value as RuntimeMode);
-                          }
-                        }}
-                        accessibilityLabel="Maximum permission for peer link"
-                        class="w-full"
-                      />
-                      <FieldDescription label="Defaults to Approval required (least privilege)." />
-                    </Field>
-
-                    <If
-                      when={
-                        selectedBrokeredTarget() !== null &&
-                        canBrokerSelectedTarget() &&
-                        linkBackOffer() !== null
-                      }
-                    >
-                      <If
-                        when={linkBackOffer()?.offered === true}
-                        else={
-                          <Text class="text-xs text-muted-foreground">
-                            {`One-way only: ${
-                              linkBackOffer()?.offered === false
-                                ? (linkBackOffer() as { offered: false; reason: string }).reason
-                                : ""
-                            }`}
-                          </Text>
-                        }
-                      >
-                        <View class="flex-row items-start gap-2.5 pt-0.5">
-                          <Checkbox
-                            checked={alsoLinkBack()}
-                            disabled={peerBusy()}
-                            onCheckedChange={({ checked }) => alsoLinkBack.set(checked)}
-                            accessibilityLabel="Also link back (bidirectional)"
-                            testID="peer-also-link-back"
-                          />
-                          <View class="flex-1 min-w-0 gap-0.5">
-                            <Text class="text-sm font-medium text-foreground">
-                              Also link back (bidirectional)
-                            </Text>
-                            <Text class="text-xs text-muted-foreground">
-                              {`Also allow ${selectedBrokeredTarget()?.displayName ?? "the target"} to launch and message threads on ${activeEnvironment()?.displayName ?? "this server"}.`}
-                            </Text>
-                          </View>
-                        </View>
-                      </If>
-                    </If>
-                  </FieldGroup>
-                  <View class="flex-row flex-wrap items-center gap-3 pt-1">
-                    <Button
-                      variant="default"
-                      label={peerBusy() ? "Linking server…" : "Link server"}
-                      disabled={
-                        peerBusy() || props.registry.activeEnvironmentId() === null
-                      }
-                      leading={peerBusy() ? <Spinner class="size-4" /> : undefined}
-                      onPress={() => void pairPeer()}
-                      testID="peer-pair-submit"
-                    />
-                    <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
-                      Links this environment with another cgear-server. Revoke a link at
-                      any time.
-                    </Text>
-                  </View>
-                </CardContent>
-              </Card>
+                <View class="flex-row items-center gap-3 pt-0.5">
+                  <HoverButton
+                    variant="ghost"
+                    label={peerBusy() ? "Linking…" : "Link server"}
+                    disabled={
+                      peerBusy() || props.registry.activeEnvironmentId() === null
+                    }
+                    leading={
+                      peerBusy() ? (
+                        <Spinner class="size-3.5" />
+                      ) : (
+                        <UiIcon name="link" class="size-3.5 shrink-0 text-current" />
+                      )
+                    }
+                    onPress={() => void pairPeer()}
+                    testID="peer-pair-submit"
+                    style={MECHA_CHAMFER_STYLE}
+                    class={`h-8 px-3.5 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
+                  />
+                </View>
+              </View>
             </View>
           </If>
         </Scroll>
@@ -1144,11 +1268,14 @@ export function PairingDialog(props: PairingDialogProps) {
 interface EnvironmentRowProps {
   registry: ClientRegistry;
   saved: Accessor<SavedEnvironment>;
+  showDivider: boolean;
   onUse: () => void;
+  onRePair: () => void;
 }
 
 function EnvironmentRow(props: EnvironmentRowProps) {
   const busy = signal(false);
+  const confirmingForget = signal(false);
   const rowError = signal<string | null>(null);
 
   const connection = computed(() => props.registry.getConnection(props.saved().environmentId));
@@ -1173,6 +1300,7 @@ function EnvironmentRow(props: EnvironmentRowProps) {
 
   const forget = async () => {
     if (busy()) return;
+    confirmingForget.set(false);
     busy.set(true);
     rowError.set(null);
     try {
@@ -1185,74 +1313,103 @@ function EnvironmentRow(props: EnvironmentRowProps) {
   };
 
   return (
-    <Card class="py-3.5 gap-0">
-      <CardContent class="px-4 gap-2.5">
-        <View class="flex-row items-center gap-2">
-          <View class="flex-1 min-w-0 gap-0.5">
-            <View class="flex-row items-center gap-2">
-              <Text class="text-sm font-medium text-foreground truncate">
-                {props.saved().displayName}
-              </Text>
-              <If when={isActive()}>
-                <Badge label="Active" variant="default" />
-              </If>
-            </View>
-            <Text class="text-xs text-muted-foreground truncate">
-              {formatHostPort(props.saved())}
+    <View
+      testID={`pairing-env-row-${props.saved().environmentId}`}
+      class="gap-1.5 px-3.5 py-2.5"
+      classList={{ "border-t border-border/60": props.showDivider }}
+    >
+      <View class="flex-row items-center gap-2.5">
+        <View class={`size-2 shrink-0 rounded-full ${statusDotClass(meta().tone)}`} />
+        <View class="flex-1 min-w-0 gap-0.5">
+          <View class="flex-row items-center gap-2">
+            <Text class="text-sm font-medium text-foreground truncate">
+              {props.saved().displayName}
             </Text>
+            <If when={isActive()}>
+              <Badge label="Active" variant="secondary" />
+            </If>
           </View>
-          <Badge
-            label={meta().label}
-            variant={statusBadgeProps(meta().tone).variant}
-            class={statusBadgeProps(meta().tone).class}
-          />
+          <Text class="text-xs text-muted-foreground truncate">
+            {`${formatHostPort(props.saved())} · ${meta().label}`}
+          </Text>
         </View>
-
-        <If when={lastError()}>
-          {(message) => (
-            <Text class="text-xs text-destructive select-text">{message()}</Text>
-          )}
-        </If>
-
-        <If when={connectionState() === "auth_error"}>
-          <Alert
-            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100 py-2"
-          >
-            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-            <AlertDescription
-              description="This device session was rejected or revoked. Forget the server and pair again with a fresh invite code."
-              class="text-xs text-amber-800 dark:text-amber-200"
+        <View class="flex-row items-center gap-1 shrink-0">
+          <If when={!confirmingForget()}>
+            <If when={!isActive()}>
+              <HoverButton
+                size="xs"
+                variant="ghost"
+                label="Switch"
+                onPress={useEnvironment}
+                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+              />
+            </If>
+            <If
+              when={connectionState() === "auth_error"}
+              else={
+                <HoverButton
+                  size="xs"
+                  variant="ghost"
+                  label="Reconnect"
+                  onPress={reconnect}
+                  class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                />
+              }
+            >
+              <HoverButton
+                size="xs"
+                variant="ghost"
+                label="Re-pair"
+                onPress={props.onRePair}
+                style={MECHA_CHAMFER_STYLE}
+                class={`h-7 px-2.5 text-xs font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
+              />
+            </If>
+            <HoverButton
+              size="xs"
+              variant="ghost"
+              label={busy() ? "Forgetting…" : "Forget"}
+              disabled={busy()}
+              onPress={() => confirmingForget.set(true)}
+              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
             />
-          </Alert>
-        </If>
-
-        <View class="flex-row flex-wrap items-center gap-2">
-          <If when={!isActive()}>
-            <Button size="sm" variant="default" label="Use this server" onPress={useEnvironment} />
           </If>
-          <Button
-            size="sm"
-            variant="outline"
-            label="Reconnect"
-            disabled={connectionState() === "auth_error"}
-            onPress={reconnect}
-          />
-          <Button
-            size="sm"
-            variant="ghost"
-            label={busy() ? "Forgetting…" : "Forget"}
-            disabled={busy()}
-            onPress={() => void forget()}
-          />
+          <If when={confirmingForget()}>
+            <HoverButton
+              size="xs"
+              variant="ghost"
+              label="Confirm forget"
+              disabled={busy()}
+              onPress={() => void forget()}
+              style={MECHA_CHAMFER_STYLE}
+              class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
+            />
+            <HoverButton
+              size="xs"
+              variant="ghost"
+              label="Cancel"
+              onPress={() => confirmingForget.set(false)}
+              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+            />
+          </If>
         </View>
+      </View>
 
-        <If when={rowError() !== null}>
-          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
-            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-            <AlertDescription description={rowError()} class="text-xs" />
-          </Alert>
-        </If>
-      </CardContent>
-    </Card>
+      <If when={lastError()}>
+        {(message) => (
+          <Text class="pl-4.5 text-xs text-destructive select-text">{message()}</Text>
+        )}
+      </If>
+
+      <If when={connectionState() === "auth_error" && lastError() === null}>
+        <Text class="pl-4.5 text-xs text-amber-700 dark:text-amber-300">
+          Session rejected or revoked. Re-pair with a fresh invite code.
+        </Text>
+      </If>
+
+      <If when={rowError() !== null}>
+        <Text class="pl-4.5 text-xs text-destructive select-text">{rowError()}</Text>
+      </If>
+    </View>
   );
 }

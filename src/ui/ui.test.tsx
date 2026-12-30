@@ -58,7 +58,7 @@ const pairingResponse = {
   },
 };
 
-test("pairing dialog validates and pairs over direct IP", async () => {
+test("pairing dialog parses invite payloads, toggles manual fields, and confirms forget", async () => {
   let failPairing = true;
   const app = await open("../App.tsx", {
     platform: "linux",
@@ -79,10 +79,36 @@ test("pairing dialog validates and pairs over direct IP", async () => {
   try {
     await app.waitFor("id:pairing-use-loopback");
     expect(app.texts()).toContain("Pair a server");
+    // Manual fields stay collapsed by default until opened.
+    expect(app.shows("id:pairing-host")).toBe(false);
+
+    // Pasting invite JSON populates host/port/key and updates the summary line.
+    await app.type(
+      "id:pairing-code",
+      JSON.stringify({
+        code: "invite-123",
+        host: "192.168.1.25",
+        port: 7320,
+        serverPublicKey: "pk-test-xyz",
+      }),
+    );
+    await app.waitUntil(() =>
+      app.texts("id:pairing-summary").join(" ").includes("192.168.1.25:7320"),
+    );
+    expect(app.texts("id:pairing-summary").join(" ")).toContain("E2E key pinned");
+
+    // Loopback shortcut resets the target to 127.0.0.1:7319.
     await app.press("id:pairing-use-loopback");
+    await app.waitUntil(() =>
+      app.texts("id:pairing-summary").join(" ").includes("http://127.0.0.1:7319"),
+    );
+
+    // Manual / Advanced reveals host and port inputs with parsed values.
+    await app.press("id:pairing-manual-toggle");
+    await app.waitFor("id:pairing-host");
     expect(app.value("id:pairing-host")).toBe("127.0.0.1");
     expect(app.value("id:pairing-port")).toBe("7319");
-    await app.type("id:pairing-code", "invite-123");
+
     await app.press("id:pairing-submit");
     await app.waitUntil(() =>
       app.texts().some((text) => text.includes("Pairing was rejected")),
@@ -99,8 +125,11 @@ test("pairing dialog validates and pairs over direct IP", async () => {
     expect(app.texts()).toContain("1 saved");
     expect(app.texts()).toContain("Reconnect");
     expect(app.texts()).toContain("Forget");
-    await app.type("id:pairing-code", "invite-2");
+    // Forgetting requires confirmation before removing the environment.
     await app.press("text:Forget");
+    await app.waitFor("text:Confirm forget");
+    expect(app.texts()).toContain("1 saved");
+    await app.press("text:Confirm forget");
     await app.waitUntil(() => app.texts().some((t) => t.includes("No servers paired yet")));
     expect(app.texts()).toContain("No server paired");
   } finally {
