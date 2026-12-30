@@ -81,6 +81,10 @@ function EnvironmentsSessionsFixture() {
   const historyFetches = signal(0);
   const purgeCalls = signal(0);
   const inviteCalls = signal<string[]>([]);
+  const lastPrefill = signal("");
+  const viewEnvId = signal("env-1");
+  const env3EndpointsResolved = signal(false);
+  let resolveEnv3Endpoints: (() => void) | null = null;
 
   const mockEnvironments = [
     {
@@ -101,6 +105,24 @@ function EnvironmentsSessionsFixture() {
       useTls: false,
       maxRuntimeMode: "approval-required" as const,
       sessionId: "sess-other-box",
+    },
+    {
+      environmentId: "env-3",
+      displayName: "Revoked Box",
+      host: "10.0.0.99",
+      port: 7443,
+      useTls: true,
+      maxRuntimeMode: "full-access" as const,
+      sessionId: "sess-revoked-box",
+    },
+    {
+      environmentId: "env-4",
+      displayName: "Build Box",
+      host: "10.0.0.50",
+      port: 7319,
+      useTls: false,
+      maxRuntimeMode: "full-access" as const,
+      sessionId: "sess-build-box",
     },
   ];
 
@@ -134,14 +156,93 @@ function EnvironmentsSessionsFixture() {
     peerLinks: () => [],
   };
 
+  const env3Store = {
+    connectionState: () => "auth_error",
+    lastError: () => null,
+    descriptor: () => ({
+      environmentId: "env-3",
+      name: "Revoked Box",
+      version: "0.9.0",
+      protocolVersion: 1,
+      listenAddr: "10.0.0.99:7443",
+      requiresPairing: true,
+      providers: [],
+    }),
+    peerLinks: () => [],
+  };
+
+  const env4Store = {
+    connectionState: () => "connected",
+    lastError: () => null,
+    descriptor: () => ({
+      environmentId: "env-4",
+      name: "Build Box",
+      version: "0.9.1",
+      protocolVersion: 1,
+      listenAddr: "10.0.0.50:7319",
+      requiresPairing: true,
+      providers: [],
+    }),
+    peerLinks: () => [],
+  };
+
   const mockRegistry = {
     environments: () => mockEnvironments,
     activeEnvironmentId: () => "env-2",
     activeStore: () => env2Store,
-    getStore: (envId: string) => (envId === "env-1" ? env1Store : envId === "env-2" ? env2Store : null),
+    hasSessionScope: () => true,
+    getStore: (envId: string) =>
+      envId === "env-1"
+        ? env1Store
+        : envId === "env-2"
+          ? env2Store
+          : envId === "env-3"
+            ? env3Store
+            : envId === "env-4"
+              ? env4Store
+              : null,
     getConnection: (envId: string) => {
-      const store = envId === "env-1" ? env1Store : envId === "env-2" ? env2Store : null;
+      const store =
+        envId === "env-1"
+          ? env1Store
+          : envId === "env-2"
+            ? env2Store
+            : envId === "env-3"
+              ? env3Store
+              : envId === "env-4"
+                ? env4Store
+                : null;
       return store ? { store } : null;
+    },
+    refreshPeerLinks: async () => undefined,
+    fetchAdvertisedEndpoints: async (envId: string) => {
+      if (envId === "env-1") {
+        return {
+          endpoints: [
+            {
+              label: "Tailscale",
+              kind: "tailscale" as const,
+              url: "http://100.64.0.1:7319",
+              tls: false,
+            },
+          ],
+        };
+      }
+      if (envId === "env-3" && !env3EndpointsResolved()) {
+        await new Promise<void>((resolve) => {
+          resolveEnv3Endpoints = resolve;
+        });
+      }
+      return {
+        endpoints: [
+          {
+            label: "Loopback",
+            kind: "loopback" as const,
+            url: "http://127.0.0.1:7443",
+            tls: false,
+          },
+        ],
+      };
     },
     createPairingInvite: async (envId: string): Promise<CreateInviteResponse> => {
       inviteCalls.update((list) => [...list, envId]);
@@ -170,11 +271,33 @@ function EnvironmentsSessionsFixture() {
         <Text testID="fixture-purge-calls">{String(purgeCalls())}</Text>
         <Text testID="fixture-revoked-ids">{revokedIds().join(",")}</Text>
         <Text testID="fixture-invite-calls">{inviteCalls().join(",")}</Text>
+        <Text testID="fixture-last-prefill">{lastPrefill()}</Text>
+        <Text
+          testID="fixture-switch-env-3"
+          role="button"
+          focusable
+          onPress={() => viewEnvId.set("env-3")}
+        >
+          Switch to env-3
+        </Text>
+        <Text
+          testID="fixture-resolve-env-3"
+          role="button"
+          focusable
+          onPress={() => {
+            env3EndpointsResolved.set(true);
+            resolveEnv3Endpoints?.();
+            resolveEnv3Endpoints = null;
+          }}
+        >
+          Resolve env-3
+        </Text>
         <EnvironmentsSessionsSection
           registry={mockRegistry}
-          activeEnvironmentId="env-1"
+          activeEnvironmentId={viewEnvId()}
           currentSessionId="sess-self"
           open={true}
+          onOpenPairing={(prefill) => lastPrefill.set(JSON.stringify(prefill ?? null))}
           endpoints={[
             {
               label: "Loopback",

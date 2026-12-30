@@ -13,6 +13,7 @@ import {
 
 import type { CreateInviteResponse, EnvironmentId } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { activeThemeStyle, statusMarkStyle } from "./cgearTheme";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { UiIcon, UiIconButton } from "./icons";
@@ -44,7 +45,7 @@ export function formatServerInviteJson(
   if (server) {
     payload.host = server.host;
     payload.port = server.port;
-    if (server.useTls) payload.useTls = true;
+    payload.useTls = Boolean(server.useTls);
   }
   const serverPublicKey = invite.serverPublicKey?.trim() || server?.serverPublicKey?.trim();
   if (serverPublicKey) payload.serverPublicKey = serverPublicKey;
@@ -53,7 +54,7 @@ export function formatServerInviteJson(
 
 export interface PairedServersCardProps {
   registry: ClientRegistry;
-  onOpenPairing?: () => void;
+  onOpenPairing?: (prefill?: LinkedPairingPrefill) => void;
 }
 
 export function PairedServersCard(props: PairedServersCardProps) {
@@ -86,7 +87,16 @@ export function PairedServersCard(props: PairedServersCardProps) {
                   registry={props.registry}
                   saved={saved}
                   showDivider={index() > 0}
-                  onRePair={() => props.onOpenPairing?.()}
+                  onRePair={() => {
+                    const current = saved();
+                    props.onOpenPairing?.({
+                      environmentId: current.environmentId,
+                      label: current.displayName,
+                      host: current.host,
+                      port: current.port,
+                      useTls: Boolean(current.useTls),
+                    });
+                  }}
                 />
               )}
             </Each>
@@ -392,6 +402,7 @@ function PairedServerRow(props: PairedServerRowProps) {
                   variant="primary"
                   label="Re-pair"
                   onPress={props.onRePair}
+                  testID={`pairing-env-repair-${props.saved().environmentId}`}
                 />
               </If>
               <UiButton

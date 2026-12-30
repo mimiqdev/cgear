@@ -22,6 +22,7 @@ import {
 import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TopicId, TurnItemId } from "../contracts";
 import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
 import { clientRegistry, desktopUpdater as defaultDesktopUpdater } from "../runtime";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import {
   createNavigationFocusMemory,
   detectNavigationFocusHint,
@@ -812,8 +813,9 @@ export function Workspace(props: WorkspaceProps) {
     }
   };
 
-  const openPairingDialog = () => {
+  const openPairingDialog = (prefill?: LinkedPairingPrefill) => {
     closeOverlaysForDialog();
+    remotePairingPrefill.set(prefill ?? null);
     pairingOpen.set(true);
   };
 
@@ -2304,9 +2306,9 @@ export function Workspace(props: WorkspaceProps) {
           titleBarRightInset={computeTitleBarInsets(paneTitleBar(), true).headerRightInset}
           onOpenAddProject={openAddProject}
           onClose={closeSettings}
-          onOpenPairing={() => {
+          onOpenPairing={(prefill) => {
             closeSettings();
-            openPairingDialog();
+            openPairingDialog(prefill);
           }}
         />
       </If>
@@ -2466,7 +2468,7 @@ export function Workspace(props: WorkspaceProps) {
           registry={registry}
           open={commandPaletteOpen()}
           onOpenChange={(open) => commandPaletteOpen.set(open)}
-          onOpenPairing={openPairingDialog}
+          onOpenPairing={() => openPairingDialog()}
           onToggleInspector={toggleInspector}
           onOpenSettings={openGeneralSettings}
           onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}

@@ -23,8 +23,9 @@ import type {
   ServerUpdateStatus,
   UpdateChannel,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import { DEFAULT_APP_VERSION } from "../runtime/desktopUpdater";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   HoverCollapsibleTrigger,
@@ -32,7 +33,7 @@ import {
   UiIcon,
 } from "./icons";
 import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
-import { PairedServersCard } from "./PairedServersCard";
+import { PairedServersCard, formatServerInviteJson } from "./PairedServersCard";
 import { PeerLinksPanel } from "./PeerLinksPanel";
 import { UiButton, UiSelect, UiTooltip } from "./primitives";
 import {
@@ -88,13 +89,16 @@ export interface EnvironmentsSessionsSectionProps {
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
-  onOpenPairing?: () => void;
+  onOpenPairing?: (prefill?: LinkedPairingPrefill) => void;
 }
 
-function formatInvitePairingPayload(invite: CreateInviteResponse): string | null {
+function formatInvitePairingPayload(
+  invite: CreateInviteResponse,
+  server?: Pick<SavedEnvironment, "host" | "port" | "useTls" | "serverPublicKey"> | null,
+): string | null {
   const serverPublicKey = invite.serverPublicKey?.trim();
   if (!serverPublicKey) return null;
-  return JSON.stringify({ code: invite.code, serverPublicKey });
+  return formatServerInviteJson(invite, server ?? undefined);
 }
 
 export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionProps) {
@@ -657,11 +661,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
   const copyInvitePayload = async (invite: CreateInviteResponse) => {
     resetInviteCopyStatus();
-    const payload = formatInvitePairingPayload(invite) ?? invite.code;
+    const formatted = formatInvitePairingPayload(invite, activeServer());
+    const payload = formatted ?? invite.code;
     try {
       const ok = await copyTextToClipboard(payload);
       inviteCopyStatus.set(ok ? "copied" : "failed");
-      if (ok) toast.success(formatInvitePairingPayload(invite) ? "Invite JSON copied" : "Invite code copied");
+      if (ok) toast.success(formatted ? "Invite JSON copied" : "Invite code copied");
       else toast.error("Failed to copy invite");
     } catch {
       inviteCopyStatus.set("failed");
@@ -949,7 +954,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
       <If
         when={props.activeEnvironmentId !== null}
-        else={<NoServerNotice onOpenPairing={props.onOpenPairing} />}
+        else={<NoServerNotice onOpenPairing={props.onOpenPairing ? () => props.onOpenPairing?.() : undefined} />}
       >
         <View class="gap-5">
           <If when={activeServer()}>
@@ -1383,7 +1388,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
               <If when={generatedInvite()}>
                 {(invite) => {
-                  const jsonPayload = () => formatInvitePairingPayload(invite());
+                  const jsonPayload = () => formatInvitePairingPayload(invite(), activeServer());
                   return (
                     <View class="border-t border-border/60 px-6 pb-5 pt-4">
                       <View

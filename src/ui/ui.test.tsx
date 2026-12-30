@@ -60,12 +60,14 @@ const pairingResponse = {
 
 test("pairing dialog parses invite payloads, toggles manual fields, and confirms forget", async () => {
   let failPairing = true;
+  let pairingRequests = 0;
   const app = await open("../App.tsx", {
     platform: "linux",
     width: 1200,
     height: 800,
     network: {
       "POST http://127.0.0.1:7319/api/pairing/exchange": () => {
+        pairingRequests += 1;
         if (failPairing) {
           return {
             status: 401,
@@ -86,22 +88,23 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
     expect(app.shows("id:pairing-host")).toBe(false);
     expect(app.texts()).not.toContain("Paired servers");
 
-    // Pasting invite JSON populates host/port/key and updates the summary line.
+    // Pasting invite JSON populates host/port/tls/key and updates the summary line.
     await app.type(
       "id:pairing-code",
       JSON.stringify({
         code: "invite-123",
         host: "192.168.1.25",
         port: 7320,
+        useTls: true,
         serverPublicKey: "pk-test-xyz",
       }),
     );
     await app.waitUntil(() =>
-      app.texts("id:pairing-summary").join(" ").includes("192.168.1.25:7320"),
+      app.texts("id:pairing-summary").join(" ").includes("https://192.168.1.25:7320"),
     );
     expect(app.texts("id:pairing-summary").join(" ")).toContain("E2E key pinned");
 
-    // Pasting a payload without serverPublicKey clears the previously pinned key.
+    // Pasting a payload without serverPublicKey or useTls clears both (defaults useTls to false).
     await app.clear("id:pairing-code");
     await app.type(
       "id:pairing-code",
@@ -112,9 +115,28 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
       }),
     );
     await app.waitUntil(() =>
-      app.texts("id:pairing-summary").join(" ").includes("10.0.0.9:7321"),
+      app.texts("id:pairing-summary").join(" ").includes("http://10.0.0.9:7321"),
     );
     expect(app.texts("id:pairing-summary").join(" ")).not.toContain("E2E key pinned");
+
+    // Clearing Paste Invite leaves no stale summary and blocks empty submit without hitting network.
+    await app.clear("id:pairing-code");
+    await app.waitUntil(() =>
+      app.texts("id:pairing-summary").join(" ").includes("Paste an invite JSON payload"),
+    );
+    await app.press("id:pairing-submit");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Paste an invite JSON payload or pairing URL")),
+    );
+    expect(pairingRequests).toBe(0);
+
+    // Invalid Paste Invite input shows a validation error instead of submitting stale manual fields.
+    await app.type("id:pairing-code", "not-valid-invite");
+    await app.press("id:pairing-submit");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Could not parse the invite")),
+    );
+    expect(pairingRequests).toBe(0);
 
     // Switch to Manual IP tab: host/port/pairing code appear top-to-bottom with Local 127.0.0.1 quick-fill.
     await app.press("id:pairing-tab-manual");
@@ -125,6 +147,7 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
     await app.press("id:pairing-use-loopback");
     await app.waitUntil(() => app.value("id:pairing-host") === "127.0.0.1");
     expect(app.value("id:pairing-port")).toBe("7319");
+    await app.type("id:pairing-code-manual", "MANUAL-CODE-1");
 
     // Advanced reveals optional device label and X25519 key input.
     await app.press("id:pairing-manual-toggle");

@@ -95,6 +95,48 @@ describe("EnvironmentsSessionsSection", () => {
       await app.press("id:settings-invite-details-toggle");
       await app.waitFor("id:settings-invite-server-public-key");
       expect(app.shows("id:settings-invite-json-payload")).toBe(true);
+      const payloadText = app.texts("id:settings-invite-json-payload").join("");
+      expect(JSON.parse(payloadText)).toEqual({
+        code: "INV-268-XYZ",
+        host: "192.168.1.10",
+        port: 7319,
+        useTls: false,
+        serverPublicKey: "x25519-pub-key-sample",
+      });
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("Re-pair passes full server prefill with expectedEnvironmentId", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:pairing-env-repair-env-3");
+      await app.press("id:pairing-env-repair-env-3");
+      await app.waitUntil(() => app.texts("id:fixture-last-prefill")[0] !== "");
+      expect(JSON.parse(app.texts("id:fixture-last-prefill")[0])).toEqual({
+        environmentId: "env-3",
+        label: "Revoked Box",
+        host: "10.0.0.99",
+        port: 7443,
+        useTls: true,
+      });
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("clears PeerLinksPanel sourceEndpoints immediately when switching servers", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:peer-also-link-back");
+      await app.press("id:fixture-switch-env-3");
+      await app.waitUntil(() => !app.shows("id:peer-also-link-back"));
+      await app.press("id:fixture-resolve-env-3");
+      await app.waitUntil(() =>
+        app.texts().some((t) => t.includes("Source server has no LAN or Tailscale address")),
+      );
+      expect(app.shows("id:peer-also-link-back")).toBe(false);
     } finally {
       app.dispose();
     }

@@ -85,7 +85,10 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
   const selectedPeerTarget = signal<string | null>(null);
   const peerManualOpen = signal(false);
   const alsoLinkBack = signal(false);
-  const sourceEndpoints = signal<AdvertisedEndpointsResponse | null>(null);
+  const sourceEndpointsState = signal<{
+    environmentId: EnvironmentId;
+    response: AdvertisedEndpointsResponse;
+  } | null>(null);
   const peerBusy = signal(false);
   const peerError = signal<string | null>(null);
   const peerWarning = signal<string | null>(null);
@@ -147,13 +150,17 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     const source = targetEnvironment();
     const target = selectedBrokeredTarget();
     if (source === null || target === null) return null;
+    const endpointsState = sourceEndpointsState();
+    if (endpointsState === null || endpointsState.environmentId !== source.environmentId) {
+      return null;
+    }
     const targetLinks = props.registry.getStore?.(target.environmentId)?.peerLinks() ?? [];
     const hasSourceWrite =
       props.registry.hasSessionScope?.(source.environmentId, "access:write") ?? false;
     return computeLinkBackOffer(
       source,
       target,
-      sourceEndpoints(),
+      endpointsState.response,
       targetLinks,
       hasSourceWrite,
     );
@@ -163,6 +170,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     const refreshPeerLinks = props.registry.refreshPeerLinks?.bind(props.registry);
     if (!refreshPeerLinks) return;
     const mine = ++peerLinksGeneration;
+    sourceEndpointsState.set(null);
     peerLinksLoading.set(true);
     peerLinksError.set(null);
     try {
@@ -175,10 +183,12 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
         ? props.registry
             .fetchAdvertisedEndpoints(env)
             .then((res) => {
-              if (mine === peerLinksGeneration) sourceEndpoints.set(res);
+              if (mine === peerLinksGeneration) {
+                sourceEndpointsState.set({ environmentId: env, response: res });
+              }
             })
             .catch(() => {
-              if (mine === peerLinksGeneration) sourceEndpoints.set(null);
+              if (mine === peerLinksGeneration) sourceEndpointsState.set(null);
             })
         : Promise.resolve();
       const peerTasks = otherConnected.map((entry) =>
@@ -198,6 +208,9 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     const env = props.activeEnvironmentId;
     if (!props.open || env === null) {
       loadedEnvId = null;
+      ++peerLinksGeneration;
+      sourceEndpointsState.set(null);
+      peerLinksLoading.set(false);
       alsoLinkBack.set(false);
       selectedPeerTarget.set(null);
       peerCode.set("");
@@ -209,6 +222,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     }
     if (loadedEnvId === env) return;
     loadedEnvId = env;
+    sourceEndpointsState.set(null);
     alsoLinkBack.set(false);
     selectedPeerTarget.set(null);
     peerMode.set("approval-required");

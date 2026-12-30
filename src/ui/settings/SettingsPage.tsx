@@ -33,6 +33,7 @@ import {
   type LocalBackendManager,
   type ThemePreference,
 } from "../../runtime";
+import type { LinkedPairingPrefill } from "../../runtime/linkedEnvironmentConnect";
 import { shouldReusePendingAttempt } from "../AddProjectDialog";
 import {
   activeAppearanceTheme,
@@ -121,7 +122,7 @@ export interface SettingsPageProps {
   localBackendManager?: LocalBackendManager;
   updater?: DesktopUpdater;
   onClose: () => void;
-  onOpenPairing?: () => void;
+  onOpenPairing?: (prefill?: LinkedPairingPrefill) => void;
   notifications?: NotificationSettings;
   initialTarget?: SettingsTargetId;
   initialSection?: string;
@@ -878,10 +879,11 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   };
 
-  const openPairing = () => {
+  const openPairing = (prefill?: LinkedPairingPrefill) => {
     props.onClose();
-    props.onOpenPairing?.();
+    props.onOpenPairing?.(prefill);
   };
+  const openPairingPlain = () => openPairing();
 
   const clearSavedPill = () => {
     if (savedPillTimer !== null) {
@@ -1447,7 +1449,7 @@ export function SettingsPage(props: SettingsPageProps) {
             onChangeCustomInstructions={customInstructions.set}
             onSaveCustomInstructions={() => void saveCustomInstructions()}
             onOpenImportSessions={() => importSessionsOpen.set(true)}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
           />
         </If>
 
@@ -1478,7 +1480,7 @@ export function SettingsPage(props: SettingsPageProps) {
             onChangeAgyBin={agyBin.set}
             onChangeAgyGeminiDir={agyGeminiDir.set}
             onSavePaths={() => void saveProviderPaths()}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
           />
         </If>
 
@@ -1500,7 +1502,7 @@ export function SettingsPage(props: SettingsPageProps) {
                 flashSavedPill();
               }
             }}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
             onDirtyEscapeGuardChange={(active) => projectEscapeGuard.set(active)}
             registerEscapeRevert={(fn) => {
               projectEscapeRevert = fn;
@@ -1528,7 +1530,7 @@ export function SettingsPage(props: SettingsPageProps) {
             registerEscapeCancel={(fn) => {
               mcpEscapeCancel = fn;
             }}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
             wrapSection={(id, child) => (
               <TargetAnchor
                 id={id}
@@ -1581,7 +1583,7 @@ export function SettingsPage(props: SettingsPageProps) {
               const envId = activeEnvironmentId();
               if (envId !== null) void loadTasks(envId, loadGeneration);
             }}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
           />
         </If>
 
@@ -1627,7 +1629,7 @@ export function SettingsPage(props: SettingsPageProps) {
             environmentId={activeEnvironmentId()}
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}
-            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+            onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
           />
         </If>
 

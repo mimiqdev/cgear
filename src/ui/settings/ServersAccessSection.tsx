@@ -13,6 +13,7 @@ import {
   type DesktopUpdater,
   type LocalBackendManager,
 } from "../../runtime";
+import type { LinkedPairingPrefill } from "../../runtime/linkedEnvironmentConnect";
 import { DesktopUpdatesCard } from "../DesktopUpdatesCard";
 import { EnvironmentsSessionsSection } from "../EnvironmentsSessionsSection";
 import { LocalServerSettingsCard } from "../LocalServerSettingsCard";
@@ -42,7 +43,7 @@ export interface ServersAccessSectionProps {
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
-  onOpenPairing?: () => void;
+  onOpenPairing?: (prefill?: LinkedPairingPrefill) => void;
 }
 
 export function ServersAccessSection(props: ServersAccessSectionProps) {

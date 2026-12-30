@@ -58,28 +58,37 @@ export function PairingDialog(props: PairingDialogProps) {
   const mode = signal<PairingMode>(props.prefill ? "manual" : "invite");
   const host = signal(props.prefill?.host ?? "127.0.0.1");
   const port = signal(String(props.prefill?.port ?? 7319));
-  const useTls = signal(props.prefill?.useTls ?? false);
+  const useTls = signal(Boolean(props.prefill?.useTls));
   const inviteInput = signal("");
   const manualCode = signal("");
   const serverPublicKey = signal("");
   const deviceLabel = signal(`c-gear (${platform.os})`);
   const advancedOpen = signal(false);
-  const parsedFromPayload = signal(false);
   const busy = signal(false);
   const error = signal<string | null>(null);
 
   const isCGear = computed(() => activeThemeStyle() === "cgear");
 
-  const parsedSummary = computed(() =>
-    formatParsedPairingSummary({
-      host: host(),
-      port: port(),
-      useTls: useTls(),
-      serverPublicKey: serverPublicKey(),
-    }),
-  );
+  const parsedInvite = computed(() => parsePairingInput(inviteInput()));
+  const parsedFromPayload = computed(() => parsedInvite() !== null);
 
-  const hasPinnedKey = computed(() => serverPublicKey().trim() !== "");
+  const parsedSummary = computed(() => {
+    const parsed = parsedInvite();
+    if (parsed !== null) {
+      return formatParsedPairingSummary({
+        host: parsed.host ?? "",
+        port: parsed.port !== undefined ? String(parsed.port) : "",
+        useTls: Boolean(parsed.useTls),
+        serverPublicKey: parsed.serverPublicKey ?? "",
+      });
+    }
+    if (inviteInput().trim() === "") {
+      return "Paste an invite JSON payload or pairing URL.";
+    }
+    return "Invalid invite format. Expected JSON payload or pairing URL.";
+  });
+
+  const hasPinnedKey = computed(() => (parsedInvite()?.serverPublicKey?.trim() ?? "") !== "");
 
   const storageHint = computed(() =>
     props.registry.credentialStorageCapability.protection === "plaintext"
@@ -90,14 +99,17 @@ export function PairingDialog(props: PairingDialogProps) {
   effect(() => {
     if (!props.open) {
       advancedOpen.set(false);
-      parsedFromPayload.set(false);
       error.set(null);
       return;
     }
-    if (props.prefill) {
-      host.set(props.prefill.host);
-      port.set(String(props.prefill.port));
-      useTls.set(props.prefill.useTls);
+    const prefill = props.prefill;
+    if (prefill) {
+      host.set(prefill.host);
+      port.set(String(prefill.port));
+      useTls.set(Boolean(prefill.useTls));
+      inviteInput.set("");
+      manualCode.set("");
+      serverPublicKey.set("");
       mode.set("manual");
     } else {
       mode.set("invite");
@@ -111,77 +123,72 @@ export function PairingDialog(props: PairingDialogProps) {
     error.set(null);
   };
 
-  const applyPairingPayload = (value: string): boolean => {
-    const parsed = parsePairingInput(value);
-    if (parsed === null) return false;
-    if (parsed.host !== undefined) host.set(parsed.host);
-    if (parsed.port !== undefined) port.set(String(parsed.port));
-    if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
-    if (parsed.code !== undefined) {
-      inviteInput.set(parsed.code);
-      manualCode.set(parsed.code);
-    }
-    serverPublicKey.set(parsed.serverPublicKey ?? "");
-    parsedFromPayload.set(true);
-    error.set(null);
-    return true;
-  };
-
   const handleInviteChange = (value: string) => {
     inviteInput.set(value);
-    const parsed = parsePairingInput(value);
-    if (parsed !== null) {
-      if (parsed.host !== undefined) host.set(parsed.host);
-      if (parsed.port !== undefined) port.set(String(parsed.port));
-      if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
-      if (parsed.code !== undefined) manualCode.set(parsed.code);
-      serverPublicKey.set(parsed.serverPublicKey ?? "");
-      parsedFromPayload.set(true);
-      error.set(null);
-      return;
-    }
-    if (parsedFromPayload()) {
-      serverPublicKey.set("");
-      parsedFromPayload.set(false);
-    }
+    error.set(null);
   };
 
   const handleManualCodeChange = (value: string) => {
-    if (!applyPairingPayload(value)) {
-      manualCode.set(value);
-    }
+    manualCode.set(value);
+    error.set(null);
   };
 
   const submit = async () => {
     if (busy()) return;
-    busy.set(true);
     error.set(null);
-    try {
-      const currentMode = mode();
-      let codeValue = "";
-      if (currentMode === "invite") {
-        const raw = inviteInput();
-        const parsed = parsePairingInput(raw);
-        if (parsed !== null) {
-          if (parsed.host !== undefined) host.set(parsed.host);
-          if (parsed.port !== undefined) port.set(String(parsed.port));
-          if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
-          serverPublicKey.set(parsed.serverPublicKey ?? "");
-          codeValue = (parsed.code ?? "").trim();
-        } else {
-          codeValue = raw.trim();
-        }
-      } else {
-        applyPairingPayload(manualCode());
-        codeValue = manualCode().trim();
-      }
 
-      const parsedPort = Number(port().trim());
-      const trimmedServerPublicKey = serverPublicKey().trim();
+    const currentMode = mode();
+    let targetHost: string;
+    let targetPortRaw: string;
+    let targetPort: number;
+    let targetUseTls: boolean;
+    let codeValue: string;
+    let trimmedServerPublicKey: string;
+
+    if (currentMode === "invite") {
+      const raw = inviteInput().trim();
+      if (raw === "") {
+        error.set("Paste an invite JSON payload or pairing URL, or switch to Manual IP.");
+        return;
+      }
+      const parsed = parsePairingInput(raw);
+      if (parsed === null) {
+        error.set("Could not parse the invite. Paste a valid invite JSON payload or pairing URL, or switch to Manual IP.");
+        return;
+      }
+      codeValue = (parsed.code ?? "").trim();
+      if (codeValue === "") {
+        error.set("The invite payload is missing a pairing code.");
+        return;
+      }
+      targetHost = (parsed.host ?? "").trim();
+      if (targetHost === "") {
+        error.set("The invite payload is missing a server host. Switch to Manual IP to enter it.");
+        return;
+      }
+      if (parsed.port === undefined || !Number.isInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535) {
+        error.set("The invite payload is missing a valid port. Switch to Manual IP to enter it.");
+        return;
+      }
+      targetPort = parsed.port;
+      targetPortRaw = String(parsed.port);
+      targetUseTls = Boolean(parsed.useTls);
+      trimmedServerPublicKey = (parsed.serverPublicKey ?? "").trim();
+    } else {
+      targetHost = host().trim();
+      targetPortRaw = port().trim();
+      targetPort = Number(targetPortRaw);
+      targetUseTls = useTls();
+      codeValue = manualCode().trim();
+      trimmedServerPublicKey = serverPublicKey().trim();
+    }
+
+    busy.set(true);
+    try {
       await props.registry.pairAndConnect({
-        host: host(),
-        port: parsedPort,
-        useTls: useTls(),
+        host: targetHost,
+        port: targetPort,
+        useTls: targetUseTls,
         code: codeValue,
         deviceLabel: deviceLabel().trim() || `c-gear (${platform.os})`,
         deviceOs: platform.os,
@@ -194,12 +201,11 @@ export function PairingDialog(props: PairingDialogProps) {
       inviteInput.set("");
       manualCode.set("");
       serverPublicKey.set("");
-      parsedFromPayload.set(false);
       toast.success("Server paired and connected.");
       props.onOpenChange(false);
       if (props.prefill) props.onPaired?.(props.prefill.environmentId);
     } catch (pairingError) {
-      error.set(describePairingError(pairingError, host(), port(), useTls()));
+      error.set(describePairingError(pairingError, targetHost, targetPortRaw, targetUseTls));
     } finally {
       busy.set(false);
     }
