@@ -9,7 +9,6 @@ import {
   Input,
   Popover,
   PopoverContent,
-  Select,
   Separator,
   Spinner,
   toast,
@@ -24,8 +23,9 @@ import type {
   ServerUpdateStatus,
   UpdateChannel,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import { DEFAULT_APP_VERSION } from "../runtime/desktopUpdater";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   HoverCollapsibleTrigger,
@@ -33,7 +33,9 @@ import {
   UiIcon,
 } from "./icons";
 import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
-import { UiButton, UiTooltip } from "./primitives";
+import { PairedServersCard, formatServerInviteJson } from "./PairedServersCard";
+import { PeerLinksPanel } from "./PeerLinksPanel";
+import { UiButton, UiSelect, UiTooltip } from "./primitives";
 import {
   compareSemver,
   deriveServerUpdatePresentation,
@@ -87,13 +89,16 @@ export interface EnvironmentsSessionsSectionProps {
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
-  onOpenPairing?: () => void;
+  onOpenPairing?: (prefill?: LinkedPairingPrefill) => void;
 }
 
-function formatInvitePairingPayload(invite: CreateInviteResponse): string | null {
+function formatInvitePairingPayload(
+  invite: CreateInviteResponse,
+  server?: Pick<SavedEnvironment, "host" | "port" | "useTls" | "serverPublicKey"> | null,
+): string | null {
   const serverPublicKey = invite.serverPublicKey?.trim();
   if (!serverPublicKey) return null;
-  return JSON.stringify({ code: invite.code, serverPublicKey });
+  return formatServerInviteJson(invite, server ?? undefined);
 }
 
 export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionProps) {
@@ -188,11 +193,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   const activeServerStore = computed(() => {
     const envId = props.activeEnvironmentId;
     if (envId === null) return null;
-    const store = props.registry.activeStore?.() ?? null;
-    if (store === null) return null;
-    const desc = store.descriptor();
-    if (desc !== null && desc.environmentId !== envId) return null;
-    return store;
+    return props.registry.getStore?.(envId) ?? null;
   });
 
   const activeServerVersion = computed(() => {
@@ -660,11 +661,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
   const copyInvitePayload = async (invite: CreateInviteResponse) => {
     resetInviteCopyStatus();
-    const payload = formatInvitePairingPayload(invite) ?? invite.code;
+    const formatted = formatInvitePairingPayload(invite, activeServer());
+    const payload = formatted ?? invite.code;
     try {
       const ok = await copyTextToClipboard(payload);
       inviteCopyStatus.set(ok ? "copied" : "failed");
-      if (ok) toast.success(formatInvitePairingPayload(invite) ? "Invite JSON copied" : "Invite code copied");
+      if (ok) toast.success(formatted ? "Invite JSON copied" : "Invite code copied");
       else toast.error("Failed to copy invite");
     } catch {
       inviteCopyStatus.set("failed");
@@ -941,16 +943,18 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   return (
     <View class="gap-5">
       <SettingsSectionHeading
-        title="Environments & Sessions"
-        description="Generate one-time pairing invites, review authorized sessions, and manage paired servers."
-        actionLabel={props.onOpenPairing ? "Pair another server" : undefined}
-        onAction={props.onOpenPairing}
-        actionTestID="settings-open-pairing"
+        title="Servers & Access"
+        description="Manage paired servers, peer links, pairing invites, authorized sessions, and updates."
+      />
+
+      <PairedServersCard
+        registry={props.registry}
+        onOpenPairing={props.onOpenPairing}
       />
 
       <If
         when={props.activeEnvironmentId !== null}
-        else={<NoServerNotice onOpenPairing={props.onOpenPairing} />}
+        else={<NoServerNotice onOpenPairing={props.onOpenPairing ? () => props.onOpenPairing?.() : undefined} />}
       >
         <View class="gap-5">
           <If when={activeServer()}>
@@ -1143,7 +1147,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     />
                     <ToneAlert message={serverUpdateError()} />
                     <If when={serverUpdatePresentation().showCliFallback || serverUpdateError() !== null}>
-                      <View class="flex-row items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-2">
+                      <View class="flex-row items-center justify-between gap-2 bg-muted/40 px-3 py-2">
                         <View class="min-w-0 flex-1 gap-0.5">
                           <Text class="text-xs text-muted-foreground">
                             {server().maxRuntimeMode !== "full-access"
@@ -1353,7 +1357,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                 title="Max runtime mode"
                 description="Permission ceiling for the paired client."
                 control={
-                  <Select
+                  <UiSelect
                     items={RUNTIME_MODE_ITEMS}
                     value={inviteMaxMode()}
                     onValueChange={({ value }) => {
@@ -1384,12 +1388,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
               <If when={generatedInvite()}>
                 {(invite) => {
-                  const jsonPayload = () => formatInvitePairingPayload(invite());
+                  const jsonPayload = () => formatInvitePairingPayload(invite(), activeServer());
                   return (
-                    <View class="px-6 pb-5">
+                    <View class="border-t border-border/60 px-6 pb-5 pt-4">
                       <View
                         testID="settings-invite-result"
-                        class="gap-3 rounded-lg border border-border/80 bg-muted/35 p-4"
+                        class="gap-3 bg-muted/30 p-4"
                       >
                         <View class="flex-row flex-wrap items-center justify-between gap-2">
                           <View class="flex-row items-center gap-2">
@@ -1413,7 +1417,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                           </Text>
                         </View>
 
-                        <View class="flex-row flex-wrap items-center gap-3 rounded-md border border-border/70 bg-background px-3.5 py-2.5">
+                        <View class="flex-row flex-wrap items-center gap-3 border-b border-border/60 bg-background/70 px-3.5 py-2.5">
                           <Text class="flex-1 min-w-0 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
                             {invite().code}
                           </Text>
@@ -1475,7 +1479,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                                   </Text>
                                   <Text
                                     testID="settings-invite-server-public-key"
-                                    class="rounded-md border border-border/70 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                    class="bg-background/70 px-3 py-1.5 font-mono text-xs text-foreground select-text"
                                   >
                                     {invite().serverPublicKey?.trim() ?? ""}
                                   </Text>
@@ -1486,7 +1490,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                                   </Text>
                                   <Text
                                     testID="settings-invite-json-payload"
-                                    class="rounded-md border border-border/70 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                    class="bg-background/70 px-3 py-1.5 font-mono text-xs text-foreground select-text"
                                   >
                                     {payload()}
                                   </Text>
@@ -1502,6 +1506,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
               </If>
             </SettingsGroup>
           </TargetAnchor>
+
+          <PeerLinksPanel
+            registry={props.registry}
+            activeEnvironmentId={props.activeEnvironmentId}
+            open={props.open}
+          />
 
           <SettingsGroup
             label="Linked Hosts"
