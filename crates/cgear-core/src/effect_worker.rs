@@ -1058,32 +1058,9 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
     }
 }
 
-/// Low-frequency safety refresh interval for providers without a native compaction event.
+/// Low-frequency safety refresh interval for providers without a native compaction event
+/// (`Antigravity`).
 pub const L2_REFRESH_FALLBACK_TURNS: u64 = 20;
-
-/// Minimum previously observed prompt/context token count before a >50% drop is treated
-/// as an implicit compaction event on providers without a native compaction signal.
-pub const IMPLICIT_COMPACTION_MIN_PREV_TOKENS: u64 = 32_000;
-
-fn context_tokens_from_usage(usage: &cgear_contracts::TokenUsage) -> u64 {
-    usage
-        .input_tokens
-        .saturating_add(usage.cache_read_tokens)
-        .saturating_add(usage.cache_write_tokens)
-}
-
-fn detect_implicit_compaction_token_drop(
-    prev_context_tokens: Option<u64>,
-    new_context_tokens: u64,
-) -> bool {
-    matches!(
-        prev_context_tokens,
-        Some(prev)
-            if prev >= IMPLICIT_COMPACTION_MIN_PREV_TOKENS
-                && new_context_tokens > 0
-                && new_context_tokens < prev / 2
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 fn should_inject_topic_l2(
@@ -1107,10 +1084,7 @@ fn should_inject_topic_l2(
         );
     let compacted_since_last_inject =
         observed_compaction_generation > last_injected_compaction_generation;
-    let provider_lacks_compaction_signal = matches!(
-        driver,
-        ProviderDriverKind::Antigravity | ProviderDriverKind::Pi
-    );
+    let provider_lacks_compaction_signal = matches!(driver, ProviderDriverKind::Antigravity);
     let fallback_refresh_due = provider_lacks_compaction_signal
         && turns_since_last_l2_inject >= L2_REFRESH_FALLBACK_TURNS;
 
@@ -1136,25 +1110,25 @@ struct ActiveSession {
     compaction_generation: u64,
     last_injected_compaction_generation: u64,
     turns_since_last_l2_inject: u64,
-    last_observed_context_tokens: Option<u64>,
     pending_topic_snapshot_injection: Option<(RunId, u64, u64)>,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
 
-/// Applies Topic L2 injection counters and implicit compaction detection when a turn settles.
-#[allow(clippy::too_many_arguments)]
+/// Applies Topic L2 injection counters when a turn settles.
+///
+/// NOTE: We deliberately do NOT infer compaction from `TurnSettled.usage`, because
+/// `Antigravity` reports turn-cumulative billing usage on `session/prompt` (so a
+/// multi-tool turn followed by a single-call turn looks like a >50% drop without
+/// any compaction). Providers without a native `ContextCompacted` event rely on
+/// `L2_REFRESH_FALLBACK_TURNS`, `topic_rev` changes, and fresh/unconfirmed sessions.
 fn apply_settled_turn_l2_state(
-    driver: ProviderDriverKind,
     pending_topic_snapshot_injection: &mut Option<(RunId, u64, u64)>,
     last_injected_topic_revision: &mut Option<u64>,
-    compaction_generation: &mut u64,
     last_injected_compaction_generation: &mut u64,
     turns_since_last_l2_inject: &mut u64,
-    last_observed_context_tokens: &mut Option<u64>,
     settled_run_id: &RunId,
     was_interrupted: bool,
-    settled_usage: Option<cgear_contracts::TokenUsage>,
 ) {
     let mut injected_this_turn = false;
     if let Some((pending_rid, topic_rev, observed_gen)) = pending_topic_snapshot_injection.take() {
@@ -1170,23 +1144,6 @@ fn apply_settled_turn_l2_state(
     }
     if !injected_this_turn && !was_interrupted {
         *turns_since_last_l2_inject = turns_since_last_l2_inject.saturating_add(1);
-    }
-    if !was_interrupted
-        && let Some(usage) = settled_usage
-    {
-        let new_context_tokens = context_tokens_from_usage(&usage);
-        if new_context_tokens > 0 {
-            if matches!(
-                driver,
-                ProviderDriverKind::Antigravity | ProviderDriverKind::Pi
-            ) && detect_implicit_compaction_token_drop(
-                *last_observed_context_tokens,
-                new_context_tokens,
-            ) {
-                *compaction_generation = compaction_generation.saturating_add(1);
-            }
-            *last_observed_context_tokens = Some(new_context_tokens);
-        }
     }
 }
 
@@ -1933,7 +1890,6 @@ impl ProviderSessionManager {
                 compaction_generation: 0,
                 last_injected_compaction_generation: 0,
                 turns_since_last_l2_inject: 0,
-                last_observed_context_tokens: None,
                 pending_topic_snapshot_injection: None,
                 adapter: Arc::clone(&adapter),
                 ingestor,
@@ -2156,15 +2112,8 @@ impl ProviderEventIngestor {
                 };
                 let settled_run_info = match &event {
                     ProviderEvent::TurnSettled {
-                        run_id,
-                        summary,
-                        usage,
-                        ..
-                    } => Some((
-                        run_id.clone(),
-                        summary.as_deref() == Some("Interrupted"),
-                        *usage,
-                    )),
+                        run_id, summary, ..
+                    } => Some((run_id.clone(), summary.as_deref() == Some("Interrupted"))),
                     _ => None,
                 };
                 let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
@@ -2193,22 +2142,18 @@ impl ProviderEventIngestor {
                     }
                 }
 
-                if let Some((settled_run_id, was_interrupted, settled_usage)) = settled_run_info {
+                if let Some((settled_run_id, was_interrupted)) = settled_run_info {
                     let mut map = sessions.lock().await;
                     if let Some(active) = map.get_mut(&thread_id)
                         && active.session_id == session_id
                     {
                         apply_settled_turn_l2_state(
-                            active.driver,
                             &mut active.pending_topic_snapshot_injection,
                             &mut active.last_injected_topic_revision,
-                            &mut active.compaction_generation,
                             &mut active.last_injected_compaction_generation,
                             &mut active.turns_since_last_l2_inject,
-                            &mut active.last_observed_context_tokens,
                             &settled_run_id,
                             was_interrupted,
-                            settled_usage,
                         );
                     }
                 }
@@ -4784,86 +4729,94 @@ fn maybe_schedule_usage_limit_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cgear_contracts::{SessionOpenDisposition, TokenUsage};
-
-    fn usage_with_context(input: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
-        TokenUsage {
-            input_tokens: input,
-            output_tokens: 100,
-            cache_read_tokens: cache_read,
-            cache_write_tokens: cache_write,
-            total_tokens: input + cache_read + cache_write + 100,
-        }
-    }
+    use cgear_contracts::SessionOpenDisposition;
 
     #[test]
-    fn antigravity_and_pi_skip_l2_until_fallback_interval_or_state_change() {
-        for driver in [ProviderDriverKind::Antigravity, ProviderDriverKind::Pi] {
-            // Reused session, unchanged revision, no compaction, turns 0..19 -> skip L2.
-            for turns in 0..L2_REFRESH_FALLBACK_TURNS {
-                assert!(
-                    !should_inject_topic_l2(driver, true, None, 0, 0, turns, false, Some(7), 7),
-                    "{driver:?} should skip L2 at turn {turns}"
-                );
-            }
-            // At fallback interval (20 turns) -> refresh L2.
+    fn only_antigravity_uses_turn_count_fallback_refresh() {
+        let driver = ProviderDriverKind::Antigravity;
+        // Reused session, unchanged revision, no compaction, turns 0..19 -> skip L2.
+        for turns in 0..L2_REFRESH_FALLBACK_TURNS {
+            assert!(
+                !should_inject_topic_l2(driver, true, None, 0, 0, turns, false, Some(7), 7),
+                "{driver:?} should skip L2 at turn {turns}"
+            );
+        }
+        // At fallback interval (20 turns) -> refresh L2.
+        assert!(should_inject_topic_l2(
+            driver,
+            true,
+            None,
+            0,
+            0,
+            L2_REFRESH_FALLBACK_TURNS,
+            false,
+            Some(7),
+            7,
+        ));
+        // Immediate triggers override fallback skip.
+        assert!(should_inject_topic_l2(
+            driver,
+            false,
+            Some(SessionOpenDisposition::Created),
+            0,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver,
+            false,
+            Some(SessionOpenDisposition::Unconfirmed),
+            0,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 1, 0, 0, false, Some(7), 7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, true, Some(7), 7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, false, Some(7), 8,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, false, None, 7,
+        ));
+
+        // Providers with native ContextCompacted events (including Pi) do not run
+        // turn-count fallback refresh.
+        for native_driver in [
+            ProviderDriverKind::Pi,
+            ProviderDriverKind::Codex,
+            ProviderDriverKind::ClaudeAgent,
+        ] {
+            assert!(
+                !should_inject_topic_l2(
+                    native_driver,
+                    true,
+                    None,
+                    0,
+                    0,
+                    L2_REFRESH_FALLBACK_TURNS + 5,
+                    false,
+                    Some(7),
+                    7,
+                ),
+                "{native_driver:?} emits native ContextCompacted and must skip fallback refresh"
+            );
             assert!(should_inject_topic_l2(
-                driver,
+                native_driver,
                 true,
                 None,
+                1,
                 0,
                 0,
-                L2_REFRESH_FALLBACK_TURNS,
-                false,
-                Some(7),
-                7,
-            ));
-            // Immediate triggers override fallback skip.
-            assert!(should_inject_topic_l2(
-                driver,
-                false,
-                Some(SessionOpenDisposition::Created),
-                0,
-                0,
-                0,
-                false,
-                Some(7),
-                7,
-            ));
-            assert!(should_inject_topic_l2(
-                driver,
-                false,
-                Some(SessionOpenDisposition::Unconfirmed),
-                0,
-                0,
-                0,
-                false,
-                Some(7),
-                7,
-            ));
-            assert!(should_inject_topic_l2(
-                driver, true, None, 1, 0, 0, false, Some(7), 7,
-            ));
-            assert!(should_inject_topic_l2(
-                driver, true, None, 0, 0, 0, true, Some(7), 7,
-            ));
-            assert!(should_inject_topic_l2(
-                driver, true, None, 0, 0, 0, false, Some(7), 8,
-            ));
-            assert!(should_inject_topic_l2(
-                driver, true, None, 0, 0, 0, false, None, 7,
-            ));
-        }
-
-        // Providers with native compaction signals do not run turn-count fallback refresh.
-        for driver in [ProviderDriverKind::Codex, ProviderDriverKind::ClaudeAgent] {
-            assert!(!should_inject_topic_l2(
-                driver,
-                true,
-                None,
-                0,
-                0,
-                L2_REFRESH_FALLBACK_TURNS + 5,
                 false,
                 Some(7),
                 7,
@@ -4872,148 +4825,68 @@ mod tests {
     }
 
     #[test]
-    fn implicit_compaction_token_drop_checks_threshold_and_ratio() {
-        assert!(!detect_implicit_compaction_token_drop(None, 10_000));
-        assert!(!detect_implicit_compaction_token_drop(Some(31_999), 10_000));
-        assert!(!detect_implicit_compaction_token_drop(Some(60_000), 0));
-        assert!(!detect_implicit_compaction_token_drop(Some(60_000), 30_000));
-        assert!(detect_implicit_compaction_token_drop(Some(60_000), 29_999));
-        assert!(detect_implicit_compaction_token_drop(Some(32_000), 15_999));
-    }
-
-    #[test]
-    fn turn_settled_tracking_resets_increments_and_detects_implicit_compaction() {
+    fn turn_settled_tracking_resets_and_increments_without_usage_false_positives() {
         let mut last_rev = None;
-        let mut compaction_gen = 0;
         let mut last_injected_gen = 0;
         let mut turns_since_inject = 5;
-        let mut last_context_tokens = None;
 
         // Turn 1: confirmed L2 inject resets turns_since_last_l2_inject to 0.
         let r1 = RunId::generate();
-        let mut pending = Some((r1.clone(), 3, 0));
+        let mut pending = Some((r1.clone(), 3, 1));
         apply_settled_turn_l2_state(
-            ProviderDriverKind::Antigravity,
             &mut pending,
             &mut last_rev,
-            &mut compaction_gen,
             &mut last_injected_gen,
             &mut turns_since_inject,
-            &mut last_context_tokens,
             &r1,
             false,
-            Some(usage_with_context(20_000, 30_000, 0)),
         );
         assert_eq!(last_rev, Some(3));
-        assert_eq!(last_injected_gen, 0);
+        assert_eq!(last_injected_gen, 1);
         assert_eq!(turns_since_inject, 0);
-        assert_eq!(compaction_gen, 0);
-        assert_eq!(last_context_tokens, Some(50_000));
+        assert!(pending.is_none());
 
-        // Turn 2: skipped L2 increments turns_since_last_l2_inject by 1; small change does not compact.
+        // Turn 2: skipped L2 increments turns_since_last_l2_inject by 1.
         let r2 = RunId::generate();
         apply_settled_turn_l2_state(
-            ProviderDriverKind::Antigravity,
             &mut pending,
             &mut last_rev,
-            &mut compaction_gen,
             &mut last_injected_gen,
             &mut turns_since_inject,
-            &mut last_context_tokens,
             &r2,
             false,
-            Some(usage_with_context(25_000, 20_000, 0)),
         );
         assert_eq!(turns_since_inject, 1);
-        assert_eq!(compaction_gen, 0);
-        assert_eq!(last_context_tokens, Some(45_000));
 
-        // Turn 3: interrupted turn leaves counter unchanged.
+        // Turn 3: interrupted turn leaves counter unchanged and preserves pending for another run.
+        let other = RunId::generate();
         let r3 = RunId::generate();
+        pending = Some((other.clone(), 4, 2));
         apply_settled_turn_l2_state(
-            ProviderDriverKind::Antigravity,
             &mut pending,
             &mut last_rev,
-            &mut compaction_gen,
             &mut last_injected_gen,
             &mut turns_since_inject,
-            &mut last_context_tokens,
             &r3,
             true,
-            Some(usage_with_context(1_000, 0, 0)),
         );
         assert_eq!(turns_since_inject, 1);
-        assert_eq!(compaction_gen, 0);
-        assert_eq!(last_context_tokens, Some(45_000));
+        assert_eq!(last_rev, Some(3));
+        assert_eq!(last_injected_gen, 1);
+        assert_eq!(pending, Some((other.clone(), 4, 2)));
 
-        // Turn 4: >50% token drop from 45k to 18k bumps compaction_generation.
-        let r4 = RunId::generate();
+        // Turn 4: settling the matching run resets counter and catches up compaction generation.
         apply_settled_turn_l2_state(
-            ProviderDriverKind::Antigravity,
             &mut pending,
             &mut last_rev,
-            &mut compaction_gen,
             &mut last_injected_gen,
             &mut turns_since_inject,
-            &mut last_context_tokens,
-            &r4,
+            &other,
             false,
-            Some(usage_with_context(18_000, 0, 0)),
-        );
-        assert_eq!(turns_since_inject, 2);
-        assert_eq!(compaction_gen, 1);
-        assert_eq!(last_context_tokens, Some(18_000));
-        assert!(should_inject_topic_l2(
-            ProviderDriverKind::Antigravity,
-            true,
-            None,
-            compaction_gen,
-            last_injected_gen,
-            turns_since_inject,
-            false,
-            last_rev,
-            3,
-        ));
-
-        // Turn 5: re-inject resets counter and catches up last_injected_compaction_generation.
-        let r5 = RunId::generate();
-        pending = Some((r5.clone(), 3, compaction_gen));
-        apply_settled_turn_l2_state(
-            ProviderDriverKind::Antigravity,
-            &mut pending,
-            &mut last_rev,
-            &mut compaction_gen,
-            &mut last_injected_gen,
-            &mut turns_since_inject,
-            &mut last_context_tokens,
-            &r5,
-            false,
-            Some(usage_with_context(22_000, 0, 0)),
         );
         assert_eq!(turns_since_inject, 0);
-        assert_eq!(last_injected_gen, 1);
-
-        // Providers with native compaction signals ignore token drops.
-        let mut native_compaction_gen = 0;
-        let mut native_last_tokens = Some(80_000);
-        let mut native_turns = 0;
-        let mut native_pending = None;
-        let mut native_rev = Some(1);
-        let mut native_injected_gen = 0;
-        let r6 = RunId::generate();
-        apply_settled_turn_l2_state(
-            ProviderDriverKind::Codex,
-            &mut native_pending,
-            &mut native_rev,
-            &mut native_compaction_gen,
-            &mut native_injected_gen,
-            &mut native_turns,
-            &mut native_last_tokens,
-            &r6,
-            false,
-            Some(usage_with_context(10_000, 0, 0)),
-        );
-        assert_eq!(native_compaction_gen, 0);
-        assert_eq!(native_last_tokens, Some(10_000));
+        assert_eq!(last_rev, Some(4));
+        assert_eq!(last_injected_gen, 2);
+        assert!(pending.is_none());
     }
 }

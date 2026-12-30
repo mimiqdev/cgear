@@ -20,6 +20,9 @@ pub const DEFAULT_LEAD_PINNED_ENTRY_SUMMARY_MAX_BYTES: usize = 1_200;
 pub const DEFAULT_LEAD_ENTRY_SUMMARY_MAX_BYTES: usize = 200;
 
 pub const TOPIC_AUTHORITATIVE_CONTEXT_HEADER: &str = "[Topic Authoritative Context]";
+const TOPIC_BRIEF_OPEN_TAG: &str = "<topic_brief untrusted_data=\"true\">";
+const TOPIC_BRIEF_CLOSE_TAG: &str = "</topic_brief>";
+const TOPIC_MEMORY_CONTEXT_OPEN_TAG: &str = "<topic_memory_context untrusted_data=\"true\">";
 const TOPIC_MEMORY_CONTEXT_CLOSE_TAG: &str = "</topic_memory_context>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,13 +113,28 @@ pub fn sanitize_inline_field(value: &str) -> String {
 /// envelope (and an immediately following `[Current request]\n` or `[New request]\n` wrapper)
 /// from a stored user message. Non-matching or malformed/partial envelopes are returned untouched.
 pub fn strip_injected_topic_context(text: &str) -> &str {
-    if !text.starts_with(TOPIC_AUTHORITATIVE_CONTEXT_HEADER) {
-        return text;
-    }
-    let Some(close_idx) = text.find(TOPIC_MEMORY_CONTEXT_CLOSE_TAG) else {
+    let Some(after_header) = text
+        .strip_prefix(TOPIC_AUTHORITATIVE_CONTEXT_HEADER)
+        .and_then(|rest| rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')))
+    else {
         return text;
     };
-    let after_tag = &text[close_idx + TOPIC_MEMORY_CONTEXT_CLOSE_TAG.len()..];
+    let Some(brief_open_idx) = after_header.find(TOPIC_BRIEF_OPEN_TAG) else {
+        return text;
+    };
+    let after_brief_open = &after_header[brief_open_idx + TOPIC_BRIEF_OPEN_TAG.len()..];
+    let Some(brief_close_idx) = after_brief_open.find(TOPIC_BRIEF_CLOSE_TAG) else {
+        return text;
+    };
+    let after_brief_close = &after_brief_open[brief_close_idx + TOPIC_BRIEF_CLOSE_TAG.len()..];
+    let Some(mem_open_idx) = after_brief_close.find(TOPIC_MEMORY_CONTEXT_OPEN_TAG) else {
+        return text;
+    };
+    let after_mem_open = &after_brief_close[mem_open_idx + TOPIC_MEMORY_CONTEXT_OPEN_TAG.len()..];
+    let Some(mem_close_idx) = after_mem_open.find(TOPIC_MEMORY_CONTEXT_CLOSE_TAG) else {
+        return text;
+    };
+    let after_tag = &after_mem_open[mem_close_idx + TOPIC_MEMORY_CONTEXT_CLOSE_TAG.len()..];
     let remainder = after_tag.trim_start();
     if let Some(body) = remainder.strip_prefix("[Current request]\n") {
         body
@@ -640,25 +658,49 @@ mod tests {
         let with_current = "[Topic Authoritative Context]\nTopic: Demo (id: t1, revision: 2)\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n</topic_memory_context>\n\n[Current request]\nShip it now";
         assert_eq!(strip_injected_topic_context(with_current), "Ship it now");
 
-        let with_new = "[Topic Authoritative Context]\nTopic: Demo\n<topic_memory_context untrusted_data=\"true\">\n(no active memory entries)\n</topic_memory_context>\n\n[New request]\nForked follow-up";
+        let with_new = "[Topic Authoritative Context]\nTopic: Demo\n<topic_brief untrusted_data=\"true\">\n(empty)\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n(no active memory entries)\n</topic_memory_context>\n\n[New request]\nForked follow-up";
         assert_eq!(strip_injected_topic_context(with_new), "Forked follow-up");
 
-        let with_crlf = "[Topic Authoritative Context]\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\r\n\r\n[Current request]\r\nWindows line";
+        let with_crlf = "[Topic Authoritative Context]\r\n<topic_brief untrusted_data=\"true\">\r\nBrief\r\n</topic_brief>\r\n<topic_memory_context untrusted_data=\"true\">\r\n</topic_memory_context>\r\n\r\n[Current request]\r\nWindows line";
         assert_eq!(strip_injected_topic_context(with_crlf), "Windows line");
 
-        let without_request_header = "[Topic Authoritative Context]\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n\nRaw body";
+        let without_request_header = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n\nRaw body";
         assert_eq!(strip_injected_topic_context(without_request_header), "Raw body");
 
-        let only_envelope = "[Topic Authoritative Context]\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>";
+        let only_envelope = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>";
         assert_eq!(strip_injected_topic_context(only_envelope), "");
 
         let plain = "Plain user request without any envelope";
         assert_eq!(strip_injected_topic_context(plain), plain);
 
-        let quoted_mid_message = "Please inspect this header:\n[Topic Authoritative Context]\n<topic_memory_context>\n</topic_memory_context>\n[Current request]\nNot an envelope";
+        let quoted_mid_message = "Please inspect this header:\n[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n[Current request]\nNot an envelope";
         assert_eq!(strip_injected_topic_context(quoted_mid_message), quoted_mid_message);
 
-        let malformed_missing_close = "[Topic Authoritative Context]\nTopic: Demo\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n[Current request]\nKeep untouched";
+        let partial_quote = "[Topic Authoritative Context]\n请解释 </topic_memory_context>";
+        assert_eq!(strip_injected_topic_context(partial_quote), partial_quote);
+
+        let header_without_newline = "[Topic Authoritative Context] <topic_brief untrusted_data=\"true\"></topic_brief><topic_memory_context untrusted_data=\"true\"></topic_memory_context>";
+        assert_eq!(
+            strip_injected_topic_context(header_without_newline),
+            header_without_newline
+        );
+
+        let missing_brief_block = "[Topic Authoritative Context]\nTopic: Demo\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n</topic_memory_context>\n\n[Current request]\nKeep untouched";
+        assert_eq!(
+            strip_injected_topic_context(missing_brief_block),
+            missing_brief_block
+        );
+
+        let missing_brief_close = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\nKeep untouched";
+        assert_eq!(
+            strip_injected_topic_context(missing_brief_close),
+            missing_brief_close
+        );
+
+        let out_of_order = "[Topic Authoritative Context]\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n<topic_brief untrusted_data=\"true\">\n</topic_brief>\nKeep untouched";
+        assert_eq!(strip_injected_topic_context(out_of_order), out_of_order);
+
+        let malformed_missing_close = "[Topic Authoritative Context]\nTopic: Demo\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n[Current request]\nKeep untouched";
         assert_eq!(
             strip_injected_topic_context(malformed_missing_close),
             malformed_missing_close
