@@ -185,7 +185,7 @@ const LEAD_DETAIL: ThreadDetail = {
 };
 
 function TopicLeadPanelsFixture() {
-  const activeTab = signal<"pr" | "pr-direct" | "issue" | "timeline" | "preview">("pr");
+  const activeTab = signal<"pr" | "pr-direct" | "pr-delayed-topic" | "issue" | "timeline" | "preview">("pr");
   const isBound = signal(true);
   const previewOpen = signal(false);
   const recorded = signal<string[]>([]);
@@ -335,6 +335,7 @@ function TopicLeadPanelsFixture() {
   const setBound = () => {
     recorded.set([]);
     isBound.set(true);
+    store.projects.set(PROJECTS);
     store.topics.set([BOUND_TOPIC]);
   };
 
@@ -354,6 +355,19 @@ function TopicLeadPanelsFixture() {
           }}
         >
           <Text class="text-xs">PR Direct</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="tab-pr-delayed-topic"
+          onPress={() => {
+            recorded.set([]);
+            store.topics.set([]);
+            store.projects.set(PROJECTS.filter((p) => p.projectKind !== "topic_scratch"));
+            activeTab.set("pr-delayed-topic");
+          }}
+        >
+          <Text class="text-xs">PR Delayed</Text>
         </View>
         <View role="button" focusable testID="tab-issue" onPress={() => activeTab.set("issue")}>
           <Text class="text-xs">Issue</Text>
@@ -399,6 +413,13 @@ function TopicLeadPanelsFixture() {
           />
         </If>
         <If when={activeTab() === "pr-direct"}>
+          <PullRequestPanel
+            registry={registry}
+            targetPullRequest={null}
+            onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
+          />
+        </If>
+        <If when={activeTab() === "pr-delayed-topic"}>
           <PullRequestPanel
             registry={registry}
             targetPullRequest={null}

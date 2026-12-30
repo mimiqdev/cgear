@@ -567,7 +567,17 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         );
     }
 
-    // 10. Thread file endpoints on Lead Thread AND absolute-path reads into topic-scratch MUST be 403 Forbidden.
+    // 10. Read-only thread endpoints on a bound Topic Lead resolve to the bound
+    // primary user project (never exposing scratch files), while unbound Topic
+    // Leads and absolute-path reads into topic-scratch remain 403 Forbidden.
+    let scratch_root = orchestrator
+        .get_project_shell(&scratch_project_id)
+        .unwrap()
+        .unwrap()
+        .workspace_root;
+    let secret_scratch_file = std::path::Path::new(&scratch_root).join("private.txt");
+    std::fs::write(&secret_scratch_file, "private scratch content").unwrap();
+
     let lead_files_resp = app
         .clone()
         .oneshot(
@@ -579,26 +589,185 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         )
         .await
         .unwrap();
-    assert_eq!(lead_files_resp.status(), StatusCode::FORBIDDEN);
-    let lead_files_err: serde_json::Value = serde_json::from_slice(
+    assert_eq!(lead_files_resp.status(), StatusCode::OK);
+    let lead_entries: Vec<cgear_contracts::FileEntry> = serde_json::from_slice(
         &axum::body::to_bytes(lead_files_resp.into_body(), 1024 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        lead_files_err["code"],
-        json!("topic_scratch_private"),
-        "thread workspace rejection must not emit auth-level forbidden code: {lead_files_err}"
+    assert!(
+        lead_entries.iter().any(|e| e.name == "README.md"),
+        "bound lead /files should list user repo: {lead_entries:?}"
+    );
+    assert!(
+        !lead_entries.iter().any(|e| e.name == "private.txt"),
+        "bound lead /files must never expose scratch files: {lead_entries:?}"
     );
 
-    let scratch_root = orchestrator
-        .get_project_shell(&scratch_project_id)
-        .unwrap()
-        .unwrap()
-        .workspace_root;
-    let secret_scratch_file = std::path::Path::new(&scratch_root).join("private.txt");
-    std::fs::write(&secret_scratch_file, "private scratch content").unwrap();
+    let lead_read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/files/read?path=README.md"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_read_resp.status(), StatusCode::OK);
+    let lead_file: cgear_contracts::FileContent = serde_json::from_slice(
+        &axum::body::to_bytes(lead_read_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(lead_file.exists);
+    assert_eq!(lead_file.content, "# User Repo\n");
+
+    let lead_pr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/pull-request"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_pr_resp.status(), StatusCode::OK);
+
+    // Other read-only PR/Issue/File/VCS endpoints on a bound Lead must never fail with topic_scratch_private.
+    for uri in [
+        format!(
+            "/api/threads/{lead_thread_id}/pull-request/diff?forge=github&repo=a/b&number=1"
+        ),
+        format!(
+            "/api/threads/{lead_thread_id}/pull-request/activity?number=1&url=https://github.com/a/b/pull/1&headBranch=main&kind=comments&page=1"
+        ),
+        format!(
+            "/api/threads/{lead_thread_id}/pull-request/discussions?number=1&url=https://github.com/a/b/pull/1&headBranch=main"
+        ),
+        format!("/api/threads/{lead_thread_id}/pull-request/ci-logs"),
+        format!("/api/threads/{lead_thread_id}/issues/1"),
+        format!("/api/threads/{lead_thread_id}/files/entries?query=README"),
+        format!("/api/threads/{lead_thread_id}/files/search?q=User"),
+        format!("/api/threads/{lead_thread_id}/files/ignored"),
+        format!("/api/threads/{lead_thread_id}/vcs/status"),
+        format!("/api/threads/{lead_thread_id}/vcs/branches"),
+        format!("/api/threads/{lead_thread_id}/vcs/commits"),
+        format!("/api/threads/{lead_thread_id}/vcs/diff"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            assert_ne!(
+                json.get("code"),
+                Some(&json!("topic_scratch_private")),
+                "bound lead uri={uri} must not return topic_scratch_private: {json}"
+            );
+        }
+    }
+
+    // Bound Topic Lead still cannot read private scratch files via absolute path.
+    let lead_abs_scratch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{lead_thread_id}/files/read?path={}",
+                    secret_scratch_file.to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_abs_scratch_resp.status(), StatusCode::FORBIDDEN);
+
+    // Unbound Topic Lead MUST still reject read-only thread endpoints with topic_scratch_private.
+    let unbound_lead_id = ThreadId::new("thread_lead_unbound_http");
+    let unbound_receipt = orchestrator
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: TopicId::new("topic_unbound_http"),
+            slug: "unbound-http-topic".to_owned(),
+            title: "Unbound HTTP Topic".to_owned(),
+            brief_md: "Verify unbound Topic Lead rejects project-scoped thread reads.".to_owned(),
+            lead_thread_id: unbound_lead_id.clone(),
+            scratch_project_id: ProjectId::new("proj_scratch_unbound_http"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unbound_receipt.status, CommandReceiptStatus::Accepted);
+
+    for uri in [
+        format!("/api/threads/{unbound_lead_id}/files"),
+        format!("/api/threads/{unbound_lead_id}/files/read?path=README.md"),
+        format!("/api/threads/{unbound_lead_id}/pull-request"),
+        format!(
+            "/api/threads/{unbound_lead_id}/pull-request/diff?forge=github&repo=a/b&number=1"
+        ),
+        format!(
+            "/api/threads/{unbound_lead_id}/pull-request/activity?number=1&url=https://github.com/a/b/pull/1&headBranch=main&kind=comments&page=1"
+        ),
+        format!(
+            "/api/threads/{unbound_lead_id}/pull-request/discussions?number=1&url=https://github.com/a/b/pull/1&headBranch=main"
+        ),
+        format!("/api/threads/{unbound_lead_id}/pull-request/ci-logs"),
+        format!("/api/threads/{unbound_lead_id}/issues/1"),
+        format!("/api/threads/{unbound_lead_id}/vcs/status"),
+        format!("/api/threads/{unbound_lead_id}/vcs/branches"),
+        format!("/api/threads/{unbound_lead_id}/vcs/commits"),
+        format!("/api/threads/{unbound_lead_id}/vcs/diff"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        let err: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            err["code"],
+            json!("topic_scratch_private"),
+            "unbound lead uri={uri} must emit topic_scratch_private: {err}"
+        );
+    }
+
     let abs_read_resp = app
         .clone()
         .oneshot(

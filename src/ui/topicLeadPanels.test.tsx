@@ -42,6 +42,13 @@ describe("Topic Lead PR and Issue panels", () => {
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
       expect(app.texts("id:recorded-calls")[0]).toBe("NONE");
 
+      // Cold-load race: if topics hydrate after PullRequestPanel mounts, any stale scratch error is cleared.
+      await app.press("id:tab-pr-delayed-topic");
+      await app.waitUntil(() => app.texts().some((t) => t.includes("topic_scratch_private")));
+      await app.press("id:set-bound");
+      await app.waitFor("id:pr-topic-lead-empty");
+      expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
+
       // Bound Topic Lead Issue #196 loads read-only via primary project.
       await app.press("id:tab-issue");
       await app.waitUntil(() => app.texts().includes("Topic Lead panel resolution"));
