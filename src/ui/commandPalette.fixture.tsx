@@ -62,7 +62,6 @@ const project: ProjectShell = {
   id: PROJ_ID,
   title: "C-Gear Studio",
   workspaceRoot: "/workspace/cgear",
-  projectKind: "user",
   defaultModelSelection: null,
   archivedAt: null,
   createdAt: "2026-12-23T00:00:00Z",

@@ -8,7 +8,7 @@ use cgear_contracts::{
     DelegatedAcceptor, DelegatedReviewTarget, DelegatedTaskWorkState, DelegatedWakePolicy,
     EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectKind,
+    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId,
     ProjectShell, ProviderEvent, RequestId, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
     RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride,
     SystemNoteLevel, ThreadContextPolicy, ThreadDetail, ThreadGoal, ThreadGoalAction,
@@ -149,7 +149,7 @@ pub struct Orchestrator {
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
-    topic_scratch_root: Arc<RwLock<Option<std::path::PathBuf>>>,
+    topic_cwd_root: Arc<RwLock<Option<std::path::PathBuf>>>,
     session_active_check: Arc<RwLock<Option<Arc<SessionActiveCheck>>>>,
     secret_answers: Arc<StdMutex<HashMap<RequestId, PendingSecretAnswer>>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -186,7 +186,7 @@ impl Orchestrator {
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
-            topic_scratch_root: Arc::new(RwLock::new(None)),
+            topic_cwd_root: Arc::new(RwLock::new(None)),
             session_active_check: Arc::new(RwLock::new(None)),
             secret_answers: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -252,30 +252,24 @@ impl Orchestrator {
             .clone()
     }
 
-    pub fn set_topic_scratch_root(&self, root: std::path::PathBuf) {
+    pub fn set_topic_cwd_root(&self, root: std::path::PathBuf) {
         *self
-            .topic_scratch_root
+            .topic_cwd_root
             .write()
-            .expect("topic_scratch_root lock poisoned") = Some(root);
+            .expect("topic_cwd_root lock poisoned") = Some(root);
     }
 
-    pub fn topic_scratch_root(&self) -> Option<std::path::PathBuf> {
-        self.topic_scratch_root
+    pub fn topic_cwd_root(&self) -> Option<std::path::PathBuf> {
+        self.topic_cwd_root
             .read()
-            .expect("topic_scratch_root lock poisoned")
+            .expect("topic_cwd_root lock poisoned")
             .clone()
-    }
-
-    pub fn effective_topic_scratch_root(&self) -> std::path::PathBuf {
-        self.topic_scratch_root()
-            .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-scratch"))
     }
 
     /// Root directory containing plain on-disk runtime working directories for Topic Leads.
     /// Never registered in `projects`.
     pub fn effective_topic_cwd_root(&self) -> std::path::PathBuf {
-        self.topic_scratch_root()
-            .and_then(|p| p.parent().map(|parent| parent.join("topic-cwd")))
+        self.topic_cwd_root()
             .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-cwd"))
     }
 
@@ -972,15 +966,6 @@ impl Orchestrator {
         Ok(response.unwrap_or_else(|| Err((500, "No approval response produced.".to_owned()))))
     }
 
-    pub fn get_topic_by_scratch_project_id(
-        &self,
-        project_id: &ProjectId,
-    ) -> Result<Option<TopicShell>> {
-        self.with_read_connection(|conn| {
-            ProjectionStore::get_topic_by_scratch_project_id(conn, project_id)
-        })
-    }
-
     pub fn is_thread_member_of_topic(
         &self,
         thread_id: &ThreadId,
@@ -1595,7 +1580,7 @@ impl Orchestrator {
             }
             if let (Some(backend), Some(project), None) = (
                 self.workspace_backend(), self.get_project_shell(project_id)?, self.get_thread_shell(thread_id)?,
-            ) && project.project_kind == ProjectKind::User {
+            ) {
                 let root = project.workspace_root;
                 let result = backend.fetch_pull_request_base(&root, selection).await;
                 Some((root, result))
@@ -1770,7 +1755,7 @@ impl Orchestrator {
                         });
                     }
                 }
-                let scratch_root = self.topic_scratch_root();
+                let topic_cwd_root = self.topic_cwd_root();
                 let session_active = self.session_active_check();
                 let mut pending_secret_answer: Option<(RequestId, zeroize::Zeroizing<String>)> =
                     None;
@@ -1782,7 +1767,7 @@ impl Orchestrator {
                     prepared_workspace,
                     &mut lifecycle_cleanup,
                     notification,
-                    scratch_root.as_deref(),
+                    topic_cwd_root.as_deref(),
                     caller_session_id.as_deref(),
                     session_active.as_deref(),
                     explicit_grant,
@@ -1956,7 +1941,6 @@ impl Orchestrator {
                     Ok(ProjectionStore::get_project_shell(conn, project_id)
                         .ok()
                         .flatten()
-                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (thread_id.to_string(), err.to_string()))?
@@ -2018,7 +2002,6 @@ impl Orchestrator {
                     Ok(ProjectionStore::get_project_shell(conn, source_pid)
                         .ok()
                         .flatten()
-                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (new_thread_id.to_string(), err.to_string()))?
@@ -2128,7 +2111,6 @@ impl Orchestrator {
                     Ok(ProjectionStore::get_project_shell(conn, &effective_project_id)
                         .ok()
                         .flatten()
-                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (child_thread_id.to_string(), err.to_string()))?
@@ -2442,17 +2424,8 @@ impl Orchestrator {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 anyhow::bail!("thread {thread_id} not found");
             };
-            if ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?.is_some()
-                || thread.project_id.as_ref().is_some_and(|pid| {
-                    ProjectionStore::get_project_shell(tx, pid)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-                })
-            {
-                anyhow::bail!(
-                    "cannot hand off topic lead or private topic scratch thread {thread_id}"
-                );
+            if ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?.is_some() {
+                anyhow::bail!("cannot hand off topic lead thread {thread_id}");
             }
             anyhow::ensure!(checkpoint_recovery(tx, thread_id)?.is_none(), "finish checkpoint recovery before handoff");
             if mode == ThreadHandoffMode::WithWorkspace
@@ -3033,16 +3006,9 @@ impl Orchestrator {
 
             let mut events = Vec::new();
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
-                if ProjectionStore::get_topic_by_lead_thread_id(tx, &existing.id)?.is_some()
-                    || existing.project_id.as_ref().is_some_and(|pid| {
-                        ProjectionStore::get_project_shell(tx, pid)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-                    })
-                {
+                if ProjectionStore::get_topic_by_lead_thread_id(tx, &existing.id)?.is_some() {
                     anyhow::bail!(
-                        "cannot receive handoff into private topic scratch thread {}",
+                        "cannot receive handoff into topic lead thread {}",
                         existing.id
                     );
                 }
@@ -3113,16 +3079,11 @@ impl Orchestrator {
                     .clone()
                     .or_else(|| payload.thread.project_id.clone())
                     .context("handoff payload is missing target project_id")?;
-                let Some(target_project) =
+                let Some(_target_project) =
                     ProjectionStore::get_project_shell(tx, &target_project_id)?
                 else {
                     anyhow::bail!("target project {target_project_id} not found");
                 };
-                if target_project.project_kind == ProjectKind::TopicScratch {
-                    anyhow::bail!(
-                        "cannot receive handoff into private topic scratch project {target_project_id}"
-                    );
-                }
 
                 let thread_id = payload.thread.id.clone();
                 let handoff_record = ThreadHandoffRecord {
@@ -3643,7 +3604,7 @@ impl Orchestrator {
         let outcome = self
             .sink
             .commit_command_with(&command_id, |tx| {
-                let scratch_root = self.topic_scratch_root();
+                let topic_cwd_root = self.topic_cwd_root();
                 let session_active = self.session_active_check();
                 build_command(
                     tx,
@@ -3653,7 +3614,7 @@ impl Orchestrator {
                     None,
                     &mut _lifecycle_cleanup,
                     None,
-                    scratch_root.as_deref(),
+                    topic_cwd_root.as_deref(),
                     None,
                     session_active.as_deref(),
                     None,
@@ -5066,14 +5027,10 @@ impl Orchestrator {
 
                     // Record a pending checkpoint and enqueue background capture without
                     // blocking the run from showing as completed.
-                    let is_topic_scratch = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
-                        .is_some()
-                        || match thread.project_id.as_ref() {
-                            Some(pid) => ProjectionStore::get_project_shell(tx, pid)?
-                                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch),
-                            None => true,
-                        };
-                    if !is_topic_scratch {
+                    let skips_checkpoint =
+                        ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?.is_some()
+                            || thread.project_id.is_none();
+                    if !skips_checkpoint {
                         let pending_checkpoint = CheckpointRecord {
                             id: format!("cp_{run_id}"),
                             thread_id: thread_id.clone(),
@@ -5445,7 +5402,7 @@ impl Orchestrator {
                         task.completed_at = Some(completed_at.clone());
                         // Evidence is normally checked after the checkpoint capture below;
                         // a workspace without checkpoints records it now as unverifiable.
-                        if is_topic_scratch
+                        if skips_checkpoint
                             && let Some(acc) = task.acceptance.as_mut()
                             && acc.evidence.is_none()
                         {
@@ -5454,7 +5411,7 @@ impl Orchestrator {
                                 &run_id,
                                 run.structured_output.as_ref(),
                                 &crate::acceptance::EvidenceLookup::Unavailable(
-                                    "the Topic scratch workspace has no checkpoint".to_owned(),
+                                    "the Topic Lead workspace has no checkpoint".to_owned(),
                                 ),
                                 &completed_at,
                             ));
@@ -7395,7 +7352,7 @@ fn plan_command(
     prepared_workspace: Option<WorkspaceBinding>,
     lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
     mut notification: Option<DelegatedNotification>,
-    topic_scratch_root: Option<&std::path::Path>,
+    topic_cwd_root: Option<&std::path::Path>,
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
     explicit_grant: Option<cgear_contracts::DelegationGrant>,
@@ -7504,7 +7461,7 @@ fn plan_command(
         prepared_workspace,
         lifecycle_cleanup,
         notification,
-        topic_scratch_root,
+        topic_cwd_root,
         caller_session_id,
         session_active_check,
         explicit_grant,
@@ -7539,7 +7496,7 @@ fn build_command(
     prepared_workspace: Option<WorkspaceBinding>,
     lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
     notification: Option<DelegatedNotification>,
-    topic_scratch_root: Option<&std::path::Path>,
+    topic_cwd_root: Option<&std::path::Path>,
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
     explicit_grant: Option<cgear_contracts::DelegationGrant>,
@@ -7614,51 +7571,47 @@ fn build_command(
                 });
             }
             let workspace_root = workspace_root.trim().to_owned();
-            if ProjectionStore::has_topic_scratch_project_overlapping_path(tx, &workspace_root)?
-                || topic_scratch_root
-                    .and_then(|p| p.parent().map(|parent| parent.join("topic-cwd")))
-                    .is_some_and(|cwd_root| {
-                        let normalize = |p: &std::path::Path| -> std::path::PathBuf {
-                            let mut cur = p.to_path_buf();
-                            let mut suffix = Vec::new();
-                            while !cur.exists() {
-                                let Some(name) = cur.file_name() else {
-                                    break;
-                                };
-                                suffix.push(name.to_os_string());
-                                if !cur.pop() {
-                                    break;
-                                }
-                            }
-                            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
-                            for part in suffix.into_iter().rev() {
-                                base.push(part);
-                            }
-                            let mut out = std::path::PathBuf::new();
-                            for comp in base.components() {
-                                match comp {
-                                    std::path::Component::CurDir => {}
-                                    std::path::Component::ParentDir => {
-                                        out.pop();
-                                    }
-                                    other => out.push(other.as_os_str()),
-                                }
-                            }
-                            out
+            if topic_cwd_root.is_some_and(|cwd_root| {
+                let normalize = |p: &std::path::Path| -> std::path::PathBuf {
+                    let mut cur = p.to_path_buf();
+                    let mut suffix = Vec::new();
+                    while !cur.exists() {
+                        let Some(name) = cur.file_name() else {
+                            break;
                         };
-                        let norm_root = normalize(&cwd_root);
-                        let norm_cand = normalize(std::path::Path::new(&workspace_root));
-                        norm_cand == norm_root
-                            || norm_cand.starts_with(&norm_root)
-                            || norm_root.starts_with(&norm_cand)
-                    })
-            {
+                        suffix.push(name.to_os_string());
+                        if !cur.pop() {
+                            break;
+                        }
+                    }
+                    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+                    for part in suffix.into_iter().rev() {
+                        base.push(part);
+                    }
+                    let mut out = std::path::PathBuf::new();
+                    for comp in base.components() {
+                        match comp {
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => {
+                                out.pop();
+                            }
+                            other => out.push(other.as_os_str()),
+                        }
+                    }
+                    out
+                };
+                let norm_root = normalize(cwd_root);
+                let norm_cand = normalize(std::path::Path::new(&workspace_root));
+                norm_cand == norm_root
+                    || norm_cand.starts_with(&norm_root)
+                    || norm_root.starts_with(&norm_cand)
+            }) {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
                     aggregate_id: project_id.to_string(),
                     command_type,
                     error: format!(
-                        "workspace root `{workspace_root}` belongs to a private topic scratch workspace"
+                        "workspace root `{workspace_root}` overlaps the server-internal Topic runtime cwd directory"
                     ),
                 });
             }
@@ -7667,7 +7620,6 @@ fn build_command(
                 id: project_id.clone(),
                 title,
                 workspace_root,
-                project_kind: ProjectKind::User,
                 default_model_selection,
                 created_at: now.clone(),
                 updated_at: now,
@@ -7712,16 +7664,6 @@ fn build_command(
                     error: format!("project {project_id} not found"),
                 });
             };
-            if project.project_kind == ProjectKind::TopicScratch {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Project,
-                    aggregate_id: project_id.to_string(),
-                    command_type,
-                    error: format!(
-                        "cannot update private topic scratch project {project_id} directly"
-                    ),
-                });
-            }
             if let Some(new_title) = title {
                 project.title = new_title;
             }
@@ -7759,7 +7701,7 @@ fn build_command(
                     ),
                 });
             }
-            let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
+            let Some(_project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
                     aggregate_id: project_id.to_string(),
@@ -7767,16 +7709,6 @@ fn build_command(
                     error: format!("project {project_id} not found"),
                 });
             };
-            if project.project_kind == ProjectKind::TopicScratch {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Project,
-                    aggregate_id: project_id.to_string(),
-                    command_type,
-                    error: format!(
-                        "cannot delete topic scratch project {project_id}; archive the owning topic instead"
-                    ),
-                });
-            }
             let bound_topics = ProjectionStore::list_topics_for_project(tx, &project_id)?;
             if !bound_topics.is_empty() {
                 let summary = bound_topics
@@ -7843,16 +7775,6 @@ fn build_command(
                     error: format!("project {project_id} not found"),
                 });
             };
-            if project.project_kind == ProjectKind::TopicScratch {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: thread_id.to_string(),
-                    command_type,
-                    error: format!(
-                        "cannot create ordinary threads in private topic scratch project {project_id}"
-                    ),
-                });
-            }
             if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -8108,21 +8030,12 @@ fn build_command(
                             &source_thread_id,
                         )?
                         .is_some());
-            if ProjectionStore::get_topic_by_lead_thread_id(tx, &source_thread_id)?.is_some()
-                || source.project_id.as_ref().is_some_and(|pid| {
-                    ProjectionStore::get_project_shell(tx, pid)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-                })
-            {
+            if ProjectionStore::get_topic_by_lead_thread_id(tx, &source_thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: source_thread_id.to_string(),
                     command_type,
-                    error: format!(
-                        "cannot fork topic lead thread {source_thread_id} inside its private scratch workspace"
-                    ),
+                    error: format!("cannot fork topic lead thread {source_thread_id}"),
                 });
             }
             if ProjectionStore::get_thread_shell(tx, &new_thread_id)?.is_some() {
@@ -12305,9 +12218,6 @@ fn build_command(
             };
 
             let target_project = ProjectionStore::get_project_shell(tx, &resolved_project_id)?;
-            let target_is_scratch = target_project
-                .as_ref()
-                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch);
             if topic_for_lead.is_some() && target_project.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -12316,35 +12226,18 @@ fn build_command(
                     error: format!("target project {resolved_project_id} not found"),
                 });
             }
-            if target_is_scratch
-                && isolation == Some(WorkspaceMode::Worktree)
-                && prepared_workspace.is_none()
-            {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: parent_thread_id.to_string(),
-                    command_type,
-                    error: "cannot create worktree delegation directly inside a private topic scratch workspace".to_owned(),
-                });
-            }
             let workspace = prepared_workspace.or_else(|| match isolation {
-                Some(mode) => {
-                    if target_is_scratch {
-                        None
-                    } else {
-                        Some(WorkspaceBinding {
-                            mode,
-                            backend: WorkspaceBackendKind::GitWorktree,
-                            root_path: target_project
-                                .as_ref()
-                                .map(|p| p.workspace_root.clone())
-                                .unwrap_or_default(),
-                            branch: None,
-                            base_commit: None,
-                            repositories: Vec::new(),
-                        })
-                    }
-                }
+                Some(mode) => Some(WorkspaceBinding {
+                    mode,
+                    backend: WorkspaceBackendKind::GitWorktree,
+                    root_path: target_project
+                        .as_ref()
+                        .map(|p| p.workspace_root.clone())
+                        .unwrap_or_default(),
+                    branch: None,
+                    base_commit: None,
+                    repositories: Vec::new(),
+                }),
                 None => {
                     if topic_for_lead.is_some() {
                         target_project.as_ref().map(|p| WorkspaceBinding {
@@ -13109,7 +13002,6 @@ fn build_command(
                 tx,
                 cmd,
                 fencing_origin,
-                topic_scratch_root,
                 now.clone(),
             )?;
             if let (Some((_tid, lead_thread_id)), CommandDecision::Commit(commit)) =
@@ -13553,9 +13445,6 @@ fn resolve_topic_delegation_project(
     requested: Option<&ProjectId>,
 ) -> std::result::Result<ProjectId, String> {
     if let Some(pid) = requested {
-        if topic.scratch_project_id.as_ref() == Some(pid) {
-            return Err("cannot delegate Worker into a private topic scratch project".to_owned());
-        }
         if topic.projects.iter().any(|b| &b.project_id == pid) {
             return Ok(pid.clone());
         }

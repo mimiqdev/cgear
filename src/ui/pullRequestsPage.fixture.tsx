@@ -21,7 +21,6 @@ const PROJECTS: ProjectShell[] = [
     id: PROJECT_ID,
     title: "cgear",
     workspaceRoot: "/repo/cgear",
-    projectKind: "user",
     defaultModelSelection: null,
     archivedAt: null,
     createdAt: "2026-12-26T10:00:00Z",

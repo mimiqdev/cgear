@@ -40,7 +40,6 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     briefMd: "Migrate auth.",
     briefRevision: 1,
     leadThreadId: "th_lead_1",
-    scratchProjectId: "proj_scratch_1",
     leadMode: "read_only",
     strictEnforcement: true,
     workerRuntimeCeiling: "full-access",
@@ -85,23 +84,12 @@ describe("topicUiLogic", () => {
     expect(filterVisibleTopics([active, archived], true).map((t) => t.id)).toEqual(["t2"]);
   });
 
-  test("visibleUserProjects excludes topic_scratch projects", () => {
+  test("visibleUserProjects returns all projects", () => {
     const projects: ProjectShell[] = [
       {
         id: "p1",
         title: "cgear",
         workspaceRoot: "/repo/cgear",
-        projectKind: "user",
-        defaultModelSelection: null,
-        archivedAt: null,
-        createdAt: "2026-12-26T10:00:00Z",
-        updatedAt: "2026-12-26T10:00:00Z",
-      },
-      {
-        id: "p2",
-        title: "scratch",
-        workspaceRoot: "/tmp/scratch",
-        projectKind: "topic_scratch",
         defaultModelSelection: null,
         archivedAt: null,
         createdAt: "2026-12-26T10:00:00Z",
@@ -298,21 +286,14 @@ describe("topicUiLogic", () => {
     expect(formatEnvironmentChoiceLabel(dupEnvs[1]!, dupEnvs)).toBe("Build (10.0.0.13:7320)");
   });
 
-  test("isTopicLeadScratchThread matches lead threads and topic_scratch projects only", () => {
-    const topic = makeTopic({ leadThreadId: "th_lead_1", scratchProjectId: "proj_scratch_1" });
+  test("isTopicLeadScratchThread matches lead threads only", () => {
+    const topic = makeTopic({ leadThreadId: "th_lead_1" });
     expect(isTopicLeadScratchThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
     expect(isTopicLeadScratchThread({ threadId: "th_lead_1", topicByLeadThread: topic })).toBe(true);
     expect(
       isTopicLeadScratchThread({
-        threadId: "th_lead_1",
-        project: { projectKind: "topic_scratch" },
-        topicByLeadThread: null,
-      }),
-    ).toBe(true);
-    expect(
-      isTopicLeadScratchThread({
         threadId: "th_worker_1",
-        project: { projectKind: "user" },
+        project: {},
         topicByLeadThread: null,
       }),
     ).toBe(false);
@@ -331,7 +312,6 @@ describe("topicUiLogic", () => {
         id: "proj_scratch_1",
         title: "Scratch",
         workspaceRoot: "/tmp/scratch",
-        projectKind: "topic_scratch",
         defaultModelSelection: null,
         archivedAt: null,
         createdAt: "2026-12-26T10:00:00Z",
@@ -341,7 +321,6 @@ describe("topicUiLogic", () => {
         id: "proj_a",
         title: "Repo A",
         workspaceRoot: "/repo/a",
-        projectKind: "user",
         defaultModelSelection: null,
         archivedAt: null,
         createdAt: "2026-12-26T10:00:00Z",
@@ -351,7 +330,6 @@ describe("topicUiLogic", () => {
         id: "proj_b",
         title: "Repo B",
         workspaceRoot: "/repo/b",
-        projectKind: "user",
         defaultModelSelection: null,
         archivedAt: null,
         createdAt: "2026-12-26T10:00:00Z",
@@ -412,7 +390,7 @@ describe("topicUiLogic", () => {
         thread: null,
         topics: [primaryTopic],
         projects,
-        fallbackProjectId: "proj_scratch_1",
+        fallbackProjectId: null,
       }),
     ).toBe(null);
     expect(

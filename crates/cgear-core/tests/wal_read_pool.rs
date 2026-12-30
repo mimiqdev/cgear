@@ -55,7 +55,6 @@ fn seed_thread(orch: &Orchestrator, project_id: &str, thread_id: &str, run_id: &
                                 id: pid.clone(),
                                 title: "WAL Test Project".to_owned(),
                                 workspace_root: "/tmp/wal-test".to_owned(),
-                                project_kind: cgear_contracts::ProjectKind::User,
                                 default_model_selection: Some(test_model()),
                                 created_at: now.clone(),
                                 updated_at: now.clone(),

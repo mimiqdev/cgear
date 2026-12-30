@@ -132,7 +132,7 @@ async fn topic_archive_cascade_skips_running_workers_and_restores_only_cascaded_
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
     let proj = ProjectId::new("proj_cascade");
     let proj_root = tmp.path().join("repo-cascade");
@@ -161,7 +161,6 @@ async fn topic_archive_cascade_skips_running_workers_and_restores_only_cascaded_
             title: "Cascade Demo".to_owned(),
             brief_md: "Initial brief".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_cascade")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -366,7 +365,7 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
     let registry = ProviderRegistry::new();
     let state = AppState::new(orch.clone(), registry, "127.0.0.1:0".parse().unwrap());
     let app = build_router(state.clone());
@@ -407,7 +406,6 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             title: "Direct-IP Export".to_owned(),
             brief_md: "Ship clean Markdown export.".to_owned(),
             lead_thread_id: ThreadId::new("th_lead_export"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_export")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -503,7 +501,6 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             title: "Colliding Topic".to_owned(),
             brief_md: "Should not overwrite.".to_owned(),
             lead_thread_id: ThreadId::new("th_lead_collide"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_collide")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -552,7 +549,6 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             title: "Unowned Collide".to_owned(),
             brief_md: "Attempt overwrite.".to_owned(),
             lead_thread_id: ThreadId::new("th_lead_unowned"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_unowned")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -600,7 +596,6 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             title: "Scratch Only".to_owned(),
             brief_md: String::new(),
             lead_thread_id: ThreadId::new("th_lead_scratch_exp"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_exp")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -678,7 +673,7 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
     // 2. Spin up Local server with a Topic Lead and paired PeerLink.
     let local_db = Database::open_in_memory().expect("local db");
     let local_orch = Orchestrator::new(local_db, OrchestratorConfig::default());
-    local_orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    local_orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
     let local_registry = ProviderRegistry::new();
     let local_pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
         .with_binary_path("/bin/false".to_owned());
@@ -724,7 +719,6 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
                 title: "Peer Topic".to_owned(),
                 brief_md: "Coordinate remote build.".to_owned(),
                 lead_thread_id: lead_tid.clone(),
-                scratch_project_id: Some(ProjectId::new("proj_scratch_peer")),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

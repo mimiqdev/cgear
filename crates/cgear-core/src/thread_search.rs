@@ -1581,7 +1581,6 @@ mod tests {
                     id: ProjectId::new("p1"),
                     title: "P1".to_owned(),
                     workspace_root: "/tmp/p1".to_owned(),
-                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: IsoDateTime::new("2026-01-01T00:00:00Z"),
                     updated_at: IsoDateTime::new("2026-01-01T00:00:00Z"),

@@ -576,7 +576,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use cgear_contracts::{
-        IsoDateTime, LeadEnforcementLevel, ProjectId, ProviderAdapter, ProviderAdapterError,
+        IsoDateTime, LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
         ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind,
         ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionOutput,
         ProviderSessionCapabilities, ProviderSteerTurnInput, ProviderStreamingCapabilities,
@@ -741,7 +741,6 @@ mod tests {
             brief_md: brief_md.to_owned(),
             brief_revision: 1,
             lead_thread_id: ThreadId::new("thread_lead"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch")),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: RuntimeMode::FullAccess,

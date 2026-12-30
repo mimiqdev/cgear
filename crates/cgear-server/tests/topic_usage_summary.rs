@@ -6,7 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use cgear_contracts::{
     Actor, AuthScope, CreationSource, EnvironmentDescriptor, EnvironmentId, InteractionMode,
-    IsoDateTime, ModelSelection, PROTOCOL_VERSION, PairingExchangeRequest, ProjectId, ProjectKind,
+    IsoDateTime, ModelSelection, PROTOCOL_VERSION, PairingExchangeRequest, ProjectId,
     ProjectShell, ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, ThreadId,
     ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, TokenUsage, TopicId,
     TopicLeadMode, TopicProjectBinding, TopicShell, TopicStatus, TopicUsageSummaryResponse,
@@ -127,7 +127,7 @@ fn setup_app() -> TestApp {
     }
 }
 
-fn seed_project(app: &TestApp, project_id: &str, title: &str, kind: ProjectKind, now: &str) {
+fn seed_project(app: &TestApp, project_id: &str, title: &str, now: &str) {
     let mut db = app.state.orchestrator.db().lock().expect("db lock");
     db.transaction(|tx| -> anyhow::Result<()> {
         let ts = IsoDateTime::new(now);
@@ -137,7 +137,6 @@ fn seed_project(app: &TestApp, project_id: &str, title: &str, kind: ProjectKind,
                 id: ProjectId::new(project_id),
                 title: title.to_owned(),
                 workspace_root: format!("/tmp/{project_id}"),
-                project_kind: kind,
                 default_model_selection: None,
                 created_at: ts.clone(),
                 updated_at: ts,
@@ -153,7 +152,7 @@ fn seed_project(app: &TestApp, project_id: &str, title: &str, kind: ProjectKind,
 fn seed_thread(
     app: &TestApp,
     thread_id: &str,
-    project_id: &str,
+    project_id: Option<&str>,
     parent_thread_id: Option<&str>,
     relationship: Option<ThreadRelationship>,
     archived_at: Option<&str>,
@@ -171,7 +170,7 @@ fn seed_thread(
             tx,
             &ThreadShell {
                 id: tid,
-                project_id: Some(ProjectId::new(project_id)),
+                project_id: project_id.map(ProjectId::new),
                 title: format!("Thread {thread_id}"),
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
@@ -236,7 +235,7 @@ fn seed_topic(
     app: &TestApp,
     topic_id: &str,
     slug: &str,
-    scratch_project_id: &str,
+    _unused_scratch_id: &str,
     lead_thread_id: &str,
     bound_project_id: &str,
     now: &str,
@@ -254,7 +253,6 @@ fn seed_topic(
                 brief_md: String::new(),
                 brief_revision: 1,
                 lead_thread_id: ThreadId::new(lead_thread_id),
-                scratch_project_id: Some(ProjectId::new(scratch_project_id)),
                 lead_mode: TopicLeadMode::ReadOnly,
                 strict_enforcement: true,
                 worker_runtime_ceiling: RuntimeMode::FullAccess,
@@ -416,25 +414,11 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Projects: shared user project + two separate topic_scratch projects.
-    seed_project(&app, "proj-shared", "Shared", ProjectKind::User, &today_ts);
-    seed_project(
-        &app,
-        "scratch-a",
-        "Topic A Scratch",
-        ProjectKind::TopicScratch,
-        &today_ts,
-    );
-    seed_project(
-        &app,
-        "scratch-b",
-        "Topic B Scratch",
-        ProjectKind::TopicScratch,
-        &today_ts,
-    );
+    // Projects: shared user project only (Topic Leads have project_id = NULL).
+    seed_project(&app, "proj-shared", "Shared", &today_ts);
 
     // Topic A: Lead in scratch-a, active Worker, archived Worker, plain fork, nested sub-subagent.
-    seed_thread(&app, "lead-a", "scratch-a", None, None, None, &today_ts);
+    seed_thread(&app, "lead-a", None, None, None, None, &today_ts);
     seed_topic(
         &app,
         "topic-a",
@@ -447,7 +431,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     seed_thread(
         &app,
         "worker-a1",
-        "proj-shared",
+        Some("proj-shared"),
         Some("lead-a"),
         Some(ThreadRelationship::Subagent),
         None,
@@ -456,7 +440,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     seed_thread(
         &app,
         "worker-a-arch",
-        "proj-shared",
+        Some("proj-shared"),
         Some("lead-a"),
         Some(ThreadRelationship::Subagent),
         Some(&today_ts),
@@ -465,7 +449,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     seed_thread(
         &app,
         "fork-a",
-        "proj-shared",
+        Some("proj-shared"),
         Some("lead-a"),
         Some(ThreadRelationship::Fork),
         None,
@@ -474,7 +458,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     seed_thread(
         &app,
         "grandchild-a",
-        "proj-shared",
+        Some("proj-shared"),
         Some("worker-a1"),
         Some(ThreadRelationship::Subagent),
         None,
@@ -482,8 +466,8 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     );
 
     // Unrelated thread in the same bound project + Topic B in the same bound project.
-    seed_thread(&app, "plain-shared", "proj-shared", None, None, None, &today_ts);
-    seed_thread(&app, "lead-b", "scratch-b", None, None, None, &today_ts);
+    seed_thread(&app, "plain-shared", Some("proj-shared"), None, None, None, &today_ts);
+    seed_thread(&app, "lead-b", None, None, None, None, &today_ts);
     seed_topic(
         &app,
         "topic-b",
@@ -496,7 +480,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     seed_thread(
         &app,
         "worker-b1",
-        "proj-shared",
+        Some("proj-shared"),
         Some("lead-b"),
         Some(ThreadRelationship::Subagent),
         None,
@@ -841,15 +825,8 @@ async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_inval
     let today = chrono::Utc::now().date_naive();
     let today_ts = format!("{today}T10:00:00Z");
 
-    seed_project(&app, "proj-edge", "Edge", ProjectKind::User, &today_ts);
-    seed_project(
-        &app,
-        "scratch-edge",
-        "Edge Scratch",
-        ProjectKind::TopicScratch,
-        &today_ts,
-    );
-    seed_thread(&app, "lead-edge", "scratch-edge", None, None, None, &today_ts);
+    seed_project(&app, "proj-edge", "Edge", &today_ts);
+    seed_thread(&app, "lead-edge", None, None, None, None, &today_ts);
     seed_topic(
         &app,
         "topic-edge",

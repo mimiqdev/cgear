@@ -617,23 +617,6 @@ pub struct TokenUsage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProjectKind {
-    #[default]
-    User,
-    TopicScratch,
-}
-
-impl ProjectKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::TopicScratch => "topic_scratch",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ThreadContextPolicy {
     #[default]
     Normal,
@@ -957,8 +940,6 @@ pub struct TopicShell {
     pub brief_md: String,
     pub brief_revision: u64,
     pub lead_thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratch_project_id: Option<ProjectId>,
     #[serde(default)]
     pub lead_mode: TopicLeadMode,
     #[serde(default)]
@@ -1128,8 +1109,6 @@ pub struct ProjectShell {
     pub id: ProjectId,
     pub title: String,
     pub workspace_root: String,
-    #[serde(default)]
-    pub project_kind: ProjectKind,
     pub default_model_selection: Option<ModelSelection>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
@@ -2056,8 +2035,6 @@ pub enum OrchestrationCommand {
         #[serde(default)]
         brief_md: String,
         lead_thread_id: ThreadId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scratch_project_id: Option<ProjectId>,
         provider_instance_id: ProviderInstanceId,
         model_selection: ModelSelection,
         #[serde(default)]

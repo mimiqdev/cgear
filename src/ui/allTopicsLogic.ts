@@ -59,9 +59,7 @@ export function buildAllTopicRows(
   for (const env of environments) {
     const projectTitleById = new Map<string, string>();
     for (const p of env.projects) {
-      if (p.projectKind !== "topic_scratch") {
-        projectTitleById.set(p.id, p.title);
-      }
+      projectTitleById.set(p.id, p.title);
     }
 
     const workersByLead = new Map<

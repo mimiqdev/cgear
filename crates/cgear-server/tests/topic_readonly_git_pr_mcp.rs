@@ -258,7 +258,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
 
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
@@ -303,7 +303,6 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             title: "Git PR MCP".to_owned(),
             brief_md: "Inspect git and PRs safely".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -797,7 +796,6 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             title: "Other Topic".to_owned(),
             brief_md: "Other brief".to_owned(),
             lead_thread_id: other_lead_tid.clone(),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_other")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1057,7 +1055,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
 
     let db = Database::open_in_memory().expect("db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
 
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
@@ -1133,7 +1131,6 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             title: "Merge Scope".to_owned(),
             brief_md: "Coordinate bound PRs".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1230,7 +1227,6 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             title: "Other Topic".to_owned(),
             brief_md: "Other brief".to_owned(),
             lead_thread_id: other_lead_tid.clone(),
-            scratch_project_id: Some(other_scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,

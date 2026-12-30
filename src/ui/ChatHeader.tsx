@@ -256,8 +256,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const activeProject = computed(() => {
     const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
     if (projectId === null) return null;
-    const project = projects().find((entry) => entry.id === projectId) ?? null;
-    return project?.projectKind === "topic_scratch" ? null : project;
+    return projects().find((entry) => entry.id === projectId) ?? null;
   });
   const parentId = computed(() => activeThread()?.lineage.parentThreadId ?? null);
   const isForkThread = computed(

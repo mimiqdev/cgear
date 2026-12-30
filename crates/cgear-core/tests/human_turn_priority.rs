@@ -57,7 +57,7 @@ fn open(dir: &std::path::Path) -> Orchestrator {
             ..Default::default()
         },
     );
-    orch.set_topic_scratch_root(dir.join("topic-scratch"));
+    orch.set_topic_cwd_root(dir.join("topic-scratch"));
     orch
 }
 
@@ -100,7 +100,6 @@ impl Lead {
                 title: "Priority".to_owned(),
                 brief_md: "Replay".to_owned(),
                 lead_thread_id: thread.clone(),
-                scratch_project_id: Some(ProjectId::new("proj_scratch_priority")),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

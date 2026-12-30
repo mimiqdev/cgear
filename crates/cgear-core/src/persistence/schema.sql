@@ -11,7 +11,6 @@ CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     workspace_root TEXT NOT NULL,
-    project_kind TEXT NOT NULL DEFAULT 'user' CHECK (project_kind IN ('user', 'topic_scratch')),
     default_model_selection_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -408,7 +407,6 @@ CREATE TABLE IF NOT EXISTS topics (
     brief_md TEXT NOT NULL DEFAULT '',
     brief_revision INTEGER NOT NULL DEFAULT 1,
     lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
-    scratch_project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
     lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
     strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
@@ -477,36 +475,6 @@ CREATE TABLE IF NOT EXISTS topic_memory_history (
 CREATE INDEX IF NOT EXISTS idx_topic_memory_history_topic_rev
     ON topic_memory_history(topic_revision);
 
-CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_insert
-BEFORE INSERT ON topics
-WHEN NEW.scratch_project_id IS NOT NULL
- AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
-BEGIN
-    SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_update
-BEFORE UPDATE OF scratch_project_id ON topics
-WHEN NEW.scratch_project_id IS NOT NULL
- AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
-BEGIN
-    SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_topic_projects_user_only_insert
-BEFORE INSERT ON topic_projects
-WHEN (SELECT project_kind FROM projects WHERE id = NEW.project_id) != 'user'
-BEGIN
-    SELECT RAISE(ABORT, 'topic_projects cannot bind a topic_scratch project');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_topic_projects_user_only_update
-BEFORE UPDATE OF project_id ON topic_projects
-WHEN (SELECT project_kind FROM projects WHERE id = NEW.project_id) != 'user'
-BEGIN
-    SELECT RAISE(ABORT, 'topic_projects cannot bind a topic_scratch project');
-END;
-
 CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
 BEFORE UPDATE OF attached_topic_id ON threads
 WHEN NEW.attached_topic_id IS NOT NULL
@@ -527,15 +495,6 @@ BEFORE UPDATE OF lead_thread_id ON topics
 WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_projects_scratch_kind_immutable_update
-BEFORE UPDATE OF project_kind ON projects
-WHEN OLD.project_kind = 'topic_scratch'
- AND NEW.project_kind != 'topic_scratch'
- AND EXISTS (SELECT 1 FROM topics WHERE scratch_project_id = OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'cannot change project_kind of an active topic scratch project');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active

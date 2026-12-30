@@ -1,11 +1,9 @@
 //! Strict read-only Git MCP tools (`cgear_git_status`, `cgear_git_diff`, `cgear_git_log`).
 //!
-//! All three tools are scoped to a bound user project or an authorized Worker's worktree.
-//! Private `topic_scratch` workspaces, unbound projects, external threads, and `blind`
-//! Workers are always rejected.
+//! All three tools are scoped to a bound project or an authorized Worker's worktree.
+//! Unbound Topics, external threads, and `blind` Workers are always rejected.
 
 use super::*;
-use cgear_contracts::ProjectKind;
 use cgear_workspace::vcs::{
     DEFAULT_READONLY_DIFF_MAX_BYTES, DEFAULT_READONLY_LOG_LIMIT, DEFAULT_READONLY_LOG_MAX_BYTES,
     DEFAULT_READONLY_STATUS_MAX_FILES, MAX_READONLY_DIFF_MAX_BYTES, MAX_READONLY_LOG_LIMIT,
@@ -23,7 +21,7 @@ pub(super) fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "cgear_git_status",
-            "description": "Read-only Git status summary (branch, HEAD, ahead/behind, bounded dirty/untracked files) for a bound project or Worker worktree. Rejects topic_scratch.",
+            "description": "Read-only Git status summary (branch, HEAD, ahead/behind, bounded dirty/untracked files) for a bound project or Worker worktree.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -48,7 +46,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cgear_git_diff",
-            "description": "Read-only, byte-bounded Git diff (or `--stat`) for a bound project or Worker worktree. Defaults to working tree vs HEAD. Rejects topic_scratch, flag-like refs, and range/colon ref syntax.",
+            "description": "Read-only, byte-bounded Git diff (or `--stat`) for a bound project or Worker worktree. Defaults to working tree vs HEAD. Rejects flag-like refs and range/colon ref syntax.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -78,7 +76,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cgear_git_log",
-            "description": "Read-only, bounded Git commit log for a bound project or Worker worktree. Rejects topic_scratch and unsafe refs.",
+            "description": "Read-only, bounded Git commit log for a bound project or Worker worktree. Rejects unsafe refs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,12 +110,13 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
-fn ensure_not_scratch_path(conn: &rusqlite::Connection, path: &str) -> Result<(), McpToolError> {
-    if ProjectionStore::has_topic_scratch_project_overlapping_path(conn, path)
-        .map_err(|e| McpToolError::internal(e.to_string()))?
-    {
+fn ensure_not_topic_cwd_path(
+    orchestrator: &Orchestrator,
+    path: &str,
+) -> Result<(), McpToolError> {
+    if orchestrator.overlaps_topic_cwd_root(path) {
         return Err(McpToolError::forbidden(
-            "Refusing to access a private topic scratch workspace.",
+            "Refusing to access the server-internal Topic runtime cwd directory.",
         ));
     }
     Ok(())
@@ -125,7 +124,7 @@ fn ensure_not_scratch_path(conn: &rusqlite::Connection, path: &str) -> Result<()
 
 impl OrchestratorMcpService {
     /// Resolves a read-only repository target (`projectId` XOR `threadId`, or caller default)
-    /// while strictly rejecting `topic_scratch`, unbound projects, external threads, and blind Workers.
+    /// while strictly rejecting unbound Topics, external threads, and blind Workers.
     pub(super) fn resolve_readonly_repo_target(
         &self,
         args: &Value,
@@ -158,11 +157,6 @@ impl OrchestratorMcpService {
                     .ok_or_else(|| {
                         McpToolError::invalid("Topic has no bound project. Bind a project first.")
                     })?;
-                if project.project_kind == ProjectKind::TopicScratch {
-                    return Err(McpToolError::forbidden(
-                        "Refusing to inspect a private topic scratch workspace.",
-                    ));
-                }
                 let root = target
                     .workspace
                     .as_ref()
@@ -175,7 +169,7 @@ impl OrchestratorMcpService {
                         "Thread `{tid}` has no configured workspace root."
                     )));
                 }
-                ensure_not_scratch_path(conn, &root)?;
+                ensure_not_topic_cwd_path(&self.orchestrator, &root)?;
                 (project.id, root)
             };
             return Ok(ResolvedRepoTarget {
@@ -199,11 +193,6 @@ impl OrchestratorMcpService {
             let project = ProjectionStore::get_project_shell(conn, &pid)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .ok_or_else(|| McpToolError::not_found(format!("Project `{pid}` not found.")))?;
-            if project.project_kind == ProjectKind::TopicScratch {
-                return Err(McpToolError::forbidden(
-                    "Refusing to inspect a private topic scratch workspace.",
-                ));
-            }
             if let Some(ref topic) = caller_topic {
                 if !topic.projects.iter().any(|b| b.project_id == pid) {
                     return Err(McpToolError::forbidden(format!(
@@ -221,7 +210,7 @@ impl OrchestratorMcpService {
                     "Project `{pid}` has no configured workspace root."
                 )));
             }
-            ensure_not_scratch_path(conn, &root)?;
+            ensure_not_topic_cwd_path(&self.orchestrator, &root)?;
             return Ok(ResolvedRepoTarget {
                 project_id: pid,
                 thread_id: None,
@@ -249,11 +238,6 @@ impl OrchestratorMcpService {
                 .ok_or_else(|| {
                     McpToolError::not_found(format!("Project `{}` not found.", selected.project_id))
                 })?;
-            if project.project_kind == ProjectKind::TopicScratch {
-                return Err(McpToolError::forbidden(
-                    "Refusing to inspect a private topic scratch workspace.",
-                ));
-            }
             let root = project.workspace_root.trim().to_owned();
             if root.is_empty() {
                 return Err(McpToolError::invalid(format!(
@@ -261,7 +245,7 @@ impl OrchestratorMcpService {
                     project.id
                 )));
             }
-            ensure_not_scratch_path(conn, &root)?;
+            ensure_not_topic_cwd_path(&self.orchestrator, &root)?;
             return Ok(ResolvedRepoTarget {
                 project_id: project.id,
                 thread_id: None,
@@ -279,11 +263,6 @@ impl OrchestratorMcpService {
             .ok_or_else(|| {
                 McpToolError::not_found(format!("Project `{parent_project_id}` not found."))
             })?;
-        if project.project_kind == ProjectKind::TopicScratch {
-            return Err(McpToolError::forbidden(
-                "Refusing to inspect a private topic scratch workspace.",
-            ));
-        }
         let root = parent
             .workspace
             .as_ref()
@@ -297,7 +276,7 @@ impl OrchestratorMcpService {
                 parent.id
             )));
         }
-        ensure_not_scratch_path(conn, &root)?;
+        ensure_not_topic_cwd_path(&self.orchestrator, &root)?;
         Ok(ResolvedRepoTarget {
             project_id: parent_project_id,
             thread_id: Some(parent.id),

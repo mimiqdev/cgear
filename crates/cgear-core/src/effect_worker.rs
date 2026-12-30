@@ -3103,9 +3103,6 @@ async fn execute_effect(
                 }
 
                 let is_topic_lead = lead_topic_context.is_some();
-                let is_topic_scratch = project
-                    .as_ref()
-                    .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch);
                 let is_read_only_lead =
                     is_topic_ask_turn
                         || requested_lead_mode == Some(cgear_contracts::TopicLeadMode::ReadOnly);
@@ -3173,7 +3170,6 @@ async fn execute_effect(
 
                 if target_enabled
                     && !is_topic_lead
-                    && !is_topic_scratch
                     && let Some(ref root_path) = policy.cwd
                     && let Some(engine) = registry
                         .checkpoint_engine()

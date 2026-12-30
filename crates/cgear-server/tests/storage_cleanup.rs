@@ -212,7 +212,6 @@ fn seed_thread_and_run(
                     id: pid.clone(),
                     title: "Storage Test".to_owned(),
                     workspace_root: project_root.to_string_lossy().into_owned(),
-                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: ts.clone(),
                     updated_at: ts.clone(),

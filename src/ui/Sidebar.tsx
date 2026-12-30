@@ -3956,7 +3956,7 @@ export function Sidebar(props: SidebarProps) {
             const match = props.registry
               .getStore(activeEnv)
               ?.projects()
-              .find((p) => p.id === activeProj && p.projectKind !== "topic_scratch");
+              .find((p) => p.id === activeProj);
             if (match !== undefined) {
               return { environmentId: activeEnv, projectId: activeProj };
             }

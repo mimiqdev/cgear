@@ -333,7 +333,6 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     id: proj_id.clone(),
                     title: "Telemetry".to_owned(),
                     workspace_root,
-                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),

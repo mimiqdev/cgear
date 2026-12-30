@@ -46,7 +46,7 @@ fn setup_orchestrator() -> (Orchestrator, TestTempDir) {
     let tmp = TestTempDir::new();
     let db = Database::open_in_memory().expect("in-memory db");
     let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    orch.set_topic_cwd_root(tmp.path().join("topic-cwd"));
     (orch, tmp)
 }
 
@@ -93,7 +93,6 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
             title: "Alpha Launch".to_owned(),
             brief_md: "# Initial Brief".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -117,12 +116,12 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     assert!(matches!(msg1, ShellStreamMessage::ThreadUpserted { ref thread, .. } if thread.id == lead_thread_id));
     assert!(matches!(msg2, ShellStreamMessage::TopicUpserted { ref topic, .. } if topic.id == topic_id));
 
-    // New Topics do not create a topic_scratch pseudo-project; Lead thread has project_id: None.
+    // New Topics do not create a pseudo-project; Lead thread has project_id: None.
     assert!(
         orch.get_project_shell(&scratch_project_id)
             .expect("get scratch")
             .is_none(),
-        "TopicCreate must not create a topic_scratch project row"
+        "TopicCreate must not create a pseudo-project row"
     );
 
     let lead_thread = orch
@@ -327,7 +326,7 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
 }
 
 #[tokio::test]
-async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
+async fn topic_delete_guards_and_sqlite_triggers() {
     let (orch, tmp) = setup_orchestrator();
     let user_proj = create_user_project(
         &orch,
@@ -339,7 +338,6 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
 
     let topic_id = TopicId::new("topic_guard");
     let lead_thread_id = ThreadId::new("thread_lead_guard");
-    let scratch_project_id = ProjectId::new("proj_scratch_guard");
 
     let create = orch
         .dispatch(OrchestrationCommand::TopicCreate {
@@ -349,7 +347,6 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
             title: "Guard Topic".to_owned(),
             brief_md: String::new(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -366,7 +363,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
         .unwrap();
     assert_eq!(create.status, CommandReceiptStatus::Accepted);
 
-    // 1. Project enumeration hides topic_scratch.
+    // 1. Only real user projects exist in `projects`.
     let listed = {
         let db = orch.db().lock().unwrap();
         ProjectionStore::list_projects(db.connection(), true).unwrap()
@@ -374,17 +371,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, user_proj);
 
-    // 2. Direct delete of scratch project is rejected.
-    let del_scratch = orch
-        .dispatch(OrchestrationCommand::ProjectDelete {
-            command_id: CommandId::generate(),
-            project_id: scratch_project_id.clone(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(del_scratch.status, CommandReceiptStatus::Rejected);
-
-    // 3. Direct delete of lead thread is rejected.
+    // 2. Direct delete of lead thread is rejected.
     let del_lead = orch
         .dispatch(OrchestrationCommand::ThreadDelete {
             command_id: CommandId::generate(),
@@ -395,7 +382,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
         .unwrap();
     assert_eq!(del_lead.status, CommandReceiptStatus::Rejected);
 
-    // 4. Direct delete of bound user project is rejected, listing the bound topic.
+    // 3. Direct delete of bound user project is rejected, listing the bound topic.
     let del_bound = orch
         .dispatch(OrchestrationCommand::ProjectDelete {
             command_id: CommandId::generate(),
@@ -406,20 +393,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
     assert_eq!(del_bound.status, CommandReceiptStatus::Rejected);
     assert!(del_bound.error.as_deref().unwrap_or("").contains("Guard Topic"));
 
-    // 5. Linking scratch project as a normal topic project is rejected.
-    let link_scratch = orch
-        .dispatch(OrchestrationCommand::TopicLinkProject {
-            command_id: CommandId::generate(),
-            topic_id: topic_id.clone(),
-            project_id: scratch_project_id.clone(),
-            is_primary: false,
-            note: String::new(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(link_scratch.status, CommandReceiptStatus::Rejected);
-
-    // 6. Attaching lead thread to a topic is rejected.
+    // 4. Attaching lead thread to a topic is rejected.
     let attach_lead = orch
         .dispatch(OrchestrationCommand::TopicAttachThread {
             command_id: CommandId::generate(),
@@ -430,7 +404,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
         .unwrap();
     assert_eq!(attach_lead.status, CommandReceiptStatus::Rejected);
 
-    // 7. SQLite triggers enforce DB-level invariants directly.
+    // 5. SQLite triggers enforce DB-level invariants directly.
     {
         let db = orch.db().lock().unwrap();
         let conn = db.connection();
@@ -451,12 +425,6 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
             rusqlite::params![topic_id.as_str(), lead_thread_id.as_str()],
         );
         assert!(attach_lead_sql.is_err());
-
-        let bind_scratch_sql = conn.execute(
-            "INSERT INTO topic_projects (topic_id, project_id, is_primary, note, added_at) VALUES (?1, ?2, 0, '', '2026-12-26T00:00:00Z')",
-            rusqlite::params![topic_id.as_str(), scratch_project_id.as_str()],
-        );
-        assert!(bind_scratch_sql.is_err());
     }
 
     // 8. After unlinking user project, ProjectDelete succeeds.
@@ -506,7 +474,6 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
 
     let topic_id = TopicId::new("topic_perf");
     let lead_thread_id = ThreadId::new("thread_lead_perf");
-    let scratch_project_id = ProjectId::new("proj_scratch_perf");
 
     let create = orch
         .dispatch(OrchestrationCommand::TopicCreate {
@@ -516,7 +483,6 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
             title: "Perf Topic".to_owned(),
             brief_md: String::new(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -820,7 +786,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
 }
 
 #[tokio::test]
-async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
+async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
     let (orch, tmp) = setup_orchestrator();
     let user_proj = create_user_project(
         &orch,
@@ -840,7 +806,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
                 title: "Bad ID".to_owned(),
                 brief_md: String::new(),
                 lead_thread_id: ThreadId::generate(),
-                scratch_project_id: Some(ProjectId::generate()),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -854,9 +819,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         assert_eq!(res.status, CommandReceiptStatus::Rejected, "bad_id={bad_id}");
     }
 
-    // 2. Two Topics get distinct physical scratch directories.
+    // 2. Two Topics get distinct physical runtime cwd directories and insert zero project rows.
     let t1_id = TopicId::new("topic_iso_1");
-    let t1_scratch = ProjectId::new("proj_scratch_iso_1");
     let t1_lead = ThreadId::new("thread_lead_iso_1");
     let r1 = orch
         .dispatch(OrchestrationCommand::TopicCreate {
@@ -866,7 +830,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Iso 1".to_owned(),
             brief_md: String::new(),
             lead_thread_id: t1_lead.clone(),
-            scratch_project_id: Some(t1_scratch.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -884,7 +847,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
     assert_eq!(r1.status, CommandReceiptStatus::Accepted);
 
     let t2_id = TopicId::new("topic_iso_2");
-    let t2_scratch = ProjectId::new("proj_scratch_iso_2");
     let r2 = orch
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
@@ -893,7 +855,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Iso 2".to_owned(),
             brief_md: String::new(),
             lead_thread_id: ThreadId::new("thread_lead_iso_2"),
-            scratch_project_id: Some(t2_scratch.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -906,70 +867,18 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(r2.status, CommandReceiptStatus::Accepted);
 
-    assert!(orch.get_project_shell(&t1_scratch).unwrap().is_none());
-    assert!(orch.get_project_shell(&t2_scratch).unwrap().is_none());
-
-    // TopicCreate allocates distinct runtime cwd dirs without inserting topic_scratch rows.
+    // TopicCreate allocates distinct runtime cwd dirs without inserting pseudo-project rows.
     let s1_runtime_cwd = orch.topic_runtime_cwd(&t1_id).to_string_lossy().into_owned();
     let s2_runtime_cwd = orch.topic_runtime_cwd(&t2_id).to_string_lossy().into_owned();
     assert_ne!(s1_runtime_cwd, s2_runtime_cwd);
+    let s1_root = s1_runtime_cwd.clone();
 
-    // Legacy topic_scratch rows still enforce path exclusivity until PR 2 removes them.
-    let s1_root = tmp.path().join("legacy-scratch-1").to_string_lossy().into_owned();
-    std::fs::create_dir_all(&s1_root).unwrap();
-    {
-        let db = orch.db().lock().unwrap();
-        db.connection()
-            .execute(
-                "INSERT INTO projects (id, title, workspace_root, project_kind, created_at, updated_at)
-                 VALUES (?1, 'Legacy Scratch', ?2, 'topic_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                rusqlite::params![t1_scratch.as_str(), s1_root],
-            )
-            .unwrap();
-    }
-
-    // 3. Ordinary ThreadCreate, ProjectUpdate, and overlapping ProjectCreate on scratch are rejected.
-    let bad_thread = orch
-        .dispatch(OrchestrationCommand::ThreadCreate {
-            command_id: CommandId::generate(),
-            thread_id: ThreadId::generate(),
-            project_id: t1_scratch.clone(),
-            title: "Sneaky Thread".to_owned(),
-            model_selection: test_model(),
-            runtime_mode: RuntimeMode::FullAccess,
-            interaction_mode: InteractionMode::Default,
-            created_by: Actor::User,
-            creation_source: CreationSource::Client,
-            initial_text: None,
-            worktree_base_ref: None,
-            worktree_branch: None,
-            worktree_pull_request: None,
-            worktree_repositories: Vec::new(),
-            workspace_mode: None,
-            link_origin: None,
-            output_schema: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(bad_thread.status, CommandReceiptStatus::Rejected);
-
-    let bad_update = orch
-        .dispatch(OrchestrationCommand::ProjectUpdate {
-            command_id: CommandId::generate(),
-            project_id: t1_scratch.clone(),
-            title: Some("Hijacked".to_owned()),
-            default_model_selection: None,
-            clear_default_model: false,
-        })
-        .await
-        .unwrap();
-    assert_eq!(bad_update.status, CommandReceiptStatus::Rejected);
-
+    // 3. Overlapping ProjectCreate on runtime cwd (exact, trailing space, dotdot) is rejected.
     let dup_scratch_proj = orch
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: ProjectId::generate(),
-            title: "Re-registered Scratch".to_owned(),
+            title: "Re-registered Runtime Cwd".to_owned(),
             workspace_root: s1_root.clone(),
             default_model_selection: None,
         })
@@ -977,12 +886,11 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(dup_scratch_proj.status, CommandReceiptStatus::Rejected);
 
-    // Trailing-space scratch path and non-existent intermediate `..` path also rejected.
     let trailing_space_proj = orch
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: ProjectId::generate(),
-            title: "Trailing Space Scratch".to_owned(),
+            title: "Trailing Space Runtime Cwd".to_owned(),
             workspace_root: format!("{s1_root}   "),
             default_model_selection: None,
         })
@@ -995,7 +903,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: ProjectId::generate(),
-            title: "DotDot Scratch".to_owned(),
+            title: "DotDot Runtime Cwd".to_owned(),
             workspace_root: dotdot_nonexistent,
             default_model_selection: None,
         })
@@ -1003,7 +911,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(dotdot_proj.status, CommandReceiptStatus::Rejected);
 
-    // ThreadFork on Lead Thread inside topic_scratch is rejected.
+    // ThreadFork on Lead Thread is rejected.
     let bad_fork = orch
         .dispatch(OrchestrationCommand::ThreadFork {
             command_id: CommandId::generate(),
@@ -1117,7 +1025,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Overlapped".to_owned(),
             brief_md: String::new(),
             lead_thread_id: ThreadId::generate(),
-            scratch_project_id: Some(ProjectId::generate()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -1171,35 +1078,6 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(l1_msg.status, CommandReceiptStatus::Accepted);
-    // Worktree delegation explicitly targeting a TopicScratch project is rejected (never silently downgraded).
-    let wt_scratch_deleg = orch
-        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
-            command_id: CommandId::generate(),
-            task_id: DelegatedTaskId::generate(),
-            parent_thread_id: t1_lead.clone(),
-            parent_run_id: lead1_run.clone(),
-            child_thread_id: ThreadId::generate(),
-            child_run_id: RunId::generate(),
-            title: "T1 Scratch Worktree".to_owned(),
-            task: "work".to_owned(),
-            role: None,
-            model_selection: test_model(),
-            runtime_mode: RuntimeMode::FullAccess,
-            interaction_mode: InteractionMode::Default,
-            client_request_id: None,
-            isolation: Some(cgear_contracts::WorkspaceMode::Worktree),
-            wake_policy: DelegatedWakePolicy::OnComplete,
-            target_project_id: Some(t1_scratch.clone()),
-            target_thread_id: None,
-            context_policy: None,
-            preset: None,
-            acceptance: None,
-            reviews_task_id: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(wt_scratch_deleg.status, CommandReceiptStatus::Rejected);
-
     let worker_tid = ThreadId::new("thread_t1_worker_attach_guard");
     let w_create = orch
         .dispatch(OrchestrationCommand::DelegatedTaskCreate {
@@ -1228,19 +1106,19 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(w_create.status, CommandReceiptStatus::Accepted);
-    // Cross-project Topic delegation must resolve to the bound user project and never leak scratch path.
+    // Cross-project Topic delegation must resolve to the bound user project and never leak runtime cwd path.
     let worker_shell = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
-    assert_ne!(worker_shell.project_id.as_ref(), Some(&t1_scratch));
-    let scratch_path_str = orch
-        .effective_topic_scratch_root()
+    assert_eq!(worker_shell.project_id.as_ref(), Some(&user_proj));
+    let cwd_root_str = orch
+        .effective_topic_cwd_root()
         .to_string_lossy()
         .to_string();
     assert!(
         worker_shell
             .workspace
             .as_ref()
-            .is_none_or(|ws| !ws.root_path.contains(&scratch_path_str)),
-        "scratch path must not leak into worker workspace: {:?}",
+            .is_none_or(|ws| !ws.root_path.contains(&cwd_root_str)),
+        "topic runtime cwd must not leak into worker workspace: {:?}",
         worker_shell.workspace
     );
     let dual_attach = orch
@@ -1641,7 +1519,6 @@ async fn topic_create_rejects_mismatched_lead_provider_and_model_selection() {
             title: "Mismatch Topic".to_owned(),
             brief_md: "Should be rejected cleanly.".to_owned(),
             lead_thread_id: ThreadId::new("thread_lead_mismatch"),
-            scratch_project_id: Some(ProjectId::new("proj_scratch_mismatch")),
             provider_instance_id: ProviderInstanceId::new("codex"),
             model_selection: test_model(), // instance_id = "pi"
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1677,7 +1554,6 @@ async fn topic_lead_mode_defaults_to_read_only_and_toggles_with_optimistic_locki
 
     let topic_id = TopicId::new("topic_mode_toggle");
     let lead_thread_id = ThreadId::new("thread_lead_mode_toggle");
-    let scratch_project_id = ProjectId::new("proj_scratch_mode_toggle");
 
     // Deserializing TopicCreate without leadMode MUST default to ReadOnly.
     let create_json = serde_json::json!({
@@ -1687,7 +1563,6 @@ async fn topic_lead_mode_defaults_to_read_only_and_toggles_with_optimistic_locki
         "slug": "mode-toggle",
         "title": "Mode Toggle Topic",
         "leadThreadId": lead_thread_id,
-        "scratchProjectId": scratch_project_id,
         "providerInstanceId": "pi",
         "modelSelection": test_model(),
         "projects": [{ "projectId": user_proj, "isPrimary": true, "note": "" }]
