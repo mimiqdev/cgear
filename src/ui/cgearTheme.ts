@@ -17,8 +17,8 @@ export const CGEAR_THEME: Theme = {
       "radius-md": "0.4375rem",
       "radius-lg": "0.5625rem",
       "radius-xl": "0.8125rem",
-      "font-sans": "-apple-system, BlinkMacSystemFont, \"Inter Variable\", \"Inter\", \"Segoe UI\", sans-serif",
-      "font-mono": "ui-monospace, \"SF Mono\", \"JetBrains Mono\", Menlo, monospace",
+      "font-sans": "\"IBM Plex Sans\", \"IBM Plex Sans SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Noto Sans SC\", -apple-system, BlinkMacSystemFont, sans-serif",
+      "font-mono": "\"Maple Mono\", ui-monospace, \"SF Mono\", \"JetBrains Mono\", Menlo, monospace",
     },
     light: {
       background: "#f5f8fa",

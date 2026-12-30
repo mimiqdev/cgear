@@ -5,6 +5,7 @@ import { Toaster } from "nsh-shadcn";
 import { createLocalBackendManager } from "./runtime/localBackendManager";
 import { clientRegistry } from "./runtime/registry";
 import { bindHostWakeups } from "./runtime/hostWakeups";
+import "./ui/fonts";
 import { themeForStyle } from "./ui/cgearTheme";
 import { createDesktopMenuBridge, installDesktopLifecycle } from "./ui/desktopShell";
 import { Workspace } from "./ui/Workspace";

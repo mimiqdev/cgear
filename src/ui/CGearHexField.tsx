@@ -10,11 +10,12 @@ import {
   type CGearChromePalette,
 } from "./cgearTheme";
 import { pulse } from "./CGearChrome";
+import { HUD_FONT_FAMILY } from "./fonts";
 
 const WIDTH = 600;
 const HEIGHT = 300;
 const CELL = 26;
-const LABEL_FONT = "ui-monospace, \"SF Mono\", \"JetBrains Mono\", Menlo, monospace";
+const LABEL_FONT = HUD_FONT_FAMILY;
 
 /** Axial cells of one cluster: [q, r, strength 0..1]. The first cell carries the callout. */
 type Cell = readonly [number, number, number];
@@ -122,7 +123,7 @@ export function CGearHexField(props: CGearHexFieldProps) {
                 onPress={actionable ? props.onOpenNeedsYou : undefined}
                 testID={`cgear-callout-${cluster.key}`}
               >
-                <Text style={{ color: palette().callout, fontFamily: LABEL_FONT, fontSize: 12, fontWeight: "700", letterSpacing: 1.4 }}>
+                <Text style={{ color: palette().callout, fontFamily: LABEL_FONT, fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"], letterSpacing: 1.4 }}>
                   {`${label(cluster.key)} · ${value(cluster.key)}`}
                 </Text>
                 {actionable ? (
