@@ -177,6 +177,17 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 
 2026-12-24 A18 / A13 环境会话权限随配对与 WS 票据刷新，MCP 配置区按 access:write 禁用写操作。B50 初期依赖这条权限刷新路径。
 
+## NSH 0.12.0 升级复核 · 2026-12-30
+
+升级本地 CLI 与 CI（`.github/workflows/build-release.yml`）至 **NSH 0.12.0（`7b4d3a7`）**，并为 `nsh update-manifest` 补充 `--channel "$RELEASE_CHANNEL"` 以满足 0.12.0 通道校验。`nsh.lock`（已是 `"version": 2`）无需重写；`vendor/kubai-icons-nsh/Cargo.toml` 标注 `tested = "0.12.0"`。
+
+- **已验证（无头 NSH 0.12.0 + TS 7.1.2）**：`node scripts/check-repo.mjs`（12/12，0 违规）、`nsh check`（TypeScript 7.1.2 零错误，`kubai-icons-nsh` 与 `nsh-shadcn` 编译通过）、`nsh test`（821 项：819 通过、0 失败、2 跳过为 `vendor/kubai-icons-nsh` 的 `pictures`/`speed`）、`nsh package . --target web`（打包成功，19.0 MB，对比此前 19.1 MB；`nsh-shadcn 0.1.5` 提示仍全量链接 243 个组件中未使用的 162 个，留待独立 PR 评估升级 `0.1.9`）。
+- **破坏性变更排查**：
+  - `TitleBar` 水平内边距累加（#8994）：`src/ui/ChatHeader.tsx` 的 `px-3` 位于 `<TitleBar>` 内层 `<View>` 而非 `<TitleBar>` 本身，不产生双重 padding，与 `Workspace.tsx` 的 `titleBarLeadingOffset` 对齐一致。
+  - 受控 `Input` 重置（#7538）：排查 `src/ui/McpSettingsPanel.tsx` 等受控 `<Input>` / `<BaseInput>`，`onChange` 均同步写回 `draft`/信号。
+  - `Storage` 落盘顺序（#7703）：`src/runtime/storage.ts` 全部写操作经 `enqueueMutation` 串行并 `await`；NSH 0.12.0 生成的 `index.d.ts` 仍仅暴露明文 `Storage`，无系统密钥环 API。
+- **DELAY 保留**：只读核查 `~/.nsh/runtime/web/nsh.js:11340`，`replayCanvas` 仍直接调用 `cx[name](...args.map(v))` 执行 `setTransform`，因此 `vendor/kubai-icons-nsh/src/draw.rs` 的相对 `CanvasOp::Transform` 临时修复在 0.12.0 仍需保留。
+
 ## NSH 0.11.0 复核 · 2026-12-24
 
 在 A65 合入后执行 `nsh upgrade stable`，确认版本为 0.11.0（02c8f4f）。`nsh check` 通过，`nsh test` 479 项通过，`nsh package . --target web` 成功。以下复核以 T3 Code `739704f1` 为基准，详细复现与复测条件保留在各模块历史记录。

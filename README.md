@@ -19,7 +19,7 @@
 
 ---
 
-Built in Rust and [NSH 0.11.0](https://nsh.dev) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
+Built in Rust and [NSH 0.12.0](https://nsh.dev) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
 
 ## Features
 
@@ -50,12 +50,16 @@ Grab `C-Gear-<ver>-universal.dmg` from [GitHub Releases](https://github.com/mimi
 ### Start, pair & link peers
 
 ```sh
-# Start the server (auto-detects bundled web/ when installed via install.sh)
-cgear serve --host 0.0.0.0 --port 7319 --project /abs/path/to/repo
+# Start the server (listens on 127.0.0.1:7319; auto-detects bundled web/ when installed via install.sh)
+# Add projects in the UI after pairing.
+cgear serve
+# Optional: expose on LAN
+cgear serve --host 0.0.0.0
 
-# Mint a one-time pairing code (add --json for encrypted pairing over plain HTTP/WS)
-cgear invite --max-permission full-access
-cgear invite --max-permission full-access --json
+# Mint a one-time pairing code
+cgear invite
+# Optional: encrypted pairing payload over plain HTTP/WS
+cgear invite --json
 
 # Link another cgear server for cross-machine delegation and handoff
 cgear peer-pair --host 192.168.1.20 --port 7319
@@ -84,12 +88,7 @@ Packaging the Web UI requires `rustup target add wasm32-unknown-unknown` and LLV
 ### Run locally
 
 ```sh
-./target/release/cgear serve \
-  --host 0.0.0.0 \
-  --port 7319 \
-  --web-dir .nsh/out/web/c-gear \
-  --project /abs/path/to/repo \
-  --max-permission full-access
+./target/release/cgear serve --web-dir .nsh/out/web/c-gear
 ```
 
 Pass `--claude-bin "$(command -v claude)"` to enable Claude Code, or `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authenticated Antigravity profile. When running under `systemd --user`, rebuild and restart cleanly with `./scripts/restart-server.sh`.

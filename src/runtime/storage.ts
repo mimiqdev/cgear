@@ -156,9 +156,9 @@ function parseJson(raw: string | null): unknown {
 }
 
 /**
- * Reports the verified credential storage capability of NSH 0.11.0.
+ * Reports the verified credential storage capability of NSH 0.12.0.
  *
- * NSH 0.11.0 (`02c8f4f`) exposes only plaintext `Storage` (`localStorage` on
+ * NSH 0.12.0 (`7b4d3a7`) exposes only plaintext `Storage` (`localStorage` on
  * web, `storage.json` on native Linux) with no OS keyring/libsecret/KWallet/
  * Keychain module. Callers must not treat plaintext `Storage` as secure.
  */
@@ -169,7 +169,7 @@ export function detectNshCredentialStorageCapability(): CredentialStorageCapabil
     protection: "unavailable",
     backend: "none",
     reason:
-      "NSH 0.11.0 exposes only plaintext Storage (localStorage on web, storage.json on native Linux); no OS keyring/libsecret/KWallet/Keychain API is available.",
+      "NSH 0.12.0 exposes only plaintext Storage (localStorage on web, storage.json on native Linux); no OS keyring/libsecret/KWallet/Keychain API is available.",
   };
 }
 
