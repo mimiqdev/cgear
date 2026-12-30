@@ -904,6 +904,12 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
       return json({ ok: true });
     }
     if (url.endsWith("/api/sessions") && method === "GET") return json([session]);
+    if (url.endsWith("/api/sessions?includeRevoked=true") && method === "GET") {
+      return json([session, { ...session, sessionId: "sess-revoked", revokedAt: "2026-01-02T00:00:00Z" }]);
+    }
+    if (url.endsWith("/api/sessions/revoked") && method === "DELETE") {
+      return json({ deletedCount: 1 });
+    }
     if (url.endsWith("/api/sessions/sess-1") && method === "DELETE") return json({ ok: true });
     if (url.endsWith("/api/invites") && method === "POST") return json(invite);
     if (url.endsWith("/api/providers/pi/refresh") && method === "POST") return json(provider);
@@ -1012,6 +1018,14 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     }
     sessionDestination = envDescriptor;
     expect((await registry.listAuthorizedSessions("env-1")).length).toBe(1);
+    expect((await registry.listAuthorizedSessions("env-1", { includeRevoked: true })).length).toBe(2);
+    expect(await registry.purgeRevokedSessions("env-1")).toEqual({ deletedCount: 1 });
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions/revoked",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
     const inviteResult = await registry.createPairingInvite("env-1", {
       label: "Guest",
       maxRuntimeMode: "auto",

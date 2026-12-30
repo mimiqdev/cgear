@@ -2793,6 +2793,10 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route("/api/sessions", get(settings_api::get_sessions))
         .route(
+            "/api/sessions/revoked",
+            delete(settings_api::delete_revoked_sessions),
+        )
+        .route(
             "/api/sessions/{session_id}",
             delete(settings_api::delete_session),
         )

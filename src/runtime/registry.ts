@@ -295,6 +295,7 @@ import {
   retryUsageLimitRecoveryNow as retryUsageLimitRecoveryNowHttp,
   type CancelUsageLimitRecoveryResponse,
   previewThreadHandoff as previewThreadHandoffHttp,
+  purgeRevokedSessions as purgeRevokedSessionsHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
   registerServerPublicKey,
@@ -4125,7 +4126,10 @@ export class ClientRegistry {
     );
   }
 
-  async listAuthorizedSessions(environmentId: EnvironmentId): Promise<AuthorizedSessionInfo[]> {
+  async listAuthorizedSessions(
+    environmentId: EnvironmentId,
+    options?: { includeRevoked?: boolean },
+  ): Promise<AuthorizedSessionInfo[]> {
     const connection = this.requireConnection(environmentId);
     const baseUrl = buildHttpBaseUrl(targetOf(connection.saved));
     // Session diagnostics can run while WS is down. Verify the destination
@@ -4141,7 +4145,15 @@ export class ClientRegistry {
         throw new Error("Connection changed during session check.");
       }
     }
-    return fetchAuthorizedSessionsHttp(baseUrl, connection.saved.token);
+    return fetchAuthorizedSessionsHttp(baseUrl, connection.saved.token, options);
+  }
+
+  async purgeRevokedSessions(environmentId: EnvironmentId): Promise<{ deletedCount: number }> {
+    const connection = this.requireConnection(environmentId);
+    return purgeRevokedSessionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
   }
 
   async revokeAuthorizedSession(

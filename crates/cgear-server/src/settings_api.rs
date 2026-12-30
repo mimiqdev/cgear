@@ -18,8 +18,8 @@ use cgear_core::{ProjectionStore, SettingsStore};
 use serde_json::{Value, json};
 
 use crate::auth::{
-    DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, create_invite, default_scopes, require_scope,
-    revoke_session, runtime_mode_from_str,
+    DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, create_invite, default_scopes, is_session_active,
+    purge_revoked_sessions, require_scope, revoke_session, runtime_mode_from_str,
 };
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
 use crate::provider_config;
@@ -1260,17 +1260,26 @@ pub(crate) async fn post_run_scheduled_task(
 
 // --- Sessions & invites ---
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionsQuery {
+    #[serde(default)]
+    pub include_revoked: bool,
+}
+
 pub(crate) async fn get_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<SessionsQuery>,
 ) -> ApiResult<Vec<AuthorizedSessionInfo>> {
     authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let now = IsoDateTime::now();
     let db = state.db();
     let conn = db.connection();
     let mut stmt = conn
         .prepare(
-            "SELECT session_id, device_label, scopes_json, max_runtime_mode,
-                    issued_at, last_connected_at, revoked_at
+            "SELECT session_id, device_label, device_os, device_type, scopes_json,
+                    max_runtime_mode, issued_at, expires_at, last_connected_at, revoked_at
              FROM auth_sessions ORDER BY issued_at DESC",
         )
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -1279,11 +1288,14 @@ pub(crate) async fn get_sessions(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -1292,12 +1304,20 @@ pub(crate) async fn get_sessions(
         let (
             session_id,
             label,
+            device_os,
+            device_type,
             scopes_json,
             mode_str,
             issued_at,
+            expires_at,
             last_connected_at,
             revoked_at,
         ) = row.map_err(|err| ApiError::internal(err.to_string()))?;
+        if !query.include_revoked
+            && !is_session_active(revoked_at.as_deref(), expires_at.as_deref(), now.as_str())
+        {
+            continue;
+        }
         let scopes: Vec<AuthScope> = serde_json::from_str(&scopes_json)
             .map_err(|err| ApiError::internal(err.to_string()))?;
         let max_runtime_mode = runtime_mode_from_str(&mode_str)
@@ -1305,14 +1325,29 @@ pub(crate) async fn get_sessions(
         out.push(AuthorizedSessionInfo {
             session_id: SessionId::new(session_id),
             label,
+            device_os,
+            device_type,
             scopes,
             max_runtime_mode,
             created_at: IsoDateTime::new(issued_at),
+            expires_at: expires_at.map(IsoDateTime::new),
             last_seen_at: last_connected_at.map(IsoDateTime::new),
             revoked_at: revoked_at.map(IsoDateTime::new),
         });
     }
     Ok(Json(out))
+}
+
+pub(crate) async fn delete_revoked_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let deleted_count = {
+        let mut db = state.db();
+        purge_revoked_sessions(&mut db).map_err(ApiError::from_auth)?
+    };
+    Ok(Json(json!({ "deletedCount": deleted_count })))
 }
 
 pub(crate) async fn delete_session(

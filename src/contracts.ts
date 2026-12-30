@@ -2795,9 +2795,12 @@ export interface ScheduledTaskRecord {
 export interface AuthorizedSessionInfo {
   sessionId: SessionId;
   label: string;
+  deviceOs?: string | null;
+  deviceType?: string | null;
   scopes: AuthScope[];
   maxRuntimeMode: RuntimeMode;
   createdAt: IsoDateTime;
+  expiresAt?: IsoDateTime | null;
   lastSeenAt: IsoDateTime | null;
   revokedAt: IsoDateTime | null;
 }

@@ -1617,11 +1617,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     sessionsSuccess.set(null);
     try {
       await props.registry.revokeAuthorizedSession(envId, session.sessionId);
-      const revokedAt = new Date().toISOString();
       sessions.update((list) =>
-        list.map((entry) =>
-          entry.sessionId === session.sessionId ? { ...entry, revokedAt } : entry,
-        ),
+        list.filter((entry) => entry.sessionId !== session.sessionId),
       );
       const msg = `Revoked session "${session.label}".`;
       sessionsSuccess.set(msg);

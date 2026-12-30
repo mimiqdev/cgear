@@ -993,13 +993,40 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
         "POST",
         "/api/pairing/exchange",
         None,
-        Some(&json!({ "code": invite_code, "deviceLabel": "guest-device" })),
+        Some(&json!({
+            "code": invite_code,
+            "deviceLabel": "guest-device",
+            "deviceOs": "linux",
+            "deviceType": "desktop"
+        })),
     )
     .await;
     assert_eq!(status, 200, "guest exchange failed: {body}");
     let guest: Value = serde_json::from_str(&body).expect("guest exchange json");
     let guest_token = guest["accessToken"].as_str().expect("guest token").to_owned();
     let guest_session_id = guest["sessionId"].as_str().expect("guest session").to_owned();
+    let guest_expires_at = guest["expiresAt"].as_str().expect("guest expiresAt").to_owned();
+
+    // Verify enriched session metadata (deviceOs, deviceType, expiresAt).
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/sessions",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "GET /api/sessions failed: {body}");
+    let active_sessions: Value = serde_json::from_str(&body).expect("active sessions json");
+    let guest_row = active_sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sessionId"] == guest_session_id)
+        .expect("guest session listed");
+    assert_eq!(guest_row["deviceOs"], "linux");
+    assert_eq!(guest_row["deviceType"], "desktop");
+    assert_eq!(guest_row["expiresAt"], guest_expires_at);
 
     // Create an Auto-ceiling session and confirm invites narrow to the caller ceiling.
     let auto_invite = {
@@ -1039,6 +1066,47 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     let narrowed: Value = serde_json::from_str(&body).expect("narrowed invite json");
     assert_eq!(narrowed["maxRuntimeMode"], "auto");
 
+    // Create a session and mark it expired in SQLite to verify filtering and purge.
+    let expired_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("expired-device".to_owned()),
+            default_scopes(),
+            RuntimeMode::Auto,
+            600,
+        )
+        .expect("expired invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({
+            "code": expired_invite.code,
+            "deviceLabel": "expired-device",
+            "deviceOs": "macos",
+            "deviceType": "web"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "expired exchange failed: {body}");
+    let expired_exchange: Value = serde_json::from_str(&body).expect("expired exchange json");
+    let expired_session_id = expired_exchange["sessionId"]
+        .as_str()
+        .expect("expired session")
+        .to_owned();
+    {
+        let db = orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE auth_sessions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE session_id = ?1",
+                [&expired_session_id],
+            )
+            .expect("expire session row");
+    }
+
     // Revoke guest session; token immediately rejected.
     let (status, _) = http_request(
         addr,
@@ -1058,6 +1126,135 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     )
     .await;
     assert_eq!(status, 401, "revoked session must not authenticate");
+
+    // Default GET /api/sessions returns active-only (excludes revoked & expired).
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/sessions",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "GET /api/sessions failed: {body}");
+    let active_only: Value = serde_json::from_str(&body).expect("active-only sessions json");
+    let active_ids: Vec<&str> = active_only
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["sessionId"].as_str())
+        .collect();
+    assert!(active_ids.contains(&admin_session_id.as_str()));
+    assert!(!active_ids.contains(&guest_session_id.as_str()));
+    assert!(!active_ids.contains(&expired_session_id.as_str()));
+
+    // ?includeRevoked=true returns revoked and expired sessions as well.
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/sessions?includeRevoked=true",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "GET /api/sessions?includeRevoked=true failed: {body}");
+    let all_sessions: Value = serde_json::from_str(&body).expect("all sessions json");
+    let all_ids: Vec<&str> = all_sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["sessionId"].as_str())
+        .collect();
+    assert!(all_ids.contains(&admin_session_id.as_str()));
+    assert!(all_ids.contains(&guest_session_id.as_str()));
+    assert!(all_ids.contains(&expired_session_id.as_str()));
+
+    // A session without access:write cannot purge revoked sessions.
+    let peer_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("peer-no-access".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("peer invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({
+            "code": peer_invite.code,
+            "deviceLabel": "peer-host",
+            "deviceType": "peer-server"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "peer exchange failed: {body}");
+    let peer_token = serde_json::from_str::<Value>(&body)
+        .expect("peer exchange json")["accessToken"]
+        .as_str()
+        .expect("peer token")
+        .to_owned();
+    let (status, _) = http_request(
+        addr,
+        "DELETE",
+        "/api/sessions/revoked",
+        Some(&peer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "purge must require access:write");
+
+    // DELETE /api/sessions/revoked removes revoked & expired rows and keeps active ones.
+    let (status, body) = http_request(
+        addr,
+        "DELETE",
+        "/api/sessions/revoked",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "DELETE /api/sessions/revoked failed: {body}");
+    let purge_result: Value = serde_json::from_str(&body).expect("purge json");
+    assert_eq!(purge_result["deletedCount"], 2);
+
+    // Calling purge again returns 0.
+    let (status, body) = http_request(
+        addr,
+        "DELETE",
+        "/api/sessions/revoked",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "second purge failed: {body}");
+    let purge_again: Value = serde_json::from_str(&body).expect("second purge json");
+    assert_eq!(purge_again["deletedCount"], 0);
+
+    // Active sessions remain intact after purge, and revoked/expired are permanently gone.
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/sessions?includeRevoked=true",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "post-purge GET /api/sessions?includeRevoked=true failed: {body}");
+    let remaining: Value = serde_json::from_str(&body).expect("remaining sessions json");
+    let remaining_ids: Vec<&str> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["sessionId"].as_str())
+        .collect();
+    assert!(remaining_ids.contains(&admin_session_id.as_str()));
+    assert!(!remaining_ids.contains(&guest_session_id.as_str()));
+    assert!(!remaining_ids.contains(&expired_session_id.as_str()));
 
     // --- Provider refresh ---
     let probes_before = mock_state.lock().unwrap().model_probe_count;
