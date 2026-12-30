@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+> **2026-12-30 Web 端跨主机直接配对 CORS（C-Gear 特有，扩展 12-29 Peer Link CORS）**：任何跨源 Web 客户端（例如主机 A 托管的 Web UI 配对主机 B 的独立 Server）现可直接使用一次性配对码通过 `POST /api/pairing/exchange` 配对，无需预先建立 Peer Link 或额外配置来源白名单。`crates/cgear-server/src/cors.rs` 对 `POST /api/pairing/exchange`（及其 `OPTIONS` 预检，含 `Access-Control-Request-Private-Network`）放行任意规范化 `http(s)` 来源（仍不发 `Allow-Credentials`、不用通配符）；`post_pairing_exchange` 在明文与 E2E 加密两条路径校验一次性码并签发会话成功后，将跨源 `Origin` 与新 `session_id` 一并记入 `trusted_web_origins`（替代原 `peer_link_web_origins`，同时覆盖 Peer Link 担保与直接配对会话）。配对失败不登记来源；撤销或过期该会话后立即停止对该来源放行。验证：`cargo test --offline -p cgear-server --test peer_client_pairing -- --test-threads=1`（含新增 `direct_cross_origin_pairing_trusts_origin_while_session_is_active`，覆盖未配对阻断、错码不授信、明文与 E2E 配对授信、异端口/他源阻断及撤销失效）、`cargo test --offline -p cgear-server --lib cors -- --test-threads=1`、`node scripts/check-repo.mjs`。
+
 > **2026-12-30 移除 `topic_scratch` 伪项目（#257，PR 2 of 2）**：彻底删除 `ProjectKind`、`projects.project_kind`、`topics.scratch_project_id`、`TopicCreate.scratch_project_id`、`topic_scratch_private`、`TopicScratchReadResolution`、`require_user_project`、`topic_scratch_root` 与 5 条 legacy SQLite 触发器。启动迁移以事务方式删除遗留 `topic_scratch` 行、重建 `projects`/`topics`/`threads`/`scheduled_tasks` 并通过 `PRAGMA foreign_key_check` 后提交。`files/raw` 现以 `UnboundLeadRasterOnly` 支持 0 绑定项目 Lead 读取安全本地绝对路径栅格图片，相对路径返回 `409 topic_no_bound_project`。下文早期记录保留作历史依据。
 
 > **2026-12-29 Kubai Icons Web/HiDPI 缩放修复与 NSH Web `CanvasOp::SetTransform` 限制（#227，关联 PR #221）**：

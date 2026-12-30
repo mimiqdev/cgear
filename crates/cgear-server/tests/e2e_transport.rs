@@ -1145,3 +1145,101 @@ async fn e2e_session_fast_path_round_trips_concurrent_enforces_replay_and_falls_
 
     Ok(())
 }
+
+#[tokio::test]
+async fn e2e_cross_origin_pairing_grants_cors_until_session_revoked() -> Result<()> {
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new("cgear-e2e-cors-pair");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let server_pub = decode_pubkey(&server.state.identity.public_key_b64());
+    let web_origin = "http://web-a.test:7319";
+
+    let invite = {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        create_invite(
+            &mut db,
+            Some("web-e2e".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )?
+    };
+    let req_bytes = serde_json::to_vec(&json!({
+        "code": invite.code,
+        "deviceLabel": "c-gear (web)",
+    }))?;
+    let (envelope, resp_key) =
+        seal_client_envelope(&server_pub, INFO_PAIRING_REQ, INFO_PAIRING_RESP, &req_bytes);
+
+    let pair_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/pairing/exchange")
+        .header("host", server.addr.to_string())
+        .header("origin", web_origin)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(envelope.to_string()))
+        .unwrap();
+    let pair_resp = cgear_server::http_ws::build_router(server.state.clone())
+        .oneshot(pair_req)
+        .await
+        .unwrap();
+    assert_eq!(pair_resp.status().as_u16(), 200);
+    assert_eq!(
+        pair_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(web_origin)
+    );
+    let resp_bytes = to_bytes(pair_resp.into_body(), 1024 * 1024).await.unwrap();
+    let resp_env: Value = serde_json::from_slice(&resp_bytes)?;
+    let opened = open_server_envelope(&resp_key, INFO_PAIRING_RESP, &resp_env)?;
+    let paired: Value = serde_json::from_slice(&opened)?;
+    let session_id =
+        cgear_contracts::SessionId::from(paired["sessionId"].as_str().expect("sessionId"));
+
+    // After E2E pairing succeeds, /api/e2e preflight and API calls from web_origin are trusted.
+    let e2e_preflight = axum::http::Request::builder()
+        .method("OPTIONS")
+        .uri("/api/e2e")
+        .header("host", server.addr.to_string())
+        .header("origin", web_origin)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let preflight_resp = cgear_server::http_ws::build_router(server.state.clone())
+        .oneshot(e2e_preflight)
+        .await
+        .unwrap();
+    assert_eq!(preflight_resp.status().as_u16(), 204);
+    assert_eq!(
+        preflight_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(web_origin)
+    );
+
+    // Revoking the session ends CORS trust immediately.
+    {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        cgear_server::auth::revoke_session(&mut db, &session_id)?;
+    }
+    let after_revoke = axum::http::Request::builder()
+        .method("OPTIONS")
+        .uri("/api/e2e")
+        .header("host", server.addr.to_string())
+        .header("origin", web_origin)
+        .header("access-control-request-method", "POST")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let revoke_resp = cgear_server::http_ws::build_router(server.state.clone())
+        .oneshot(after_revoke)
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.headers().get("access-control-allow-origin"), None);
+    Ok(())
+}

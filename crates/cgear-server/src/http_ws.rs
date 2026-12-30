@@ -675,8 +675,23 @@ async fn patch_environment(
     Ok(Json(environment_descriptor(&state).await?))
 }
 
+fn record_pairing_web_origin(
+    db: &cgear_core::Database,
+    headers: &HeaderMap,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    if let Some(origin) = crate::cors::request_web_origin(headers)
+        && !crate::cors::is_same_origin(&origin, headers)
+    {
+        crate::cors::record_trusted_web_origin(db, session_id, &origin)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn post_pairing_exchange(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(raw) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
@@ -722,7 +737,10 @@ async fn post_pairing_exchange(
         let environment = environment_descriptor(&state).await?;
         let response: PairingExchangeResponse = {
             let mut db = state.db();
-            exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?
+            let response =
+                exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?;
+            record_pairing_web_origin(&db, &headers, &response.session_id)?;
+            response
         };
         let response_bytes =
             serde_json::to_vec(&response).map_err(|err| ApiError::internal(err.to_string()))?;
@@ -737,6 +755,7 @@ async fn post_pairing_exchange(
     let environment = environment_descriptor(&state).await?;
     let mut db = state.db();
     let response = exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?;
+    record_pairing_web_origin(&db, &headers, &response.session_id)?;
     Ok(Json(response).into_response())
 }
 
