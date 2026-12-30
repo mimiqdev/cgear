@@ -247,9 +247,9 @@ pub fn build_antigravity_acp_spawn_options(
     if let Some(dir) = gemini_dir {
         args.push("--gemini-dir".to_owned());
         args.push(dir.to_string_lossy().into_owned());
+        args.push("--app-data-dir".to_owned());
+        args.push("antigravity-acp".to_owned());
     }
-    args.push("--app-data-dir".to_owned());
-    args.push("antigravity-acp".to_owned());
     if let Some(log) = log_file {
         args.push("--log-file".to_owned());
         args.push(log.to_string_lossy().into_owned());
