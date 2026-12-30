@@ -107,15 +107,17 @@ Upload both the archive(s) and `dist/manifest/latest.json` to the matching GitHu
 
 ## 5. GitHub Actions Workflow
 
-See [`.github/workflows/release.yml`](../.github/workflows/release.yml) for the unified release pipeline (triggered on `v*` tags or `workflow_dispatch`):
+See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (on pushes to `main` ignoring `**.md` and `docs/**`, or `workflow_dispatch`):
 
-1. `web-bundle` — checks the repository and packages the Web UI bundle (`nsh package . --target web`).
-2. `server-release` — builds `cgear` for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), and `macos-universal` (`lipo`), bundling `cgear` + `web/` into `cgear-<ver>-<target>.tar.gz`.
-3. `macos-app` — bundles the universal `cgear` binary as `asset:/bin/cgear`, packages `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh`, and optionally signs, notarizes, and generates signed `latest.json`.
-4. `publish` — collects the Server tarballs, Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `.tar.gz`, generates `SHA256SUMS`, and publishes the GitHub Release.
+1. `prepare` — computes release metadata (`version`, `commit_sha`, `short_sha`, `published_at`) from a shallow checkout.
+2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI and build artifacts.
+3. `server-build` *(parallel matrix)* — builds `cgear` concurrently for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64` with per-target/channel `rust-cache`. Nightly builds set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster iteration; stable releases use `Cargo.toml`'s `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
+4. `macos-app-build` *(parallel)* — packages the universal macOS `.app` bundle (`nsh package . --target macos --arch universal`) with cached NSH CLI and build artifacts.
+5. `macos-package` — combines the two macOS server binaries with `lipo`, injects and signs the universal sidecar into the `.app`, builds `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh`, and optionally notarizes and generates signed `latest.json` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured).
+6. `publish` — assembles `cgear-<ver>-<target>.tar.gz` (`cgear` + `web/`), collects the Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `.tar.gz`, generates `SHA256SUMS` and `release-manifest.json`, and publishes the GitHub Release (`cancel-in-progress: false` so uploads are never interrupted).
 
 ### Optional Signing, Notarization & Updater Secrets
-Without secrets, the workflow still builds and publishes all Server tarballs, `SHA256SUMS`, `install.sh`, and an ad-hoc signed Mac `.dmg`. The `web-bundle` and `macos-app` jobs install NSH from `https://nsh.dev/install.sh` (overridable via `NSH_INSTALL_URL` secret or repository variable). Adding these secrets upgrades macOS releases automatically:
+Without secrets, the workflow still builds and publishes all Server tarballs, `SHA256SUMS`, `install.sh`, and an ad-hoc signed Mac `.dmg`. The `web-bundle` and `macos-app-build` jobs (and `macos-package` only when generating a signed update manifest) cache and install NSH from `https://nsh.dev/install.sh` (overridable via `NSH_INSTALL_URL` secret or repository variable). Adding these secrets upgrades macOS releases automatically:
 - `MACOS_SIGN_IDENTITY` — Developer ID Application signing identity for signed `.app`/sidecar bundles and update archives.
 - `MACOS_CERT_P12_BASE64` and `MACOS_CERT_PASSWORD` — base64-encoded `.p12` certificate and password for ephemeral runner keychain import.
 - `APPLE_NOTARY_KEY`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` (or `APPLE_ID`, `APPLE_ID_PASSWORD`, and `APPLE_TEAM_ID`) — Apple notarization credentials for `notarytool` + `stapler`.
