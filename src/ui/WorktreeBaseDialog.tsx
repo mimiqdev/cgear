@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Dialog,
@@ -23,7 +22,8 @@ import type { ClientRegistry } from "../runtime";
 import { mergeBranchSnapshot } from "./branchToolbarLogic";
 import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import { describeError, resolvePiModelSelection } from "./logic";
-import { HoverButton, UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 const SHADCN_INPUT_CLASS =
   "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
@@ -258,14 +258,14 @@ export function WorktreeBaseDialog(props: {
                 text={props.description ?? project()?.workspaceRoot ?? "Project no longer available"}
               />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               accessibilityLabel="Close new worktree dialog"
               disabled={busy()}
               onPress={props.onClose}
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <If
@@ -274,7 +274,7 @@ export function WorktreeBaseDialog(props: {
               <View class="flex-1 min-h-0 gap-3">
                 <If when={prMode() || (!scanning() && !plain() && page()?.isRepo)}>
                   <View class="flex-row shrink-0">
-                    <Button
+                    <UiButton
                       testID="worktree-pr-toggle"
                       variant="secondary"
                       size="sm"
@@ -326,9 +326,9 @@ export function WorktreeBaseDialog(props: {
                         <AlertDescription description={prError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row">
-                        <Button
+                        <UiButton
                           testID="worktree-pr-retry"
-                          variant="outline"
+                          variant="secondary"
                           size="sm"
                           label="Refresh pull request"
                           onPress={() => void resolve()}
@@ -375,8 +375,8 @@ export function WorktreeBaseDialog(props: {
                         <AlertDescription description={folderError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row">
-                        <Button
-                          variant="outline"
+                        <UiButton
+                          variant="secondary"
                           size="sm"
                           label="Retry scan"
                           onPress={() => void scan()}
@@ -499,8 +499,8 @@ export function WorktreeBaseDialog(props: {
                         </Each>
                         <If when={!loading() && page()?.nextCursor != null && failedPage() === null}>
                           <View class="p-1">
-                            <Button
-                              variant="outline"
+                            <UiButton
+                              variant="secondary"
                               size="sm"
                               label="Load more"
                               testID="worktree-base-more"
@@ -548,7 +548,7 @@ export function WorktreeBaseDialog(props: {
                 </Field>
                 <If when={checkoutFailed() && !prMode()}>
                   <View class="flex-row shrink-0">
-                    <Button
+                    <UiButton
                       variant="secondary"
                       size="sm"
                       testID="worktree-refresh-existing"
@@ -565,7 +565,7 @@ export function WorktreeBaseDialog(props: {
                 </If>
                 <If when={!!existing()}>
                   <View class="flex-row shrink-0">
-                    <Button
+                    <UiButton
                       variant="secondary"
                       size="sm"
                       testID="worktree-checkout-existing"
@@ -595,21 +595,21 @@ export function WorktreeBaseDialog(props: {
                 </If>
                 <DialogFooter class="shrink-0">
                   <If when={!prMode() && failedPage() !== null}>
-                    <Button
-                      variant="outline"
+                    <UiButton
+                      variant="secondary"
                       label="Retry"
                       testID="worktree-base-retry"
                       onPress={() => void load(failedPage() ?? 0)}
                     />
                   </If>
-                  <Button
+                  <UiButton
                     label="Cancel"
-                    variant="outline"
+                    variant="secondary"
                     disabled={busy()}
                     onPress={props.onClose}
                   />
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     label={
                       busy()
                         ? props.submitLabel
@@ -639,14 +639,14 @@ export function WorktreeBaseDialog(props: {
                 </Text>
               </View>
               <DialogFooter>
-                <Button
+                <UiButton
                   label="Close"
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy()}
                   onPress={props.onClose}
                 />
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
                   label="Retry"
                   testID="worktree-create-retry"
                   disabled={busy() || !project()}

@@ -2,7 +2,6 @@
 // (apps/web/src/components/pullRequest/PullRequestComposer.tsx)
 import { computed, signal, Text, View } from "nsh";
 import {
-  Button,
   Popover,
   PopoverContent,
   Spinner,
@@ -17,7 +16,6 @@ import { describeError } from "./logic";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
-  GHOST_TOOLBAR_BUTTON_CLASS,
   UiButton,
   UiErrorBanner,
   UiTooltip,
@@ -145,31 +143,33 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
         <PopoverContent class="w-80 gap-2.5 p-3">
           <View class="flex-row items-center justify-between gap-2">
             <View class={COMPACT_SEGMENT_TRACK_CLASS}>
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
+                selected={mode() === "comment"}
                 label="Comment"
                 testID="pr-comment-toggle"
                 onPress={() => {
                   mode.set("comment");
                   error.set(null);
                 }}
-                class={`h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium ${
+                class={`rounded-[5px] px-2.5 ${
                   mode() === "comment"
                     ? `${COMPACT_SEGMENT_ACTIVE_CLASS} hover:bg-background dark:hover:bg-accent`
                     : "text-muted-foreground hover:bg-transparent hover:text-foreground"
                 }`}
               />
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
+                selected={mode() === "review"}
                 label="Review"
                 testID="pr-review-toggle"
                 onPress={() => {
                   mode.set("review");
                   error.set(null);
                 }}
-                class={`h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium ${
+                class={`rounded-[5px] px-2.5 ${
                   mode() === "review"
                     ? `${COMPACT_SEGMENT_ACTIVE_CLASS} hover:bg-background dark:hover:bg-accent`
                     : "text-muted-foreground hover:bg-transparent hover:text-foreground"
@@ -199,12 +199,11 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                 class="min-h-20 w-full rounded-md border border-border bg-background px-2.5 py-2 text-xs md:text-xs text-foreground shadow-none placeholder:text-muted-foreground/80 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/35"
               />
               <View class="flex-row items-center justify-end gap-1.5">
-                <Button
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Cancel"
                   disabled={submitting()}
-                  class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                   onPress={() => open.set(false)}
                 />
                 <UiButton
@@ -230,16 +229,22 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
               <View class="flex-row flex-wrap items-center gap-1">
                 <Each of={REVIEW_VERDICT_OPTIONS} key={(opt) => opt.value}>
                   {(opt) => (
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant={reviewVerdict() === opt().value ? "default" : "outline"}
+                      variant={
+                        reviewVerdict() === opt().value
+                          ? opt().value === "approve"
+                            ? "success"
+                            : "primary"
+                          : "secondary"
+                      }
+                      selected={reviewVerdict() === opt().value}
                       label={opt().label}
                       disabled={
                         submitting() ||
                         (opt().value === "approve" && !props.pr.headSha)
                       }
                       testID={`pr-review-verdict-${opt().value}`}
-                      class="h-6 px-2 text-xs"
                       onPress={() => reviewVerdict.set(opt().value)}
                     />
                   )}
@@ -262,12 +267,11 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   {props.pr.headSha ? `At ${props.pr.headSha.slice(0, 7)}` : ""}
                 </Text>
                 <View class="flex-row items-center gap-1.5">
-                  <Button
+                  <UiButton
                     size="xs"
                     variant="ghost"
                     label="Cancel"
                     disabled={submitting()}
-                    class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                     onPress={() => open.set(false)}
                   />
                   <UiButton

@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Field,
   FieldContent,
   FieldDescription,
@@ -19,7 +18,7 @@ import {
 import type { CGearChromePalette } from "./cgearTheme";
 import { CGearHexButton } from "./CGearHexButton";
 import { UiIcon, HoverView } from "./icons";
-import { UiTooltip } from "./primitives";
+import { UiButton, UiTooltip } from "./primitives";
 import {
   NOTIFICATION_MODE_DESCRIPTIONS,
   NOTIFICATION_MODE_LABELS,
@@ -236,14 +235,14 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
           />
         </View>
         <If when={(props.pendingCount ?? 0) > 0 || (props.toastCount ?? 0) > 0}>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label="Clear"
             testID="notification-clear-all"
             accessibilityLabel="Clear all notifications"
             onPress={props.onClearAll}
-            class="h-5 px-1.5 text-[11px] text-muted-foreground"
+            class="h-5 px-1.5 text-[11px]"
           />
         </If>
       </View>

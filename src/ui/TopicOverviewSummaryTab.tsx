@@ -3,7 +3,6 @@ import { computed, Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
-  Button,
   Spinner,
   Switch,
   Textarea,
@@ -28,7 +27,7 @@ import type {
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
-import { UiIcon, HoverButton, HoverView } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
@@ -229,12 +228,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
               </Text>
             </View>
             <If when={attentionWorkers().length > 0}>
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label="Inspect →"
                 testID="topic-live-strip-inspect"
-                class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                class="text-[11px]"
                 onPress={props.onJumpToWorkers}
               />
             </If>
@@ -354,23 +353,22 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
           </View>
           <View class="flex-row items-center gap-1.5 shrink-0">
             <If when={!props.briefEditing() && !props.briefDirty()}>
-              <HoverButton
+              <UiButton
                 variant="ghost"
                 size="xs"
                 leading={<UiIcon name="pencil" class="size-3 shrink-0 tint-muted-foreground" />}
                 label="Edit"
-                class="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
                 testID="topic-brief-edit"
                 onPress={props.onStartEditBrief}
               />
             </If>
             <If when={props.briefEditing() || props.briefDirty()}>
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label={props.briefDirty() ? "Discard" : "Cancel"}
                 disabled={props.briefSaving() || props.briefReloading()}
-                class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                class="text-[11px]"
                 testID="topic-brief-cancel"
                 onPress={props.briefDirty() ? props.onDiscardBrief : props.onCancelEditBrief}
               />
@@ -401,15 +399,15 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
               />
               <If when={props.briefRemoteConflict() || isOptimisticLockConflict(props.briefError())}>
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label={props.briefReloading() ? "Reloading..." : "Reload latest"}
                     disabled={props.briefReloading() || props.briefSaving()}
                     onPress={() => props.onReloadBrief("replace")}
                     testID="topic-brief-reload"
                   />
-                  <Button
+                  <UiButton
                     variant="ghost"
                     size="xs"
                     label="Keep draft on latest rev"
@@ -469,12 +467,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
               {`${props.activeMemories().length}`}
             </Text>
           </View>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label={`Open Memory (${props.activeMemories().length}) →`}
             testID="topic-open-memory-link"
-            class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            class="text-[11px]"
             onPress={props.onJumpToMemory}
           />
         </View>
@@ -540,12 +538,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
           <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
             Quick Controls
           </Text>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label="All Settings →"
             testID="topic-quick-all-settings"
-            class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            class="text-[11px]"
             onPress={props.onJumpToSettings}
           />
         </View>
@@ -558,9 +556,10 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
         <View class="flex-row items-center justify-between gap-3 py-0.5">
           <Text class="text-xs text-foreground">Lead Mode</Text>
           <View class={COMPACT_SEGMENT_TRACK_CLASS}>
-            <Button
+            <UiButton
               variant="ghost"
               size="xs"
+              selected={props.topic().leadMode === "read_only"}
               label="Read-only"
               disabled={props.scopeBusy()}
               testID="topic-quick-lead-mode-read_only"
@@ -574,9 +573,10 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 }
               }}
             />
-            <Button
+            <UiButton
               variant="ghost"
               size="xs"
+              selected={props.topic().leadMode === "full"}
               label="Full"
               disabled={props.scopeBusy()}
               testID="topic-quick-lead-mode-full"
@@ -779,12 +779,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 ...props.unlinkedProjects().map((p) => ({ value: p.id, title: p.title })),
               ]}
             />
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               label="+ Bind"
               disabled={props.scopeBusy() || !props.linkProjectId()}
-              class="h-7 shrink-0 px-2.5 text-xs"
+              class="h-7 px-2.5"
               testID="topic-quick-bind-button"
               onPress={props.onLinkProject}
             />
@@ -801,12 +801,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
           <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
             Usage Snapshot (7d)
           </Text>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label="Breakdown →"
             testID="topic-usage-snapshot-breakdown"
-            class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            class="text-[11px]"
             onPress={props.onJumpToWorkers}
           />
         </View>

@@ -4,7 +4,7 @@
 import { computed, effect, type Accessor, type InputRef } from "nsh";
 import { Scroll, Text, View } from "nsh";
 import { Input as BaseInput } from "nsh/base";
-import { Alert, AlertDescription, Badge, Button, Card, CardContent, Spinner } from "nsh-shadcn";
+import { Alert, AlertDescription, Badge, Card, CardContent, Spinner } from "nsh-shadcn";
 
 import {
   resolvedAnnotationLocation,
@@ -13,7 +13,7 @@ import {
 } from "./changesReviewController";
 import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
 import { localDiffCommentRangeLabel, sendReviewButtonLabel } from "./localDiffComments";
-import { CompactSelect } from "./primitives";
+import { CompactSelect, UiButton } from "./primitives";
 import { reviewLocationLabel, type ResolvedReviewAnnotation } from "./reviewDiff";
 
 export interface ReviewComposerProps {
@@ -94,30 +94,27 @@ export function ReviewComposer(props: ReviewComposerProps) {
         class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
       />
       <View class="flex-row items-center justify-end gap-1.5">
-        <Button
+        <UiButton
           size="xs"
           variant="ghost"
           label="Cancel"
           onPress={props.onCancel}
           testID="vcs-review-comment-cancel"
-          class="h-6 px-2 text-xs"
         />
-        <Button
+        <UiButton
           size="xs"
           variant="ghost"
           label="Quote"
           onPress={props.onQuote}
           testID="vcs-review-comment-quote"
-          class="h-6 px-2 text-xs"
         />
-        <Button
+        <UiButton
           size="xs"
-          variant="default"
+          variant="primary"
           label="Add comment"
           disabled={props.draft().trim() === ""}
           onPress={props.onSubmit}
           testID="vcs-review-comment-submit"
-          class="h-6 px-2 text-xs"
         />
       </View>
     </View>
@@ -191,20 +188,18 @@ export function ReviewAnnotationCard(props: ReviewAnnotationCardProps) {
             class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
           />
           <View class="flex-row items-center justify-end gap-1.5">
-            <Button
+            <UiButton
               size="xs"
               variant="ghost"
               label="Cancel"
               onPress={review.cancelEditComment}
-              class="h-6 px-2 text-xs"
             />
-            <Button
+            <UiButton
               size="xs"
-              variant="default"
+              variant="primary"
               label="Save"
               disabled={review.editingCommentDraft().trim() === ""}
               onPress={review.saveEditComment}
-              class="h-6 px-2 text-xs"
             />
           </View>
         </View>
@@ -261,28 +256,26 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
           </If>
         </HoverBaseButton>
         <If when={review.totalReviewCount() > 0}>
-          <Button
+          <UiButton
             size="xs"
             variant="ghost"
             label="Clear all"
             onPress={review.clearAnnotations}
             testID="vcs-clear-review"
-            class="h-6 px-2 text-xs"
           />
         </If>
-        <Button
+        <UiButton
           size="xs"
-          variant="default"
+          variant="primary"
           label={sendReviewButtonLabel(review.totalReviewCount(), review.reviewBusy())}
           disabled={!review.canSendReview()}
           onPress={() => void review.sendReview()}
           testID="vcs-send-review"
-          class="h-6 px-2 text-xs"
         >
           <If when={review.reviewBusy()}>
             <Spinner class="size-3" />
           </If>
-        </Button>
+        </UiButton>
       </View>
 
       <If when={review.fileCommentDraft() !== null}>
@@ -376,22 +369,20 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
               </Text>
             </If>
             <View class="flex-row items-center justify-end gap-1.5">
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label="Cancel"
                 onPress={review.cancelFileCommentComposer}
                 testID="vcs-file-comment-cancel"
-                class="h-6 px-2 text-xs"
               />
-              <Button
+              <UiButton
                 size="xs"
-                variant="default"
+                variant="primary"
                 label="Add comment"
                 disabled={(review.fileCommentDraft()?.body ?? "").trim() === ""}
                 onPress={review.submitFileComment}
                 testID="vcs-file-comment-submit"
-                class="h-6 px-2 text-xs"
               />
             </View>
           </CardContent>
@@ -446,13 +437,13 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                 {review.detachedDraft()?.text ?? ""}
               </Text>
             </If>
-            <Button
+            <UiButton
               size="xs"
               variant="ghost"
               label="Discard draft"
               onPress={review.discardDetachedDraft}
               testID="vcs-review-draft-discard"
-              class="h-6 self-start px-2 text-xs"
+              class="self-start"
             />
           </AlertDescription>
         </Alert>
@@ -541,21 +532,19 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                         class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
                       />
                       <View class="flex-row items-center justify-end gap-1.5">
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label="Cancel"
                           onPress={review.cancelEditComment}
-                          class="h-6 px-2 text-xs"
                         />
-                        <Button
+                        <UiButton
                           size="xs"
-                          variant="default"
+                          variant="primary"
                           label="Save"
                           disabled={review.editingCommentDraft().trim() === ""}
                           onPress={review.saveEditComment}
                           testID={`vcs-review-annotation-edit-save-${entry().annotation.id}`}
-                          class="h-6 px-2 text-xs"
                         />
                       </View>
                     </View>
@@ -643,21 +632,19 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                         class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
                       />
                       <View class="flex-row items-center justify-end gap-1.5">
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label="Cancel"
                           onPress={review.cancelEditComment}
-                          class="h-6 px-2 text-xs"
                         />
-                        <Button
+                        <UiButton
                           size="xs"
-                          variant="default"
+                          variant="primary"
                           label="Save"
                           disabled={review.editingCommentDraft().trim() === ""}
                           onPress={review.saveEditComment}
                           testID={`vcs-local-comment-edit-save-${comment().id}`}
-                          class="h-6 px-2 text-xs"
                         />
                       </View>
                     </View>

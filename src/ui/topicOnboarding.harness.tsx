@@ -1,6 +1,6 @@
 import { computed, effect, mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { Button } from "nsh-shadcn";
+import { UiButton } from "./primitives";
 
 import type { EnvironmentId, ThreadId, TopicShell, TopicStarterSuggestionsResponse } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -125,12 +125,14 @@ export default function TopicOnboardingHarness() {
     <Window id="main" open={true} title="Topic Onboarding Harness">
       <View class="flex flex-col gap-2 p-4">
       <View class="flex-row flex-wrap gap-2">
-        <Button label="Open T1" testID="switch-t1" onPress={() => activeTopicId.set("topic_1")} />
-        <Button label="Open T2" testID="switch-t2" onPress={() => activeTopicId.set("topic_2")} />
-        <Button label="Open T3" testID="switch-t3" onPress={() => activeTopicId.set("topic_3")} />
-        <Button label="Open T4" testID="switch-t4" onPress={() => activeTopicId.set("topic_4")} />
-        <Button label="Open T5" testID="switch-t5" onPress={() => activeTopicId.set("topic_5")} />
-        <Button
+        <UiButton variant="secondary" size="sm" label="Open T1" testID="switch-t1" onPress={() => activeTopicId.set("topic_1")} />
+        <UiButton variant="secondary" size="sm" label="Open T2" testID="switch-t2" onPress={() => activeTopicId.set("topic_2")} />
+        <UiButton variant="secondary" size="sm" label="Open T3" testID="switch-t3" onPress={() => activeTopicId.set("topic_3")} />
+        <UiButton variant="secondary" size="sm" label="Open T4" testID="switch-t4" onPress={() => activeTopicId.set("topic_4")} />
+        <UiButton variant="secondary" size="sm" label="Open T5" testID="switch-t5" onPress={() => activeTopicId.set("topic_5")} />
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Provider Pi"
           testID="provider-pi"
           onPress={() => {
@@ -138,7 +140,9 @@ export default function TopicOnboardingHarness() {
             leadModel.set("privatehost/flash");
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Provider Codex"
           testID="provider-codex"
           onPress={() => {
@@ -146,7 +150,9 @@ export default function TopicOnboardingHarness() {
             leadModel.set("gpt-5.4-mini");
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Type"
           testID="simulate-type"
           onPress={() => {
@@ -154,28 +160,36 @@ export default function TopicOnboardingHarness() {
             dismissedOpeningKey.set(activeOpeningKey());
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Clear"
           testID="simulate-clear"
           onPress={() => {
             draft.set("");
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Resolve Late"
           testID="resolve-late"
           onPress={() => {
             resolvePending()?.();
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Resolve First"
           testID="resolve-first"
           onPress={() => {
             resolveBySeq.get(1)?.();
           }}
         />
-        <Button
+        <UiButton
+          variant="secondary"
+          size="sm"
           label="Resolve Latest"
           testID="resolve-latest"
           onPress={() => {

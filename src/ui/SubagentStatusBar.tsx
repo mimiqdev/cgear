@@ -1,8 +1,8 @@
 import { computed, Text, View } from "nsh";
-import { Badge, Button, Tooltip, TooltipContent } from "nsh-shadcn";
+import { Badge, Tooltip, TooltipContent } from "nsh-shadcn";
 
 import { UiIcon } from "./icons";
-import { UiBadge } from "./primitives";
+import { UiBadge, UiButton } from "./primitives";
 import {
   buildSubagentStatusAnnouncement,
   type OpenParentAction,
@@ -122,8 +122,8 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
         <Tooltip
           side="top"
           trigger={
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               label={openParentLabel()}
               disabled={openParentDisabled()}
@@ -135,7 +135,7 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
                 }
               }}
               testID="subagent-open-parent"
-              class="h-6 shrink-0 gap-1 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
+              class="gap-1 px-2"
             />
           }
         >

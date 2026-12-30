@@ -24,7 +24,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -36,9 +35,9 @@ import {
 } from "nsh-shadcn";
 
 import type { FileContent } from "../contracts";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
-import { UiTooltip } from "./primitives";
+import { UiButton, UiTooltip } from "./primitives";
 
 export interface FileQuickPreviewTarget {
   readonly path: string;
@@ -370,17 +369,15 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
         {/* Top utility bar */}
         <View class="h-9 shrink-0 flex-row items-center justify-end gap-1 border-b border-border/50 bg-muted/20 px-3">
           <If when={canOpenInPanel()}>
-            <HoverButton
+            <UiButton
               variant="ghost"
               size="xs"
+              label="Open in panel"
+              leading={<UiIcon name="panelRight" class="size-3.5 shrink-0 tint-muted-foreground" />}
               accessibilityLabel="Open file in panel"
               testID="file-quick-preview-open-panel"
               onPress={openInPanel}
-              class="h-6 flex-row items-center gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-            >
-              <UiIcon name="panelRight" class="size-3.5 shrink-0 tint-muted-foreground" />
-              <Text class="text-xs font-medium text-muted-foreground">Open in panel</Text>
-            </HoverButton>
+            />
           </If>
           <UiIconButton
             icon="x"
@@ -491,12 +488,11 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
                 </EmptyHeader>
                 <If when={props.onOpenTopicOverview !== undefined}>
                   <EmptyContent>
-                    <Button
+                    <UiButton
                       size="sm"
                       variant="secondary"
                       label="Open Overview"
                       testID="file-quick-preview-topic-unbound-open-overview"
-                      class="h-7 px-3 text-xs"
                       onPress={() => {
                         props.onClose();
                         props.onOpenTopicOverview?.();
@@ -530,16 +526,16 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
                 </Alert>
                 <View class="flex-row items-center justify-end gap-2">
                   <If when={canOpenInPanel()}>
-                    <Button
-                      variant="outline"
+                    <UiButton
+                      variant="secondary"
                       size="xs"
                       label="Open in panel"
                       testID="file-quick-preview-error-open-panel"
                       onPress={openInPanel}
                     />
                   </If>
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     size="xs"
                     label="Retry"
                     testID="file-quick-preview-retry"
@@ -564,8 +560,8 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
                   <EmptyDescription description="This file cannot be previewed as text." />
                 </EmptyHeader>
                 <If when={canOpenInPanel()}>
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="sm"
                     label="Open in panel"
                     testID="file-quick-preview-binary-open-panel"

@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   CardDescription,
@@ -59,7 +58,8 @@ import {
   type McpServerFormMode,
   type McpVariableDraft,
 } from "./mcpServerForm";
-import { HoverButton, UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 type FocusableEl = { focus?: () => void } | null;
 
@@ -368,15 +368,15 @@ export function McpServerForm(props: McpServerFormProps) {
       <View class="gap-2.5">
         <View class="flex-row items-center justify-between gap-2">
           <FieldLabel label={props.draft.kind === "http" ? "Headers" : "Environment variables"} />
-          <HoverButton
+          <UiButton
             size="sm"
-            variant="outline"
+            variant="secondary"
             label={props.draft.kind === "http" ? "Add header" : "Add variable"}
             disabled={isFormDisabled()}
             onPress={addVariable}
             testID={`${fieldPrefix()}-var-add`}
             leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
-           />
+          />
         </View>
 
         <Each of={activeVars()} key={(item) => item.id}>
@@ -435,9 +435,10 @@ export function McpServerForm(props: McpServerFormProps) {
                       class={`${valueInvalid() ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS} font-mono`}
                     />
                   </View>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant={variable().sensitive ? "secondary" : "outline"}
+                    variant="secondary"
+                    selected={variable().sensitive}
                     label={variable().sensitive ? "Secret" : "Plain"}
                     disabled={isFormDisabled() || keepsSaved()}
                     accessibilityLabel={
@@ -451,20 +452,20 @@ export function McpServerForm(props: McpServerFormProps) {
                     testID={`${fieldPrefix()}-var-secret-${index()}`}
                     class={
                       variable().sensitive
-                        ? "border border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                        ? "bg-amber-500/12 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
                         : undefined
                     }
                   />
-                  <HoverButton
-                    size="icon-sm"
-                    variant="ghost"
+                  <UiIconButton
+                    icon="x"
+                    size="sm"
                     disabled={isFormDisabled()}
                     accessibilityLabel={
                       props.draft.kind === "http" ? "Remove header" : "Remove variable"
                     }
                     onPress={() => removeVariable(variable().id)}
                     testID={`${fieldPrefix()}-var-remove-${index()}`}
-                  ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                  />
                 </View>
                 <If when={rowProblem()}>
                   {(problem) => (
@@ -519,8 +520,8 @@ export function McpServerForm(props: McpServerFormProps) {
 
       <View class="flex-row items-center justify-end gap-2 pt-1">
         <If when={props.showCancel && props.onCancel}>
-          <Button
-            size="default"
+          <UiButton
+            size="md"
             variant="ghost"
             label={props.cancelLabel ?? "Cancel"}
             disabled={props.saving}
@@ -528,9 +529,9 @@ export function McpServerForm(props: McpServerFormProps) {
             testID={cancelTestID()}
           />
         </If>
-        <Button
-          size="default"
-          variant="default"
+        <UiButton
+          size="md"
+          variant="primary"
           label={props.saving ? props.submitBusyLabel : props.submitLabel}
           disabled={isFormDisabled()}
           leading={props.saving ? <Spinner class="size-3.5" /> : undefined}
@@ -1063,9 +1064,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                   </View>
 
                   <View class="flex-row items-center gap-2 shrink-0">
-                    <Button
+                    <UiButton
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       label={probeStates()[server().id]?.status === "checking" ? "Testing…" : "Test"}
                       disabled={
                         !writeAllowed() ||
@@ -1086,14 +1087,15 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                         editButtonRefs.set(server().id, el as FocusableEl);
                       }}
                     >
-                      <HoverButton
-                        size="icon-sm"
-                        variant={editingId() === server().id ? "secondary" : "ghost"}
+                      <UiIconButton
+                        icon="squarePen"
+                        size="sm"
+                        active={editingId() === server().id}
                         disabled={!writeAllowed() || busyId() !== null || editSaving()}
                         accessibilityLabel={`Edit ${server().name}`}
                         onPress={() => openEdit(server())}
                         testID={`mcp-edit-${server().id}`}
-                      ><UiIcon name="squarePen" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     </View>
 
                     <Switch
@@ -1109,9 +1111,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                         deleteButtonRefs.set(server().id, el as FocusableEl);
                       }}
                     >
-                      <Button
+                      <UiButton
                         size="sm"
-                        variant="destructive"
+                        variant="danger"
                         label={busyId() === server().id ? "Deleting…" : "Delete"}
                         disabled={!writeAllowed() || busyId() !== null}
                         leading={busyId() === server().id ? <Spinner class="size-3.5" /> : undefined}
@@ -1148,7 +1150,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                         <Text class="text-xs font-medium text-foreground">
                           {`Discovered ${result().toolCount} ${result().toolCount === 1 ? "tool" : "tools"} (${result().latencyMs}ms)`}
                         </Text>
-                        <Button
+                        <UiButton
                           size="sm"
                           variant="ghost"
                           label={expandedProbeIds()[server().id] ? "Hide tools" : "Show tools"}
@@ -1188,17 +1190,17 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                           class="flex-1 min-w-0"
                         />
                         <View class="flex-row items-center gap-2 shrink-0">
-                          <Button
+                          <UiButton
                             size="sm"
-                            variant="outline"
+                            variant="secondary"
                             label="Cancel"
                             disabled={busyId() === server().id}
                             onPress={() => cancelDeleteConfirm(true)}
                             testID={`mcp-delete-cancel-${server().id}`}
                           />
-                          <Button
+                          <UiButton
                             size="sm"
-                            variant="destructive"
+                            variant="danger"
                             label={busyId() === server().id ? "Removing…" : "Remove"}
                             disabled={busyId() !== null}
                             leading={busyId() === server().id ? <Spinner class="size-3.5" /> : undefined}
@@ -1321,9 +1323,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
             Changes apply immediately to new sessions without restarting cgear.
           </Text>
         </View>
-        <HoverButton
-          size="default"
-          variant="outline"
+        <UiButton
+          size="md"
+          variant="secondary"
           label={isLoading() ? "Loading…" : "Refresh"}
           disabled={isLoading() || props.environmentId === null}
           leading={
@@ -1350,9 +1352,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
               </EmptyHeader>
               <If when={props.onOpenPairing}>
                 <EmptyContent>
-                  <Button
-                    size="default"
-                    variant="default"
+                  <UiButton
+                    size="md"
+                    variant="primary"
                     label="Pair server"
                     onPress={() => props.onOpenPairing?.()}
                   />

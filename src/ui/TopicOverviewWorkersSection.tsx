@@ -1,6 +1,6 @@
 import type { Accessor } from "nsh";
 import { computed, signal, Text, View } from "nsh";
-import { Badge, Button } from "nsh-shadcn";
+import { Badge } from "nsh-shadcn";
 
 import type {
   DelegatedAcceptanceState,
@@ -16,6 +16,7 @@ import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_ITEM_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
+  UiButton,
 } from "./primitives";
 import {
   displayWorkerRole,
@@ -219,9 +220,10 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
           </Text>
         </View>
         <View class={COMPACT_SEGMENT_TRACK_CLASS}>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
+            selected={props.workersViewMode() === "list"}
             label="List"
             testID="topic-workers-view-list"
             class={COMPACT_SEGMENT_ITEM_CLASS}
@@ -230,9 +232,10 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
             }}
             onPress={() => props.onChangeViewMode("list")}
           />
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
+            selected={props.workersViewMode() === "dag"}
             label="Graph"
             testID="topic-workers-view-dag"
             class={COMPACT_SEGMENT_ITEM_CLASS}

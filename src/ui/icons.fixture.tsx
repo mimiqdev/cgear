@@ -1,9 +1,8 @@
 import { mount, signal, Text, View } from "nsh";
-import { Button, DropdownMenu } from "nsh-shadcn";
+import { DropdownMenu } from "nsh-shadcn";
 import {
   CGearMark,
   HoverBaseButton,
-  HoverButton,
   HoverDropdownMenuTrigger,
   HoverView,
   IconHoverScope,
@@ -63,13 +62,17 @@ function IconsFixture() {
           accessibilityLabel="Delete item"
           onPress={() => pressed.set(pressed() + 1)}
         />
-        <Button
+        <UiButton
           testID="fixture-toggle-rotate"
+          variant="secondary"
+          size="sm"
           label="Toggle rotate"
           onPress={() => rotated.set(!rotated())}
         />
-        <Button
+        <UiButton
           testID="fixture-swap-icon"
+          variant="secondary"
+          size="sm"
           label="Swap icon"
           onPress={() => dynamicIcon.set(dynamicIcon() === "cargo" ? "python" : "cargo")}
         />
@@ -87,14 +90,14 @@ function IconsFixture() {
         <UiButton testID="probe-uibutton-busy" size="sm" variant="ghost" busy>
           <HoverProbe testID="probe-uibutton-busy-state" />
         </UiButton>
-        <HoverButton
-          testID="probe-hoverbutton"
+        <UiButton
+          testID="probe-uibutton-leading"
           variant="ghost"
           size="xs"
-          leading={<HoverProbe testID="probe-hoverbutton-leading" />}
+          leading={<HoverProbe testID="probe-uibutton-leading-state" />}
         >
-          <HoverProbe testID="probe-hoverbutton-child" />
-        </HoverButton>
+          <HoverProbe testID="probe-uibutton-child-state" />
+        </UiButton>
         <DropdownMenu
           trigger={
             <HoverDropdownMenuTrigger
@@ -120,8 +123,10 @@ function IconsFixture() {
         </HoverBaseButton>
       </View>
       <View class="flex-row items-center gap-2">
-        <Button
+        <UiButton
           testID="fixture-toggle-scope"
+          variant="secondary"
+          size="sm"
           label="Toggle scope"
           onPress={() => manualScope.set(!manualScope())}
         />

@@ -32,7 +32,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   ButtonGroup,
   Separator,
   Spinner,
@@ -56,7 +55,8 @@ import {
   type MediaUrlState,
 } from "./attachmentMedia";
 import { extensionOf, normalizeMimeType } from "./composerAttachments";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import { formatBytes } from "./logic";
 import { parseAttachmentApiPath } from "./markdownExtensionsLogic";
 
@@ -1030,28 +1030,26 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 <If when={props.items.length > 1}>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="outline"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="chevronLeft"
+                        size="sm"
                         accessibilityLabel="Previous attachment"
                         testID="attachment-preview-prev"
                         onPress={() => navigate(-1)}
-                        class="size-7"
-                      ><UiIcon name="chevronLeft" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Previous (←)" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="outline"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="chevronRight"
+                        size="sm"
                         accessibilityLabel="Next attachment"
                         testID="attachment-preview-next"
                         onPress={() => navigate(1)}
-                        class="size-7"
-                      ><UiIcon name="chevronRight" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Next (→)" />
@@ -1062,15 +1060,14 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 <If when={currentKind() === "image"}>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="outline"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="minus"
+                        size="sm"
                         accessibilityLabel="Zoom out"
                         disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
                         testID="attachment-preview-zoom-out"
                         onPress={() => applyZoom("out")}
-                        class="size-7"
-                      ><UiIcon name="minus" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Zoom out (-)" />
@@ -1083,30 +1080,28 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   />
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="outline"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="plus"
+                        size="sm"
                         accessibilityLabel="Zoom in"
                         disabled={imageUnavailable() || zoom() >= IMAGE_PREVIEW_MAX_ZOOM}
                         testID="attachment-preview-zoom-in"
                         onPress={() => applyZoom("in")}
-                        class="size-7"
-                      ><UiIcon name="plus" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Zoom in (+)" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="ghost"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="rotateCcw"
+                        size="sm"
                         accessibilityLabel="Reset zoom"
                         disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
                         testID="attachment-preview-zoom-reset"
                         onPress={() => applyZoom("reset")}
-                        class="size-7"
-                      ><UiIcon name="rotateCcw" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Reset zoom (0)" />
@@ -1116,29 +1111,29 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
 
                 <If when={canPreviewHtml()}>
                   <ButtonGroup accessibilityLabel="HTML view mode">
-                    <Button
-                      variant={htmlMode() === "preview" ? "default" : "ghost"}
+                    <UiButton
+                      variant={htmlMode() === "preview" ? "primary" : "ghost"}
+                      selected={htmlMode() === "preview"}
                       size="xs"
                       label="Preview"
                       onPress={() => htmlMode.set("preview")}
                       testID="attachment-preview-html-mode"
-                      class="h-7 px-2 text-xs"
                     />
-                    <Button
-                      variant={htmlMode() === "raw" ? "default" : "ghost"}
+                    <UiButton
+                      variant={htmlMode() === "raw" ? "primary" : "ghost"}
+                      selected={htmlMode() === "raw"}
                       size="xs"
                       label="Source"
                       onPress={() => htmlMode.set("raw")}
                       testID="attachment-preview-html-raw-mode"
-                      class="h-7 px-2 text-xs"
                     />
                   </ButtonGroup>
                   <If when={canOpenDirectHtmlTab()}>
                     <Tooltip
                       trigger={
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-sm"
+                        <UiIconButton
+                          icon="externalLink"
+                          size="sm"
                           accessibilityLabel="Open sandboxed HTML in new tab"
                           onPress={() => {
                             const url = effectiveMediaSrc();
@@ -1152,8 +1147,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                             }
                           }}
                           testID="attachment-preview-html-open-tab"
-                          class="size-7"
-                        ><UiIcon name="externalLink" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                        />
                       }
                     >
                       <TooltipContent text="Open in new tab" />
@@ -1164,21 +1158,21 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
 
                 <If when={currentKind() === "table" && delimitedTable() !== null}>
                   <ButtonGroup accessibilityLabel="Table view mode">
-                    <Button
-                      variant={tableMode() === "table" ? "default" : "ghost"}
+                    <UiButton
+                      variant={tableMode() === "table" ? "primary" : "ghost"}
+                      selected={tableMode() === "table"}
                       size="xs"
                       label="Table"
                       onPress={() => tableMode.set("table")}
                       testID="attachment-preview-table-mode"
-                      class="h-7 px-2 text-xs"
                     />
-                    <Button
-                      variant={tableMode() === "raw" ? "default" : "ghost"}
+                    <UiButton
+                      variant={tableMode() === "raw" ? "primary" : "ghost"}
+                      selected={tableMode() === "raw"}
                       size="xs"
                       label="Raw"
                       onPress={() => tableMode.set("raw")}
                       testID="attachment-preview-raw-mode"
-                      class="h-7 px-2 text-xs"
                     />
                   </ButtonGroup>
                   <Separator orientation="vertical" class="mx-0.5 h-4" />
@@ -1187,16 +1181,16 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 <If when={canCopy()}>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant={copyState() === "copied" ? "secondary" : "ghost"}
-                        size="icon-sm"
+                      <UiIconButton
+                        icon={copyState() === "copied" ? "check" : "copy"}
+                        size="sm"
+                        active={copyState() === "copied"}
                         accessibilityLabel={
                           copyState() === "copied" ? "Copied" : "Copy"
                         }
                         onPress={() => void copyContent()}
                         testID="attachment-preview-copy"
-                        class="size-7"
-                      ><UiIcon name={copyState() === "copied" ? "check" : "copy"} class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text={copyState() === "copied" ? "Copied" : "Copy"} />
@@ -1206,9 +1200,9 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 <If when={item().filePath && props.onOpenFile}>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="ghost"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="externalLink"
+                        size="sm"
                         accessibilityLabel="Open in file viewer"
                         onPress={() => {
                           const p = item().filePath;
@@ -1218,8 +1212,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                           }
                         }}
                         testID="attachment-preview-open-file"
-                        class="size-7"
-                      ><UiIcon name="externalLink" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Open in file viewer" />
@@ -1238,14 +1231,13 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 >
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        variant="ghost"
-                        size="icon-sm"
+                      <UiIconButton
+                        icon="download"
+                        size="sm"
                         accessibilityLabel="Open or download"
                         onPress={() => void handleDownloadOrOpen()}
                         testID="attachment-preview-download"
-                        class="size-7"
-                      ><UiIcon name="download" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Open / Download" />
@@ -1254,14 +1246,13 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
 
                 <Tooltip
                   trigger={
-                    <HoverButton
-                      variant="ghost"
-                      size="icon-sm"
+                    <UiIconButton
+                      icon="x"
+                      size="sm"
                       accessibilityLabel="Close preview"
                       onPress={requestClose}
                       testID="attachment-preview-close"
-                      class="size-7"
-                    ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                    />
                   }
                 >
                   <TooltipContent text="Close (Esc)" />
@@ -1658,14 +1649,14 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                         props.registry?.fetchWorkspaceRawFileBytes)
                     }
                   >
-                    <HoverButton
-                      variant="default"
+                    <UiButton
+                      variant="primary"
                       size="sm"
                       label="Open / Download"
                       onPress={() => void handleDownloadOrOpen()}
                       testID="attachment-preview-binary-download"
                       leading={<UiIcon name="download" class="size-3.5 shrink-0 text-current" />}
-                     />
+                    />
                   </If>
                 </View>
               </If>

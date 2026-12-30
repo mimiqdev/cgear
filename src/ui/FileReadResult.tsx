@@ -11,7 +11,8 @@ import {
   TooltipContent,
 } from "nsh-shadcn";
 import { excerptPath, type FileReadExcerpt } from "./fileReadExcerpt";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 
 const CHUNK = 24;
 
@@ -55,10 +56,11 @@ export function FileReadResult(props: {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
+            <UiButton
               variant="ghost"
               size="xs"
-              class="h-6 min-w-0 flex-1 justify-start gap-1.5 rounded-sm px-1.5 font-mono text-xs text-foreground"
+              class="min-w-0 flex-1 justify-start gap-1.5 rounded-sm px-1.5 font-mono text-foreground"
+              contentClass="relative min-w-0 flex-1 flex-row items-center justify-start gap-1.5"
               accessibilityLabel={props.excerpt.path}
               disabled={!props.onOpenFile}
               testID="file-read-open"
@@ -66,7 +68,7 @@ export function FileReadResult(props: {
               onPress={() => props.onOpenFile?.(path(), props.excerpt.startLine ?? undefined)}
             >
               <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{path()}</Text>
-            </HoverButton>
+            </UiButton>
           }
         >
           <TooltipContent text={props.excerpt.path} />
@@ -116,15 +118,15 @@ export function FileReadResult(props: {
       </View>
       <If when={visible() < props.excerpt.lines.length}>
         <Separator />
-        <HoverButton
+        <UiButton
           variant="ghost"
           size="xs"
           label="Show more lines"
           testID="file-read-more"
-          class="h-7 w-full justify-center rounded-none text-xs text-muted-foreground hover:text-foreground"
+          class="h-7 w-full justify-center rounded-none"
           onPress={() => visible.update(n => n + CHUNK)}
           leading={<UiIcon name="chevronDown" class="size-3 shrink-0 text-current" />}
-         />
+        />
       </If>
       <If when={!!props.excerpt.note}>
         <Separator />

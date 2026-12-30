@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Checkbox,
   Dialog,
   DialogContent,
@@ -29,7 +28,8 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { HoverBaseButton, UiIcon, HoverButton } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import {
   PROVIDER_FILTER_OPTIONS,
   filterAgentSessions,
@@ -214,15 +214,15 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps) {
               <DialogTitle text="Import CLI agent sessions" />
               <DialogDescription text="Scan local Codex, Claude Code, and Antigravity transcripts on the active server and import selected conversations as threads." />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               disabled={importing()}
               accessibilityLabel="Close import sessions dialog"
               onPress={handleClose}
               testID="import-sessions-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           {/* Controls: provider filter, search input, refresh button */}
@@ -441,17 +441,17 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps) {
                 : `${selectedCount()} selected · existing transcripts stay untouched.`}
             </Text>
             <View class="flex-row items-center gap-2">
-              <Button
-                variant="outline"
-                size="default"
+              <UiButton
+                variant="secondary"
+                size="md"
                 label="Cancel"
                 disabled={importing()}
                 onPress={handleClose}
                 testID="import-sessions-cancel"
               />
-              <Button
-                variant="default"
-                size="default"
+              <UiButton
+                variant="primary"
+                size="md"
                 label={importButtonLabel(selectedCount(), importing())}
                 disabled={selectedCount() === 0 || importing() || props.environmentId === null}
                 leading={importing() ? <Spinner class="size-3.5" /> : undefined}

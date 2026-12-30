@@ -9,7 +9,8 @@ import {
   toast,
 } from "nsh-shadcn";
 
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import {
   summarizeMermaidDiagram,
   type MermaidDiagramSummary,
@@ -225,26 +226,26 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
         <View class="shrink-0 flex-row items-center gap-1">
           <If when={canPreview()}>
             <ButtonGroup accessibilityLabel="Mermaid view mode">
-              <HoverButton
+              <UiButton
                 size="xs"
-                variant={activeMode() === "preview" ? "secondary" : "ghost"}
+                variant="ghost"
+                selected={activeMode() === "preview"}
                 label="Preview"
                 accessibilityLabel="Show diagram preview"
                 onPress={() => mode.set("preview")}
                 testID="mermaid-toggle-preview"
-                class="h-6 px-2 text-xs"
                 leading={<UiIcon name="eye" class="size-3 shrink-0 text-current" />}
-               />
-              <HoverButton
+              />
+              <UiButton
                 size="xs"
-                variant={activeMode() === "source" ? "secondary" : "ghost"}
+                variant="ghost"
+                selected={activeMode() === "source"}
                 label="Source"
                 accessibilityLabel="Show Mermaid source"
                 onPress={() => mode.set("source")}
                 testID="mermaid-toggle-source"
-                class="h-6 px-2 text-xs"
                 leading={<UiIcon name="code" class="size-3 shrink-0 text-current" />}
-               />
+              />
             </ButtonGroup>
           </If>
           <If when={activeMode() === "source"}>
@@ -269,16 +270,15 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label={copied() ? "Copied" : "Copy Mermaid"}
                 accessibilityLabel={copied() ? "Copied Mermaid source" : "Copy Mermaid source"}
                 onPress={() => copy(normalizedSource())}
                 testID="mermaid-copy-button"
-                class="h-6 px-2 text-xs"
                 leading={<UiIcon name={copied() ? "check" : "copy"} class="size-3 shrink-0 text-current" />}
-               />
+              />
             }
           >
             <TooltipContent text={copied() ? "Copied" : "Copy Mermaid source"} />

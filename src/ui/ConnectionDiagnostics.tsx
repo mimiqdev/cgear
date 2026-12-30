@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -33,7 +32,8 @@ import {
   type DiagnosticHopResult,
   type DiagnosticSessionSummary,
 } from "./connectionDiagnosticsLogic";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import { describeError, type Tone } from "./logic";
 
 export interface ConnectionDiagnosticsProps {
@@ -425,9 +425,9 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
               </EmptyHeader>
               <If when={props.onOpenPairing !== undefined}>
                 <EmptyContent>
-                  <Button
-                    size="default"
-                    variant="default"
+                  <UiButton
+                    size="md"
+                    variant="primary"
                     label="Pair a server"
                     onPress={openPairing}
                     testID="settings-empty-pair"
@@ -449,9 +449,9 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                     variant={badgeVariantForTone(model().statusTone)}
                     class={badgeToneClass(model().statusTone)}
                   />
-                  <HoverButton
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label="Refresh"
                     disabled={refreshing()}
                     leading={
@@ -465,15 +465,15 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                     onPress={() => void handleRefresh()}
                     testID="diagnostics-refresh"
                   />
-                  <HoverButton
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label={copied() ? "Copied" : "Copy"}
                     accessibilityLabel="Copy redacted diagnostics"
                     onPress={() => void handleCopy()}
                     testID="diagnostics-copy"
                     leading={<UiIcon name={copied() ? "check" : "copy"} class="size-3.5 shrink-0 text-current" />}
-                   />
+                  />
                 </View>
               </CardAction>
             }
@@ -524,19 +524,20 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                 >
                   {model().headline}
                 </Text>
-                <HoverButton
+                <UiButton
                   size="sm"
                   variant="ghost"
                   label="Details"
                   testID="diagnostics-details-toggle"
                   onPress={toggleDetails}
                   accessibilityLabel="Toggle connection check details"
-                >
-                  <UiIcon
-                    name={detailsExpanded() ? "chevronDown" : "chevronRight"}
-                    class="size-3.5 tint-muted-foreground"
-                  />
-                </HoverButton>
+                  trailing={
+                    <UiIcon
+                      name={detailsExpanded() ? "chevronDown" : "chevronRight"}
+                      class="size-3.5 tint-muted-foreground"
+                    />
+                  }
+                />
               </View>
 
               <If when={detailsExpanded()}>
@@ -607,14 +608,14 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
               {/* Executable recovery actions */}
               <View testID="diagnostics-actions" class="flex-row flex-wrap items-center gap-2">
                 <If when={model().canRetry || model().retryDisabledReason !== null}>
-                  <Button
+                  <UiButton
                     size="sm"
                     variant={
                       model().condition === "protocol_blocked" ||
                       model().condition === "reconnecting" ||
                       model().condition === "disconnected"
-                        ? "default"
-                        : "outline"
+                        ? "primary"
+                        : "secondary"
                     }
                     label="Retry connection"
                     disabled={!model().canRetry}
@@ -623,9 +624,9 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   />
                 </If>
                 <If when={model().canCheckSession}>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label="Check session"
                     disabled={checkingSession()}
                     leading={checkingSession() ? <Spinner class="size-3.5" /> : undefined}
@@ -634,16 +635,16 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   />
                 </If>
                 <If when={props.onOpenPairing !== undefined}>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant={model().shouldSuggestRePair ? "default" : "outline"}
+                    variant={model().shouldSuggestRePair ? "primary" : "secondary"}
                     label="Re-pair server"
                     onPress={openPairing}
                     testID="diagnostics-repair"
                   />
                 </If>
                 <If when={model().canClearCredential && !confirmingClearCredential()}>
-                  <Button
+                  <UiButton
                     size="sm"
                     variant="ghost"
                     label="Clear credential"
@@ -655,18 +656,18 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                 <If when={model().canClearCredential && confirmingClearCredential()}>
                   <View class="flex-row items-center gap-2">
                     <Text class="text-sm text-muted-foreground">Clear stored token?</Text>
-                    <Button
+                    <UiButton
                       size="sm"
-                      variant="destructive"
+                      variant="danger"
                       label="Confirm clear"
                       disabled={clearingCredential()}
                       leading={clearingCredential() ? <Spinner class="size-3.5" /> : undefined}
                       onPress={() => void handleClearCredential()}
                       testID="diagnostics-clear-credential-confirm"
                     />
-                    <Button
+                    <UiButton
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       label="Cancel"
                       disabled={clearingCredential()}
                       onPress={() => confirmingClearCredential.set(false)}

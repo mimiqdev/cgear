@@ -33,7 +33,7 @@ import type { WorkspacePage } from "../runtime/navigationHistory";
 import { resolveTopicBoundProjectId, resolveTopicProjectsIndicator } from "./topicUiLogic";
 import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, UiIconButton, HoverButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
 import {
   describeError,
@@ -234,9 +234,7 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
         popupClass={SIDEBAR_MENU_POPUP_CLASS}
         class="flex-1 min-w-0 flex-row"
         trigger={
-          <HoverButton
-            variant="ghost"
-            size="sm"
+          <HoverBaseButton
             onPress={props.onToggleCollapsed}
             accessibilityLabel={
               pathHint() !== null
@@ -248,7 +246,7 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
                   : `Collapse project ${project().title}`
             }
             testID={`project-${project().id}`}
-            class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
+            class="flex-1 min-w-0 h-8 flex-row items-center justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
           >
             <UiIcon
               name={collapsed() ? "folder" : "folderOpen"}
@@ -283,7 +281,7 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
-          </HoverButton>
+          </HoverBaseButton>
         }
       >
         <SidebarMenuItems
@@ -419,9 +417,7 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
         popupClass={SIDEBAR_MENU_POPUP_CLASS}
         class="flex-1 min-w-0 flex-row"
         trigger={
-          <HoverButton
-            variant="ghost"
-            size="sm"
+          <HoverBaseButton
             onPress={props.onToggleCollapsed}
             accessibilityLabel={
               group().pathHint !== null
@@ -433,7 +429,7 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
                   : `Collapse project group ${group().displayName}`
             }
             testID={`project-group-${group().domId}`}
-            class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
+            class="flex-1 min-w-0 h-8 flex-row items-center justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
           >
             <UiIcon
               name={collapsed() ? "folder" : "folderOpen"}
@@ -484,7 +480,7 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
-          </HoverButton>
+          </HoverBaseButton>
         }
       >
         <SidebarMenuItems
@@ -624,9 +620,7 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       }}
     >
       <If when={inSelection()}>
-        <HoverButton
-          variant="ghost"
-          size="icon-xs"
+        <HoverBaseButton
           testID={`thread-select-${item().domId}`}
           accessibilityLabel={
             selected()
@@ -635,7 +629,7 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
           }
           accessibilityState={{ checked: selected() }}
           onPress={() => props.onToggleSelect(item())}
-          class="size-6 shrink-0 rounded-md"
+          class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/70"
         >
           <View
             class="size-4 items-center justify-center rounded border"
@@ -648,7 +642,7 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
               <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
             </If>
           </View>
-        </HoverButton>
+        </HoverBaseButton>
       </If>
       <View
         role="button"
@@ -672,17 +666,16 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       >
         {wakeText()}
       </Text>
-      <HoverButton
+      <UiIconButton
         ref={(el) => {
           editRef = el;
         }}
-        variant="ghost"
-        size="icon-xs"
+        icon="clock"
+        size="xs"
         accessibilityLabel={`Change snooze time for ${item().thread.title}`}
         onPress={() => props.onOpenSnooze(item(), editRef)}
         testID={`snooze-edit-${item().domId}`}
-        class="size-6 rounded-md text-muted-foreground"
-      ><UiIcon name="clock" class="size-3 shrink-0 text-current" /></HoverButton>
+      />
       <UiIconButton
         icon="rotateCcw"
         size="xs"
@@ -1171,9 +1164,7 @@ export function ThreadRow(props: ThreadRowProps) {
         </If>
 
         <If when={inSelectionMode()}>
-          <HoverButton
-            variant="ghost"
-            size="icon-xs"
+          <HoverBaseButton
             testID={`thread-select-${threadDomId()}`}
             accessibilityLabel={
               selected()
@@ -1183,7 +1174,7 @@ export function ThreadRow(props: ThreadRowProps) {
             accessibilityState={{ checked: selected() }}
             disabled={props.selection.bulkBusy()}
             onPress={() => props.selection.onToggleSelect(selectionEntry())}
-            class="size-6 shrink-0 rounded-md"
+            class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/70 disabled:opacity-35"
           >
             <View
               class="size-4 items-center justify-center rounded border"
@@ -1196,7 +1187,7 @@ export function ThreadRow(props: ThreadRowProps) {
                 <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
               </If>
             </View>
-          </HoverButton>
+          </HoverBaseButton>
         </If>
 
         <If when={!inSelectionMode() && unread()}>
@@ -1738,9 +1729,7 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Resume Topic auto-advance"
                       side="top"
                       trigger={
-                        <HoverButton
-                          variant="ghost"
-                          size="xs"
+                        <HoverBaseButton
                           disabled={rowBusy()}
                           accessibilityLabel={`Resume Topic auto-advance for ${meta().topic.title}`}
                           accessibilityState={{ disabled: rowBusy() }}
@@ -1760,7 +1749,7 @@ export function ThreadRow(props: ThreadRowProps) {
                           <Text class="shrink-0 text-[11px] font-medium text-amber-700 dark:text-amber-300">
                             Paused
                           </Text>
-                        </HoverButton>
+                        </HoverBaseButton>
                       }
                     />
                   </If>
@@ -1769,9 +1758,7 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Resume Topic auto-advance"
                       side="top"
                       trigger={
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <HoverBaseButton
                           disabled={rowBusy()}
                           accessibilityLabel={`Resume Topic auto-advance for ${meta().topic.title}`}
                           accessibilityState={{ disabled: rowBusy() }}
@@ -1788,7 +1775,7 @@ export function ThreadRow(props: ThreadRowProps) {
                             name="play"
                             class="size-2.5 shrink-0 tint-amber-600 dark:tint-amber-400"
                           />
-                        </HoverButton>
+                        </HoverBaseButton>
                       }
                     />
                   </If>
@@ -1797,21 +1784,14 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Pause Topic auto-advance"
                       side="top"
                       trigger={
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <UiIconButton
+                          icon="pause"
+                          size="xs"
                           disabled={rowBusy()}
                           accessibilityLabel={`Pause Topic auto-advance for ${meta().topic.title}`}
-                          accessibilityState={{ disabled: rowBusy() }}
                           onPress={() => void toggleTopicAutomationPaused()}
                           testID={`topic-pause-toggle-${meta().topic.id}`}
-                          class="size-6 shrink-0 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/70 active:opacity-80 disabled:opacity-35"
-                        >
-                          <UiIcon
-                            name="pause"
-                            class="size-3 shrink-0 tint-muted-foreground"
-                          />
-                        </HoverButton>
+                        />
                       }
                     />
                   </If>

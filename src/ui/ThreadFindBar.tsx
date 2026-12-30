@@ -6,7 +6,7 @@ import { cleanup, effect, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Badge, Tooltip, TooltipContent } from "nsh-shadcn";
 
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { formatThreadFindCount } from "./threadFindLogic";
 
 export interface ThreadFindBarProps {
@@ -123,14 +123,14 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
           side="bottom"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="chevronUp"
+              size="xs"
               disabled={navigationDisabled()}
               accessibilityLabel="Previous match"
               onPress={props.onPrev}
               testID="timeline-search-prev"
-            ><UiIcon name="chevronUp" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           }
         >
           <TooltipContent text="Previous match (Shift+Enter)" />
@@ -139,14 +139,14 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
           side="bottom"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="chevronDown"
+              size="xs"
               disabled={navigationDisabled()}
               accessibilityLabel="Next match"
               onPress={props.onNext}
               testID="timeline-search-next"
-            ><UiIcon name="chevronDown" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           }
         >
           <TooltipContent text="Next match (Enter)" />
@@ -155,13 +155,13 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
           side="bottom"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="x"
+              size="xs"
               accessibilityLabel="Close find"
               onPress={props.onClose}
               testID="timeline-search-close"
-            ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           }
         >
           <TooltipContent text="Close find (Esc)" />

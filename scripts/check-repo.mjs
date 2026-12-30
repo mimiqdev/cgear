@@ -408,7 +408,6 @@ function rel(file) {
     "TabsTrigger",
     "Toggle",
     "ToggleGroupItem",
-    "HoverButton",
     "HoverCollapsibleTrigger",
     "HoverDropdownMenuTrigger",
     "HoverTabsTrigger",
@@ -469,7 +468,7 @@ function rel(file) {
             rel(file),
             line,
             `Found \`icon=\` prop on \`<${tag}>\`, which renders a Lucide icon instead of Kubai \`<UiIcon>\`.`,
-            "Use `<UiIcon name={...} />` as a child (or `leading={<UiIcon ... />}` on `<HoverButton>`).",
+            "Use `<UiIcon name={...} />` as a child (or `leading={<UiIcon ... />}` on `<UiButton>`).",
           );
         } else if (isKebabString) {
           fail(
@@ -495,6 +494,28 @@ function rel(file) {
   }
 }
 
+// 12. Forbid raw `Button` imports from `nsh-shadcn` in `src/ui/` (issue #285).
+//     All UI buttons must use `<UiButton>` from `./primitives` or `<UiIconButton>` from `./icons`
+//     so chamfer geometry, soft-fill variants, and Kubai icon hover stay unified.
+{
+  const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".ts", ".tsx"]);
+  const rawShadcnButtonImportRe = /import\s*\{[^}]*\bButton\b[^}]*\}\s*from\s*["']nsh-shadcn["']/s;
+  for (const file of uiFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const match = rawShadcnButtonImportRe.exec(content);
+    if (match) {
+      const line = content.slice(0, match.index).split("\n").length;
+      fail(
+        "no-raw-shadcn-button",
+        rel(file),
+        line,
+        "Found raw `Button` import from `nsh-shadcn`, bypassing unified `UiButton` / `UiIconButton` styling and hover.",
+        "Use `UiButton` from `./primitives` or `UiIconButton` from `./icons` (use `Button as BaseButton` from `nsh/base` only for custom non-button rows/backdrops).",
+      );
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -505,4 +526,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (11 structural checks, 0 violations)");
+console.log("✓ check-repo passed (12 structural checks, 0 violations)");

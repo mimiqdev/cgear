@@ -24,18 +24,13 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
-  HoverButton,
   HoverCollapsibleTrigger,
   HoverView,
   UiIcon,
 } from "./icons";
 import { RUNTIME_MODES, describeError, runtimeModeLabel } from "./logic";
-import { UiTooltip } from "./primitives";
+import { UiButton, UiTooltip } from "./primitives";
 import {
-  GHOST_ACTION_BUTTON_CLASS,
-  MECHA_CHAMFER_STYLE,
-  SOFT_DANGER_BUTTON_CLASS,
-  SOFT_PRIMARY_BUTTON_CLASS,
   deviceIconForSession,
   formatDeviceMetaLabel,
   formatExpiryCountdown,
@@ -463,7 +458,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
           <If
             when={isConfirming()}
             else={
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label={isRevoking() ? "Revoking…" : isSelf() ? "Sign out" : "Revoke"}
@@ -479,29 +474,24 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     ? `settings-session-signout-${entry().sessionId}`
                     : `settings-session-revoke-${entry().sessionId}`
                 }
-                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} ${
-                  isSelf() ? "" : "hover:text-red-600 dark:hover:text-red-400"
-                }`}
+                class={isSelf() ? undefined : "hover:text-red-600 dark:hover:text-red-400"}
               />
             }
           >
-            <HoverButton
+            <UiButton
               size="xs"
-              variant="ghost"
+              variant="danger"
               label={isSelf() ? "Confirm sign out" : "Confirm revoke"}
               disabled={revokingSessionId() !== null}
               leading={isRevoking() ? <Spinner class="size-3" /> : undefined}
               onPress={() => void revokeSession(entry())}
               testID={`settings-session-confirm-${entry().sessionId}`}
-              style={MECHA_CHAMFER_STYLE}
-              class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
             />
-            <HoverButton
+            <UiButton
               size="xs"
               variant="ghost"
               label="Cancel"
               onPress={() => confirmingSessionId.set(null)}
-              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
             />
           </If>
         </View>
@@ -533,7 +523,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
               label={`Advertised Endpoints (${props.endpoints.length})`}
               description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
               action={
-                <HoverButton
+                <UiButton
                   size="sm"
                   variant="ghost"
                   label={props.endpointsLoading ? "Refreshing…" : "Refresh"}
@@ -550,7 +540,6 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     if (envId !== null) props.onRefreshEndpoints(envId);
                   }}
                   testID="settings-endpoints-refresh"
-                  class={GHOST_ACTION_BUTTON_CLASS}
                 />
               }
             >
@@ -594,7 +583,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                             {ep().url}
                           </Text>
                         </View>
-                        <HoverButton
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           leading={
@@ -614,7 +603,6 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                           label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
                           onPress={() => void copyEndpointUrl(ep().url)}
                           testID={`settings-endpoint-copy-${ep().kind}`}
-                          class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                         />
                       </View>
                     </View>
@@ -715,16 +703,14 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                 <View class="flex-1 min-w-0">
                   <ToneAlert message={inviteError()} />
                 </View>
-                <HoverButton
-                  variant="ghost"
-                  size="default"
+                <UiButton
+                  variant="primary"
+                  size="lg"
                   label={inviteBusy() ? "Generating…" : "Generate invite"}
                   disabled={inviteBusy()}
                   leading={inviteBusy() ? <Spinner class="size-3.5" /> : undefined}
                   onPress={() => void generateInvite()}
                   testID="settings-invite-generate"
-                  style={MECHA_CHAMFER_STYLE}
-                  class={`h-9 px-4 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
                 />
               </View>
 
@@ -763,9 +749,9 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                           <Text class="flex-1 min-w-0 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
                             {invite().code}
                           </Text>
-                          <HoverButton
+                          <UiButton
                             size="sm"
-                            variant="ghost"
+                            variant="primary"
                             leading={
                               inviteCopyStatus() === "copied" ? (
                                 <UiIcon
@@ -791,8 +777,6 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                             }
                             onPress={() => void copyInvitePayload(invite())}
                             testID="settings-invite-copy-json"
-                            style={MECHA_CHAMFER_STYLE}
-                            class={`h-8 px-3 text-xs font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
                           />
                         </View>
 
@@ -889,39 +873,34 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     <If
                       when={confirmingRevokeAll()}
                       else={
-                        <HoverButton
+                        <UiButton
                           size="sm"
-                          variant="ghost"
+                          variant="danger"
                           label={revokingAll() ? "Revoking…" : "Revoke all other devices"}
                           disabled={revokingAll() || revokingSessionId() !== null}
                           onPress={() => confirmingRevokeAll.set(true)}
                           testID="settings-sessions-revoke-all"
-                          style={MECHA_CHAMFER_STYLE}
-                          class={`h-8 px-3 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
                         />
                       }
                     >
-                      <HoverButton
+                      <UiButton
                         size="sm"
-                        variant="ghost"
+                        variant="danger"
                         label={`Confirm (${otherActiveSessions().length})`}
                         disabled={revokingAll()}
                         leading={revokingAll() ? <Spinner class="size-3" /> : undefined}
                         onPress={() => void revokeAllOtherDevices()}
                         testID="settings-sessions-revoke-all-confirm"
-                        style={MECHA_CHAMFER_STYLE}
-                        class={`h-8 px-3 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
                       />
-                      <HoverButton
+                      <UiButton
                         size="sm"
                         variant="ghost"
                         label="Cancel"
                         onPress={() => confirmingRevokeAll.set(false)}
-                        class={`h-8 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                       />
                     </If>
                   </If>
-                  <HoverButton
+                  <UiButton
                     size="sm"
                     variant="ghost"
                     label={props.sessionsLoading ? "Refreshing…" : "Refresh"}
@@ -947,7 +926,6 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                       }
                     }}
                     testID="settings-sessions-refresh"
-                    class={GHOST_ACTION_BUTTON_CLASS}
                   />
                 </View>
               }
@@ -1030,35 +1008,32 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                       <If
                         when={confirmingPurge()}
                         else={
-                          <HoverButton
+                          <UiButton
                             size="xs"
                             variant="ghost"
                             label={purgingHistory() ? "Clearing…" : "Clear history"}
                             disabled={purgingHistory()}
                             onPress={() => confirmingPurge.set(true)}
                             testID="settings-sessions-clear-history"
-                            class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
+                            class="hover:text-red-600 dark:hover:text-red-400"
                           />
                         }
                       >
                         <View class="flex-row items-center gap-1">
-                          <HoverButton
+                          <UiButton
                             size="xs"
-                            variant="ghost"
+                            variant="danger"
                             label="Confirm clear"
                             disabled={purgingHistory()}
                             leading={purgingHistory() ? <Spinner class="size-3" /> : undefined}
                             onPress={() => void clearHistory()}
                             testID="settings-sessions-clear-history-confirm"
-                            style={MECHA_CHAMFER_STYLE}
-                            class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
                           />
-                          <HoverButton
+                          <UiButton
                             size="xs"
                             variant="ghost"
                             label="Cancel"
                             onPress={() => confirmingPurge.set(false)}
-                            class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                           />
                         </View>
                       </If>

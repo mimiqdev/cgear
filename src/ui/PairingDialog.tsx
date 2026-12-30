@@ -39,7 +39,6 @@ import type {
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import {
-  HoverButton,
   HoverCollapsibleTrigger,
   HoverTabsTrigger,
   UiIcon,
@@ -48,6 +47,7 @@ import {
 import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
+  UiButton,
 } from "./primitives";
 import {
   RUNTIME_MODES,
@@ -67,10 +67,6 @@ import {
   rankRoutableEndpoints,
 } from "./peerLinkPairing";
 import {
-  GHOST_ACTION_BUTTON_CLASS,
-  MECHA_CHAMFER_STYLE,
-  SOFT_DANGER_BUTTON_CLASS,
-  SOFT_PRIMARY_BUTTON_CLASS,
   formatParsedPairingSummary,
   parsePairingInput,
 } from "./sessionsUiLogic";
@@ -602,16 +598,14 @@ export function PairingDialog(props: PairingDialogProps) {
               }
             />
           </DialogHeader>
-          <HoverButton
-            variant="ghost"
-            size="icon-sm"
+          <UiIconButton
+            icon="x"
+            size="sm"
             accessibilityLabel="Close pairing dialog"
             onPress={() => props.onOpenChange(false)}
             testID="pairing-close"
-            class={`absolute top-4 right-4 ${GHOST_ACTION_BUTTON_CLASS}`}
-          >
-            <UiIcon name="x" class="size-3.5 shrink-0 text-current" />
-          </HoverButton>
+            class="absolute top-4 right-4"
+          />
         </View>
 
         <View class="px-6 pb-1">
@@ -650,13 +644,13 @@ export function PairingDialog(props: PairingDialogProps) {
               <Field class="gap-2">
                 <View class="flex-row items-center justify-between gap-2">
                   <FieldLabel label="Paste invite JSON or pairing code" />
-                  <HoverButton
+                  <UiButton
                     variant="ghost"
                     size="xs"
                     label="Use local server (127.0.0.1:7319)"
                     onPress={useLoopback}
                     testID="pairing-use-loopback"
-                    class={`h-6 px-2 text-xs font-normal ${GHOST_ACTION_BUTTON_CLASS}`}
+                    class="font-normal"
                   />
                 </View>
                 <Input
@@ -699,8 +693,9 @@ export function PairingDialog(props: PairingDialogProps) {
               </If>
 
               <View class="flex-row flex-wrap items-center justify-between gap-3">
-                <HoverButton
-                  variant="ghost"
+                <UiButton
+                  variant="primary"
+                  size="lg"
                   label={busy() ? "Pairing…" : "Pair & connect"}
                   disabled={busy()}
                   leading={
@@ -712,8 +707,6 @@ export function PairingDialog(props: PairingDialogProps) {
                   }
                   onPress={() => void submit()}
                   testID="pairing-submit"
-                  style={MECHA_CHAMFER_STYLE}
-                  class={`h-9 px-4 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
                 />
                 <Text class="flex-1 min-w-0 text-right text-xs text-muted-foreground">
                   {props.registry.credentialStorageCapability.protection === "plaintext"
@@ -864,7 +857,7 @@ export function PairingDialog(props: PairingDialogProps) {
                       : "Select or pair an environment first."}
                   </Text>
                 </View>
-                <HoverButton
+                <UiButton
                   size="sm"
                   variant="ghost"
                   label={peerLinksLoading() ? "Refreshing…" : "Refresh"}
@@ -881,7 +874,6 @@ export function PairingDialog(props: PairingDialogProps) {
                     if (env !== null) void loadPeerLinks(env);
                   }}
                   testID="peer-links-refresh"
-                  class={GHOST_ACTION_BUTTON_CLASS}
                 />
               </View>
 
@@ -971,7 +963,7 @@ export function PairingDialog(props: PairingDialogProps) {
                               </Text>
                             </View>
                             <View class="flex-row items-center gap-1 shrink-0">
-                              <HoverButton
+                              <UiButton
                                 size="xs"
                                 variant="ghost"
                                 label={isExpanded() ? "Hide" : "Details"}
@@ -979,7 +971,6 @@ export function PairingDialog(props: PairingDialogProps) {
                                   expandedPeerId.set(isExpanded() ? null : link().id)
                                 }
                                 testID={`peer-details-${link().id}`}
-                                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                               />
                               <UiIconButton
                                 icon="refresh"
@@ -995,7 +986,7 @@ export function PairingDialog(props: PairingDialogProps) {
                               <If
                                 when={isConfirmingRevoke()}
                                 else={
-                                  <HoverButton
+                                  <UiButton
                                     size="xs"
                                     variant="ghost"
                                     label={isRevoking() ? "Revoking…" : "Revoke"}
@@ -1004,13 +995,13 @@ export function PairingDialog(props: PairingDialogProps) {
                                     }
                                     onPress={() => confirmingRevokeId.set(link().id)}
                                     testID={`peer-revoke-${link().id}`}
-                                    class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
+                                    class="hover:text-red-600 dark:hover:text-red-400"
                                   />
                                 }
                               >
-                                <HoverButton
+                                <UiButton
                                   size="xs"
-                                  variant="ghost"
+                                  variant="danger"
                                   label="Confirm"
                                   disabled={revokingId() !== null}
                                   leading={
@@ -1018,15 +1009,12 @@ export function PairingDialog(props: PairingDialogProps) {
                                   }
                                   onPress={() => void revokePeerLink(link())}
                                   testID={`peer-revoke-confirm-${link().id}`}
-                                  style={MECHA_CHAMFER_STYLE}
-                                  class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
                                 />
-                                <HoverButton
+                                <UiButton
                                   size="xs"
                                   variant="ghost"
                                   label="Cancel"
                                   onPress={() => confirmingRevokeId.set(null)}
-                                  class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                                 />
                               </If>
                             </View>
@@ -1246,8 +1234,9 @@ export function PairingDialog(props: PairingDialogProps) {
                 </FieldGroup>
 
                 <View class="flex-row items-center gap-3 pt-0.5">
-                  <HoverButton
-                    variant="ghost"
+                  <UiButton
+                    variant="primary"
+                    size="md"
                     label={peerBusy() ? "Linking…" : "Link server"}
                     disabled={
                       peerBusy() || props.registry.activeEnvironmentId() === null
@@ -1261,8 +1250,6 @@ export function PairingDialog(props: PairingDialogProps) {
                     }
                     onPress={() => void pairPeer()}
                     testID="peer-pair-submit"
-                    style={MECHA_CHAMFER_STYLE}
-                    class={`h-8 px-3.5 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
                   />
                 </View>
               </View>
@@ -1345,60 +1332,53 @@ function EnvironmentRow(props: EnvironmentRowProps) {
         <View class="flex-row items-center gap-1 shrink-0">
           <If when={!confirmingForget()}>
             <If when={!isActive()}>
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label="Switch"
                 onPress={useEnvironment}
-                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
               />
             </If>
             <If
               when={connectionState() === "auth_error"}
               else={
-                <HoverButton
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Reconnect"
                   onPress={reconnect}
-                  class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
                 />
               }
             >
-              <HoverButton
+              <UiButton
                 size="xs"
-                variant="ghost"
+                variant="primary"
                 label="Re-pair"
                 onPress={props.onRePair}
-                style={MECHA_CHAMFER_STYLE}
-                class={`h-7 px-2.5 text-xs font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
               />
             </If>
-            <HoverButton
+            <UiButton
               size="xs"
               variant="ghost"
               label={busy() ? "Forgetting…" : "Forget"}
               disabled={busy()}
               onPress={() => confirmingForget.set(true)}
-              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
+              class="hover:text-red-600 dark:hover:text-red-400"
             />
           </If>
           <If when={confirmingForget()}>
-            <HoverButton
+            <UiButton
               size="xs"
-              variant="ghost"
+              variant="danger"
               label="Confirm forget"
               disabled={busy()}
               onPress={() => void forget()}
-              style={MECHA_CHAMFER_STYLE}
-              class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
             />
-            <HoverButton
+            <UiButton
               size="xs"
               variant="ghost"
               label="Cancel"
               onPress={() => confirmingForget.set(false)}
-              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
             />
           </If>
         </View>

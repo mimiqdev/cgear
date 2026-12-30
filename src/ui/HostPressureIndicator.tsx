@@ -32,8 +32,8 @@ import {
   type HostPressureDismissal,
   type StrainedHostMachine,
 } from "./hostPressureLogic";
-import { UiIcon, type IconName, HoverButton, HoverView } from "./icons";
-import { UiTooltip } from "./primitives";
+import { UiIcon, type IconName, HoverView } from "./icons";
+import { UiButton, UiTooltip } from "./primitives";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx
@@ -428,31 +428,31 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                   </Text>
                   <View class="-mx-1 gap-0.5">
                     <If when={showUntilClear()}>
-                      <HoverButton
+                      <UiButton
                         size="sm"
                         variant="ghost"
                         label="Until it clears"
                         leading={<UiIcon name="checkCircle" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                        class="h-7 w-full justify-start text-xs"
+                        class="w-full justify-start"
                         onPress={() => handleDismiss("hide_until_clear")}
                         testID="host-pressure-hide-until-clear"
                       />
                     </If>
-                    <HoverButton
+                    <UiButton
                       size="sm"
                       variant="ghost"
                       label="For 1 hour"
                       leading={<UiIcon name="clock" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                      class="h-7 w-full justify-start text-xs"
+                      class="w-full justify-start"
                       onPress={() => handleDismiss("hide_1h")}
                       testID="host-pressure-hide-1h"
                     />
-                    <HoverButton
+                    <UiButton
                       size="sm"
                       variant="ghost"
                       label="Until tomorrow"
                       leading={<UiIcon name="calendar" class="size-3.5 shrink-0 tint-muted-foreground" />}
-                      class="h-7 w-full justify-start text-xs"
+                      class="w-full justify-start"
                       onPress={() => handleDismiss("tomorrow")}
                       testID="host-pressure-hide-tomorrow"
                     />

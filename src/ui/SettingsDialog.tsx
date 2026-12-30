@@ -6,7 +6,6 @@ import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { Button as BaseButton, Dialog, Input as BaseInput, NumberInput } from "nsh/base";
 import {
   Badge,
-  Button,
   CardContent,
   Select,
   Separator,
@@ -69,7 +68,7 @@ import {
   type AppearanceSaveKind,
 } from "./appearanceSettingsLogic";
 import { KeybindingsSettings } from "./KeybindingsSettings";
-import { CompactSelect, UiBadge } from "./primitives";
+import { CompactSelect, UiBadge, UiButton } from "./primitives";
 import type { KeybindingsStore } from "./keybindings";
 import type { VimModeStore } from "./vimMode";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
@@ -87,7 +86,7 @@ import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
 import { WorkerPresetsPanel } from "./WorkerPresetsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
-import { HoverButton, HoverTabsTrigger, UiIcon } from "./icons";
+import { HoverTabsTrigger, UiIcon, UiIconButton } from "./icons";
 import type { IconName } from "./icons";
 import {
   ALL_MACHINES_SCOPE_VALUE,
@@ -464,14 +463,14 @@ function SettingsScopeBanner(props: {
       </If>
       <If when={!isAllMachines && props.scopedProject !== null}>
         <View class="shrink-0 flex-row items-center gap-2">
-          <Button
+          <UiButton
             size="sm"
-            variant="outline"
+            variant="secondary"
             label="Project profile"
             onPress={props.onOpenProjectProfile}
             testID="settings-scope-open-project"
           />
-          <Button
+          <UiButton
             size="sm"
             variant="ghost"
             label="All projects"
@@ -1616,13 +1615,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
               <If when={searchQuery() !== ""}>
-                <HoverButton
-                  size="icon-xs"
-                  variant="ghost"
+                <UiIconButton
+                  icon="x"
+                  size="xs"
                   accessibilityLabel="Clear settings search"
                   onPress={() => clearSearch(true)}
                   testID="settings-search-clear"
-                ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               </If>
             </View>
 
@@ -1848,7 +1847,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 }
               >
                 <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                  <Button
+                  <UiButton
                     size="sm"
                     variant="ghost"
                     label="Projects"
@@ -1875,13 +1874,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   testID="settings-saved-pill"
                 />
               </If>
-              <HoverButton
-                size="icon-sm"
-                variant="ghost"
+              <UiIconButton
+                icon="x"
+                size="sm"
                 accessibilityLabel="Close settings dialog"
                 onPress={() => props.onOpenChange(false)}
                 testID="settings-close"
-              ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+              />
             </View>
           </View>
 
@@ -2345,7 +2344,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 scopedProject()!.defaultModelSelection !== null
                               }
                             >
-                              <Button
+                              <UiButton
                                 size="sm"
                                 variant="ghost"
                                 label={
@@ -2384,9 +2383,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               />
                             </If>
                             <If when={scopedProject() !== null}>
-                              <Button
+                              <UiButton
                                 size="sm"
-                                variant="outline"
+                                variant="secondary"
                                 label="Open in Projects"
                                 onPress={() => {
                                   const project = scopedProject();
@@ -2492,13 +2491,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                         class="flex-row items-center justify-between gap-2 rounded-md px-2 py-1"
                                       >
                                         <View class="flex-1 min-w-0 flex-row items-center gap-2">
-                                          <Button
+                                          <UiButton
                                             size="xs"
-                                            variant="link"
+                                            variant="ghost"
                                             label={entry().project.title}
                                             onPress={() => openProjectInProjects(entry().project.id)}
                                             testID={`settings-override-open-${entry().project.id}`}
-                                            class="px-0"
+                                            class="px-0 underline-offset-4 hover:underline"
                                           />
                                           <If when={entry().isArchived}>
                                             <Badge label="Archived" variant="secondary" />
@@ -2507,7 +2506,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                             {entry().modelLabel}
                                           </Text>
                                         </View>
-                                        <Button
+                                        <UiButton
                                           size="sm"
                                           variant="ghost"
                                           label={
@@ -2564,9 +2563,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             testID="settings-custom-instructions"
                           />
                           <View class="flex-row items-center justify-end gap-2">
-                            <Button
-                              variant="default"
-                              size="default"
+                            <UiButton
+                              variant="primary"
+                              size="md"
                               label={instructionsSaving() ? "Saving…" : "Save instructions"}
                               disabled={instructionsSaving() || settingsLoading()}
                               leading={instructionsSaving() ? <Spinner class="size-3.5" /> : undefined}
@@ -2589,9 +2588,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         description="Read-only scan of local Codex, Claude Code, and Antigravity transcripts."
                       >
                         <View class="flex-row items-center justify-end">
-                          <Button
-                            variant="outline"
-                            size="default"
+                          <UiButton
+                            variant="secondary"
+                            size="md"
                             label="Import CLI sessions…"
                             disabled={activeEnvironmentId() === null}
                             onPress={() => importSessionsOpen.set(true)}
@@ -2715,9 +2714,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       )}
                                     </If>
                                   </View>
-                                  <HoverButton
+                                  <UiButton
                                     size="sm"
-                                    variant="outline"
+                                    variant="secondary"
                                     label={
                                       refreshingProviderId() === provider().instanceId
                                         ? "Refreshing…"
@@ -2831,9 +2830,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           <ToneAlert message={pathsError()} />
                           <ToneAlert message={pathsSuccess()} tone="success" />
                         </View>
-                        <Button
-                          variant="default"
-                          size="default"
+                        <UiButton
+                          variant="primary"
+                          size="md"
                           label={pathsSaving() ? "Saving…" : "Save paths"}
                           disabled={pathsSaving() || settingsLoading()}
                           leading={pathsSaving() ? <Spinner class="size-3.5" /> : undefined}

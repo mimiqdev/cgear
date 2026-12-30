@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Dialog,
@@ -39,7 +38,8 @@ import {
   handoffStatusMeta,
   shortCommit,
 } from "./logic";
-import { HoverButton, UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 function statusBadgeStyle(tone: ReturnType<typeof handoffStatusMeta>["tone"]): {
   variant: "default" | "secondary" | "destructive" | "outline";
@@ -771,14 +771,14 @@ export function HandoffDialog(props: HandoffDialogProps) {
             <DialogTitle text="Handoff thread" />
             <DialogDescription text="Move execution of this thread to another paired environment. The source copy stays intact until released." />
           </DialogHeader>
-          <HoverButton
-            variant="ghost"
-            size="icon-sm"
+          <UiIconButton
+            icon="x"
+            size="sm"
             accessibilityLabel="Close handoff dialog"
             onPress={() => props.onOpenChange(false)}
             testID="handoff-close"
             class="absolute top-4 right-4 text-muted-foreground hover:text-foreground"
-          ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+          />
         </View>
 
         <Separator />
@@ -817,9 +817,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
                 </Text>
                 <If when={!adoptConfirming()}>
                   <View class="flex-row flex-wrap items-center gap-2">
-                    <Button
+                    <UiButton
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       label="Make it a normal thread"
                       disabled={!canAdoptOrigin() || actionBusy() !== null}
                       onPress={() => {
@@ -849,9 +849,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
                         {`Making this a normal thread removes the limited-link restriction from ${originLabel()}. This thread will be allowed to use this machine's peer links and be handed off again. Only continue if you trust its contents.`}
                       </Text>
                       <View class="flex-row flex-wrap items-center gap-2">
-                        <Button
+                        <UiButton
                           size="sm"
-                          variant="default"
+                          variant="primary"
                           label={
                             actionBusy() === "adopt"
                               ? "Updating…"
@@ -866,7 +866,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                           onPress={() => void confirmAdopt()}
                           testID="handoff-adopt-confirm"
                         />
-                        <Button
+                        <UiButton
                           size="sm"
                           variant="ghost"
                           label="Cancel"
@@ -987,9 +987,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
                             </Text>
                           </View>
                           <View class="flex-row flex-wrap items-center gap-2">
-                            <Button
+                            <UiButton
                               size="sm"
-                              variant="default"
+                              variant="primary"
                               label={
                                 actionBusy() === "retry" ? "Retrying…" : "Retry handoff"
                               }
@@ -1032,9 +1032,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
 
                     <If when={isCancellableHandoffStatus(record().status)}>
                       <View class="flex-row flex-wrap items-center gap-2">
-                        <Button
+                        <UiButton
                           size="sm"
-                          variant="destructive"
+                          variant="danger"
                           label={
                             actionBusy() === "cancel" ? "Cancelling…" : "Cancel handoff"
                           }
@@ -1073,7 +1073,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   <Text class="flex-1 text-sm font-medium text-foreground">
                     Target peer link
                   </Text>
-                  <Button
+                  <UiButton
                     size="sm"
                     variant="ghost"
                     label={linksLoading() ? "Refreshing…" : "Refresh links"}
@@ -1105,10 +1105,10 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   <View class="flex-row flex-wrap gap-2">
                     <Each of={links()} key={(link) => link.id}>
                       {(link) => (
-                        <Button
+                        <UiButton
                           size="sm"
-                          variant={linkId() === link().id ? "default" : "outline"}
-                          accessibilityState={{ selected: linkId() === link().id }}
+                          variant={linkId() === link().id ? "primary" : "secondary"}
+                          selected={linkId() === link().id}
                           label={`${link().peerName} · ${link().peerBaseUrl}`}
                           onPress={() => selectLink(link().id)}
                           testID={`handoff-link-${link().id}`}
@@ -1130,9 +1130,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   testID="handoff-target-project"
                 />
                 <View class="flex-row flex-wrap items-center gap-3 pt-1">
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label={previewLoading() ? "Previewing…" : "Preview handoff"}
                     disabled={previewLoading() || actionBusy() !== null}
                     leading={
@@ -1164,14 +1164,12 @@ export function HandoffDialog(props: HandoffDialogProps) {
                       key={(project) => project.id}
                     >
                       {(project) => (
-                        <Button
+                        <UiButton
                           size="sm"
                           variant={
-                            targetProjectId() === project().id ? "default" : "outline"
+                            targetProjectId() === project().id ? "primary" : "secondary"
                           }
-                          accessibilityState={{
-                            selected: targetProjectId() === project().id,
-                          }}
+                          selected={targetProjectId() === project().id}
                           label={`${project().title} (${project().id})`}
                           onPress={() => chooseTargetProject(project())}
                           testID={`handoff-target-project-${project().id}`}
@@ -1256,18 +1254,18 @@ export function HandoffDialog(props: HandoffDialogProps) {
               <View class="gap-2">
                 <Text class="text-sm font-medium text-foreground">Transfer mode</Text>
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant={mode() === "conversation-only" ? "default" : "outline"}
-                    accessibilityState={{ selected: mode() === "conversation-only" }}
+                    variant={mode() === "conversation-only" ? "primary" : "secondary"}
+                    selected={mode() === "conversation-only"}
                     label="Conversation only"
                     onPress={() => mode.set("conversation-only")}
                     testID="handoff-mode-conversation"
                   />
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant={mode() === "with-workspace" ? "default" : "outline"}
-                    accessibilityState={{ selected: mode() === "with-workspace" }}
+                    variant={mode() === "with-workspace" ? "primary" : "secondary"}
+                    selected={mode() === "with-workspace"}
                     disabled={multiRepo()}
                     label="With workspace (Git bundle ≤ 50 MiB)"
                     onPress={() => mode.set("with-workspace")}
@@ -1318,8 +1316,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
               </If>
 
               <View class="flex-row flex-wrap items-center gap-3 pt-1">
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
+                  size="md"
                   label={actionBusy() === "start" ? "Starting handoff…" : "Start handoff"}
                   disabled={actionBusy() !== null || startBlocker() !== null}
                   leading={

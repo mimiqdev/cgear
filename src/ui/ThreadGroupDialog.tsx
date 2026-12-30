@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -19,7 +18,8 @@ import {
 
 import type { EnvironmentId, ThreadGroup, ThreadShell } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { HoverBaseButton, ICONS, UiIcon, type IconName, HoverButton } from "./icons";
+import { HoverBaseButton, ICONS, UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiButton } from "./primitives";
 import { describeError } from "./logic";
 
 const SHADCN_INPUT_CLASS =
@@ -451,14 +451,14 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
               <DialogTitle text={titleText()} />
               <DialogDescription text={descriptionText()} />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               accessibilityLabel="Close group dialog"
               disabled={busy()}
               onPress={props.onClose}
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <If when={!isDissolve()}>
@@ -556,7 +556,7 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
                     <View class="flex-row items-center justify-between">
                       <Text class="text-xs font-medium text-muted-foreground">Icon</Text>
                       <If when={selectedIcon() !== null}>
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label="Clear"
@@ -631,15 +631,15 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
           </If>
 
           <DialogFooter class="shrink-0">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               label="Cancel"
               disabled={busy()}
               onPress={props.onClose}
               testID="thread-group-cancel"
             />
-            <Button
-              variant={isDissolve() ? "destructive" : "default"}
+            <UiButton
+              variant={isDissolve() ? "danger" : "primary"}
               label={submitLabel()}
               disabled={busy() || (!isDissolve() && normalizedName() === null)}
               leading={busy() ? <Spinner class="size-4" /> : undefined}

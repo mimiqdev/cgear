@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -41,7 +40,8 @@ import type {
   WorkspaceMode,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import {
   currentEffortValue,
   decodeModelValue,
@@ -277,7 +277,8 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
           <CardTitle title={`Worker presets (${presets().length})`} />
           <CardDescription description="Reusable roles a Topic Lead can pick when it delegates. A preset only narrows what the Lead already may do; it grants no access of its own. Editing changes future Workers only." />
           <CardAction>
-            <HoverButton
+            <UiButton
+              variant="primary"
               size="sm"
               label="Add preset"
               leading={<UiIcon name="plus" class="size-3.5" />}
@@ -333,9 +334,9 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
               </EmptyHeader>
               <If when={canOperate()}>
                 <EmptyContent>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     label="Add your first preset"
                     onPress={() => openEditor(null)}
                     testID="worker-presets-empty-add-button"
@@ -385,7 +386,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
 
                     <If when={canOperate()}>
                       <View class="flex-row items-center gap-1.5 shrink-0">
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label="Edit"
@@ -393,7 +394,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                           onPress={() => openEditor(item())}
                           testID={`worker-preset-edit-${item().id}`}
                         />
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="ghost"
                           label={busyId() === item().id && confirmDelete() === null ? "Copying…" : "Copy"}
@@ -401,14 +402,13 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                           onPress={() => void handleCopy(item())}
                           testID={`worker-preset-copy-${item().id}`}
                         />
-                        <HoverButton
+                        <UiButton
                           size="xs"
-                          variant="ghost"
+                          variant="danger"
                           label="Delete"
-                          leading={<UiIcon name="trash" class="size-3 text-destructive" />}
+                          leading={<UiIcon name="trash" class="size-3 text-current" />}
                           disabled={busyId() !== null}
                           onPress={() => confirmDelete.set(item())}
-                          class="text-destructive hover:text-destructive"
                           testID={`worker-preset-delete-${item().id}`}
                         />
                       </View>
@@ -579,14 +579,15 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
           </View>
 
           <DialogFooter class="flex-row justify-end gap-2">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               label="Cancel"
               disabled={formSaving()}
               onPress={closeEditor}
               testID="worker-preset-dialog-cancel"
             />
-            <Button
+            <UiButton
+              variant="primary"
               label={formSaving() ? "Saving…" : editing() ? "Save changes" : "Save preset"}
               leading={formSaving() ? <Spinner class="size-3.5" /> : undefined}
               disabled={formSaving()}
@@ -609,15 +610,15 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
             <DialogDescription text="The Lead can no longer pick this preset. Workers already started keep the settings they ran with." />
           </DialogHeader>
           <DialogFooter class="flex-row justify-end gap-2">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               label="Cancel"
               disabled={busyId() !== null}
               onPress={() => confirmDelete.set(null)}
               testID="worker-preset-delete-cancel"
             />
-            <Button
-              variant="destructive"
+            <UiButton
+              variant="danger"
               label={busyId() !== null ? "Deleting…" : "Delete preset"}
               leading={busyId() !== null ? <Spinner class="size-3.5" /> : undefined}
               disabled={busyId() !== null}

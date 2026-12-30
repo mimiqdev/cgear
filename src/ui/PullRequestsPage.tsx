@@ -6,7 +6,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -29,13 +28,14 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton, type IconName, HoverButton } from "./icons";
+import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
   CompactSelect,
   UiBadge,
+  UiButton,
 } from "./primitives";
 import { openExternalUrl, prCiBadge, prReviewBadge, prStateBadge } from "./PullRequestPanel";
 import {
@@ -289,8 +289,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           </If>
         </View>
         <View class="shrink-0 flex-row items-center gap-2">
-          <HoverButton
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="sm"
             label={loading() ? "Refreshing…" : "Refresh"}
             disabled={!isConnected() || loading()}
@@ -301,7 +301,6 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             }
             onPress={() => void refresh()}
             testID="pull-requests-refresh"
-            class="h-7 px-2.5 text-xs"
           />
         </View>
       </View>
@@ -444,8 +443,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             </EmptyHeader>
             <If when={searchQuery().trim() !== ""}>
               <EmptyContent>
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="sm"
                   label="Clear search"
                   onPress={() => searchQuery.set("")}
@@ -567,7 +566,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
                                     <Each of={item().linkedThreads} key={(t) => t.threadId}>
                                       {(thread) => (
-                                        <HoverButton
+                                        <UiButton
                                           variant="secondary"
                                           size="xs"
                                           label={thread().title}
@@ -597,8 +596,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   onPress={() => openExternalUrl(item().url)}
                                   testID={`pr-inbox-open-url-${item().number}`}
                                 />
-                                <HoverButton
-                                  variant="outline"
+                                <UiButton
+                                  variant="secondary"
                                   size="xs"
                                   label={isCreating() ? "Creating…" : "Review"}
                                   disabled={creatingKey() !== null}
@@ -609,7 +608,6 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   }
                                   onPress={() => void startReviewThread(item())}
                                   testID={`pr-inbox-review-${item().number}`}
-                                  class="h-6 px-2 text-xs"
                                 />
                               </View>
                             </View>
@@ -695,7 +693,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                       <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
                       <Each of={pr().linkedThreads} key={(t) => t.threadId}>
                         {(thread) => (
-                          <HoverButton
+                          <UiButton
                             variant="ghost"
                             size="xs"
                             label={thread().title}
@@ -706,7 +704,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                 props.onOpenThread(env, pr().projectId, thread().threadId);
                               }
                             }}
-                            class="h-7 w-full justify-start px-2 text-xs"
+                            class="h-7 w-full justify-start px-2"
                           />
                         )}
                       </Each>
@@ -715,21 +713,21 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                 </Scroll>
 
                 <View class="shrink-0 flex-row items-center gap-2">
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     size="sm"
                     label="New review thread"
                     disabled={creatingKey() !== null}
                     onPress={() => void startReviewThread(pr())}
-                    class="flex-1 h-8 text-xs"
+                    class="flex-1 h-8"
                   />
-                  <HoverButton
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="sm"
                     label="Open"
                     leading={<UiIcon name="externalLink" class="size-3.5 shrink-0 tint-foreground" />}
                     onPress={() => openExternalUrl(pr().url)}
-                    class="h-8 px-2.5 text-xs"
+                    class="h-8 px-2.5"
                   />
                 </View>
               </View>

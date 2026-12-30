@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   Empty,
@@ -27,8 +26,8 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
-import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
-import { CompactSelect } from "./primitives";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
+import { CompactSelect, UiButton } from "./primitives";
 import {
   RUNTIME_MODES,
   modelsForInstance,
@@ -456,12 +455,6 @@ export function ModelPicker(props: ModelPickerProps) {
     return activeProviderDescriptor()?.displayName ?? sel.instanceId;
   });
 
-  const activeProviderMonogram = computed(() => {
-    const name = activeProviderLabel();
-    if (name === null) return null;
-    return monogramOf(name);
-  });
-
   const triggerLabel = computed(() => {
     const sel = props.selection;
     if (sel === null) return "Pi default";
@@ -698,52 +691,33 @@ export function ModelPicker(props: ModelPickerProps) {
     }
   };
 
-  const isCGear = computed(() => props.registry.themeStyle() === "cgear");
-
   return (
     <>
-      <Button
+      <UiButton
         variant="ghost"
         size="sm"
         disabled={props.disabled}
         accessibilityLabel="Model"
         onPress={() => open.set(true)}
         testID={props.testID ?? "model-picker-trigger"}
-        class={
-          isCGear()
-            ? "h-7 min-w-0 shrink flex-row items-center gap-1.5 rounded-[2px] px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
-            : "h-7 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
-        }
+        class="h-7 min-w-0 shrink px-2"
+        contentClass="relative flex-row items-center gap-1.5 min-w-0"
         style={{ maxWidth: 280 }}
+        trailing={
+          <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+        }
       >
-        <View class="flex-row items-center gap-1.5 min-w-0">
-          <If when={activeProviderMonogram()}>
-            {(initial) => (
-              <View
-                class={
-                  isCGear()
-                    ? "size-4 shrink-0 items-center justify-center rounded-[2px] bg-muted/90"
-                    : "size-4 shrink-0 items-center justify-center rounded-full bg-muted/90"
-                }
-              >
-                <Text class="text-xs font-semibold leading-none text-muted-foreground">
-                  {initial()}
-                </Text>
-              </View>
-            )}
-          </If>
-          <Text class="min-w-0 truncate text-xs font-medium text-foreground">
-            {triggerLabel()}
-          </Text>
-          <If when={effortSuffix()}>
-            {(suffix) => (
-              <Text class="shrink-0 text-xs text-muted-foreground">
-                {`· ${suffix()}`}
-              </Text>
-            )}
-          </If>
-        </View>
-      </Button>
+        <Text class="min-w-0 truncate text-xs font-medium text-foreground">
+          {triggerLabel()}
+        </Text>
+        <If when={effortSuffix()}>
+          {(suffix) => (
+            <Text class="shrink-0 text-xs text-muted-foreground">
+              {`· ${suffix()}`}
+            </Text>
+          )}
+        </If>
+      </UiButton>
 
       <Dialog
         open={open()}
@@ -867,14 +841,13 @@ export function ModelPicker(props: ModelPickerProps) {
                     description={`Failed to load models: ${message()}`}
                     class="flex min-w-0 flex-1 truncate text-xs text-red-700 dark:text-red-300"
                   />
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="danger"
                     size="xs"
                     label="Retry"
                     disabled={environmentId() === null || catalogLoading()}
                     onPress={triggerCatalogRefresh}
                     testID="model-picker-retry"
-                    class="h-6 shrink-0 border-red-500/40 bg-background/80 px-2 text-xs text-red-700 hover:bg-red-500/15 dark:text-red-300"
                   />
                 </Alert>
               )}
@@ -939,13 +912,13 @@ export function ModelPicker(props: ModelPickerProps) {
                   </EmptyHeader>
                   <If when={catalogErrorText() !== null && !catalogLoading()}>
                     <EmptyContent>
-                      <Button
-                        variant="outline"
+                      <UiButton
+                        variant="secondary"
                         size="sm"
                         label="Retry"
                         onPress={triggerCatalogRefresh}
                         testID="model-picker-empty-retry"
-                        class="h-7 px-3 text-xs"
+                        class="px-3"
                       />
                     </EmptyContent>
                   </If>
@@ -1067,19 +1040,14 @@ export function ModelPicker(props: ModelPickerProps) {
                             key={(choice) => `${scopeKey}:${opt().id}:${String(choice.value)}`}
                           >
                             {(choice) => (
-                              <Button
+                              <UiButton
                                 variant="ghost"
                                 size="xs"
+                                selected={choice().selected}
                                 disabled={
                                   props.disabled === true ||
                                   props.onChangeModelOption === undefined
                                 }
-                                accessibilityState={{
-                                  selected: choice().selected,
-                                  disabled:
-                                    props.disabled === true ||
-                                    props.onChangeModelOption === undefined,
-                                }}
                                 onPress={() =>
                                   handleModelOptionChange(
                                     scopeKey,
@@ -1089,6 +1057,7 @@ export function ModelPicker(props: ModelPickerProps) {
                                 }
                                 testID={`model-picker-option-${opt().id}-${String(choice().value)}`}
                                 class="h-6 min-w-0 justify-center rounded px-2 text-xs transition"
+                                contentClass="relative flex-row items-center justify-center gap-1 min-w-0"
                                 classList={{
                                   "flex-1": compactRow(),
                                   "shrink-0": !compactRow(),
@@ -1098,21 +1067,19 @@ export function ModelPicker(props: ModelPickerProps) {
                                     !choice().selected,
                                 }}
                               >
-                                <View class="flex-row items-center justify-center gap-1 min-w-0">
-                                  <Text
-                                    class="truncate text-xs"
-                                    classList={{
-                                      "font-medium text-foreground": choice().selected,
-                                      "text-muted-foreground": !choice().selected,
-                                    }}
-                                  >
-                                    {choice().label}
-                                  </Text>
-                                  <If when={choice().isDefault && !choice().selected}>
-                                    <View class="size-1 shrink-0 rounded-full bg-muted-foreground/50" />
-                                  </If>
-                                </View>
-                              </Button>
+                                <Text
+                                  class="truncate text-xs"
+                                  classList={{
+                                    "font-medium text-foreground": choice().selected,
+                                    "text-muted-foreground": !choice().selected,
+                                  }}
+                                >
+                                  {choice().label}
+                                </Text>
+                                <If when={choice().isDefault && !choice().selected}>
+                                  <View class="size-1 shrink-0 rounded-full bg-muted-foreground/50" />
+                                </If>
+                              </UiButton>
                             )}
                           </Each>
                         </View>
@@ -1316,64 +1283,63 @@ function FilterPill(props: {
   testID?: string;
 }) {
   return (
-    <HoverButton
+    <UiButton
       variant="ghost"
       size="xs"
-      accessibilityState={{ selected: props.active }}
+      selected={props.active}
       accessibilityLabel={props.accessibilityLabel}
       onPress={props.onPress}
       testID={props.testID}
-      class="h-6 shrink-0 flex-row items-center gap-1 rounded-md border px-2 text-xs transition"
+      class="h-6 shrink-0 px-2"
+      contentClass="relative flex-row items-center gap-1.5"
       classList={{
-        "border-border/70 bg-background text-foreground shadow-xs font-medium hover:bg-background":
+        "bg-background text-foreground shadow-xs hover:bg-background":
           props.active,
-        "border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+        "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
           !props.active,
       }}
     >
-      <View class="flex-row items-center gap-1.5">
-        <If when={props.icon === "star"}>
-          <UiIcon
-            name="star"
-            class={
-              props.active
-                ? "size-3 shrink-0 tint-foreground"
-                : "size-3 shrink-0 tint-muted-foreground"
-            }
-          />
-        </If>
-        <If when={props.monogram}>
-          {(initial) => (
-            <View
-              class="size-3.5 shrink-0 items-center justify-center rounded-sm"
+      <If when={props.icon === "star"}>
+        <UiIcon
+          name="star"
+          class={
+            props.active
+              ? "size-3 shrink-0 tint-foreground"
+              : "size-3 shrink-0 tint-muted-foreground"
+          }
+        />
+      </If>
+      <If when={props.monogram}>
+        {(initial) => (
+          <View
+            class="size-3.5 shrink-0 items-center justify-center rounded-sm"
+            classList={{
+              "bg-muted": props.active,
+              "bg-muted/80": !props.active,
+            }}
+          >
+            <Text
+              class="text-[9px] font-semibold leading-none"
               classList={{
-                "bg-muted": props.active,
-                "bg-muted/80": !props.active,
+                "text-foreground": props.active,
+                "text-muted-foreground": !props.active,
               }}
             >
-              <Text
-                class="text-[9px] font-semibold leading-none"
-                classList={{
-                  "text-foreground": props.active,
-                  "text-muted-foreground": !props.active,
-                }}
-              >
-                {initial()}
-              </Text>
-            </View>
-          )}
-        </If>
-        <Text
-          class="text-xs leading-none"
-          classList={{
-            "font-medium text-foreground": props.active,
-            "text-muted-foreground": !props.active,
-          }}
-        >
-          {props.label}
-        </Text>
-      </View>
-    </HoverButton>
+              {initial()}
+            </Text>
+          </View>
+        )}
+      </If>
+      <Text
+        class="text-xs leading-none"
+        classList={{
+          "font-medium text-foreground": props.active,
+          "text-muted-foreground": !props.active,
+        }}
+      >
+        {props.label}
+      </Text>
+    </UiButton>
   );
 }
 

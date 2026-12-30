@@ -27,7 +27,7 @@ import {
   type HtmlRenderCardData,
   type HtmlRenderConsoleMessage,
 } from "./htmlRenderCards";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
 const ZOOM_MIN = 0.5;
@@ -135,16 +135,15 @@ export function HtmlRenderFrame(props: HtmlRenderFrameProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <HoverButton
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="xs"
                 label="Expand"
                 accessibilityLabel={`Expand ${props.card.title}`}
                 onPress={() => expanded.set(true)}
                 testID={`html-render-expand-${props.card.attachmentId}`}
-                class="h-6 px-2 text-xs"
                 leading={<UiIcon name="arrowUpRight" class="size-3 shrink-0 text-current" />}
-               />
+              />
             }
           >
             <TooltipContent text="Open full-size view" />

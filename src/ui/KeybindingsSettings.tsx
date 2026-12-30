@@ -13,7 +13,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Empty,
@@ -39,6 +38,7 @@ import {
 } from "./keybindings";
 import { vimModeStore, type VimModeStore } from "./vimMode";
 import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/settings/KeybindingsSettings.tsx
@@ -370,8 +370,8 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
           </View>
           <View class="shrink-0 flex-row items-center gap-3">
             <If when={vimMode.enabled()}>
-              <Button
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="sm"
                 label="Cheat sheet (?)"
                 onPress={() => vimMode.cheatSheetOpen.set(true)}
@@ -421,9 +421,9 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
           </View>
         </If>
         <View class="shrink-0 flex-row items-center gap-2">
-          <Button
-            variant="outline"
-            size="default"
+          <UiButton
+            variant="secondary"
+            size="md"
             label="Reset all"
             disabled={!store.hasCustomizations() || store.saving()}
             onPress={() => {
@@ -444,9 +444,9 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
               <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <View class="flex-row items-center justify-between gap-3">
                 <AlertDescription description={warning()} class="flex-1" />
-                <Button
+                <UiButton
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   label="Dismiss"
                   onPress={() => store.dismissWarning()}
                 />
@@ -463,9 +463,9 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
               <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <View class="flex-row items-center justify-between gap-3">
                 <AlertDescription description={error()} class="flex-1" />
-                <Button
+                <UiButton
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   label="Dismiss"
                   onPress={() => inlineError.set(null)}
                 />
@@ -535,9 +535,9 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
                             </View>
                             <Text class="text-xs text-muted-foreground">{rule().detail}</Text>
                             <View class="pt-0.5 flex-row items-center gap-2">
-                              <Button
+                              <UiButton
                                 size="xs"
-                                variant="outline"
+                                variant="secondary"
                                 label={rule().when === "always" ? "Always active" : "Outside inputs"}
                                 disabled={store.saving()}
                                 accessibilityLabel={`Toggle scope for ${rule().label}`}
@@ -551,7 +551,7 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
 
                           <View class="shrink-0 flex-row items-center gap-2">
                             <If when={rule().source === "custom"}>
-                              <Button
+                              <UiButton
                                 variant="ghost"
                                 size="sm"
                                 label="Reset"
@@ -565,7 +565,7 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
                             </If>
 
                             <If when={!rule().isUnassigned && !isRecordingThis()}>
-                              <Button
+                              <UiButton
                                 variant="ghost"
                                 size="sm"
                                 label="Clear"
@@ -620,8 +620,8 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
                                     Press shortcut…
                                   </Text>
                                 </View>
-                                <Button
-                                  variant="outline"
+                                <UiButton
+                                  variant="secondary"
                                   size="sm"
                                   label="Cancel"
                                   onPress={() => cancelRecording()}

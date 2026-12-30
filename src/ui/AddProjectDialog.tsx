@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -49,7 +48,8 @@ import {
   validateCloneDestinationPath,
   validateGitCloneUrl,
 } from "./addProjectClone";
-import { HoverButton, HoverTabsTrigger, UiIcon } from "./icons";
+import { HoverTabsTrigger, UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import { connectionMeta, describeError, formatHostPort } from "./logic";
 
 export {
@@ -766,15 +766,15 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               <DialogTitle text="Add or open project" />
               <DialogDescription text="Open an existing project, connect a folder path, clone a Git URL, or start a scratch workspace." />
             </DialogHeader>
-            <HoverButton
-              variant="ghost"
-              size="icon-sm"
+            <UiIconButton
+              icon="x"
+              size="sm"
               disabled={anyBusy()}
               accessibilityLabel="Close add project dialog"
               onPress={requestClose}
               testID="add-project-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <View class="shrink-0 flex-row items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2">
@@ -907,8 +907,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                       autoCorrect={false}
                       class={`${SHADCN_INPUT_CLASS} flex-1 font-mono`}
                     />
-                    <Button
-                      variant="outline"
+                    <UiButton
+                      variant="secondary"
                       label={browserOpen() ? "Hide" : "Browse…"}
                       disabled={busy() || scratchBusy() || effectiveEnvId() === null}
                       onPress={toggleBrowser}
@@ -924,7 +924,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                     <Text class="flex-1 min-w-0 truncate font-mono text-xs text-muted-foreground">
                       {browseResult()?.path ?? (browseLoading() ? "Loading…" : "Select a directory")}
                     </Text>
-                    <Button
+                    <UiButton
                       size="sm"
                       variant="secondary"
                       label="Use current folder"
@@ -940,9 +940,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                         <AlertDescription description={browseError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row justify-end">
-                        <Button
+                        <UiButton
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           label="Retry browse"
                           onPress={() => {
                             const trimmed = workspaceRoot().trim();
@@ -1030,9 +1030,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                         <Text class="flex-1 min-w-0 text-xs text-amber-800 dark:text-amber-200">
                           {`This folder is already added as “${dup().title}”. Opening it avoids duplicates.`}
                         </Text>
-                        <Button
+                        <UiButton
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           label="Open existing"
                           onPress={() => {
                             const envId = effectiveEnvId();
@@ -1067,9 +1067,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   </Alert>
                   <If when={workspaceRoot().trim() !== ""}>
                     <View class="flex-row justify-end">
-                      <Button
+                      <UiButton
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         label="Retry"
                         disabled={busy() || scratchBusy()}
                         onPress={() => void submit()}
@@ -1085,7 +1085,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               </If>
 
               <DialogFooter class="shrink-0 sm:justify-between">
-                <Button
+                <UiButton
                   variant="secondary"
                   label={scratchBusy() ? "Creating…" : "Create scratch project"}
                   disabled={busy() || scratchBusy() || effectiveEnvId() === null}
@@ -1094,15 +1094,15 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   testID="add-project-scratch"
                 />
                 <View class="flex-row items-center gap-2">
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     label="Cancel"
                     disabled={busy() || scratchBusy()}
                     onPress={requestClose}
                     testID="add-project-cancel"
                   />
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     label={busy() ? "Adding…" : "Add project"}
                     disabled={
                       busy() ||
@@ -1151,9 +1151,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   class={`${SHADCN_INPUT_CLASS} pl-9 pr-9`}
                 />
                 <If when={existingQuery().trim() !== ""}>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
                     accessibilityLabel="Clear existing project search"
                     onPress={() => {
                       existingQuery.set("");
@@ -1161,7 +1161,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                       existingSearchRef?.focus();
                     }}
                     class="absolute right-1.5"
-                  ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+                  />
                 </If>
               </View>
 
@@ -1243,13 +1243,13 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                       />
                     </EmptyHeader>
                     <EmptyContent class="flex-row items-center gap-2">
-                      <Button
+                      <UiButton
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         label="Add folder path"
                         onPress={() => selectMode("path")}
                       />
-                      <Button
+                      <UiButton
                         size="sm"
                         variant="secondary"
                         label="Create scratch"
@@ -1261,8 +1261,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               </Scroll>
 
               <DialogFooter class="shrink-0">
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   label="Cancel"
                   onPress={requestClose}
                   testID="add-project-cancel"
@@ -1356,15 +1356,15 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               <View class="flex-1" />
 
               <DialogFooter class="shrink-0">
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   label="Cancel"
                   disabled={cloneBusy()}
                   onPress={requestClose}
                   testID="add-project-cancel"
                 />
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
                   label={cloneBusy() ? "Cloning…" : "Clone & add project"}
                   disabled={
                     cloneBusy() ||
@@ -1433,9 +1433,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                     <AlertDescription description={scratchError()} class="text-xs" />
                   </Alert>
                   <View class="flex-row justify-end">
-                    <Button
+                    <UiButton
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       label="Retry"
                       disabled={scratchBusy()}
                       onPress={() => void createScratch(scratchName())}
@@ -1448,15 +1448,15 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               <View class="flex-1" />
 
               <DialogFooter class="shrink-0">
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   label="Cancel"
                   disabled={scratchBusy()}
                   onPress={requestClose}
                   testID="add-project-cancel"
                 />
-                <Button
-                  variant="default"
+                <UiButton
+                  variant="primary"
                   label={
                     scratchBusy()
                       ? "Opening…"

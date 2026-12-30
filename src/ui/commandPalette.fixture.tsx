@@ -1,5 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
-import { Button, Toaster } from "nsh-shadcn";
+import { Toaster } from "nsh-shadcn";
+import { UiButton } from "./primitives";
 
 import type {
   EnvironmentId,
@@ -139,8 +140,9 @@ function FixtureApp() {
 
   return (
     <View class="flex-1 bg-background p-4">
-      <Button
+      <UiButton
         testID="reopen-palette"
+        variant="secondary"
         label="Open palette"
         onPress={() => open.set(true)}
       />

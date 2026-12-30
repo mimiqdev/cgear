@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   CardContent,
   Field,
   FieldContent,
@@ -21,6 +20,7 @@ import type {
   DesktopUpdater,
 } from "../runtime/desktopUpdater";
 import { UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import type { Tone } from "./logic";
 
 const UPDATE_CHANNEL_ITEMS: Array<{ value: DesktopUpdateChannel; title: string }> = [
@@ -147,34 +147,34 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
 
           <View class="shrink-0 flex-row flex-wrap items-center gap-2">
             <If when={state().status === "downloading"}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 label="Cancel"
                 onPress={() => props.updater.cancelDownload()}
                 testID="settings-updates-cancel"
               />
             </If>
             <If when={state().status === "available" && state().canInstall}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="default"
+                variant="primary"
                 label="Download Update"
                 onPress={() => void props.updater.downloadUpdate()}
                 testID="settings-updates-download"
               />
             </If>
             <If when={state().status === "ready"}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 label="Install on Quit"
                 onPress={() => void props.updater.installOnQuit()}
                 testID="settings-updates-install-on-quit"
               />
-              <Button
+              <UiButton
                 size="sm"
-                variant="default"
+                variant="primary"
                 label="Install & Restart"
                 onPress={() => void props.updater.installAndRestart()}
                 testID="settings-updates-install-restart"
@@ -189,9 +189,9 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
                 state().status === "unsupported"
               }
             >
-              <Button
+              <UiButton
                 size="sm"
-                variant={state().status === "available" ? "outline" : "default"}
+                variant={state().status === "available" ? "secondary" : "primary"}
                 label={state().status === "checking" ? "Checking…" : "Check for Updates"}
                 disabled={isUnsupported() || state().status === "checking"}
                 leading={
