@@ -67,21 +67,37 @@ describe("ChatComposer C-Gear and Clean theme geometry", () => {
             expectInViewport(app.layout(`id:${id}`), width, `${id} (${width}px ${themeBtn})`);
           }
 
-          // Running mode with content: Steer/Queue toggle, Stop, and Steer/Queue submit button.
+          // Running mode with content: unified Steer/Queue submit button + compact mode switcher (no Stop while typing).
           await app.press("id:mode-running");
-          await app.waitFor("id:composer-run-mode-toggle");
           await app.waitFor("id:composer-steer");
+          await app.waitFor("id:composer-run-mode-toggle");
+          expect(app.shows("id:composer-stop")).toBe(false);
 
           for (const id of [
             "composer-toolbar",
             "composer-attach",
             "model-picker-trigger",
-            "composer-run-mode-toggle",
-            "composer-stop",
             "composer-steer",
+            "composer-run-mode-toggle",
           ]) {
             expectInViewport(app.layout(`id:${id}`), width, `${id} running (${width}px ${themeBtn})`);
           }
+          const steerBox = app.layout("id:composer-steer");
+          const toggleBox = app.layout("id:composer-run-mode-toggle");
+          expect(steerBox).not.toBeNull();
+          expect(toggleBox).not.toBeNull();
+          if (steerBox && toggleBox) {
+            expect(Math.abs(steerBox.height - toggleBox.height)).toBeLessThanOrEqual(1);
+            expect(steerBox.x + steerBox.width).toBeLessThanOrEqual(toggleBox.x + 1);
+          }
+
+          // Running mode without content: Stop IS shown, Steer/Queue controls are hidden.
+          await app.press("id:mode-running-empty");
+          await app.waitFor("id:composer-stop");
+          expect(app.shows("id:composer-steer")).toBe(false);
+          expect(app.shows("id:composer-queue")).toBe(false);
+          expect(app.shows("id:composer-run-mode-toggle")).toBe(false);
+          expectInViewport(app.layout("id:composer-stop"), width, `composer-stop running-empty (${width}px ${themeBtn})`);
         }
       } finally {
         app.dispose();
@@ -99,18 +115,30 @@ describe("ChatComposer C-Gear and Clean theme geometry", () => {
       await app.waitFor("id:composer-frame");
       await app.press("id:theme-cgear-dark");
 
-      // Toggle Steer -> Queue -> Steer while running.
+      // Toggle Steer -> Queue -> Steer while running (Stop stays hidden while typing).
       await app.press("id:mode-running");
+      await app.waitFor("id:composer-steer");
       await app.waitFor("id:composer-run-mode-toggle");
-      expect(app.texts("id:composer-run-mode-toggle")).toContain("Steer");
+      expect(app.shows("id:composer-stop")).toBe(false);
+      expect(app.texts("id:composer-steer")).toContain("Steer");
       expect(app.shows("id:composer-steer")).toBe(true);
 
       await app.press("id:composer-run-mode-toggle");
       await app.waitFor("id:composer-queue");
-      expect(app.texts("id:composer-run-mode-toggle")).toContain("Queue");
+      expect(app.shows("id:composer-stop")).toBe(false);
+      expect(app.texts("id:composer-queue")).toContain("Queue");
 
       await app.press("id:composer-run-mode-toggle");
       await app.waitFor("id:composer-steer");
+      expect(app.shows("id:composer-stop")).toBe(false);
+      expect(app.texts("id:composer-steer")).toContain("Steer");
+
+      // Empty draft while running restores Stop.
+      await app.press("id:mode-running-empty");
+      await app.waitFor("id:composer-stop");
+      expect(app.shows("id:composer-steer")).toBe(false);
+      expect(app.shows("id:composer-queue")).toBe(false);
+      expect(app.shows("id:composer-run-mode-toggle")).toBe(false);
 
       // Open Cite popover via ChatComposer and verify C-Gear chamfer frame is forwarded.
       await app.press("id:mode-idle");
