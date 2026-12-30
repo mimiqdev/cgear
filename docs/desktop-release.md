@@ -107,7 +107,7 @@ Upload both the archive(s) and `dist/manifest/latest.json` to the matching GitHu
 
 ## 5. GitHub Actions Workflow
 
-See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (on pushes to `main` or `workflow_dispatch`):
+See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (on pushes to `main` ignoring `**.md` and `docs/**`, or `workflow_dispatch`):
 
 1. `prepare` — computes release metadata (`version`, `commit_sha`, `short_sha`, `published_at`) from a shallow checkout.
 2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI and build artifacts.

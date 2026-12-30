@@ -112,7 +112,7 @@ jobs:
             ~/.nsh/bin
             ~/.nsh/runtime
             ~/.nsh/components
-          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-cli-${{ env.NSH_VERSION }}
 
       - name: Install NSH CLI
         env:
@@ -146,9 +146,9 @@ jobs:
             .nsh/describe-stat-cache.json
             .nsh/types
             .nsh/tsc.tsbuildinfo
-          key: ${{ runner.os }}-web-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-web-nsh-build-${{ env.NSH_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Package Web UI
         run: |
@@ -242,7 +242,7 @@ jobs:
             ~/.nsh/bin
             ~/.nsh/runtime
             ~/.nsh/components
-          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-cli-${{ env.NSH_VERSION }}
 
       - name: Install NSH CLI
         env:
@@ -276,9 +276,9 @@ jobs:
             .nsh/describe-stat-cache.json
             .nsh/types
             .nsh/tsc.tsbuildinfo
-          key: ${{ runner.os }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Import macOS signing certificate (optional)
         env:
@@ -522,7 +522,7 @@ jobs:
             ~/.nsh/bin
             ~/.nsh/runtime
             ~/.nsh/components
-          key: ${{ runner.os }}-nsh-cli-${{ env.NSH_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-cli-${{ env.NSH_VERSION }}
 
       - name: Install NSH CLI (for update manifest)
         if: steps.updater_check.outputs.needed == 'true'
@@ -592,7 +592,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
-          fetch-depth: 1
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -670,6 +670,21 @@ jobs:
           COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            LS_RC=0
+            git ls-remote --exit-code --tags origin refs/tags/nightly >/dev/null 2>&1 || LS_RC=$?
+            if [ "$LS_RC" -eq 0 ]; then
+              git fetch --force --no-tags origin refs/tags/nightly:refs/tags/nightly-current
+              CURRENT_SHA="$(git rev-parse 'refs/tags/nightly-current^{commit}')"
+              if [ "$CURRENT_SHA" != "$COMMIT_SHA" ] && git merge-base --is-ancestor "$COMMIT_SHA" "$CURRENT_SHA"; then
+                echo "Skipping stale nightly publish: ${COMMIT_SHA} is an ancestor of current nightly ${CURRENT_SHA}"
+                exit 0
+              fi
+            elif [ "$LS_RC" -ne 2 ]; then
+              echo "::error::Failed to query origin refs/tags/nightly (exit ${LS_RC}); aborting nightly publish."
+              exit "$LS_RC"
+            fi
+          fi
           RELEASE_NOTES="$RUNNER_TEMP/release-notes.md"
           if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
             TITLE="C-Gear Nightly (${SHORT_SHA})"
