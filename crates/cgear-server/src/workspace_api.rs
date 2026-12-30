@@ -1452,15 +1452,19 @@ struct ServerInternalPaths {
     state_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
     topic_cwd_root: Option<PathBuf>,
+    legacy_topic_scratch_root: Option<PathBuf>,
 }
 
 impl ServerInternalPaths {
     fn from_state(state: &AppState) -> Self {
+        let cwd_root = state.orchestrator.effective_topic_cwd_root();
+        let legacy_topic_scratch_root = cwd_root.parent().map(|parent| parent.join("topic-scratch"));
         Self {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
-            topic_cwd_root: Some(state.orchestrator.effective_topic_cwd_root()),
+            topic_cwd_root: Some(cwd_root),
+            legacy_topic_scratch_root,
         }
     }
 
@@ -1478,6 +1482,14 @@ impl ServerInternalPaths {
         if let Some(ref cwd_root) = self.topic_cwd_root {
             let canonical_cwd = canonical_or_lexical(cwd_root);
             if is_path_within(path, &canonical_cwd) {
+                return true;
+            }
+        }
+
+        // Keep legacy on-disk `<data_dir>/topic-scratch` protected even after DB rows are removed.
+        if let Some(ref legacy_scratch_root) = self.legacy_topic_scratch_root {
+            let canonical_scratch = canonical_or_lexical(legacy_scratch_root);
+            if is_path_within(path, &canonical_scratch) {
                 return true;
             }
         }
@@ -1506,6 +1518,10 @@ impl ServerInternalPaths {
             let canonical_state = canonical_or_lexical(state_dir);
             let secrets_dir = canonical_or_lexical(&canonical_state.join("secrets"));
             if is_path_within(path, &secrets_dir) {
+                return true;
+            }
+            let legacy_state_scratch = canonical_or_lexical(&canonical_state.join("topic-scratch"));
+            if is_path_within(path, &legacy_state_scratch) {
                 return true;
             }
             if path.parent() == Some(canonical_state.as_path())

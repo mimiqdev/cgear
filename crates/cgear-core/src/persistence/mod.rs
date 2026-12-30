@@ -684,11 +684,77 @@ impl Database {
                         )
                         .context("failed to clear legacy scratch project_id on topic_memory_entries")?;
                     }
+                    let deleted_scratch_ids: Vec<String> = {
+                        let mut stmt = conn.prepare(
+                            "SELECT id FROM projects WHERE project_kind = 'topic_scratch' ORDER BY id",
+                        )?;
+                        let ids = stmt
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        ids
+                    };
                     conn.execute(
                         "DELETE FROM projects WHERE project_kind = 'topic_scratch'",
                         [],
                     )
                     .context("failed to delete legacy topic scratch project rows")?;
+
+                    if !deleted_scratch_ids.is_empty() {
+                        let now = cgear_contracts::IsoDateTime::now();
+                        for scratch_id in &deleted_scratch_ids {
+                            let next_version: i64 = conn.query_row(
+                                "SELECT COALESCE(MAX(stream_version), 0) + 1
+                                 FROM events
+                                 WHERE aggregate_kind = 'project' AND stream_id = ?1",
+                                [scratch_id.as_str()],
+                                |row| row.get(0),
+                            )?;
+                            let payload = serde_json::to_string(
+                                &cgear_contracts::OrchestrationEvent::ProjectDeleted {
+                                    project_id: cgear_contracts::ProjectId::new(scratch_id.clone()),
+                                },
+                            )
+                            .context("failed to serialize projectDeleted event for legacy scratch")?;
+                            conn.execute(
+                                "INSERT INTO events (event_id, aggregate_kind, stream_id, stream_version, event_type, command_id, payload_json, occurred_at)
+                                 VALUES (?1, 'project', ?2, ?3, 'projectDeleted', NULL, ?4, ?5)",
+                                rusqlite::params![
+                                    format!("evt_mig_del_{}", uuid::Uuid::new_v4()),
+                                    scratch_id.as_str(),
+                                    next_version,
+                                    payload,
+                                    now.as_str(),
+                                ],
+                            )
+                            .context("failed to append projectDeleted event for legacy scratch")?;
+                        }
+                        let new_head: i64 = conn.query_row(
+                            "SELECT MAX(
+                                COALESCE((SELECT MAX(sequence) FROM events), 0),
+                                COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0)
+                            )",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        let current_pruned: i64 = conn
+                            .query_row(
+                                "SELECT value FROM environment_meta WHERE key = 'events_pruned_through_seq'",
+                                [],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .ok()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        if new_head > current_pruned {
+                            conn.execute(
+                                "INSERT INTO environment_meta (key, value, updated_at)
+                                 VALUES ('events_pruned_through_seq', ?1, ?2)
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                                rusqlite::params![new_head.to_string(), now.as_str()],
+                            )
+                            .context("failed to advance events_pruned_through_seq after legacy scratch removal")?;
+                        }
+                    }
 
                     Self::rebuild_table_preserving_common_columns(
                         conn,
@@ -1178,12 +1244,26 @@ mod tests {
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('project', 'thread', 'topic')),
+                    stream_id TEXT NOT NULL,
+                    stream_version INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    command_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    UNIQUE (aggregate_kind, stream_id, stream_version)
+                );
                 INSERT INTO projects (id, title, workspace_root, project_kind, created_at, updated_at)
                     VALUES ('p_user', 'User Repo', '/tmp/user-repo', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                            ('p_scratch', 'Topic Scratch', '/tmp/scratch-1', 'topic_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO events (event_id, aggregate_kind, stream_id, stream_version, event_type, command_id, payload_json, occurred_at)
+                    VALUES ('evt_scratch_upsert', 'project', 'p_scratch', 1, 'projectUpserted', NULL, '{\"type\":\"projectUpserted\",\"project\":{\"id\":\"p_scratch\",\"title\":\"Topic Scratch\",\"workspaceRoot\":\"/tmp/scratch-1\",\"defaultModelSelection\":null,\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"archivedAt\":null}}', '2026-01-01T00:00:00Z');
                 INSERT INTO threads (id, project_id, title, created_by, creation_source, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, root_thread_id, status, created_at, updated_at, last_activity_at)
-                    VALUES ('t_lead', 'p_scratch', 'Topic Lead', 'user', 'client', 'pi', '{}', 'approval-required', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
-                           ('t_worker', 'p_user', 'Worker', 'agent', 'mcp', 'pi', '{}', 'auto', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
+                    VALUES ('t_lead', 'p_scratch', 'Topic Lead', 'user', 'client', 'pi', '{\"instanceId\":\"pi\",\"model\":\"test\"}', 'approval-required', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                           ('t_worker', 'p_user', 'Worker', 'agent', 'mcp', 'pi', '{\"instanceId\":\"pi\",\"model\":\"test\"}', 'auto', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
                 INSERT INTO topics (id, slug, title, lead_thread_id, scratch_project_id, created_at, updated_at)
                     VALUES ('topic_1', 'demo', 'Demo', 't_lead', 'p_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
                 INSERT INTO topic_projects (topic_id, project_id, is_primary, added_at)
@@ -1257,6 +1337,60 @@ mod tests {
                 .unwrap()
                 .count() as i64;
             assert_eq!(fk_errors, 0, "pass {pass} foreign_key_check");
+
+            // Pre-migration cursors (0 and old head=1) must be forced onto a Snapshot without p_scratch;
+            // raw range replay from 0 must emit ProjectDeleted after ProjectUpserted; pass 2 adds no dupes.
+            let del_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE event_type = 'projectDeleted' AND stream_id = 'p_scratch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(del_count, 1, "pass {pass} must emit exactly one projectDeleted event");
+            let head = crate::ProjectionStore::latest_seq(conn).unwrap();
+            assert_eq!(head, 2, "pass {pass} head must remain 2");
+            let pruned = crate::ProjectionStore::pruned_through_seq(conn).unwrap();
+            assert_eq!(pruned, 2, "pass {pass} pruned_through_seq must advance to head");
+
+            let replayed = crate::ProjectionStore::read_shell_events_range(conn, 0, head).unwrap();
+            assert_eq!(replayed.len(), 2, "pass {pass}");
+            assert!(matches!(
+                &replayed[1].event,
+                cgear_contracts::OrchestrationEvent::ProjectDeleted { project_id }
+                    if project_id.as_str() == "p_scratch"
+            ));
+
+            drop(db);
+            let db_arc = std::sync::Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+            let hub = std::sync::Arc::new(crate::StreamHub::new());
+            let stream = crate::ShellStream::new(db_arc, hub);
+            for stale_cursor in [Some(0), Some(1)] {
+                let mut sub = stream.subscribe(stale_cursor).unwrap();
+                let first = tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(sub.recv())
+                    .unwrap();
+                match first {
+                    cgear_contracts::ShellStreamMessage::Snapshot { projects, .. } => {
+                        assert_eq!(
+                            projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+                            vec!["p_user"],
+                            "pass {pass} stale_cursor={stale_cursor:?}"
+                        );
+                    }
+                    other => panic!("pass {pass} stale_cursor={stale_cursor:?} expected Snapshot, got {other:?}"),
+                }
+            }
+            let mut sub_current = stream.subscribe(Some(head as i64)).unwrap();
+            let current_first = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(sub_current.recv())
+                .unwrap();
+            assert!(
+                matches!(current_first, cgear_contracts::ShellStreamMessage::AttentionUpdated { .. }),
+                "pass {pass} post-migration cursor should stay up-to-date, got {current_first:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&root);

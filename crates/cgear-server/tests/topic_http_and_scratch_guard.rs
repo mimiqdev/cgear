@@ -764,14 +764,44 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(abs_read_resp.status(), StatusCode::FORBIDDEN);
 
-    // 11. GET /api/fs/browse on topic-cwd root and POST /api/threads/{lead}/terminals MUST be rejected.
-    let browse_resp = app
+    // 11. GET /api/fs/browse on both topic-cwd and legacy topic-scratch roots must be 403 Forbidden.
+    for blocked_dir in [
+        tmp.path().join("topic-cwd"),
+        tmp.path().join("topic-scratch"),
+    ] {
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let browse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/fs/browse?path={}",
+                        blocked_dir.to_string_lossy()
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            browse_resp.status(),
+            StatusCode::FORBIDDEN,
+            "browse must block {}",
+            blocked_dir.display()
+        );
+    }
+
+    // Legacy on-disk `<data_dir>/topic-scratch` files stay blocked on files/read and files/raw.
+    let legacy_scratch_file = tmp.path().join("topic-scratch").join("legacy-note.txt");
+    std::fs::write(&legacy_scratch_file, "legacy secret").unwrap();
+    let legacy_read_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!(
-                    "/api/fs/browse?path={}",
-                    tmp.path().join("topic-cwd").to_string_lossy()
+                    "/api/threads/{unrelated_thread_id}/files/read?path={}",
+                    legacy_scratch_file.to_string_lossy()
                 ))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
@@ -779,7 +809,24 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         )
         .await
         .unwrap();
-    assert_eq!(browse_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(legacy_read_resp.status(), StatusCode::FORBIDDEN);
+    let legacy_scratch_img = tmp.path().join("topic-scratch").join("legacy.png");
+    std::fs::write(&legacy_scratch_img, b"secret").unwrap();
+    let legacy_raw_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{lead_thread_id}/files/raw?path={}",
+                    legacy_scratch_img.to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_raw_resp.status(), StatusCode::FORBIDDEN);
 
     let term_resp = app
         .clone()
