@@ -3,7 +3,7 @@ import { createClosedPanelViews } from "./closedPanelViews";
 import { createJumpChannel } from "./jumpRequest";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import { createNotificationSettings, type ThreadNotificationCoordinator } from "./threadNotifications";
-import type { SettingsTargetId } from "./settingsSearch";
+import { resolveSectionForTarget, type SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type Bounds, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
@@ -64,7 +64,7 @@ import {
 import { PairingDialog } from "./PairingDialog";
 import { RightPanel, type RightPanelJumpTarget } from "./RightPanel";
 import type { TerminalContextChip } from "./terminalContextChips";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsPage } from "./settings/SettingsPage";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
 import { NeedsYouPage } from "./NeedsYouPage";
@@ -839,10 +839,17 @@ export function Workspace(props: WorkspaceProps) {
     settingsOpen.set(true);
   };
 
+  const closeSettings = () => {
+    settingsOpen.set(false);
+    settingsInitialTarget.set(undefined);
+    settingsInitialSection.set(undefined);
+    settingsInitialProjectId.set(null);
+  };
+
   const openGeneralSettings = (target?: SettingsTargetId) => {
     closeOverlaysForDialog();
     settingsInitialTarget.set(target);
-    settingsInitialSection.set(target !== undefined ? "general" : undefined);
+    settingsInitialSection.set(resolveSectionForTarget(target));
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
   };
@@ -850,7 +857,7 @@ export function Workspace(props: WorkspaceProps) {
   const openUpdatesSettings = () => {
     closeOverlaysForDialog();
     settingsInitialTarget.set("desktop-updates");
-    settingsInitialSection.set("general");
+    settingsInitialSection.set("environments");
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
   };
@@ -1395,7 +1402,7 @@ export function Workspace(props: WorkspaceProps) {
         handled = true;
         break;
       case "settings.toggle":
-        if (settingsOpen()) settingsOpen.set(false);
+        if (settingsOpen()) closeSettings();
         else openGeneralSettings();
         handled = true;
         break;
@@ -1703,7 +1710,11 @@ export function Workspace(props: WorkspaceProps) {
         )}
       </If>
 
-      <ResizablePanelGroup
+      <View
+        class={settingsOpen() ? "hidden" : "flex-1 min-h-0 flex-col"}
+        testID="workspace-main-shell"
+      >
+        <ResizablePanelGroup
         axis="horizontal"
         class="flex-1 min-h-0"
         handleClass="bg-sidebar-border group-hover:bg-ring group-active:bg-primary"
@@ -2259,6 +2270,30 @@ export function Workspace(props: WorkspaceProps) {
           </View>
         </ResizablePanel>
       </ResizablePanelGroup>
+      </View>
+
+      <If when={settingsOpen()}>
+        <SettingsPage
+          notifications={notifications}
+          initialTarget={settingsInitialTarget()}
+          keybindings={activeKeybindings}
+          vimMode={activeVimMode}
+          registry={registry}
+          localBackendManager={props.localBackendManager}
+          updater={updater}
+          initialSection={settingsInitialSection()}
+          initialProjectId={settingsInitialProjectId()}
+          compact={compact}
+          titleBarLeftInset={computeTitleBarInsets(paneTitleBar(), true).headerLeftInset}
+          titleBarRightInset={computeTitleBarInsets(paneTitleBar(), true).headerRightInset}
+          onOpenAddProject={openAddProject}
+          onClose={closeSettings}
+          onOpenPairing={() => {
+            closeSettings();
+            openPairingDialog();
+          }}
+        />
+      </If>
 
       <If when={layout().mobileSidebarVisible}>
         <View class="absolute inset-0 z-30 flex-row" testID="mobile-sidebar-overlay">
@@ -2338,7 +2373,7 @@ export function Workspace(props: WorkspaceProps) {
         </View>
       </If>
 
-      <If when={layout().overlayInspectorVisible}>
+      <If when={layout().overlayInspectorVisible && !settingsOpen()}>
         <View class="absolute inset-0 z-30 flex-row" testID="inspector-overlay">
           <If when={layout().overlayInspectorWidth < (effectiveViewportWidth() ?? Infinity)}>
             <Button
@@ -2429,33 +2464,6 @@ export function Workspace(props: WorkspaceProps) {
             }
             registry.navigate({ page: "chat", environmentId: envId, projectId, threadId });
             if (itemId !== null) timelineJump.request({ kind: "item", itemId });
-          }}
-        />
-      </If>
-      <If when={settingsOpen()}>
-        <SettingsDialog
-          notifications={notifications}
-          initialTarget={settingsInitialTarget()}
-          keybindings={activeKeybindings}
-          vimMode={activeVimMode}
-          registry={registry}
-          localBackendManager={props.localBackendManager}
-          updater={updater}
-          open={settingsOpen()}
-          initialSection={settingsInitialSection()}
-          initialProjectId={settingsInitialProjectId()}
-          onOpenAddProject={openAddProject}
-          onOpenChange={(open) => {
-            settingsOpen.set(open);
-            if (!open) {
-              settingsInitialTarget.set(undefined);
-              settingsInitialSection.set(undefined);
-              settingsInitialProjectId.set(null);
-            }
-          }}
-          onOpenPairing={() => {
-            settingsOpen.set(false);
-            openPairingDialog();
           }}
         />
       </If>

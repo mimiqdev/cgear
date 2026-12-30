@@ -60,8 +60,12 @@ describe("settingsScopeLogic", () => {
   test("classifies all-machines support for every SettingsSection", () => {
     const allMachines: SettingsSection[] = ["storage", "usage", "general"];
     const singleOnly: SettingsSection[] = [
+      "appearance",
+      "keybindings",
       "providers",
+      "workers",
       "mcp",
+      "secrets",
       "projects",
       "environments",
       "scheduler",
@@ -79,8 +83,12 @@ describe("settingsScopeLogic", () => {
     expect(sectionSupportsProjectScope("projects")).toBe(true);
     expect(sectionSupportsProjectScope("general")).toBe(true);
     expect(sectionSupportsProjectScope("scheduler")).toBe(true);
+    expect(sectionSupportsProjectScope("appearance")).toBe(false);
+    expect(sectionSupportsProjectScope("keybindings")).toBe(false);
     expect(sectionSupportsProjectScope("providers")).toBe(false);
+    expect(sectionSupportsProjectScope("workers")).toBe(false);
     expect(sectionSupportsProjectScope("mcp")).toBe(false);
+    expect(sectionSupportsProjectScope("secrets")).toBe(false);
     expect(sectionSupportsProjectScope("environments")).toBe(false);
     expect(sectionSupportsProjectScope("storage")).toBe(false);
     expect(sectionSupportsProjectScope("usage")).toBe(false);
@@ -200,6 +208,17 @@ describe("settingsScopeLogic", () => {
       expect(environmentAxisSelectValue({ kind: "all_machines" }, result)).toBe(
         ALL_MACHINES_SCOPE_VALUE,
       );
+    }
+
+    // Device-local sections never emit a single-machine fallback notice.
+    for (const section of ["appearance", "keybindings"] as const) {
+      const result = resolveEffectiveSettingsScope(
+        { kind: "all_machines" },
+        section,
+        [ENV_C, ENV_A, ENV_B],
+        null,
+      );
+      expect(result.fallbackNotice).toBeNull();
     }
   });
 

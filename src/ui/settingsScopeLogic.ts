@@ -1,5 +1,5 @@
 import type { EnvironmentId, ProjectId, ServerSettings } from "../contracts";
-import type { SettingsSection } from "./settingsSearch";
+import { isDeviceLocalSection, type SettingsSection } from "./settingsSearch";
 import { ALL_MACHINES_SCOPE, type StorageScope } from "./storageSettingsLogic";
 
 // Upstream reference: /tmp/t3code@739704f1
@@ -67,6 +67,8 @@ export function sectionSupportsAllMachines(section: SettingsSection): boolean {
     case "usage":
     case "general":
       return true;
+    case "appearance":
+    case "keybindings":
     case "providers":
     case "mcp":
     case "secrets":
@@ -86,6 +88,8 @@ export function sectionSupportsProjectScope(section: SettingsSection): boolean {
     case "general":
     case "scheduler":
       return true;
+    case "appearance":
+    case "keybindings":
     case "providers":
     case "mcp":
     case "secrets":
@@ -176,7 +180,9 @@ export function resolveEffectiveSettingsScope(
       effectiveKind: "machine",
       environmentId: representative.environmentId,
       projectId: null,
-      fallbackNotice: singleMachineFallbackNotice(representative.displayName),
+      fallbackNotice: isDeviceLocalSection(section)
+        ? null
+        : singleMachineFallbackNotice(representative.displayName),
       showAllMachinesOption: true,
     };
   }
