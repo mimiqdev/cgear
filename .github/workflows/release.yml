@@ -38,6 +38,18 @@ jobs:
         with:
           node-version: 22
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install clang for Web WASM build
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
       - name: Install NSH CLI
         env:
           NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
@@ -152,6 +164,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: actions/download-artifact@v4
         with:
@@ -334,7 +350,8 @@ jobs:
           mkdir -p dist/manifest
           printf '%s' "$NSH_UPDATER_SECRET_KEY" > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
-          printf '# C-Gear %s\n\nRelease built from `%s`.\n' "$RELEASE_TAG" "$GITHUB_SHA" > "$RUNNER_TEMP/release-notes.md"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          printf '# C-Gear %s\n\nRelease built from `%s`.\n' "$RELEASE_TAG" "$COMMIT_SHA" > "$RUNNER_TEMP/release-notes.md"
           nsh update-manifest \
             --entry . \
             --key "$KEY_PATH" \
@@ -397,11 +414,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          COMMIT_SHA="$(git rev-parse HEAD)"
           RELEASE_NOTES="$RUNNER_TEMP/release-notes.md"
           cat > "$RELEASE_NOTES" <<EOF
           # C-Gear ${RELEASE_TAG}
 
-          Release built from \`${GITHUB_SHA}\`.
+          Release built from \`${COMMIT_SHA}\`.
 
           ## Server Install (Linux / macOS)
 
