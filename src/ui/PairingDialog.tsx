@@ -658,15 +658,18 @@ export function PairingDialog(props: PairingDialogProps) {
           <If when={section() === "pair"}>
             <View class="gap-3.5">
               <Field class="gap-2">
-                <View class="flex-row items-center justify-between gap-2">
-                  <FieldLabel label="Paste invite JSON or pairing code" />
+                <View class="flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <FieldLabel
+                    label="Paste invite JSON or pairing code"
+                    class="w-auto min-w-0"
+                  />
                   <UiButton
                     variant="ghost"
                     size="xs"
                     label="Use local server (127.0.0.1:7319)"
                     onPress={useLoopback}
                     testID="pairing-use-loopback"
-                    class="font-normal"
+                    class="shrink-0 font-normal"
                   />
                 </View>
                 <Input
