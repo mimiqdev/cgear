@@ -5,6 +5,7 @@ import {
   SETTINGS_SECTION_GROUPS,
   SETTINGS_SECTION_LABELS,
   SETTINGS_SEARCH_ITEMS,
+  filterAvailableSettingsSearchItems,
   isDeviceLocalSection,
   resolveSectionForTarget,
   resolveSettingsSection,
@@ -88,5 +89,34 @@ describe("settingsSearch", () => {
     for (const item of SETTINGS_SEARCH_ITEMS) {
       expect(SETTINGS_SECTIONS).toContain(item.section);
     }
+  });
+
+  test("filters unavailable platform-specific search items in web mode", () => {
+    const webItems = filterAvailableSettingsSearchItems(SETTINGS_SEARCH_ITEMS, {
+      desktopUpdates: false,
+      localServer: false,
+    });
+    expect(
+      searchSettingsItems("desktop updates", webItems).some((h) => h.item.id === "desktop-updates"),
+    ).toBe(false);
+    expect(
+      searchSettingsItems("local server", webItems).some((h) => h.item.id === "local-server"),
+    ).toBe(false);
+    expect(webItems.some((item) => item.id === "desktop-updates")).toBe(false);
+    expect(webItems.some((item) => item.id === "local-server")).toBe(false);
+    expect(searchSettingsItems("theme", webItems).length).toBeGreaterThan(0);
+
+    const desktopItems = filterAvailableSettingsSearchItems(SETTINGS_SEARCH_ITEMS, {
+      desktopUpdates: true,
+      localServer: true,
+    });
+    expect(
+      searchSettingsItems("desktop updates", desktopItems).some(
+        (h) => h.item.id === "desktop-updates",
+      ),
+    ).toBe(true);
+    expect(
+      searchSettingsItems("local server", desktopItems).some((h) => h.item.id === "local-server"),
+    ).toBe(true);
   });
 });

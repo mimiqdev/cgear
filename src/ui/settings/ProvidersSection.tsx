@@ -113,7 +113,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
                   {(provider, index) => (
                     <View>
                       <If when={index() > 0}>
-                        <Separator />
+                        <Separator class="bg-border/50" />
                       </If>
                       <View class="flex-row items-center justify-between gap-4 px-6 py-4">
                         <View class="flex-1 min-w-0 gap-1">

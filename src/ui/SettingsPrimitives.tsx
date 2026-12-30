@@ -58,10 +58,10 @@ export function formatTimestamp(iso: string | null | undefined): string {
 }
 
 const SHADCN_INPUT_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 const SHADCN_TEXTAREA_CLASS =
-  "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+  "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 export function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
   switch (tone) {
@@ -235,20 +235,20 @@ interface SettingsGroupProps {
 
 export function SettingsGroup(props: SettingsGroupProps) {
   return (
-    <Card class="gap-0 overflow-hidden pb-0">
+    <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none">
       <If when={props.label}>
         {(label) => (
           <View>
             <CardHeader
               action={props.action ? <CardAction>{props.action}</CardAction> : undefined}
-              class="pb-4"
+              class="pb-3.5"
             >
               <CardTitle title={label()} />
               <If when={props.description}>
                 {(description) => <CardDescription description={description()} />}
               </If>
             </CardHeader>
-            <Separator />
+            <Separator class="bg-border/50" />
           </View>
         )}
       </If>
@@ -278,7 +278,7 @@ export function SettingsRow(props: SettingsRowProps) {
         if (props.targetId) props.onTargetRef?.(props.targetId, el);
       }}
       testID={props.testID ?? (props.targetId ? `settings-row-${props.targetId}` : undefined)}
-      class="gap-3 border-b border-border/60 px-6 py-4 last:border-b-0 transition-colors"
+      class="gap-3 border-b border-border/50 px-6 py-4 last:border-b-0 transition-colors"
       classList={{
         "bg-accent/55 ring-2 ring-inset ring-ring": props.highlighted === true,
       }}
@@ -372,7 +372,7 @@ export function SettingsSectionHeading(props: {
 
 export function NoServerNotice(props: { onOpenPairing?: () => void }) {
   return (
-    <Card>
+    <Card class="border border-border/50 bg-card/50 shadow-none">
       <Empty>
         <EmptyHeader>
           <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>

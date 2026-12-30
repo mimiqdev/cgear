@@ -13,6 +13,7 @@ import {
   View,
 } from "nsh";
 import { Badge, toast } from "nsh-shadcn";
+import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 
 import type {
   AdvertisedEndpoint,
@@ -83,6 +84,7 @@ import {
 import {
   SETTINGS_SEARCH_ITEMS,
   computeProjectModelInheritance,
+  filterAvailableSettingsSearchItems,
   isDeviceLocalSection,
   projectResetScopeKey,
   resolveSectionForTarget,
@@ -111,6 +113,13 @@ import {
 import { ProjectsSection } from "./ProjectsSection";
 import { ProvidersSection } from "./ProvidersSection";
 import { ServersAccessSection } from "./ServersAccessSection";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  normalizeOptionalString,
+  saveSettingsPatchAcrossMachines,
+  saveSettingsPatchOnEnvironment,
+  shouldApplySettingsSaveToForm,
+} from "./settingsSaveHelpers";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import { StorageResourcesSection } from "./StorageResourcesSection";
 
@@ -133,28 +142,6 @@ export interface SettingsPageProps {
 }
 
 const ALL_PROJECTS_SCOPE_VALUE = "__all_projects__";
-
-const DEFAULT_SETTINGS: ServerSettings = {
-  defaultRuntimeMode: "approval-required",
-  defaultWorkspaceMode: "shared",
-  autoTitleEnabled: true,
-  keepAwakeWhileAgentsWork: true,
-  continueThreadsAfterServerUpdate: true,
-  allowPeerClientPairing: true,
-  automaticGitFetchInterval: 30_000,
-  piBin: null,
-  codexBin: null,
-  agyBin: null,
-  agyGeminiDir: null,
-  customInstructions: null,
-  autoCompactThresholdTokens: null,
-  autoCompactIdleMinutes: null,
-};
-
-function normalizeOptionalString(value: string): string | null {
-  const trimmed = value.trim();
-  return trimmed === "" ? null : trimmed;
-}
 
 function resolveInitialSection(
   initialSection: string | undefined,
@@ -234,7 +221,15 @@ export function SettingsPage(props: SettingsPageProps) {
     });
   });
 
-  const searchResults = computed(() => searchSettingsItems(searchQuery()));
+  const availableSearchItems = computed(() =>
+    filterAvailableSettingsSearchItems(SETTINGS_SEARCH_ITEMS, {
+      desktopUpdates: isDesktopAvailable || props.updater?.isSupported() === true,
+      localServer: props.localBackendManager?.isSupported === true,
+    }),
+  );
+  const searchResults = computed(() =>
+    searchSettingsItems(searchQuery(), availableSearchItems()),
+  );
   const activeSectionItem = computed(() => settingsNavMeta(section()));
   const isDeviceSection = computed(() => isDeviceLocalSection(section()));
 
@@ -316,25 +311,25 @@ export function SettingsPage(props: SettingsPageProps) {
   const connectionStatus = computed(() => connectionMeta(connectionState()));
 
   // ServerSettings baseline (shared so General & Providers saves never clobber each other).
-  const settingsBase = signal<ServerSettings>(DEFAULT_SETTINGS);
+  const settingsBase = signal<ServerSettings>(DEFAULT_SERVER_SETTINGS);
   const settingsLoading = signal(false);
   const settingsError = signal<string | null>(null);
 
-  const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SETTINGS.defaultRuntimeMode);
-  const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
-  const fetchMs = signal(DEFAULT_SETTINGS.automaticGitFetchInterval);
-  const fetchDraft = signal<number | null>(DEFAULT_SETTINGS.automaticGitFetchInterval / 1000);
-  const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
-  const keepAwakeWhileAgentsWork = signal<boolean>(DEFAULT_SETTINGS.keepAwakeWhileAgentsWork);
+  const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode);
+  const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SERVER_SETTINGS.defaultWorkspaceMode);
+  const fetchMs = signal(DEFAULT_SERVER_SETTINGS.automaticGitFetchInterval);
+  const fetchDraft = signal<number | null>(DEFAULT_SERVER_SETTINGS.automaticGitFetchInterval / 1000);
+  const autoTitleEnabled = signal<boolean>(DEFAULT_SERVER_SETTINGS.autoTitleEnabled);
+  const keepAwakeWhileAgentsWork = signal<boolean>(DEFAULT_SERVER_SETTINGS.keepAwakeWhileAgentsWork);
   const continueThreadsAfterServerUpdate = signal<boolean>(
-    DEFAULT_SETTINGS.continueThreadsAfterServerUpdate,
+    DEFAULT_SERVER_SETTINGS.continueThreadsAfterServerUpdate,
   );
-  const allowPeerClientPairing = signal<boolean>(DEFAULT_SETTINGS.allowPeerClientPairing);
+  const allowPeerClientPairing = signal<boolean>(DEFAULT_SERVER_SETTINGS.allowPeerClientPairing);
   const autoCompactThresholdTokens = signal<number | null>(
-    DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
+    DEFAULT_SERVER_SETTINGS.autoCompactThresholdTokens ?? null,
   );
   const autoCompactIdleMinutes = signal<number | null>(
-    DEFAULT_SETTINGS.autoCompactIdleMinutes ?? null,
+    DEFAULT_SERVER_SETTINGS.autoCompactIdleMinutes ?? null,
   );
   const customInstructions = signal("");
   const generalError = signal<string | null>(null);
@@ -542,6 +537,11 @@ export function SettingsPage(props: SettingsPageProps) {
     if (key === lastLoadKey) return;
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
+    generalSaveSeq += 1;
+    instructionsSaveSeq += 1;
+    pathsSaveSeq += 1;
+    instructionsSaving.set(false);
+    pathsSaving.set(false);
     scheduledTasks.editingId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -595,6 +595,36 @@ export function SettingsPage(props: SettingsPageProps) {
     lastAllSettingsKey = key;
     const ids = connectedEnvironments().map((entry) => entry.environmentId);
     void loadAllConnectedSettings(ids);
+  });
+
+  // Focus Settings search on Ctrl/Cmd+F or / when not editing an input.
+  effect(() => {
+    const handleFocusSearch = () => {
+      if (importSessionsOpen()) return;
+      if (cancelKeyRecording?.()) return;
+      if (isCompact() && mobileShowDetail()) {
+        mobileShowDetail.set(false);
+      }
+      setTimeout(() => {
+        try {
+          searchInputRef?.focus();
+        } catch {
+          // Ignore focus failures on headless hosts.
+        }
+      }, 0);
+    };
+    const unbindModF = keymap.bind("mod+f", handleFocusSearch, {
+      when: "notEditing",
+      repeat: false,
+    });
+    const unbindSlash = keymap.bind("/", handleFocusSearch, {
+      when: "notEditing",
+      repeat: false,
+    });
+    cleanup(() => {
+      unbindModF();
+      unbindSlash();
+    });
   });
 
   // Escape handler respecting active dialogs, recorders, guards, search clear, and theme preview.
@@ -948,79 +978,91 @@ export function SettingsPage(props: SettingsPageProps) {
       });
   };
 
+  const isSameEnvironment = (gen: number, envId: EnvironmentId | null) =>
+    envId !== null &&
+    shouldApplySettingsSaveToForm({
+      capturedGeneration: gen,
+      currentGeneration: loadGeneration,
+      capturedEnvironmentId: envId,
+      currentEnvironmentId: activeEnvironmentId(),
+    });
+
+  const recordMultiMachineSettings = (
+    gen: number,
+    savedByEnv: ReadonlyArray<{ targetId: EnvironmentId; saved: ServerSettings }>,
+    onActiveSaved?: (saved: ServerSettings) => void,
+  ) => {
+    settingsByEnv.update((prev) => {
+      const next = { ...prev };
+      for (const entry of savedByEnv) next[entry.targetId] = entry.saved;
+      return next;
+    });
+    const activeId = activeEnvironmentId();
+    if (gen !== loadGeneration || activeId === null) return;
+    const match = savedByEnv.find((entry) => entry.targetId === activeId);
+    if (match) {
+      settingsBase.set(match.saved);
+      onActiveSaved?.(match.saved);
+    }
+  };
+
   const saveGeneralDefaults = (patch?: Partial<ServerSettings>) => {
     const allMode = isAllMachinesEffective();
     const envId = activeEnvironmentId();
     if (!allMode && envId === null) return;
     const gen = loadGeneration;
     const seq = ++generalSaveSeq;
-    const sameEnvironment = () => gen === loadGeneration && envId === activeEnvironmentId();
+    const sameEnvironment = () => isSameEnvironment(gen, envId);
+    const defaultsSnapshot: Partial<ServerSettings> = {
+      defaultRuntimeMode: defaultRuntimeMode(),
+      defaultWorkspaceMode: defaultWorkspaceMode(),
+      autoTitleEnabled: autoTitleEnabled(),
+      keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
+      continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
+      allowPeerClientPairing: allowPeerClientPairing(),
+      automaticGitFetchInterval: fetchMs(),
+      autoCompactThresholdTokens: autoCompactThresholdTokens(),
+      autoCompactIdleMinutes: autoCompactIdleMinutes(),
+    };
+    const baseSnapshot = settingsBase();
+    const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
+    const allMap = allMode ? settingsByEnv() : {};
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
       if (seq !== generalSaveSeq) return;
       if (allMode && patch !== undefined) {
-        const targets = connectedEnvironments().map((entry) => entry.environmentId);
-        if (targets.length === 0) return;
-        const mapSnapshot = settingsByEnv();
-        const settled = await Promise.allSettled(
-          targets.map(async (targetId) => {
-            const baseline =
-              mapSnapshot[targetId] ?? (await props.registry.getServerSettings(targetId));
-            const saved = await props.registry.saveServerSettings(targetId, {
-              ...baseline,
-              ...patch,
-            });
-            return { targetId, saved };
-          }),
-        );
-        const failures: string[] = [];
-        settingsByEnv.update((prev) => {
-          const next = { ...prev };
-          for (let i = 0; i < settled.length; i++) {
-            const result = settled[i]!;
-            if (result.status === "fulfilled") {
-              next[result.value.targetId] = result.value.saved;
-              if (result.value.targetId === activeEnvironmentId()) {
-                settingsBase.set(result.value.saved);
-              }
-            } else {
-              failures.push(describeError(result.reason));
-            }
-          }
-          return next;
+        if (allTargets.length === 0) return;
+        const result = await saveSettingsPatchAcrossMachines({
+          registry: props.registry,
+          targets: allTargets,
+          baselineByEnv: allMap,
+          patch,
         });
-        if (seq === generalSaveSeq) {
-          if (failures.length > 0) {
-            generalError.set(
-              `Saved on ${settled.length - failures.length}/${settled.length} machines. ${failures[0]}`,
-            );
-          } else {
-            flashSavedPill();
-            toast.success(`Settings saved on ${settled.length} connected machines`);
-          }
+        recordMultiMachineSettings(gen, result.savedByEnv);
+        if (seq !== generalSaveSeq || gen !== loadGeneration) return;
+        if (result.failures.length > 0) {
+          generalError.set(
+            `Saved on ${result.savedByEnv.length}/${result.total} machines. ${result.failures[0]}`,
+          );
+        } else {
+          flashSavedPill();
+          toast.success(`Settings saved on ${result.total} connected machines`);
         }
         return;
       }
       if (envId === null || !sameEnvironment()) return;
       try {
-        const payload: ServerSettings = {
-          ...settingsBase(),
-          defaultRuntimeMode: defaultRuntimeMode(),
-          defaultWorkspaceMode: defaultWorkspaceMode(),
-          autoTitleEnabled: autoTitleEnabled(),
-          keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
-          continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
-          allowPeerClientPairing: allowPeerClientPairing(),
-          automaticGitFetchInterval: fetchMs(),
-          autoCompactThresholdTokens: autoCompactThresholdTokens(),
-          autoCompactIdleMinutes: autoCompactIdleMinutes(),
-        };
-        const saved = await props.registry.saveServerSettings(envId, payload);
+        const saved = await saveSettingsPatchOnEnvironment({
+          registry: props.registry,
+          environmentId: envId,
+          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
+          patch: defaultsSnapshot,
+        });
+        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
-        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (seq === generalSaveSeq) {
           flashSavedPill();
           toast.success("Settings saved");
@@ -1052,75 +1094,67 @@ export function SettingsPage(props: SettingsPageProps) {
     const allMode = isAllMachinesEffective();
     const envId = activeEnvironmentId();
     if ((!allMode && envId === null) || instructionsSaving()) return;
+    const gen = loadGeneration;
     const seq = ++instructionsSaveSeq;
+    const sameEnvironment = () => isSameEnvironment(gen, envId);
+    const normalized = normalizeOptionalString(customInstructions());
+    const baseSnapshot = settingsBase();
+    const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
+    const allMap = allMode ? settingsByEnv() : {};
     instructionsSaving.set(true);
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
-      const normalized = normalizeOptionalString(customInstructions());
       try {
         if (allMode) {
-          const targets = connectedEnvironments().map((entry) => entry.environmentId);
-          const mapSnapshot = settingsByEnv();
-          const settled = await Promise.allSettled(
-            targets.map(async (targetId) => {
-              const baseline =
-                mapSnapshot[targetId] ?? (await props.registry.getServerSettings(targetId));
-              const saved = await props.registry.saveServerSettings(targetId, {
-                ...baseline,
-                customInstructions: normalized,
-              });
-              return { targetId, saved };
-            }),
-          );
-          const failures: string[] = [];
-          settingsByEnv.update((prev) => {
-            const next = { ...prev };
-            for (const result of settled) {
-              if (result.status === "fulfilled") {
-                next[result.value.targetId] = result.value.saved;
-                if (result.value.targetId === activeEnvironmentId()) {
-                  settingsBase.set(result.value.saved);
-                  customInstructions.set(result.value.saved.customInstructions ?? "");
-                }
-              } else {
-                failures.push(describeError(result.reason));
-              }
-            }
-            return next;
+          const result = await saveSettingsPatchAcrossMachines({
+            registry: props.registry,
+            targets: allTargets,
+            baselineByEnv: allMap,
+            patch: { customInstructions: normalized },
           });
-          if (seq === instructionsSaveSeq) {
-            if (failures.length > 0) {
-              generalError.set(
-                `Saved instructions on ${settled.length - failures.length}/${settled.length} machines. ${failures[0]}`,
-              );
-            } else {
-              generalSuccess.set(`Custom instructions saved on ${settled.length} machines.`);
-              flashSavedPill();
-              toast.success("Custom instructions saved on all machines");
+          recordMultiMachineSettings(gen, result.savedByEnv, (saved) => {
+            if (seq === instructionsSaveSeq) {
+              customInstructions.set(saved.customInstructions ?? "");
             }
+          });
+          if (seq !== instructionsSaveSeq || gen !== loadGeneration) return;
+          if (result.failures.length > 0) {
+            generalError.set(
+              `Saved instructions on ${result.savedByEnv.length}/${result.total} machines. ${result.failures[0]}`,
+            );
+          } else {
+            generalSuccess.set(`Custom instructions saved on ${result.total} machines.`);
+            flashSavedPill();
+            toast.success("Custom instructions saved on all machines");
           }
           return;
         }
         if (envId === null) return;
-        const payload: ServerSettings = {
-          ...settingsBase(),
-          customInstructions: normalized,
-        };
-        const saved = await props.registry.saveServerSettings(envId, payload);
-        settingsBase.set(saved);
+        const saved = await saveSettingsPatchOnEnvironment({
+          registry: props.registry,
+          environmentId: envId,
+          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
+          patch: { customInstructions: normalized },
+        });
         settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
-        customInstructions.set(saved.customInstructions ?? "");
+        if (!sameEnvironment()) return;
+        settingsBase.set(saved);
         if (seq === instructionsSaveSeq) {
+          customInstructions.set(saved.customInstructions ?? "");
           generalSuccess.set("Custom instructions saved.");
           flashSavedPill();
           toast.success("Custom instructions saved");
         }
       } catch (error) {
-        if (seq === instructionsSaveSeq) generalError.set(describeError(error));
+        if (seq === instructionsSaveSeq && sameEnvironment()) {
+          generalError.set(describeError(error));
+        }
       } finally {
-        if (seq === instructionsSaveSeq) instructionsSaving.set(false);
+        if (seq === instructionsSaveSeq && (allMode ? gen === loadGeneration : sameEnvironment())) {
+          instructionsSaving.set(false);
+        }
       }
     });
   };
@@ -1165,35 +1199,48 @@ export function SettingsPage(props: SettingsPageProps) {
   const saveProviderPaths = () => {
     const envId = activeEnvironmentId();
     if (envId === null || pathsSaving()) return;
+    const gen = loadGeneration;
     const seq = ++pathsSaveSeq;
+    const sameEnvironment = () => isSameEnvironment(gen, envId);
+    const baseSnapshot = settingsBase();
+    const pathsSnapshot: Partial<ServerSettings> = {
+      piBin: normalizeOptionalString(piBin()),
+      codexBin: normalizeOptionalString(codexBin()),
+      agyBin: normalizeOptionalString(agyBin()),
+      agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
+    };
     pathsSaving.set(true);
     pathsError.set(null);
     pathsSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
       try {
-        const payload: ServerSettings = {
-          ...settingsBase(),
-          piBin: normalizeOptionalString(piBin()),
-          codexBin: normalizeOptionalString(codexBin()),
-          agyBin: normalizeOptionalString(agyBin()),
-          agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
-        };
-        const saved = await props.registry.saveServerSettings(envId, payload);
+        const saved = await saveSettingsPatchOnEnvironment({
+          registry: props.registry,
+          environmentId: envId,
+          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
+          patch: pathsSnapshot,
+        });
+        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
+        if (!sameEnvironment()) return;
         settingsBase.set(saved);
-        piBin.set(saved.piBin ?? "");
-        codexBin.set(saved.codexBin ?? "");
-        agyBin.set(saved.agyBin ?? "");
-        agyGeminiDir.set(saved.agyGeminiDir ?? "");
         if (seq === pathsSaveSeq) {
+          piBin.set(saved.piBin ?? "");
+          codexBin.set(saved.codexBin ?? "");
+          agyBin.set(saved.agyBin ?? "");
+          agyGeminiDir.set(saved.agyGeminiDir ?? "");
           pathsSuccess.set("Provider paths saved.");
           flashSavedPill();
           toast.success("Provider paths saved");
         }
       } catch (error) {
-        if (seq === pathsSaveSeq) pathsError.set(describeError(error));
+        if (seq === pathsSaveSeq && sameEnvironment()) {
+          pathsError.set(describeError(error));
+        }
       } finally {
-        if (seq === pathsSaveSeq) pathsSaving.set(false);
+        if (seq === pathsSaveSeq && sameEnvironment()) {
+          pathsSaving.set(false);
+        }
       }
     });
   };
@@ -1672,7 +1719,7 @@ export function SettingsPage(props: SettingsPageProps) {
     >
       {/* Top workspace header */}
       <View
-        class="h-12 shrink-0 flex-row items-center justify-between gap-3 border-b border-border/70 px-4"
+        class="h-12 shrink-0 flex-row items-center justify-between gap-3 border-b border-border/50 px-4"
         style={{
           paddingLeft: (props.titleBarLeftInset ?? 0) + 12,
           paddingRight: (props.titleBarRightInset ?? 0) + 16,

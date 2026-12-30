@@ -153,7 +153,7 @@ export function SettingsScopeBanner(props: {
   return (
     <View
       testID="settings-scope-banner"
-      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5"
+      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 bg-muted/25 px-3.5 py-2.5"
     >
       <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
         {isAllMachines

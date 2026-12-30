@@ -22,7 +22,6 @@ import {
   FieldDescription,
   FieldLabel,
   Input,
-  Select,
   Separator,
   Spinner,
   toast,
@@ -44,7 +43,7 @@ import {
   shouldReusePendingAttempt,
 } from "./AddProjectDialog";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiSelect } from "./primitives";
 import {
   decodeModelValue,
   describeError,
@@ -58,10 +57,10 @@ export const PROJECT_TITLE_MAX_LENGTH = 120;
 const DEFAULT_OVERRIDE_VALUE = "__default__";
 
 const SHADCN_INPUT_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 const SHADCN_INPUT_INVALID_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
+  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
 
 export interface ProjectProfileValidation {
   readonly ok: boolean;
@@ -311,7 +310,7 @@ function ProjectFolders(props: {
   }
 
   return (
-    <Card class="gap-0 overflow-hidden pb-0">
+    <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none">
       <CardHeader
         action={
           <CardAction>
@@ -333,7 +332,7 @@ function ProjectFolders(props: {
       </CardHeader>
       <If when={error()}>{(message) => (
         <View>
-          <Separator />
+          <Separator class="bg-border/50" />
           <CardContent class="py-4" role="alert">
             <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
               <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
@@ -344,7 +343,7 @@ function ProjectFolders(props: {
       )}</If>
       <If when={result()}>{(data) => (
         <View>
-          <Separator />
+          <Separator class="bg-border/50" />
           <CardContent class="gap-3 py-4" testID="settings-project-folders">
             <Text class="text-xs text-muted-foreground">
               {`${data().isGitRepository ? "Git repository" : "Folder"} · ${data().folders.length} nested folders${data().folders.length === 128 ? " (scan limit)" : ""}`}
@@ -371,7 +370,7 @@ function ProfileCard(props: {
   children?: JSX.Element;
 }) {
   return (
-    <Card class="gap-0 overflow-hidden pb-0">
+    <Card class="gap-0 overflow-hidden border border-border/50 bg-card/50 pb-0 shadow-none">
       <If when={props.title}>
         {(title) => (
           <View>
@@ -384,7 +383,7 @@ function ProfileCard(props: {
                 {(description) => <CardDescription description={description()} />}
               </If>
             </CardHeader>
-            <Separator />
+            <Separator class="bg-border/50" />
           </View>
         )}
       </If>
@@ -1169,7 +1168,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                 return (
                                   <View>
                                     <If when={index() > 0}>
-                                      <Separator />
+                                      <Separator class="bg-border/50" />
                                     </If>
                                     <BaseButton
                                       onPress={() => openProjectDetail(project().id)}
@@ -1337,7 +1336,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           </If>
                         </ProfileRow>
 
-                        <Separator />
+                        <Separator class="bg-border/50" />
 
                         <ProfileRow
                           title="Workspace path"
@@ -1369,7 +1368,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           }
                         />
 
-                        <Separator />
+                        <Separator class="bg-border/50" />
 
                         <ProfileRow
                           title="Project ID"
@@ -1399,7 +1398,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           }
                         />
 
-                        <Separator />
+                        <Separator class="bg-border/50" />
 
                         <ProfileRow
                           title="Default model"
@@ -1421,7 +1420,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   testID="settings-project-default-model-reset"
                                 />
                               </If>
-                              <Select
+                              <UiSelect
                                 items={defaultModelItems()}
                                 value={defaultModelValue()}
                                 disabled={isModelSaving()}
@@ -1458,27 +1457,27 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           value={project().archivedAt !== null ? "Archived" : "Active"}
                           testID="settings-project-meta-status"
                         />
-                        <Separator />
+                        <Separator class="bg-border/50" />
                         <MetadataReadonlyRow
                           label="Threads"
                           value={`${threadCountForProject(project().id)}`}
                           mono
                           testID="settings-project-meta-threads"
                         />
-                        <Separator />
+                        <Separator class="bg-border/50" />
                         <MetadataReadonlyRow
                           label="Created"
                           value={formatProjectTimestamp(project().createdAt)}
                           testID="settings-project-meta-created"
                         />
-                        <Separator />
+                        <Separator class="bg-border/50" />
                         <MetadataReadonlyRow
                           label="Updated"
                           value={formatProjectTimestamp(project().updatedAt)}
                           testID="settings-project-meta-updated"
                         />
                         <If when={project().archivedAt !== null}>
-                          <Separator />
+                          <Separator class="bg-border/50" />
                           <MetadataReadonlyRow
                             label="Archived"
                             value={formatProjectTimestamp(project().archivedAt)}
@@ -1541,7 +1540,10 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
               </If>
             }
           >
-            <Card testID="settings-project-unavailable">
+            <Card
+              testID="settings-project-unavailable"
+              class="border border-border/50 bg-card/50 shadow-none"
+            >
               <CardHeader>
                 <CardTitle title="This project is no longer available" />
                 <CardDescription

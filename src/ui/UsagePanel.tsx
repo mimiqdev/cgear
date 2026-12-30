@@ -196,7 +196,10 @@ function KpiCard(props: {
   testID?: string;
 }) {
   return (
-    <Card class="flex-1 min-w-0 gap-2 py-3.5" testID={props.testID}>
+    <Card
+      class="flex-1 min-w-0 gap-2 border border-border/50 bg-card/50 py-3.5 shadow-none"
+      testID={props.testID}
+    >
       <CardHeader class="px-4 pb-0">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="text-xs font-medium text-muted-foreground">{props.title}</Text>
@@ -612,7 +615,10 @@ export function UsagePanel(props: UsagePanelProps) {
             </View>
 
             {/* Daily Activity */}
-            <Card class="gap-3 py-4" testID="usage-daily-card">
+            <Card
+              class="gap-3 border border-border/50 bg-card/50 py-4 shadow-none"
+              testID="usage-daily-card"
+            >
               <CardHeader class="px-4 pb-0">
                 <CardTitle class="text-sm font-medium">Daily Activity</CardTitle>
                 <CardDescription class="text-xs">
@@ -691,7 +697,10 @@ export function UsagePanel(props: UsagePanelProps) {
             </Card>
 
             {/* By Model DataTable */}
-            <Card class="gap-3 py-4" testID="usage-models-card">
+            <Card
+              class="gap-3 border border-border/50 bg-card/50 py-4 shadow-none"
+              testID="usage-models-card"
+            >
               <CardHeader class="px-4 pb-0">
                 <CardTitle class="text-sm font-medium">By Model</CardTitle>
                 <CardDescription class="text-xs">
@@ -716,7 +725,7 @@ export function UsagePanel(props: UsagePanelProps) {
               </CardHeader>
               <CardContent class="gap-3 px-4 pt-0">
                 <View
-                  class="overflow-hidden rounded-md border border-border"
+                  class="overflow-hidden rounded-md border border-border/50"
                   style={{ height: tableHeightForRows(modelTableData().length) }}
                 >
                   <DataTable
@@ -746,7 +755,7 @@ export function UsagePanel(props: UsagePanelProps) {
                 {/* Inline Custom Rate Editor */}
                 <If when={editorOpen()}>
                   <View
-                    class="gap-3 rounded-lg border border-border bg-muted/25 p-3.5"
+                    class="gap-3 rounded-lg border border-border/50 bg-muted/20 p-3.5"
                     testID="usage-rate-editor"
                   >
                     <View class="flex-row items-center justify-between gap-2">
@@ -900,7 +909,10 @@ export function UsagePanel(props: UsagePanelProps) {
             </Card>
 
             {/* By Project DataTable */}
-            <Card class="gap-3 py-4" testID="usage-projects-card">
+            <Card
+              class="gap-3 border border-border/50 bg-card/50 py-4 shadow-none"
+              testID="usage-projects-card"
+            >
               <CardHeader class="px-4 pb-0">
                 <CardTitle class="text-sm font-medium">By Project</CardTitle>
                 <CardDescription class="text-xs">
@@ -909,7 +921,7 @@ export function UsagePanel(props: UsagePanelProps) {
               </CardHeader>
               <CardContent class="px-4 pt-0">
                 <View
-                  class="overflow-hidden rounded-md border border-border"
+                  class="overflow-hidden rounded-md border border-border/50"
                   style={{ height: tableHeightForRows(projectTableData().length) }}
                 >
                   <DataTable

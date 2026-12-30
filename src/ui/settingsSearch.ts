@@ -704,6 +704,20 @@ function titleMatchRank(title: string, query: string, tokens: readonly string[])
   return tokens.every((token) => title.includes(token)) ? 2 : 0;
 }
 
+export function filterAvailableSettingsSearchItems(
+  items: readonly SettingsSearchItem[],
+  availability: {
+    readonly desktopUpdates: boolean;
+    readonly localServer: boolean;
+  },
+): SettingsSearchItem[] {
+  return items.filter((item) => {
+    if (item.id === "desktop-updates" && !availability.desktopUpdates) return false;
+    if (item.id === "local-server" && !availability.localServer) return false;
+    return true;
+  });
+}
+
 export function searchSettingsItems(
   query: string,
   items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS,
