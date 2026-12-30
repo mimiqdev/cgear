@@ -246,10 +246,13 @@ test("handleMarkdownFileLink rejects unsafe URLs and resolves relative file link
 
 import { filesContextStorageKey } from "./filesSelection";
 
-test("filesContextStorageKey scopes persisted drafts by effective projectId", () => {
+test("filesContextStorageKey preserves 2-part keys for ordinary threads and scopes Topic Leads by projectId", () => {
   const keyA = filesContextStorageKey("env-1", "th-lead", "proj-a");
   const keyB = filesContextStorageKey("env-1", "th-lead", "proj-b");
+  const keyNull = filesContextStorageKey("env-1", "th-lead", null);
   const keyLegacy = filesContextStorageKey("env-1", "th-lead");
+  expect(keyNull).toBe(keyLegacy);
+  expect(keyNull).toBe('cgear.files.session.["env-1","th-lead"]');
   expect(keyA).not.toBe(keyB);
   expect(keyA).not.toBe(keyLegacy);
   expect(keyB).not.toBe(keyLegacy);

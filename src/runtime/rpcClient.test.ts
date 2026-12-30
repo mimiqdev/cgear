@@ -868,6 +868,37 @@ test("git, diff, commits, stacked action, and PR CI runtime helpers", async () =
       fetchedAt: "2026-12-25T00:00:00Z",
     });
     expect(registry.getThreadPullRequest("env-lead", "th-lead")?.branch).toBe("lead-ws-updated");
+
+    // Switching primary project p1 -> p2 isolates PR cache slots and discards stale in-flight reads.
+    let resolveStaleP1!: (value: Response) => void;
+    const staleP1 = new Promise<Response>((resolve) => {
+      resolveStaleP1 = resolve;
+    });
+    const savedFetch2 = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      if (String(input).includes("/threads/th-lead/pull-request")) return staleP1;
+      return savedFetch2(input);
+    };
+    const pendingP1 = registry.fetchThreadPullRequest("env-lead", "th-lead", true);
+    const currentTopic = leadStore.topics()[0]!;
+    leadStore.topics.set([
+      {
+        ...currentTopic,
+        projects: [{ topicId: "topic-1", projectId: "p2", isPrimary: true, note: "", addedAt: "2026-12-23T00:00:00Z" }],
+        revision: 2,
+      },
+    ]);
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
+    resolveStaleP1(
+      new Response(JSON.stringify({ branch: "stale-p1", fetchedAt: "2026-12-26T00:00:00Z" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await pendingP1;
+    globalThis.fetch = savedFetch2;
+    expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
+
     await registry.forgetEnvironment("env-lead");
     expect(registry.getThreadPullRequest("env-lead", "th-lead")).toBe(null);
 

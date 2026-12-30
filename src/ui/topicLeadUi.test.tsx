@@ -50,8 +50,16 @@ describe("Topic Lead UI polish", () => {
       await app.waitUntil(() => (app.texts("id:recorded-calls")[0] ?? "").includes("http:listFiles"));
       await app.press("id:tab-terminal");
       await app.waitUntil(() => !app.shows("id:terminal-topic-unbound-empty"));
-      await app.waitUntil(() => (app.texts("id:recorded-calls")[0] ?? "").includes("http:listTerminals"));
+      await app.waitUntil(() =>
+        (app.texts("id:recorded-calls")[0] ?? "").includes("attachTerminal:term-a"),
+      );
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
+
+      // Switching primary project A -> B resets TerminalTab and never auto-attaches A's PTY.
+      await app.press("id:set-primary-b");
+      await app.waitUntil(() => (app.texts("id:recorded-calls")[0] ?? "").includes("http:listTerminals"));
+      await app.wait(150);
+      expect((app.texts("id:recorded-calls")[0] ?? "").includes("attachTerminal:term-a")).toBe(false);
 
       // Unbound Topic Lead (0 bound projects) hides branch toolbar, shows clean guidance, and makes zero requests.
       await app.press("id:tab-changes");

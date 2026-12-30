@@ -119,6 +119,15 @@ const PROJECTS: ProjectShell[] = [
     createdAt: "2026-12-26T10:00:00Z",
     updatedAt: "2026-12-26T10:00:00Z",
   },
+  {
+    id: "proj-user-2" as ProjectId,
+    title: "other-repo",
+    workspaceRoot: "/repo/other",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+  },
 ];
 
 function makeThread(
@@ -171,7 +180,7 @@ const THREADS: ThreadShell[] = [
     LEAD_THREAD_ID,
     SCRATCH_PROJECT_ID,
     "Very Long Topic Lead Coordination Title For Narrow Three Pane Layout Verification",
-    { status: "running" },
+    { status: "running", workspace: undefined },
   ),
   makeThread(WORKER_THREAD_ID, USER_PROJECT_ID, "Worker: Implement API", {
     attachedTopicId: TOPIC.id,
@@ -313,10 +322,21 @@ export default function TopicLeadUiFixture() {
   };
   registry.listTerminals = async () => {
     recordCall("http:listTerminals");
-    return [];
+    return [
+      {
+        id: "term-a" as never,
+        threadId: LEAD_THREAD_ID,
+        cwd: "/repo/mmq-studio",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+        running: true,
+        createdAt: "2026-12-26T10:00:00Z",
+      },
+    ];
   };
-  registry.attachTerminal = async () => {
-    recordCall("http:attachTerminal");
+  registry.attachTerminal = async (_env, _tid, id) => {
+    recordCall(`attachTerminal:${id}`);
     return undefined;
   };
   registry.fetchThreadPullRequest = async () => {
@@ -392,6 +412,21 @@ export default function TopicLeadUiFixture() {
     ]);
   };
 
+  const setPrimaryProject = (projectId: ProjectId) => {
+    counts.set([]);
+    const current = store.topics()[0]!;
+    store.topics.set([
+      {
+        ...current,
+        projects: (current.projects ?? []).map((b) => ({
+          ...b,
+          isPrimary: b.projectId === projectId,
+        })),
+        revision: current.revision + 1,
+      },
+    ]);
+  };
+
   return (
     <View class="h-full w-full flex-col bg-background">
       <View class="flex-row flex-wrap gap-2 border-b border-border p-1">
@@ -406,6 +441,14 @@ export default function TopicLeadUiFixture() {
         </View>
         <View role="button" focusable testID="set-lead-bound" onPress={() => setLeadBound(true)}>
           <Text class="text-xs">Bind</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="set-primary-b"
+          onPress={() => setPrimaryProject("proj-user-2" as ProjectId)}
+        >
+          <Text class="text-xs">PrimaryB</Text>
         </View>
         <View role="button" focusable testID="switch-worker" onPress={() => selectMode("worker")}>
           <Text class="text-xs">Worker</Text>

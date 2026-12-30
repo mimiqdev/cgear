@@ -2100,15 +2100,33 @@ export class ClientRegistry {
 
   // --- VCS and checkpoints -------------------------------------------------
 
+  private pullRequestCacheKey(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): string {
+    const store = this.connections.get(environmentId)?.store;
+    const topic = store?.getTopicByLeadThreadId(threadId) ?? null;
+    if (topic === null) {
+      return JSON.stringify([environmentId, threadId]);
+    }
+    const projects = store?.projects() ?? [];
+    const bindings = topic.projects ?? [];
+    const isKnown = (pid: ProjectId) => projects.length === 0 || projects.some((p) => p.id === pid);
+    const primary = bindings.find((b) => b.isPrimary && isKnown(b.projectId));
+    const effectiveProjectId =
+      primary?.projectId ?? bindings.find((b) => isKnown(b.projectId))?.projectId ?? null;
+    return JSON.stringify([environmentId, threadId, effectiveProjectId]);
+  }
+
   getThreadPullRequest(
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ): ThreadPullRequestSnapshot | null {
-    return this.pullRequestsByThread()[JSON.stringify([environmentId, threadId])] ?? null;
+    return this.pullRequestsByThread()[this.pullRequestCacheKey(environmentId, threadId)] ?? null;
   }
 
   clearThreadPullRequest(environmentId: EnvironmentId, threadId: ThreadId): void {
-    const key = JSON.stringify([environmentId, threadId]);
+    const key = this.pullRequestCacheKey(environmentId, threadId);
     this.prReads.delete(key);
     this.pullRequestsByThread.update((current) => {
       if (!(key in current)) return current;
@@ -2119,8 +2137,8 @@ export class ClientRegistry {
   }
 
   applyPullRequestStatus(environmentId: EnvironmentId, threadId: ThreadId, snapshot: ThreadPullRequestSnapshot) {
-    const key = JSON.stringify([environmentId, threadId]);
-    const current = this.getThreadPullRequest(environmentId, threadId);
+    const key = this.pullRequestCacheKey(environmentId, threadId);
+    const current = this.pullRequestsByThread()[key] ?? null;
     // A checkout clears this slot until its new HTTP read returns. Never replay the old branch.
     if (!current || Date.parse(snapshot.fetchedAt) <= Date.parse(current.fetchedAt)) return;
     if (snapshot.error && current.pullRequest && current.branch === snapshot.branch) return;
@@ -2134,7 +2152,7 @@ export class ClientRegistry {
     signal?: AbortSignal,
   ): Promise<ThreadPullRequestSnapshot> {
     const connection = this.requireConnection(environmentId);
-    const key = JSON.stringify([environmentId, threadId]);
+    const key = this.pullRequestCacheKey(environmentId, threadId);
     const read = {};
     this.prReads.set(key, read);
     const snapshot = await fetchThreadPullRequestHttp(
@@ -2147,9 +2165,10 @@ export class ClientRegistry {
     if (
       !signal?.aborted &&
       this.prReads.get(key) === read &&
-      this.connections.get(environmentId) === connection
+      this.connections.get(environmentId) === connection &&
+      this.pullRequestCacheKey(environmentId, threadId) === key
     ) {
-      const current = this.getThreadPullRequest(environmentId, threadId);
+      const current = this.pullRequestsByThread()[key] ?? null;
       if (current && Date.parse(current.fetchedAt) > Date.parse(snapshot.fetchedAt)) return current;
       this.pullRequestsByThread.update((current) => ({
         ...current,

@@ -186,9 +186,13 @@ export function FilesTab(props: FilesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
+    const topicLead = isTopicLead();
     const effectivePid = effectiveProjectId();
+    // Preserve legacy 2-part draft storage keys for ordinary/Worker threads;
+    // only Topic Lead threads (projectId === null) scope by effectiveProjectId.
+    const storageProjectId = topicLead ? effectivePid : null;
     const unbound = needsBoundProject();
-    const contextKey = JSON.stringify([env, tid, effectivePid, unbound]);
+    const contextKey = JSON.stringify([env, tid, storageProjectId, unbound]);
     if (contextKey === lastContext) return;
     const focusWasEditor = editor.isEditorFocused();
     editor.captureCurrentFileState();
@@ -199,14 +203,14 @@ export function FilesTab(props: FilesTabProps) {
     tree.reset();
     search.reset();
     lastRequestedPath = null;
-    editor.beginContext(env ?? "", tid ?? "", effectivePid);
+    editor.beginContext(env ?? "", tid ?? "", storageProjectId);
     sessionEnv = env ?? "";
     sessionTid = tid ?? "";
-    sessionProjectId = effectivePid;
+    sessionProjectId = storageProjectId;
     sessionNeedsBoundProject = unbound;
     if (env !== null && tid !== null && !unbound) {
       void tree.loadDirectory(env, tid, null);
-      untracked(() => restoreView(env, tid, effectivePid));
+      untracked(() => restoreView(env, tid, storageProjectId));
       editor.restoreLastOpenedFile(env, tid, contextEpoch, {
         focusEditor: focusWasEditor,
         hasRequestedFile: () => (props.requestedFilePath ?? null) !== null,

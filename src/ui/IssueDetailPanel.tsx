@@ -170,6 +170,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         : "";
     untracked(() => {
       if (key === "") {
+        fetchSeq += 1;
         detail.set(null);
         error.set(null);
         loading.set(false);
@@ -183,7 +184,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     const env = envId();
     const tid = threadId();
     const link = matchingLink();
-    if (!env || !tid || !link || unlinking()) return;
+    if (!env || !tid || !link || unlinking() || needsBoundProject()) return;
     unlinking.set(true);
     error.set(null);
     try {
@@ -209,7 +210,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     const tid = threadId();
     const d = detail();
     const body = commentDraft().trim();
-    if (!env || !tid || !d || body === "" || commenting() || !d.writable) return;
+    if (!env || !tid || !d || body === "" || commenting() || !d.writable || needsBoundProject()) return;
     commenting.set(true);
     commentError.set(null);
     try {
@@ -362,7 +363,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         </View>
       </If>
 
-      <If when={detail()}>
+      <If when={needsBoundProject() ? null : detail()}>
         {(d) => (
           <Scroll class="flex-1 min-h-0">
             <View class="gap-3 p-3">
@@ -434,7 +435,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                         </HoverButton>
                       }
                     />
-                    <If when={matchingLink() !== null}>
+                    <If when={!needsBoundProject() && matchingLink() !== null}>
                       <UiTooltip
                         text="Unlink issue from thread"
                         side="bottom"
@@ -571,7 +572,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                   )}
                 </Each>
 
-                <If when={d().writable}>
+                <If when={!needsBoundProject() && d().writable}>
                   <View class="gap-1.5 pt-1">
                     <Input
                       value={commentDraft()}

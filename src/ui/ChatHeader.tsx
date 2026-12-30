@@ -543,10 +543,13 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const env = props.registry.activeEnvironmentId();
     const tid = props.registry.activeThreadId();
+    const _pid = effectiveProjectId();
     const streams = store()?.pullRequestStreams;
     if (!streams || !env || !tid || needsBoundProject() || lifecycle() === "background" || !remoteAvailable()) return;
     cleanup(streams.watch(tid, snapshot => {
-      if (snapshot) props.registry.applyPullRequestStatus(env, tid, snapshot);
+      if (snapshot && effectiveProjectId() === _pid) {
+        props.registry.applyPullRequestStatus(env, tid, snapshot);
+      }
     }));
   });
 
