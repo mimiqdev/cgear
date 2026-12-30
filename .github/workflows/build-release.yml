@@ -85,11 +85,12 @@ jobs:
 
       - name: Install clang for Web WASM build
         run: |
-          if ! command -v clang >/dev/null 2>&1; then
+          if ! command -v clang >/dev/null 2>&1 || ! command -v llvm-ar >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y clang
+            sudo apt-get install -y clang llvm
           fi
           clang --version
+          llvm-ar --version
 
       - name: Install NSH CLI
         env:
