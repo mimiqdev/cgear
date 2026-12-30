@@ -35,7 +35,7 @@ import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
 import { SubagentStatusBar } from "./SubagentStatusBar";
 import { Timeline, type TimelineJumpTarget } from "./Timeline";
 import type { JumpRequest } from "./jumpRequest";
-import { UiIcon, type IconName } from "./icons";
+import { UiIcon, type IconName, HoverButton } from "./icons";
 import {
   describeError,
   dispatchChecked,
@@ -145,7 +145,7 @@ function FocusableIconButton(props: {
     <Tooltip
       side="bottom"
       trigger={
-        <Button
+        <HoverButton
           variant="ghost"
           size="icon-xs"
           disabled={props.disabled}
@@ -166,7 +166,7 @@ function FocusableIconButton(props: {
                 : "size-3 shrink-0 tint-muted-foreground"
             }
           />
-        </Button>
+        </HoverButton>
       }
     >
       <TooltipContent text={props.accessibilityLabel} />

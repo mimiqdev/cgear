@@ -1,6 +1,6 @@
 import { cleanup, computed, effect, keymap, signal, Storage, Text, View } from "nsh";
 import { Popover, Progress } from "nsh/base";
-import { Badge, Button, Separator } from "nsh-shadcn";
+import { Badge, Separator } from "nsh-shadcn";
 
 import type { EnvironmentId, HostPressure, HostResourceSample } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -32,7 +32,7 @@ import {
   type HostPressureDismissal,
   type StrainedHostMachine,
 } from "./hostPressureLogic";
-import { UiIcon, type IconName } from "./icons";
+import { UiIcon, type IconName, HoverButton, HoverView } from "./icons";
 import { UiTooltip } from "./primitives";
 
 // Upstream reference: /tmp/t3code@739704f1
@@ -391,7 +391,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
               margin={8}
               popupClass="w-80 overflow-hidden rounded-xl border border-border/80 bg-popover p-3 text-popover-foreground shadow-xl"
               trigger={
-                <View
+                <HoverView
                   role="button"
                   focusable
                   testID="sidebar-host-pressure-trigger"
@@ -411,7 +411,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                         : "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
                     }
                   />
-                </View>
+                </HoverView>
               }
             >
               <View class="gap-2.5" testID="sidebar-host-pressure-popover">
@@ -428,7 +428,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                   </Text>
                   <View class="-mx-1 gap-0.5">
                     <If when={showUntilClear()}>
-                      <Button
+                      <HoverButton
                         size="sm"
                         variant="ghost"
                         label="Until it clears"
@@ -438,7 +438,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                         testID="host-pressure-hide-until-clear"
                       />
                     </If>
-                    <Button
+                    <HoverButton
                       size="sm"
                       variant="ghost"
                       label="For 1 hour"
@@ -447,7 +447,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                       onPress={() => handleDismiss("hide_1h")}
                       testID="host-pressure-hide-1h"
                     />
-                    <Button
+                    <HoverButton
                       size="sm"
                       variant="ghost"
                       label="Until tomorrow"

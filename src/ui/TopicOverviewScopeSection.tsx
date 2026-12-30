@@ -16,7 +16,7 @@ import type {
   TopicProjectBinding,
   TopicShell,
 } from "../contracts";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import { buildAutoTurnBudgetItems, isTopicArchived } from "./topicOverviewHelpers";
 import {
@@ -566,7 +566,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
               Start a fresh Lead session epoch while preserving Topic Brief and Memory.
             </Text>
           </View>
-          <Button
+          <HoverButton
             variant="outline"
             size="xs"
             leading={<UiIcon name="rotateCcw" class="size-3 shrink-0 tint-foreground" />}
@@ -589,7 +589,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                 : "Write Topic Brief and Memory snapshot to the primary bound project."}
             </Text>
           </View>
-          <Button
+          <HoverButton
             variant="outline"
             size="xs"
             leading={<UiIcon name="download" class="size-3 shrink-0 tint-foreground" />}
@@ -623,7 +623,7 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           <If
             when={archived()}
             else={
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
                 leading={<UiIcon name="archive" class="size-3 shrink-0 tint-foreground" />}

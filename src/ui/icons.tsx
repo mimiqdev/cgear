@@ -1,5 +1,5 @@
-import type { Accessor, MotionSpec, StyleProp, ViewStyle } from "nsh";
-import { cleanup, createMotion, effect, Image, reduceMotion, signal, View } from "nsh";
+import type { Accessor, JSX, MotionSpec, StyleProp, ViewProps, ViewStyle } from "nsh";
+import { cleanup, context, createMotion, effect, Image, reduceMotion, signal, View } from "nsh";
 import {
   Activity,
   Archive,
@@ -102,7 +102,7 @@ import {
   Wrench,
   X,
 } from "kubai-icons-nsh/line";
-import { Button } from "nsh-shadcn";
+import { Button, DropdownMenuTrigger } from "nsh-shadcn";
 import {
   buildRotateSpringSpec,
   firstNumericKeyframeValue,
@@ -300,8 +300,132 @@ export interface UiIconProps {
   motion?: IconMotionPreset;
   rotateDeg?: number | Accessor<number>;
   recycleKey?: string | Accessor<string>;
-  /** Opt in to native Kubai hover motion (used by interactive buttons); defaults to calm/static. */
+  /** Override inherited interactive hover motion. Defaults to the nearest `IconHoverScope`, or calm/static outside one. */
   hover?: boolean;
+}
+
+const IconHoverContext = context<Accessor<boolean>>(() => false);
+
+function resolveBool(value: boolean | Accessor<boolean> | undefined): boolean {
+  if (value === undefined) return false;
+  return typeof value === "function" ? value() : value;
+}
+
+export interface IconHoverScopeProps {
+  hover: boolean | Accessor<boolean>;
+  children?: JSX.Element;
+}
+
+/** Propagates an interactive control's hover state to descendant `UiIcon`s. */
+export function IconHoverScope(props: IconHoverScopeProps) {
+  return (
+    <IconHoverContext.Provider value={() => resolveBool(props.hover)}>
+      {props.children}
+    </IconHoverContext.Provider>
+  );
+}
+
+/** Reads the nearest `IconHoverScope` hover state (`() => false` outside any scope). */
+export function useIconHover(): Accessor<boolean> {
+  return IconHoverContext();
+}
+
+/** Resolves effective Kubai hover: explicit `motion` suppresses hover, explicit `hover` overrides inherited scope. */
+export function resolveEffectiveIconHover(
+  explicitHover: boolean | undefined,
+  motion: IconMotionPreset | undefined,
+  inheritedHover: boolean,
+): boolean {
+  if (motion !== undefined) return false;
+  if (explicitHover !== undefined) return explicitHover;
+  return inheritedHover;
+}
+
+export interface IconHoverState {
+  readonly hovered: Accessor<boolean>;
+  readonly onMouseEnter: () => void;
+  readonly onMouseLeave: () => void;
+}
+
+/** Creates local hover state and mouse handlers for an interactive icon trigger. */
+export function createIconHover(disabled?: () => boolean): IconHoverState {
+  const hovered = signal(false);
+  return {
+    hovered: () => !(disabled?.() ?? false) && hovered(),
+    onMouseEnter: () => hovered.set(true),
+    onMouseLeave: () => hovered.set(false),
+  };
+}
+
+export type HoverButtonProps = Parameters<typeof Button>[0];
+
+/** `nsh-shadcn` `Button` that propagates hover state to descendant `UiIcon`s (including `leading`). */
+export function HoverButton(props: HoverButtonProps) {
+  const iconHover = createIconHover(() => Boolean(props.disabled));
+  return (
+    <Button
+      {...props}
+      leading={
+        props.leading !== undefined ? (
+          <IconHoverScope hover={iconHover.hovered}>{props.leading}</IconHoverScope>
+        ) : undefined
+      }
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </Button>
+  );
+}
+
+export type HoverDropdownMenuTriggerProps = Parameters<typeof DropdownMenuTrigger>[0];
+
+/** `nsh-shadcn` `DropdownMenuTrigger` that propagates hover state to descendant `UiIcon`s. */
+export function HoverDropdownMenuTrigger(props: HoverDropdownMenuTriggerProps) {
+  const iconHover = createIconHover();
+  return (
+    <DropdownMenuTrigger
+      {...props}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </DropdownMenuTrigger>
+  );
+}
+
+export type HoverViewProps = ViewProps & { disabled?: boolean };
+
+/** Interactive `View` trigger that propagates hover state to descendant `UiIcon`s. */
+export function HoverView(props: HoverViewProps) {
+  const iconHover = createIconHover(() => Boolean(props.disabled));
+  return (
+    <View
+      {...props}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </View>
+  );
 }
 
 function resolveRotateDeg(value: number | Accessor<number> | undefined): number | undefined {
@@ -327,8 +451,10 @@ function renderIconGlyph(
   props: UiIconProps,
   style?: StyleProp<ViewStyle>,
 ) {
+  const inheritedHover = useIconHover();
   const rawClass = () => props.class ?? DEFAULT_ICON_CLASS;
-  const kubaiHover = () => (props.motion !== undefined ? false : props.hover === true);
+  const kubaiHover = () =>
+    resolveEffectiveIconHover(props.hover, props.motion, inheritedHover());
   const entry = () => ICONS[props.name];
   const isSvg = () => entry().kind === "svg";
 
@@ -451,7 +577,7 @@ export interface UiIconButtonProps {
 }
 
 export function UiIconButton(props: UiIconButtonProps) {
-  const hovered = signal(false);
+  const iconHover = createIconHover(() => Boolean(props.disabled));
   const iconToneClass = () => {
     if (props.tone === "primary") return "tint-primary-foreground";
     if (props.tone === "danger") return "tint-red-600 dark:tint-red-400";
@@ -470,6 +596,8 @@ export function UiIconButton(props: UiIconButtonProps) {
         disabled: props.disabled,
       }}
       onPress={props.onPress}
+      onMouseEnter={iconHover.onMouseEnter}
+      onMouseLeave={iconHover.onMouseLeave}
       style={props.style}
       testID={props.testID}
       class="items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35"
@@ -490,18 +618,13 @@ export function UiIconButton(props: UiIconButtonProps) {
           props.tone !== "primary" && props.active !== true && props.segment === true,
       }}
     >
-      <View
-        class="size-full items-center justify-center"
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
-      >
+      <IconHoverScope hover={iconHover.hovered}>
         <UiIcon
           name={props.icon}
           motion={props.iconMotion}
-          hover={!props.disabled && props.iconMotion === undefined && hovered()}
           class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
         />
-      </View>
+      </IconHoverScope>
     </Button>
   );
 }

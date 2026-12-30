@@ -12,7 +12,6 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuLabel,
-  DropdownMenuTrigger,
   Separator,
   Skeleton,
   Spinner,
@@ -27,7 +26,7 @@ import type {
   PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiBadge, UiErrorBanner } from "./primitives";
@@ -570,7 +569,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
             <View class="shrink-0 flex-row items-center gap-1">
               <DropdownMenu
                 trigger={
-                  <DropdownMenuTrigger
+                  <HoverDropdownMenuTrigger
                     variant="ghost"
                     size="xs"
                     testID="pr-comments-filter"
@@ -583,7 +582,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                         ? `${filteredConversations().hiddenCount} hidden`
                         : "Filter"}
                     </Text>
-                  </DropdownMenuTrigger>
+                  </HoverDropdownMenuTrigger>
                 }
               >
                 <DropdownMenuLabel label="Show" />
@@ -599,7 +598,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 />
               </DropdownMenu>
 
-              <Button
+              <HoverButton
                 size="xs"
                 variant="ghost"
                 testID="pr-comments-sort"
@@ -617,7 +616,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 <Text class="text-xs text-muted-foreground">
                   {commentOrder() === "newest" ? "Newest first" : "Oldest first"}
                 </Text>
-              </Button>
+              </HoverButton>
             </View>
           </View>
 

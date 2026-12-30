@@ -41,7 +41,7 @@ import type {
   WorkspaceMode,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import {
   currentEffortValue,
   decodeModelValue,
@@ -277,7 +277,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
           <CardTitle title={`Worker presets (${presets().length})`} />
           <CardDescription description="Reusable roles a Topic Lead can pick when it delegates. A preset only narrows what the Lead already may do; it grants no access of its own. Editing changes future Workers only." />
           <CardAction>
-            <Button
+            <HoverButton
               size="sm"
               label="Add preset"
               leading={<UiIcon name="plus" class="size-3.5" />}
@@ -400,7 +400,7 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
                           onPress={() => void handleCopy(item())}
                           testID={`worker-preset-copy-${item().id}`}
                         />
-                        <Button
+                        <HoverButton
                           size="xs"
                           variant="ghost"
                           label="Delete"

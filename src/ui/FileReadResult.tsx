@@ -12,7 +12,7 @@ import {
   TooltipContent,
 } from "nsh-shadcn";
 import { excerptPath, type FileReadExcerpt } from "./fileReadExcerpt";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 
 const CHUNK = 24;
 
@@ -56,7 +56,7 @@ export function FileReadResult(props: {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant="ghost"
               size="xs"
               class="h-6 min-w-0 flex-1 justify-start gap-1.5 rounded-sm px-1.5 font-mono text-xs text-foreground"
@@ -67,7 +67,7 @@ export function FileReadResult(props: {
               onPress={() => props.onOpenFile?.(path(), props.excerpt.startLine ?? undefined)}
             >
               <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{path()}</Text>
-            </Button>
+            </HoverButton>
           }
         >
           <TooltipContent text={props.excerpt.path} />

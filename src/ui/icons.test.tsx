@@ -3,6 +3,7 @@ import {
   DEFAULT_ICON_SIZE_PX,
   ICONS,
   normalizeIconClass,
+  resolveEffectiveIconHover,
   resolveIconSizePx,
   type IconName,
 } from "./icons";
@@ -56,6 +57,80 @@ describe("kubai icons migration", () => {
     expect(resolveIconSizePx("size-8 shrink-0")).toBe(32);
     expect(resolveIconSizePx("size-[18px] shrink-0")).toBe(18);
     expect(resolveIconSizePx("tint-foreground md:size-6")).toBe(DEFAULT_ICON_SIZE_PX);
+  });
+
+  test("resolveEffectiveIconHover enforces motion > explicit hover > inherited scope", () => {
+    expect(resolveEffectiveIconHover(undefined, undefined, false)).toBe(false);
+    expect(resolveEffectiveIconHover(undefined, undefined, true)).toBe(true);
+    expect(resolveEffectiveIconHover(false, undefined, true)).toBe(false);
+    expect(resolveEffectiveIconHover(true, undefined, false)).toBe(true);
+    expect(resolveEffectiveIconHover(undefined, "spin", true)).toBe(false);
+    expect(resolveEffectiveIconHover(true, "spin", true)).toBe(false);
+  });
+
+  test("propagates hover scope across UiButton, HoverButton, HoverDropdownMenuTrigger, and HoverView", async () => {
+    const app = await open("./icons.fixture.tsx", {
+      platform: "linux",
+      width: 800,
+      height: 500,
+    });
+    try {
+      await app.waitFor("id:icons-fixture-root");
+      expect(app.texts("id:probe-outside")[0]).toBe("false");
+      expect(app.texts("id:probe-uibutton-state")[0]).toBe("false");
+      expect(app.texts("id:probe-scope-default")[0]).toBe("false");
+      expect(app.texts("id:probe-scope-false")[0]).toBe("false");
+      expect(app.texts("id:probe-scope-true")[0]).toBe("true");
+      expect(app.texts("id:probe-scope-motion")[0]).toBe("false");
+
+      await app.press("id:fixture-toggle-scope");
+      await app.waitUntil(() => app.texts("id:probe-scope-default")[0] === "true");
+      expect(app.texts("id:probe-scope-false")[0]).toBe("false");
+      expect(app.texts("id:probe-scope-true")[0]).toBe("true");
+      expect(app.texts("id:probe-scope-motion")[0]).toBe("false");
+      await app.press("id:fixture-toggle-scope");
+      await app.waitUntil(() => app.texts("id:probe-scope-default")[0] === "false");
+
+      await app.hover("id:probe-uibutton");
+      await app.waitUntil(() => app.texts("id:probe-uibutton-state")[0] === "true");
+      expect(app.texts("id:probe-uibutton-explicit-false")[0]).toBe("false");
+      expect(app.texts("id:probe-uibutton-motion")[0]).toBe("false");
+      await app.hover("id:fixture-away");
+      await app.waitUntil(() => app.texts("id:probe-uibutton-state")[0] === "false");
+
+      await app.hover("id:probe-uibutton-disabled");
+      await app.wait(50);
+      expect(app.texts("id:probe-uibutton-disabled-state")[0]).toBe("false");
+
+      await app.hover("id:probe-uibutton-busy");
+      await app.wait(50);
+      expect(app.texts("id:probe-uibutton-busy-state")[0]).toBe("false");
+
+      await app.hover("id:probe-hoverbutton");
+      await app.waitUntil(
+        () =>
+          app.texts("id:probe-hoverbutton-leading")[0] === "true" &&
+          app.texts("id:probe-hoverbutton-child")[0] === "true",
+      );
+      await app.hover("id:fixture-away");
+      await app.waitUntil(
+        () =>
+          app.texts("id:probe-hoverbutton-leading")[0] === "false" &&
+          app.texts("id:probe-hoverbutton-child")[0] === "false",
+      );
+
+      await app.hover("id:probe-dropdown-trigger");
+      await app.waitUntil(() => app.texts("id:probe-dropdown-state")[0] === "true");
+      await app.hover("id:fixture-away");
+      await app.waitUntil(() => app.texts("id:probe-dropdown-state")[0] === "false");
+
+      await app.hover("id:probe-hoverview");
+      await app.waitUntil(() => app.texts("id:probe-hoverview-state")[0] === "true");
+      await app.hover("id:fixture-away");
+      await app.waitUntil(() => app.texts("id:probe-hoverview-state")[0] === "false");
+    } finally {
+      app.dispose();
+    }
   });
 
   test("renders Kubai icons, fallbacks, motion, dynamic switching, and UiIconButton presses", async () => {

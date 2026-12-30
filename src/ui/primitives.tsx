@@ -15,7 +15,7 @@ import {
   Tooltip,
 } from "nsh-shadcn";
 
-import { UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon } from "./icons";
 import type { Tone } from "./logic";
 
 /** Shared compact segmented-control track (Tier B: mutually-exclusive mode switch). */
@@ -88,6 +88,7 @@ export interface UiButtonProps {
 
 export function UiButton(props: UiButtonProps) {
   const isDisabled = () => Boolean(props.disabled || props.busy);
+  const iconHover = createIconHover(isDisabled);
   const baseClass = () =>
     props.class
       ? `flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45 ${props.class}`
@@ -105,6 +106,8 @@ export function UiButton(props: UiButtonProps) {
         disabled: isDisabled(),
       }}
       onPress={props.onPress}
+      onMouseEnter={iconHover.onMouseEnter}
+      onMouseLeave={iconHover.onMouseLeave}
       style={props.style}
       testID={props.testID}
       class={baseClass()}
@@ -130,9 +133,11 @@ export function UiButton(props: UiButtonProps) {
       }}
     >
       <If when={props.children !== undefined}>
-        <View class="flex-row items-center justify-center gap-1.5">
-          {props.children}
-        </View>
+        <IconHoverScope hover={iconHover.hovered}>
+          <View class="flex-row items-center justify-center gap-1.5">
+            {props.children}
+          </View>
+        </IconHoverScope>
       </If>
     </Button>
   );

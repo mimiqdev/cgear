@@ -1,7 +1,7 @@
 import { computed, Scroll } from "nsh";
-import { Button, Tooltip, TooltipContent } from "nsh-shadcn";
+import { Tooltip, TooltipContent } from "nsh-shadcn";
 import { fileQuoteTargets } from "./filesSelection";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 
 export function FileQuoteLinks(props: {
   text: string;
@@ -18,7 +18,7 @@ export function FileQuoteLinks(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <Button
+                <HoverButton
                   variant="outline"
                   size="xs"
                   leading={<UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />}

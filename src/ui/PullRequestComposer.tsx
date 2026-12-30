@@ -12,7 +12,7 @@ import {
 
 import type { PullRequestInfo } from "../contracts";
 import type { ClientRegistry, PullRequestReviewVerdict } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
 import { describeError } from "./logic";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
@@ -125,7 +125,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
             text="Comment or review"
             side="left"
             trigger={
-              <View
+              <HoverView
                 role="button"
                 focusable
                 testID="pr-composer-trigger"
@@ -137,7 +137,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                 classList={{ "opacity-40": props.disabled === true }}
               >
                 <UiIcon name="messageSquare" class="size-4 tint-foreground" />
-              </View>
+              </HoverView>
             }
           />
         }

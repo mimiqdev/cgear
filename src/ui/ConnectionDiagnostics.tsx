@@ -33,7 +33,7 @@ import {
   type DiagnosticHopResult,
   type DiagnosticSessionSummary,
 } from "./connectionDiagnosticsLogic";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { describeError, type Tone } from "./logic";
 
 export interface ConnectionDiagnosticsProps {
@@ -519,7 +519,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                 >
                   {model().headline}
                 </Text>
-                <Button
+                <HoverButton
                   size="sm"
                   variant="ghost"
                   label="Details"
@@ -531,7 +531,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                     name={detailsExpanded() ? "chevronDown" : "chevronRight"}
                     class="size-3.5 tint-muted-foreground"
                   />
-                </Button>
+                </HoverButton>
               </View>
 
               <If when={detailsExpanded()}>

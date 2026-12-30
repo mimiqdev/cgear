@@ -6,7 +6,7 @@ import {
 } from "nsh-shadcn";
 
 import type { ThemeStyle } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
 import {
   terminalContextChipLabel,
   terminalContextChipRangeLabel,
@@ -45,7 +45,7 @@ export function TerminalContextInlineChip(props: TerminalContextInlineChipProps)
         align="start"
         class="w-96 max-w-full p-0"
         trigger={
-          <View
+          <HoverView
             role="button"
             focusable
             accessibilityLabel={`Terminal output ${label()}. Press to inspect.`}
@@ -72,7 +72,7 @@ export function TerminalContextInlineChip(props: TerminalContextInlineChipProps)
             >
               <TooltipContent text={preview()} />
             </Tooltip>
-          </View>
+          </HoverView>
         }
       >
         <View class="overflow-hidden rounded-md bg-popover">

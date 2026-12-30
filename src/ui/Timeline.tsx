@@ -91,7 +91,7 @@ import {
   type FileQuickPreviewTarget,
 } from "./FileQuickPreviewDialog";
 import { resolveActiveToolMotion, resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, type IconName } from "./icons";
+import { UiIcon, type IconName, HoverButton } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
@@ -3195,7 +3195,7 @@ export function Timeline(props: TimelineProps) {
 
       <If when={selectionQuote() !== null && toolbarSelection() === null}>
         <View class="absolute bottom-14 self-center flex-row items-center gap-1 rounded-full border border-border/80 bg-background/95 py-0.5 pl-1 pr-1 shadow-sm">
-          <Button
+          <HoverButton
             variant="ghost"
             size="xs"
             onPress={quoteSelection}
@@ -3216,7 +3216,7 @@ export function Timeline(props: TimelineProps) {
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
             </Text>
-          </Button>
+          </HoverButton>
           <Tooltip
             side="top"
             delayDuration={400}
@@ -4113,7 +4113,7 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel="Quote message"
@@ -4136,7 +4136,7 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel="Fork from here"
@@ -4472,7 +4472,7 @@ function AssistantMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel={copied() ? "Copied" : "Copy response"}
@@ -4489,7 +4489,7 @@ function AssistantMessageRow(props: {
                     <If when={!copied()}>
                       <UiIcon name="copy" class="size-3 shrink-0 tint-muted-foreground" />
                     </If>
-                  </Button>
+                  </HoverButton>
                 }
               >
                 <TooltipContent text={copied() ? "Copied" : "Copy response"} />
@@ -4499,7 +4499,7 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <Button
+                    <HoverButton
                       variant="ghost"
                       size="icon-xs"
                       accessibilityLabel="Quote response"
@@ -4517,7 +4517,7 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <Button
+                    <HoverButton
                       variant="ghost"
                       size="icon-xs"
                       accessibilityLabel="Fork from here"

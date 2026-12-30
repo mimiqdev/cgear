@@ -26,7 +26,7 @@ import {
   toast,
 } from "nsh-shadcn";
 
-import { UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon } from "./icons";
 import {
   addLocalDays,
   extractDatePickerDate,
@@ -102,6 +102,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const datePickerOpen = signal(false);
 
   let dateTriggerRef: ViewRef | null = null;
+  const dateTriggerHover = createIconHover();
   let amountInputRef: InputRef | null = null;
   let firstPresetRef: ViewRef | null = null;
   let customToggleRef: ViewRef | null = null;
@@ -449,6 +450,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                             }}
                             role="button"
                             focusable
+                            onMouseEnter={dateTriggerHover.onMouseEnter}
+                            onMouseLeave={dateTriggerHover.onMouseLeave}
                             testID="snooze-date-input"
                             accessibilityLabel={`Snooze date, ${formatSnoozeDateTriggerLabel(dateText())}`}
                             class={`${SHADCN_INPUT_CLASS} flex-row items-center gap-2`}
@@ -456,13 +459,15 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                               "border-destructive ring-destructive/20": errorField() === "date",
                             }}
                           >
-                            <UiIcon
-                              name="calendar"
-                              class="size-4 shrink-0 tint-muted-foreground"
-                            />
-                            <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
-                              {formatSnoozeDateTriggerLabel(dateText())}
-                            </Text>
+                            <IconHoverScope hover={dateTriggerHover.hovered}>
+                              <UiIcon
+                                name="calendar"
+                                class="size-4 shrink-0 tint-muted-foreground"
+                              />
+                              <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
+                                {formatSnoozeDateTriggerLabel(dateText())}
+                              </Text>
+                            </IconHoverScope>
                           </View>
                         }
                       />

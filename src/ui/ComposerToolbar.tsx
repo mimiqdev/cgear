@@ -2,7 +2,7 @@
 // stop/force-stop/send controls) for ChatComposer.
 
 import { Text, View } from "nsh";
-import { Button, Spinner, Tooltip, TooltipContent } from "nsh-shadcn";
+import { Spinner, Tooltip, TooltipContent } from "nsh-shadcn";
 
 import type {
   ModelSelection,
@@ -20,7 +20,7 @@ import type { ComposerAttachmentsController } from "./composerAttachmentsControl
 import type { ComposerQueueController } from "./composerQueueController";
 import type { ComposerSendController } from "./composerSendController";
 import type { ComposerStashController } from "./composerStashController";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import { UiButton } from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
@@ -88,7 +88,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant={props.stash.stashPanelOpen() ? "secondary" : "ghost"}
               size="xs"
               leading={
@@ -121,7 +121,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   {`${props.stash.stashedDrafts().length}`}
                 </Text>
               </If>
-            </Button>
+            </HoverButton>
           }
         >
           <TooltipContent
@@ -178,7 +178,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant="outline"
               size="xs"
               leading={
@@ -261,7 +261,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant="default"
               size="icon-sm"
               disabled={steerSubmitDisabled()}
@@ -300,7 +300,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                     : "size-3.5 shrink-0 tint-primary-foreground"
                 }
               />
-            </Button>
+            </HoverButton>
           }
         >
           <TooltipContent text={props.send.sendHint().primaryLabel} />
@@ -330,7 +330,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant="destructive"
               size="icon-sm"
               disabled={props.send.busyAction() !== null}
@@ -345,7 +345,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               style={props.composerKeycapChamfer}
             >
               <UiIcon name="square" motion="pulse" class="size-3 shrink-0 tint-white" />
-            </Button>
+            </HoverButton>
           }
         >
           <TooltipContent text="Stop generation" />
@@ -357,7 +357,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <Button
+            <HoverButton
               variant="default"
               size="icon-sm"
               disabled={!props.send.canSend()}
@@ -396,7 +396,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   }
                 />
               </If>
-            </Button>
+            </HoverButton>
           }
         >
           <TooltipContent text={props.send.sendHint().primaryLabel} />

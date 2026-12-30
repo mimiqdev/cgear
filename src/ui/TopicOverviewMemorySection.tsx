@@ -26,7 +26,7 @@ import type {
   TopicMemorySourceAnchor,
   TurnItemId,
 } from "../contracts";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
@@ -194,7 +194,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
               testID="topic-memory-search"
             />
           </View>
-          <Button
+          <HoverButton
             variant="outline"
             size="xs"
             leading={<UiIcon name="plus" class="size-3 shrink-0 tint-foreground" />}
@@ -336,7 +336,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
     <View testID="topic-memory-detail-pane" class="flex-1 min-w-0 min-h-0 flex flex-col bg-background">
       <If when={!props.wideLayout()}>
         <View class="shrink-0 border-b border-border/50 px-4 py-2">
-          <Button
+          <HoverButton
             variant="ghost"
             size="xs"
             leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 tint-muted-foreground" />}
@@ -542,7 +542,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                           class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                           onPress={() => props.onSupersedeOrRestore(entry())}
                         />
-                        <Button
+                        <HoverButton
                           variant="outline"
                           size="xs"
                           leading={<UiIcon name="pencil" class="size-3 shrink-0 tint-foreground" />}
@@ -609,7 +609,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                                 return `${who}${msg} (${formatShortDate(anchor().sentAt)})`;
                               };
                               return (
-                                <View
+                                <HoverView
                                   role="button"
                                   focusable
                                   testID={`topic-memory-anchor-${anchor().messageId ?? anchor().threadId}`}
@@ -618,7 +618,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                                 >
                                   <UiIcon name="messageSquare" class="size-3 shrink-0 tint-muted-foreground" />
                                   <Text class="text-[11px] text-foreground">{label()}</Text>
-                                </View>
+                                </HoverView>
                               );
                             }}
                           </Each>

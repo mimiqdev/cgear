@@ -52,7 +52,7 @@ import {
   shouldRestoreBranchTriggerFocus,
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { describeError, environmentById, resolvePiModelSelection } from "./logic";
 import {
   clearPendingWorktree,
@@ -997,7 +997,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 popupStartingClass={WORKSPACE_MENU_STARTING_CLASS}
                 popupEndingClass={WORKSPACE_MENU_ENDING_CLASS}
                 trigger={
-                  <View
+                  <HoverView
                     role="button"
                     focusable
                     accessibilityLabel={`Workspace: ${workspaceModeLabel()}, change workspace mode`}
@@ -1017,7 +1017,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     </If>
                     <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
                     <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
-                  </View>
+                  </HoverView>
                 }
               >
                 <View class="p-1">
@@ -1148,7 +1148,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
             }
             suffix={
               <If when={open() && searchQuery().trim() !== ""}>
-                <View
+                <HoverView
                   role="button"
                   focusable
                   accessibilityLabel="Clear branch filter"
@@ -1156,7 +1156,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   class="size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-accent/80 active:opacity-80"
                 >
                   <UiIcon name="x" class="size-3 shrink-0 tint-muted-foreground" />
-                </View>
+                </HoverView>
               </If>
             }
             triggerButton={
@@ -1302,7 +1302,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   }
                 >
                   <If when={!newBranchOpen()}>
-                    <Button
+                    <HoverButton
                       variant="ghost"
                       size="xs"
                       label="New branch"

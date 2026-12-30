@@ -3,7 +3,7 @@ import { Button } from "nsh-shadcn";
 
 import type { DelegatedAcceptanceState, DelegatedTaskRecord, TurnItemId } from "../contracts";
 import { type EvidenceRow, resultCardView } from "./delegatedResultLogic";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 
 const ROW_ICON: Record<EvidenceRow["state"], "check" | "x" | "minus" | "alertTriangle"> = {
   ok: "check",
@@ -84,7 +84,7 @@ export function DelegatedResultCard(props: {
                         <Text class="text-[11px] text-muted-foreground">{row().origin}</Text>
                       </If>
                       <If when={row().sourceItemId !== null && props.onOpenSource !== undefined}>
-                        <View
+                        <HoverView
                           role="button"
                           focusable
                           accessibilityLabel={`${row().origin}: open the message`}
@@ -99,7 +99,7 @@ export function DelegatedResultCard(props: {
                             {row().origin}
                           </Text>
                           <UiIcon name="chevronRight" class="size-3 tint-muted-foreground/70" />
-                        </View>
+                        </HoverView>
                       </If>
                     </View>
                   )}

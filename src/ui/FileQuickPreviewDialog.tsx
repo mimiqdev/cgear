@@ -36,7 +36,7 @@ import {
 } from "nsh-shadcn";
 
 import type { FileContent } from "../contracts";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton } from "./icons";
 import { describeError } from "./logic";
 import { UiTooltip } from "./primitives";
 
@@ -370,7 +370,7 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
         {/* Top utility bar */}
         <View class="h-9 shrink-0 flex-row items-center justify-end gap-1 border-b border-border/50 bg-muted/20 px-3">
           <If when={canOpenInPanel()}>
-            <Button
+            <HoverButton
               variant="ghost"
               size="xs"
               accessibilityLabel="Open file in panel"
@@ -380,7 +380,7 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
             >
               <UiIcon name="panelRight" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Text class="text-xs font-medium text-muted-foreground">Open in panel</Text>
-            </Button>
+            </HoverButton>
           </If>
           <UiIconButton
             icon="x"

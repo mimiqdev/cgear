@@ -11,7 +11,7 @@ import {
 } from "nsh-shadcn";
 
 import type { CiCheckStatus, PullRequestCheck, PullRequestInfo } from "../contracts";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, UiIconButton, type IconName, HoverView } from "./icons";
 import { UiErrorBanner, UiTooltip } from "./primitives";
 import { groupPullRequestChecks } from "./pullRequestTimeline";
 
@@ -109,7 +109,7 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
         if (!next) showAll.set(false);
       }}
       trigger={
-        <View
+        <HoverView
           role="button"
           focusable
           testID="pr-tab-checks"
@@ -124,7 +124,7 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
           <Text class={`text-xs font-medium tabular-nums ${visual().textClass}`}>
             {summaryLabel()}
           </Text>
-        </View>
+        </HoverView>
       }
     >
       <PopoverContent class="w-80 gap-2 p-3">

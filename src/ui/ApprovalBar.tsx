@@ -43,7 +43,7 @@ import type {
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { resolveApprovalPresentation } from "./approvalPresentation";
 import { statusMarkStyle } from "./cgearTheme";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
 import {
   attentionNotice,
   attentionViewKey,
@@ -2639,7 +2639,7 @@ function RequestCard(props: RequestCardProps) {
             </If>
             <If when={form() === null && presentation().detailsPayload !== null}>
               <View class="min-w-0 gap-1.5">
-                <View
+                <HoverView
                   role="button"
                   focusable
                   accessibilityState={{ expanded: detailsOpen() }}
@@ -2656,7 +2656,7 @@ function RequestCard(props: RequestCardProps) {
                       ? `Parameters (${presentation().detailsKeyCount})`
                       : "Parameters"}
                   </Text>
-                </View>
+                </HoverView>
                 <If when={detailsOpen()}>
                   <View
                     testID={`approval-parameters-${targetRequestId}`}

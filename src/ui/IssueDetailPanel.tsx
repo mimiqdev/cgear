@@ -20,7 +20,7 @@ import {
 
 import type { IssueDetail, ThreadIssueLink } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { UiTooltip } from "./primitives";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
@@ -260,7 +260,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                 );
               });
               return (
-                <Button
+                <HoverButton
                   variant={active() ? "secondary" : "ghost"}
                   size="xs"
                   onPress={() => props.onSelectIssue?.(item())}
@@ -274,7 +274,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                   <Text class="font-mono text-xs text-foreground">
                     {formatIssueChipLabel(item())}
                   </Text>
-                </Button>
+                </HoverButton>
               );
             }}
           </Each>
@@ -347,7 +347,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
             />
           </Alert>
           <View class="flex-row items-center gap-2">
-            <Button
+            <HoverButton
               variant="outline"
               size="xs"
               onPress={() => void loadIssue(currentTarget())}
@@ -355,9 +355,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
             >
               <UiIcon name="refresh" class="size-3 tint-foreground" />
               <Text class="text-xs text-foreground">Retry</Text>
-            </Button>
+            </HoverButton>
             <If when={Boolean(currentTarget()?.url)}>
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
                 onPress={() => openExternalUrl(currentTarget()?.url ?? "")}
@@ -365,7 +365,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
               >
                 <UiIcon name="externalLink" class="size-3 tint-foreground" />
                 <Text class="text-xs text-foreground">Open in browser</Text>
-              </Button>
+              </HoverButton>
             </If>
           </View>
         </View>
@@ -409,7 +409,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                       text="Refresh issue"
                       side="bottom"
                       trigger={
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
                           onPress={() => void loadIssue(currentTarget())}
@@ -424,14 +424,14 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                           >
                             <Spinner class="size-3" accessibilityLabel="Refreshing" />
                           </If>
-                        </Button>
+                        </HoverButton>
                       }
                     />
                     <UiTooltip
                       text="Open in browser"
                       side="bottom"
                       trigger={
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
                           onPress={() => openExternalUrl(d().url)}
@@ -440,7 +440,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                           class="size-6 rounded-md"
                         >
                           <UiIcon name="externalLink" class="size-3.5 tint-muted-foreground" />
-                        </Button>
+                        </HoverButton>
                       }
                     />
                     <If when={canMutateIssue() && matchingLink() !== null}>
@@ -448,7 +448,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                         text="Unlink issue from thread"
                         side="bottom"
                         trigger={
-                          <Button
+                          <HoverButton
                             variant="ghost"
                             size="icon-xs"
                             onPress={() => void handleUnlink()}
@@ -458,7 +458,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                             class="size-6 rounded-md"
                           >
                             <UiIcon name="unlink" class="size-3.5 tint-muted-foreground" />
-                          </Button>
+                          </HoverButton>
                         }
                       />
                     </If>

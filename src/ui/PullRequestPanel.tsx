@@ -12,7 +12,6 @@ import {
   DropdownMenuLabel,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -34,7 +33,7 @@ import type {
 import type { ClientRegistry, PullRequestMergeMethod } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
@@ -1142,7 +1141,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
                     <DropdownMenu
                       trigger={
-                        <DropdownMenuTrigger
+                        <HoverDropdownMenuTrigger
                           variant="ghost"
                           size="icon-xs"
                           testID="pr-actions-menu"
@@ -1150,7 +1149,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           class="size-6 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/80 active:opacity-80"
                         >
                           <UiIcon name="ellipsis" class="size-3.5 shrink-0 tint-muted-foreground" />
-                        </DropdownMenuTrigger>
+                        </HoverDropdownMenuTrigger>
                       }
                     >
                       <If when={!isTopicLead()}>
@@ -1556,7 +1555,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           </Text>
                         </View>
                       </View>
-                      <Button
+                      <HoverButton
                         size="xs"
                         variant="ghost"
                         testID="pr-timeline-sort"
@@ -1579,7 +1578,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         <Text class="text-xs text-muted-foreground">
                           {timelineOrder() === "newest" ? "Newest first" : "Oldest first"}
                         </Text>
-                      </Button>
+                      </HoverButton>
                     </View>
                   </If>
                 </View>

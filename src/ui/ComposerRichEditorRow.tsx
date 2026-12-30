@@ -47,7 +47,7 @@ import {
   textOffsetToSelectionPos,
   type ContextChipSpec,
 } from "./composerRichEditor";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 import { describeError } from "./logic";
 
 export interface ComposerEditorHandle {
@@ -209,7 +209,7 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           "ring-1 ring-foreground/55 border-foreground/60": props.isCGear() && nodeProps.selected,
         }}
       >
-        <View
+        <HoverView
           role="button"
           focusable
           accessibilityLabel={`Edit citation: ${label()}`}
@@ -239,8 +239,8 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
               testID="composer-inline-citation-comment-dot"
             />
           </If>
-        </View>
-        <View
+        </HoverView>
+        <HoverView
           role="button"
           focusable
           accessibilityLabel="Remove citation"
@@ -259,7 +259,7 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           }
         >
           <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-        </View>
+        </HoverView>
       </View>
     );
   };
@@ -310,7 +310,7 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           "ring-1 ring-foreground/55 border-foreground/60": props.isCGear() && nodeProps.selected,
         }}
       >
-        <View
+        <HoverView
           role="button"
           focusable
           accessibilityLabel={
@@ -332,8 +332,8 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           >
             {displayLabel()}
           </Text>
-        </View>
-        <View
+        </HoverView>
+        <HoverView
           role="button"
           focusable
           accessibilityLabel={
@@ -346,7 +346,7 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           class="ml-0.5 items-center justify-center rounded-sm p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
         >
           <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-        </View>
+        </HoverView>
       </View>
     );
   };

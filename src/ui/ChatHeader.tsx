@@ -20,7 +20,6 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
-  DropdownMenuTrigger,
   Field,
   FieldLabel,
   Textarea,
@@ -50,7 +49,7 @@ import {
   issueLinkKey,
   issueStateDotClass,
 } from "./threadIssues";
-import { type IconName, UiIcon, UiIconButton } from "./icons";
+import { type IconName, UiIcon, UiIconButton, HoverButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
@@ -1409,7 +1408,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                   }}
                   contentClass="w-60 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
                   trigger={
-                    <View
+                    <HoverView
                       role="button"
                       accessibilityState={{ expanded: menuOpen() }}
                       accessibilityLabel={`Thread actions for ${thread().title}`}
@@ -1439,7 +1438,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                             : "size-3 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
                         }
                       />
-                    </View>
+                    </HoverView>
                   }
                 >
                   <Each of={threadActions()} key={(item) => item.icon}>
@@ -1478,7 +1477,7 @@ export function ChatHeader(props: ChatHeaderProps) {
             {(pr) => {
               const ciText = computed(() => prCiSummary(pr()));
               return (
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="xs"
                   onPress={() => props.onOpenPullRequest?.()}
@@ -1512,7 +1511,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                       </Text>
                     </If>
                   </View>
-                </Button>
+                </HoverButton>
               );
             }}
           </If>
@@ -1593,7 +1592,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                   sideOffset={4}
                   contentClass="w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
                   trigger={
-                    <DropdownMenuTrigger
+                    <HoverDropdownMenuTrigger
                       variant="ghost"
                       size="icon-sm"
                       accessibilityLabel="Run project script"
@@ -1601,8 +1600,12 @@ export function ChatHeader(props: ChatHeaderProps) {
                       class="size-7 rounded-md"
                       classList={{ "opacity-40": scriptsBusy() || scriptsSaving() }}
                     >
-                      <UiIcon name="workflow" class="size-3.5 shrink-0 tint-foreground" />
-                    </DropdownMenuTrigger>
+                      <UiIcon
+                        name="workflow"
+                        hover={scriptsBusy() || scriptsSaving() ? false : undefined}
+                        class="size-3.5 shrink-0 tint-foreground"
+                      />
+                    </HoverDropdownMenuTrigger>
                   }
                 >
               <If when={scriptsLoading() && projectScripts().length === 0}>
