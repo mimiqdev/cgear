@@ -3249,7 +3249,7 @@ export async function fetchAdvertisedEndpoints(
 }
 
 const SERVER_UPDATE_CHECK_TIMEOUT_MS = 30_000;
-const SERVER_UPDATE_INSTALL_TIMEOUT_MS = 180_000;
+const SERVER_UPDATE_INSTALL_TIMEOUT_MS = 240_000;
 
 export async function fetchServerUpdateStatus(
   baseUrl: string,

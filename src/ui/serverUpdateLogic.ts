@@ -129,10 +129,15 @@ export function deriveServerUpdatePresentation(
   const currentVersionLabel = formatVersionTag(currentVersion);
   const isOutdatedVsClient = isVersionOutdated(currentVersion, input.clientVersion);
   const remoteAvailable = input.status?.updateAvailable === true;
-  const updateAvailable = remoteAvailable || isOutdatedVsClient;
+  // Once the server has returned an explicit update check, trust it instead of
+  // letting the passive client-vs-server heuristic override it or emit `vX → vX`.
+  const updateAvailable = input.status !== null ? remoteAvailable : isOutdatedVsClient;
   const targetVersion =
-    input.status?.latestVersion?.trim() ||
-    (isOutdatedVsClient ? input.clientVersion : null);
+    input.status !== null
+      ? input.status.latestVersion?.trim() || null
+      : isOutdatedVsClient
+        ? input.clientVersion
+        : null;
   const hasPermission = input.maxRuntimeMode === "full-access";
   const canSelfRestart = input.status?.canSelfRestart === true;
   const canRemoteUpdate = remoteAvailable && hasPermission && canSelfRestart;
@@ -140,7 +145,7 @@ export function deriveServerUpdatePresentation(
 
   let noticeText: string | null = null;
   if (updateAvailable) {
-    if (targetVersion !== null) {
+    if (targetVersion !== null && compareSemver(currentVersion, targetVersion) !== 0) {
       noticeText = `Update available: ${currentVersionLabel} → ${formatVersionTag(targetVersion)}`;
     } else {
       noticeText = `Server update available (${currentVersionLabel})`;

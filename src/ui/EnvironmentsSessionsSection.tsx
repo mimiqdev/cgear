@@ -34,7 +34,9 @@ import {
 import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
 import { UiButton, UiTooltip } from "./primitives";
 import {
+  compareSemver,
   deriveServerUpdatePresentation,
+  formatVersionTag,
   type ServerUpdatePhase,
 } from "./serverUpdateLogic";
 import {
@@ -147,10 +149,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   const serverUpdateStatus = signal<ServerUpdateStatus | null>(null);
   const serverUpdateError = signal<string | null>(null);
   const serverUpdateNotice = signal<string | null>(null);
+  const serverUpdateNoticeTone = signal<"info" | "success" | "warning">("info");
   const updateCmdCopied = signal(false);
   let updateCmdCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let updateRestartTimer: ReturnType<typeof setTimeout> | null = null;
   let sawRestartDisconnect = false;
+  let pendingRestartTargetVersion: string | null = null;
 
   const clearUpdateCmdCopyTimer = () => {
     if (updateCmdCopyTimer !== null) {
@@ -166,6 +170,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       updateRestartTimer = null;
     }
     sawRestartDisconnect = false;
+    pendingRestartTargetVersion = null;
   };
 
   const activeServerStore = computed(() => {
@@ -236,19 +241,24 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       if (props.activeEnvironmentId !== envId) return;
       if (!res.updated) {
         serverUpdatePhase.set("idle");
+        serverUpdateNoticeTone.set("success");
         serverUpdateNotice.set(`Server is already up to date (v${res.targetVersion}).`);
         return;
       }
       if (res.restarting) {
         sawRestartDisconnect = false;
+        pendingRestartTargetVersion = res.targetVersion;
         serverUpdatePhase.set("restarting");
+        serverUpdateNoticeTone.set("info");
         serverUpdateNotice.set(
           `Updated v${res.previousVersion} → v${res.targetVersion}. Restarting server…`,
         );
         updateRestartTimer = setTimeout(() => {
           updateRestartTimer = null;
           if (serverUpdatePhase() === "restarting") {
+            pendingRestartTargetVersion = null;
             serverUpdatePhase.set("idle");
+            serverUpdateNoticeTone.set("warning");
             serverUpdateNotice.set(
               `Update installed (v${res.targetVersion}). Reconnect or run \`systemctl --user restart cgear.service\` if it has not come back yet.`,
             );
@@ -258,6 +268,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       }
       serverUpdatePhase.set("idle");
       serverUpdateStatus.set(null);
+      serverUpdateNoticeTone.set("success");
       serverUpdateNotice.set(
         `Updated v${res.previousVersion} → v${res.targetVersion}. Restart the server to run the new version.`,
       );
@@ -289,6 +300,43 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     }, 1800);
   };
 
+  const verifyServerVersionAfterRestart = async (
+    envId: EnvironmentId,
+    expectedTarget: string | null,
+  ) => {
+    serverUpdatePhase.set("checking");
+    serverUpdateError.set(null);
+    serverUpdateNoticeTone.set("info");
+    serverUpdateNotice.set("Reconnected — verifying server version…");
+    try {
+      const status = await props.registry.fetchServerUpdateStatus(envId);
+      if (props.activeEnvironmentId !== envId) return;
+      serverUpdateStatus.set(status);
+      serverUpdatePhase.set("idle");
+      const currentLabel = formatVersionTag(status.currentVersion);
+      if (expectedTarget !== null && compareSemver(status.currentVersion, expectedTarget) === 0) {
+        serverUpdateNoticeTone.set("success");
+        serverUpdateNotice.set(`Server restarted and is now running ${currentLabel}.`);
+        toast.success(`Server restarted (${currentLabel}).`);
+      } else if (expectedTarget !== null) {
+        const expectedLabel = formatVersionTag(expectedTarget);
+        serverUpdateNoticeTone.set("warning");
+        serverUpdateNotice.set(`Reconnected to ${currentLabel} (expected ${expectedLabel}).`);
+        toast.warning(`Reconnected to ${currentLabel} (expected ${expectedLabel}).`);
+      } else {
+        serverUpdateNoticeTone.set("success");
+        serverUpdateNotice.set(`Reconnected to ${currentLabel}.`);
+      }
+    } catch (error) {
+      if (props.activeEnvironmentId !== envId) return;
+      serverUpdatePhase.set("error");
+      serverUpdateNotice.set(null);
+      serverUpdateError.set(
+        `Reconnected, but failed to verify server version: ${describeError(error)}`,
+      );
+    }
+  };
+
   // Detect WebSocket disconnect + reconnect after triggering a remote restart.
   effect(() => {
     if (serverUpdatePhase() !== "restarting") return;
@@ -299,15 +347,15 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       return;
     }
     if (sawRestartDisconnect) {
-      clearUpdateRestartTimer();
-      serverUpdatePhase.set("idle");
-      serverUpdateStatus.set(null);
       const envId = props.activeEnvironmentId;
-      serverUpdateNotice.set("Server restarted and reconnected.");
-      toast.success("Server restarted and reconnected.");
-      if (envId !== null) {
-        void checkServerUpdate();
+      const expectedTarget = pendingRestartTargetVersion;
+      clearUpdateRestartTimer();
+      serverUpdateStatus.set(null);
+      if (envId === null) {
+        serverUpdatePhase.set("idle");
+        return;
       }
+      void verifyServerVersionAfterRestart(envId, expectedTarget);
     }
   });
 
@@ -389,6 +437,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     serverUpdateStatus.set(null);
     serverUpdateError.set(null);
     serverUpdateNotice.set(null);
+    serverUpdateNoticeTone.set("info");
     clearUpdateCmdCopyTimer();
     clearUpdateRestartTimer();
   });
@@ -902,7 +951,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     </If>
                     <ToneAlert
                       message={serverUpdateNotice()}
-                      tone={serverUpdatePhase() === "restarting" ? "info" : "success"}
+                      tone={serverUpdateNoticeTone()}
                     />
                     <ToneAlert message={serverUpdateError()} />
                     <If when={serverUpdatePresentation().showCliFallback || serverUpdateError() !== null}>

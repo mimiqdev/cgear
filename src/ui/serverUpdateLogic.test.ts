@@ -135,4 +135,42 @@ describe("deriveServerUpdatePresentation", () => {
     expect(view.showCliFallback).toBe(false);
     expect(view.noticeText).toBe("Up to date (v0.2.0)");
   });
+
+  test("trusts explicit server check over passive client version comparison", () => {
+    const view = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      clientVersion: "0.2.0",
+      status: {
+        currentVersion: "0.1.0",
+        latestVersion: "0.1.0",
+        updateAvailable: false,
+        canSelfRestart: true,
+        target: "linux-x86_64",
+      },
+      maxRuntimeMode: "full-access",
+      phase: "idle",
+    });
+    expect(view.updateAvailable).toBe(false);
+    expect(view.canRemoteUpdate).toBe(false);
+    expect(view.showCliFallback).toBe(false);
+    expect(view.noticeText).toBe("Up to date (v0.1.0)");
+  });
+
+  test("avoids contradictory vX → vX notice even if status flags updateAvailable", () => {
+    const view = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      clientVersion: "0.1.0",
+      status: {
+        currentVersion: "0.1.0",
+        latestVersion: "v0.1.0",
+        updateAvailable: true,
+        canSelfRestart: true,
+        target: "linux-x86_64",
+      },
+      maxRuntimeMode: "full-access",
+      phase: "idle",
+    });
+    expect(view.updateAvailable).toBe(true);
+    expect(view.noticeText).toBe("Server update available (v0.1.0)");
+  });
 });

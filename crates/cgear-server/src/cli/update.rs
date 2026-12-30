@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use cgear_server::updater::{
-    UpdaterConfig, can_self_restart, check_for_update_blocking, perform_update_blocking,
-    restart_systemd_service,
+    UpdaterConfig, can_restart_systemd_service, check_for_update_blocking,
+    perform_update_blocking, restart_systemd_service,
 };
 
 use super::{CliOutcome, EXIT_ERROR, EXIT_OK};
@@ -115,16 +115,16 @@ pub fn run_update(
         Err(err) => return emit_error(json, err),
     };
 
-    let self_restart_ok = can_self_restart();
+    let restart_service_ok = can_restart_systemd_service();
     let mut restarted = false;
     if restart && res.updated {
-        if self_restart_ok {
+        if restart_service_ok {
             if let Err(err) = restart_systemd_service() {
                 return emit_error(json, err);
             }
             restarted = true;
         } else if !json {
-            eprintln!("note: no managed systemd user cgear.service detected; skipping restart");
+            eprintln!("note: no active systemd user cgear.service detected; skipping restart");
         }
     }
 
@@ -136,7 +136,7 @@ pub fn run_update(
             updated: res.updated,
             web_updated: res.web_updated,
             restarted,
-            can_self_restart: self_restart_ok,
+            can_self_restart: restart_service_ok,
             target: config.target,
         };
         match serde_json::to_string_pretty(&payload) {
@@ -163,7 +163,7 @@ pub fn run_update(
         }
         if restarted {
             println!("Restarted cgear.service.");
-        } else if self_restart_ok {
+        } else if restart_service_ok {
             println!("Run `systemctl --user restart cgear.service` to apply the update.");
         }
     }

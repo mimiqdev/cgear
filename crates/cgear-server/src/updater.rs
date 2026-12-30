@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -22,10 +21,7 @@ pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/mimiqdev/cgear/re
 const CHECKSUM_TIMEOUT_SECS: u64 = 30;
 const ARCHIVE_TIMEOUT_SECS: u64 = 180;
 const MAX_VERSION_TAG_LEN: usize = 64;
-#[cfg(not(target_os = "linux"))]
-const RESTART_DELAY_SECS: u64 = 1;
-#[cfg(target_os = "linux")]
-const RESTART_DELAY_ARG: &str = "1.5";
+const RESTART_DELAY_MS: u64 = 1500;
 const SYSTEMD_SERVICE_NAME: &str = "cgear.service";
 
 /// Shared in-flight guard preventing concurrent remote self-update calls.
@@ -823,7 +819,11 @@ fn is_systemd_main_pid(output_stdout: &str, current_pid: u32) -> bool {
     !trimmed.is_empty() && trimmed != "0" && trimmed == current_pid.to_string()
 }
 
-/// Checks whether this server process can restart itself automatically.
+/// Checks whether this running server process can restart itself automatically
+/// (its PID matches `cgear.service`'s `MainPID`).
+///
+/// For the CLI (`cgear update --restart`), which runs in a separate process,
+/// use [`can_restart_systemd_service`] instead.
 pub fn can_self_restart() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -854,6 +854,27 @@ pub fn can_self_restart() -> bool {
     }
 }
 
+/// Checks whether the user's systemd `cgear.service` is currently active.
+///
+/// Intended for the CLI (`cgear update --restart`), which runs outside the
+/// server process and therefore cannot compare `MainPID` to its own PID.
+pub fn can_restart_systemd_service() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", SYSTEMD_SERVICE_NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Restarts `cgear.service` via `systemctl --user restart cgear.service`.
 pub fn restart_systemd_service() -> Result<()> {
     let output = Command::new("systemctl")
@@ -869,29 +890,37 @@ pub fn restart_systemd_service() -> Result<()> {
     Ok(())
 }
 
-/// Schedules a detached 1.5s delayed restart so the HTTP response finishes flushing first.
-pub fn schedule_delayed_restart() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let script = format!("sleep {RESTART_DELAY_ARG}; exec systemctl --user restart {SYSTEMD_SERVICE_NAME}");
-        Command::new("sh")
-            .args(["-c", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to schedule detached service restart")?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let delay = Duration::from_secs(RESTART_DELAY_SECS) + Duration::from_millis(500);
-        std::thread::spawn(move || {
+fn schedule_delayed_restart_with<F>(
+    guard: OwnedUpdateLockGuard,
+    delay: Duration,
+    restart_fn: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("cgear-delayed-restart".to_owned())
+        .spawn(move || {
+            let _guard = guard;
             std::thread::sleep(delay);
-            let _ = restart_systemd_service();
-        });
-        Ok(())
-    }
+            if let Err(err) = restart_fn() {
+                tracing::warn!(error = %err, "delayed service restart failed");
+            }
+        })
+        .context("failed to schedule delayed service restart")?;
+    Ok(())
+}
+
+/// Schedules a 1.5s delayed restart so the HTTP response finishes flushing first.
+///
+/// Keeps `guard` held across the grace window and until the restart command
+/// finishes or fails, rejecting concurrent update requests with 409 Conflict.
+pub fn schedule_delayed_restart(guard: OwnedUpdateLockGuard) -> Result<()> {
+    schedule_delayed_restart_with(
+        guard,
+        Duration::from_millis(RESTART_DELAY_MS),
+        restart_systemd_service,
+    )
 }
 
 /// Outcome of a check-only update probe.
@@ -1244,5 +1273,46 @@ mod tests {
             lock.try_acquire_owned().is_some(),
             "lock must be released after owned guard drops"
         );
+    }
+
+    #[test]
+    fn schedule_delayed_restart_holds_lock_until_restart_completes() {
+        let lock = Arc::new(UpdateLock::new());
+        let guard = lock.try_acquire_owned().expect("acquire lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        schedule_delayed_restart_with(guard, Duration::from_millis(60), move || {
+            tx.send(()).expect("signal restart start");
+            std::thread::sleep(Duration::from_millis(40));
+            done_tx.send(()).expect("signal restart finish");
+            Ok(())
+        })
+        .expect("schedule delayed restart");
+
+        // Lock must remain held during the grace delay.
+        assert!(
+            lock.try_acquire().is_none(),
+            "lock must remain held during delayed restart grace window"
+        );
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("restart callback should run");
+        // Lock must still be held while the restart callback is executing.
+        assert!(
+            lock.try_acquire().is_none(),
+            "lock must remain held while restart executes"
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("restart callback should finish");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while lock.try_acquire().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lock must be released after delayed restart completes"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

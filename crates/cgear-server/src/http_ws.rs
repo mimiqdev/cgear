@@ -2515,8 +2515,8 @@ async fn post_server_update(
 
     let (result, restarting) = tokio::task::spawn_blocking(move || {
         // Hold the lock inside the blocking task so client disconnects cannot
-        // release it while the install or restart scheduling is still running.
-        let _guard = guard;
+        // release it while the install is running; when restarting, move it into
+        // the delayed-restart thread so the 1.5s grace window stays locked too.
         let result = crate::updater::perform_update_blocking(
             &config,
             requested_version.as_deref(),
@@ -2524,7 +2524,7 @@ async fn post_server_update(
         let mut restarting = result.updated && can_self_restart;
         if restarting
             && spawn_restart
-            && let Err(err) = crate::updater::schedule_delayed_restart()
+            && let Err(err) = crate::updater::schedule_delayed_restart(guard)
         {
             tracing::warn!(error = %err, "update installed but failed to schedule delayed restart");
             restarting = false;
