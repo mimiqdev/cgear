@@ -19,7 +19,7 @@ import {
 
 import type { EnvironmentId, ThreadGroup, ThreadShell } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { HoverBaseButton, ICONS, UiIcon, type IconName } from "./icons";
+import { HoverBaseButton, ICONS, UiIcon, type IconName, HoverButton } from "./icons";
 import { describeError } from "./logic";
 
 const SHADCN_INPUT_CLASS =
@@ -451,15 +451,14 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
               <DialogTitle text={titleText()} />
               <DialogDescription text={descriptionText()} />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               accessibilityLabel="Close group dialog"
               disabled={busy()}
               onPress={props.onClose}
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           <If when={!isDissolve()}>
@@ -625,7 +624,8 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
           </If>
 
           <If when={error() !== null}>
-            <Alert variant="destructive" icon="circle-alert" class="shrink-0 py-2.5">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 py-2.5">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={error()} class="text-xs" />
             </Alert>
           </If>

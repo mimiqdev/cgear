@@ -26,7 +26,7 @@ import {
   toast,
 } from "nsh-shadcn";
 
-import { createIconHover, IconHoverScope, UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon, HoverButton } from "./icons";
 import {
   addLocalDays,
   extractDatePickerDate,
@@ -305,22 +305,21 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                 testID="snooze-target-label"
               />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               accessibilityLabel="Close snooze dialog"
               onPress={handleClose}
               testID="snooze-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           <Alert
             testID="snooze-local-notice"
-            icon="info"
-            class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
           >
+            <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description="This device only — saved in local browser/app storage. Does not sync to the server."
               class="text-xs text-amber-800 dark:text-amber-200"
@@ -594,7 +593,12 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
           </If>
 
           <If when={error() !== null}>
-            <Alert variant="destructive" icon="circle-alert" testID="snooze-error" class="py-2.5">
+            <Alert
+              variant="destructive"
+              testID="snooze-error"
+              class="grid-cols-[1rem_1fr] gap-x-3 py-2.5"
+            >
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={error()!} class="text-xs" />
             </Alert>
           </If>

@@ -1251,8 +1251,6 @@ export function RightPanel(props: RightPanelProps) {
                         <If when={surface().kind === "thread" && !isThreadSideChat(surface().kind === "thread" ? (surface() as Extract<RightPanelSurface, { kind: "thread" }>).threadId : "")}>
                           <ContextMenuItem
                             class={menuRow}
-                            label="Open in main view"
-                            icon="external-link"
                             testID="right-panel-tab-menu-open-main"
                             onSelect={() => {
                               tabMenuId.set(null);
@@ -1261,7 +1259,10 @@ export function RightPanel(props: RightPanelProps) {
                                 props.registry.selectThread(selectedSurface.threadId);
                               }
                             }}
-                          />
+                          >
+                            <UiIcon name="externalLink" class="size-3.5 shrink-0 text-muted-foreground" />
+                            <Text>Open in main view</Text>
+                          </ContextMenuItem>
                         </If>
                         <ContextMenuItem
                           class={menuRow}
@@ -1595,15 +1596,14 @@ export function RightPanel(props: RightPanelProps) {
               onPress={closeTouchSelected}
               class="h-6 rounded-md border-border bg-background px-2 text-xs font-medium"
             />
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-xs"
-              icon="x"
               testID="right-panel-selection-clear"
               accessibilityLabel="Clear tab selection"
               onPress={clearTouchSelection}
               class="size-6 rounded-md"
-            />
+            ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
           </View>
         </View>
       </If>
@@ -1727,7 +1727,7 @@ export function RightPanel(props: RightPanelProps) {
         <View class="flex-1 items-center justify-center p-6">
           <Empty class="border-0">
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="frame" />
+              <EmptyMedia variant="icon"><UiIcon name="frame" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No thread selected" class="text-xs font-medium" />
               <EmptyDescription
                 description="Select a thread to inspect its changes, files, terminals, and peers."
@@ -1803,7 +1803,8 @@ function PeersPanel(props: { registry: ClientRegistry }) {
 
       <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-1">
         <If when={error() !== null}>
-          <Alert variant="destructive" icon="circle-alert" class="px-2.5 py-1.5">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 px-2.5 py-1.5">
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={error()} class="text-xs select-text" />
           </Alert>
         </If>

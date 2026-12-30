@@ -59,7 +59,7 @@ import type { ClientRegistry } from "../runtime";
 import { expandReviewPatch } from "./reviewContents";
 import { completeReviewMetadata, readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, UiIconButton } from "./icons";
+import { HoverButton, UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
   CHANGES_AUTO_REFRESH_INTERVAL_MS,
@@ -2466,7 +2466,7 @@ export function ChangesTab(props: ChangesTabProps) {
         >
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="git-branch" />
+              <EmptyMedia variant="icon"><UiIcon name="gitBranch" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No workspace changes in Topic Lead" class="text-sm font-medium" />
               <EmptyDescription
                 description="Topic Lead runs in read-only coordination mode with no local Git repository. Open Overview or a Worker thread to inspect changes and diffs."
@@ -2496,7 +2496,7 @@ export function ChangesTab(props: ChangesTabProps) {
         >
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="git-branch" />
+              <EmptyMedia variant="icon"><UiIcon name="gitBranch" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="Not a Git repository" class="text-sm font-medium" />
               <EmptyDescription
                 description="Initialize Git in this workspace to track changes, inspect diffs, and commit work."
@@ -2982,36 +2982,42 @@ export function ChangesTab(props: ChangesTabProps) {
                     : status()?.hasPrimaryRemote ? "No upstream" : "Local"}
               </Text>
               <View class="flex-1" />
-              <Button
+              <HoverButton
                 size="xs"
                 variant="ghost"
-                icon={gitOpBusy() === "pull" ? undefined : "arrow-down"}
+                leading={
+                  <If
+                    when={gitOpBusy() === "pull"}
+                    else={<UiIcon name="arrowDown" class="size-3 shrink-0 text-current" />}
+                  >
+                    <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
+                  </If>
+                }
                 label={gitOpBusy() === "pull" ? "Pulling…" : "Pull"}
                 accessibilityLabel="Pull latest changes"
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPull()}
                 testID="vcs-pull"
                 class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
-              >
-                <If when={gitOpBusy() === "pull"}>
-                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
-                </If>
-              </Button>
-              <Button
+              />
+              <HoverButton
                 size="xs"
                 variant="ghost"
-                icon={gitOpBusy() === "push" ? undefined : "arrow-up"}
+                leading={
+                  <If
+                    when={gitOpBusy() === "push"}
+                    else={<UiIcon name="arrowUp" class="size-3 shrink-0 text-current" />}
+                  >
+                    <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
+                  </If>
+                }
                 label={gitOpBusy() === "push" ? "Pushing…" : "Push"}
                 accessibilityLabel="Push commits to remote"
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPush(false)}
                 testID="vcs-push"
                 class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
-              >
-                <If when={gitOpBusy() === "push"}>
-                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
-                </If>
-              </Button>
+              />
               <UiTooltip
                 text={newBranchOpen() ? "Cancel new branch" : "New branch"}
                 side="bottom"
@@ -3518,9 +3524,9 @@ export function ChangesTab(props: ChangesTabProps) {
           <View class="shrink-0 border-b border-border/50 px-3 py-1.5" testID="vcs-diff-truncated">
             <Alert
               variant="default"
-              icon="triangle-alert"
-              class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1"
+              class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 px-2.5 py-1"
             >
+              <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription
                 description={
                   diffScope() === "checkpoint" && checkpointMode() !== "refs"
@@ -3607,7 +3613,7 @@ export function ChangesTab(props: ChangesTabProps) {
           >
             <Empty class="flex-1 py-8">
               <EmptyHeader>
-                <EmptyMedia variant="icon" icon="file-code" />
+                <EmptyMedia variant="icon"><UiIcon name="fileCode" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                 <EmptyDescription
                   description={emptyChangesDescription()}
                   testID={
@@ -3635,7 +3641,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 <If when={changesModel().visibleEntries.length === 0}>
                   <Empty class="flex-1 py-8">
                     <EmptyHeader>
-                      <EmptyMedia variant="icon" icon="search" />
+                      <EmptyMedia variant="icon"><UiIcon name="search" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                       <EmptyTitle title="No matching files" class="text-xs font-medium" />
                       <EmptyDescription
                         description={
@@ -3818,7 +3824,8 @@ export function ChangesTab(props: ChangesTabProps) {
             />
           </If>
           <If when={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef}>
-            <Alert variant="destructive" icon="circle-alert">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description="Branch changed. Cancel and review the new target." />
             </Alert>
           </If>

@@ -25,12 +25,11 @@ import {
   FieldLabel,
   Separator,
   Switch,
-  type IconName as ShadcnIconName,
 } from "nsh-shadcn";
 
 import type { WorkspaceMode } from "../contracts";
 import { RUNTIME_MODES, runtimeModeLabel, type Tone } from "./logic";
-import { UiIcon } from "./icons";
+import { type IconName, UiIcon } from "./icons";
 import { MIXED_SETTING_LABEL } from "./settingsScopeLogic";
 import {
   settingsScopeBadgeLabel,
@@ -102,26 +101,26 @@ export function ToneAlert(props: {
     <If when={props.message}>
       {(message) => {
         const tone = props.tone ?? "error";
-        const icon: ShadcnIconName =
+        const icon: IconName =
           tone === "error"
-            ? "octagon-x"
+            ? "octagonX"
             : tone === "warning"
-              ? "triangle-alert"
+              ? "alertTriangle"
               : tone === "success"
-                ? "circle-check"
+                ? "checkCircle"
                 : "info";
         const cls =
           tone === "warning"
-            ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            ? "grid-cols-[1rem_1fr] gap-x-3 border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
             : tone === "success"
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
-              : undefined;
+              ? "grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+              : "grid-cols-[1rem_1fr] gap-x-3";
         return (
           <Alert
             variant={tone === "error" ? "destructive" : "default"}
-            icon={icon}
             class={cls}
           >
+            <UiIcon name={icon} class="size-4 shrink-0 translate-y-0.5 text-current" />
             <View class="flex-row items-center justify-between gap-3">
               <AlertDescription description={message()} class="flex-1" />
               <If when={props.actionLabel && props.onAction}>
@@ -376,7 +375,7 @@ export function NoServerNotice(props: { onOpenPairing?: () => void }) {
     <Card>
       <Empty>
         <EmptyHeader>
-          <EmptyMedia variant="icon" icon="info" />
+          <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
           <EmptyTitle title="No active server selected" />
           <EmptyDescription description="Pair or select a cgear-server environment to edit server settings, manage providers, configure MCP servers, and schedule tasks." />
         </EmptyHeader>

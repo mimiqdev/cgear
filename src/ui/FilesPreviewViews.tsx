@@ -39,7 +39,7 @@ import {
   previewCategoryIconName,
 } from "./filesPreviewMode";
 import { formatByteLength } from "./filesSearch";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 
 export interface FilesPreviewViewsProps {
@@ -65,30 +65,28 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
         >
           <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-1.5 border-b border-border/50 bg-muted/30 px-2 py-1">
             <ButtonGroup accessibilityLabel="Image zoom controls">
-              <Button
+              <HoverButton
                 variant="outline"
                 size="icon-xs"
-                icon="minus"
                 accessibilityLabel="Zoom out"
                 disabled={editor.imageUnavailable() || editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
                 onPress={() => editor.applyImageZoom("out")}
                 testID="files-image-zoom-out"
-              />
+              ><UiIcon name="minus" class="size-3 shrink-0 text-current" /></HoverButton>
               <Badge
                 variant="secondary"
                 label={editor.imageZoomLabel()}
                 testID="files-image-zoom-level"
                 class="h-6 min-w-12 justify-center px-2 font-mono text-[11px] tabular-nums"
               />
-              <Button
+              <HoverButton
                 variant="outline"
                 size="icon-xs"
-                icon="plus"
                 accessibilityLabel="Zoom in"
                 disabled={editor.imageUnavailable() || editor.imageZoom() >= IMAGE_PREVIEW_MAX_ZOOM}
                 onPress={() => editor.applyImageZoom("in")}
                 testID="files-image-zoom-in"
-              />
+              ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
               <Button
                 variant="ghost"
                 size="xs"
@@ -132,10 +130,9 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                 />
               </ButtonGroup>
               <If when={editor.canDownloadRawFile()}>
-                <Button
+                <HoverButton
                   variant="outline"
                   size="xs"
-                  icon="download"
                   label="Open raw"
                   onPress={() => {
                     const path = editor.openedFile()?.path;
@@ -143,7 +140,8 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                   }}
                   testID="files-image-open-raw"
                   class="h-6 px-1.5 text-[11px]"
-                />
+                  leading={<UiIcon name="download" class="size-3 shrink-0 text-current" />}
+                 />
               </If>
             </View>
           </View>
@@ -200,10 +198,10 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                 else={
                   <Alert
                     variant="destructive"
-                    icon="circle-alert"
                     testID="files-image-error"
-                    class="m-4 max-w-sm"
+                    class="grid-cols-[1rem_1fr] gap-x-3 m-4 max-w-sm"
                   >
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription
                       description={
                         editor.rawFileUrl() === null
@@ -327,17 +325,17 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                   )}
                 />
               </View>
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
-                icon="download"
                 label="Open / Download raw"
                 onPress={() => {
                   const path = editor.openedFile()?.path;
                   if (path) void editor.openOrDownloadRawFile(path);
                 }}
                 testID="files-audio-open-raw"
-              />
+                leading={<UiIcon name="download" class="size-3 shrink-0 text-current" />}
+               />
             </If>
           </If>
         </View>
@@ -354,10 +352,9 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
               {fileBaseName(editor.openedFile()?.path ?? "")}
             </Text>
             <If when={editor.canDownloadRawFile()}>
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
-                icon="download"
                 label="Open raw"
                 onPress={() => {
                   const path = editor.openedFile()?.path;
@@ -365,7 +362,8 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                 }}
                 testID="files-video-open-raw"
                 class="h-6 px-1.5 text-[11px]"
-              />
+                leading={<UiIcon name="download" class="size-3 shrink-0 text-current" />}
+               />
             </If>
           </View>
           <View
@@ -441,10 +439,9 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
               {fileBaseName(editor.openedFile()?.path ?? "")}
             </Text>
             <If when={editor.canDownloadRawFile()}>
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
-                icon="download"
                 label="Open raw"
                 onPress={() => {
                   const path = editor.openedFile()?.path;
@@ -452,7 +449,8 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                 }}
                 testID="files-pdf-open-raw"
                 class="h-6 px-1.5 text-[11px]"
-              />
+                leading={<UiIcon name="download" class="size-3 shrink-0 text-current" />}
+               />
             </If>
           </View>
           <View
@@ -487,7 +485,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                 else={
                   <Empty class="py-6">
                     <EmptyHeader>
-                      <EmptyMedia variant="icon" icon="file-text" />
+                      <EmptyMedia variant="icon"><UiIcon name="fileText" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                       <EmptyTitle title="PDF preview unavailable" />
                       <EmptyDescription description="Direct PDF viewing is unavailable for this connection." />
                     </EmptyHeader>
@@ -552,17 +550,17 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
               Binary file cannot be edited as text or previewed inline.
             </Text>
             <If when={editor.canDownloadRawFile()}>
-              <Button
+              <HoverButton
                 variant="default"
                 size="sm"
-                icon="download"
                 label="Open / Download"
                 onPress={() => {
                   const path = editor.openedFile()?.path;
                   if (path) void editor.openOrDownloadRawFile(path);
                 }}
                 testID="files-binary-download"
-              />
+                leading={<UiIcon name="download" class="size-3.5 shrink-0 text-current" />}
+               />
             </If>
           </View>
         </View>

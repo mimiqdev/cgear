@@ -70,10 +70,10 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
           {(qErr) => (
             <Alert
               variant="destructive"
-              icon="circle-alert"
               testID="composer-queue-error"
-              class="flex-row items-center gap-2 rounded-lg border-red-500/35 bg-red-500/10 px-2 py-1"
+              class="flex flex-row items-center gap-2 rounded-lg border-red-500/35 bg-red-500/10 px-2 py-1"
             >
+              <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
               <AlertDescription
                 description={qErr()}
                 class="flex-1 min-w-0 text-xs text-red-700 dark:text-red-300"
@@ -95,10 +95,10 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
         <If when={props.queue.queueUndoOffer() !== null}>
           <Alert
             role="status"
-            icon="check"
             testID="queued-edit-undo-banner"
-            class="flex-row items-center gap-2 rounded-lg border-border/70 bg-background/80 px-2 py-1"
+            class="flex flex-row items-center gap-2 rounded-lg border-border/70 bg-background/80 px-2 py-1"
           >
+            <UiIcon name="check" class="size-4 shrink-0 text-current" />
             <AlertDescription
               description="Queued message updated."
               class="flex-1 min-w-0 text-xs text-foreground"
@@ -128,14 +128,21 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
           {(notice) => (
             <Alert
               role="status"
-              icon={notice().tone === "warning" ? "triangle-alert" : "info"}
               testID="queued-recovery-notice"
-              class="flex-row items-start gap-2 rounded-lg px-2 py-1.5"
+              class="flex flex-row items-start gap-2 rounded-lg px-2 py-1.5"
               classList={{
                 "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
                 "border-border/70 bg-background/80": notice().tone === "info",
               }}
             >
+              <UiIcon
+                name={notice().tone === "warning" ? "alertTriangle" : "info"}
+                class={
+                  notice().tone === "warning"
+                    ? "size-4 shrink-0 translate-y-0.5 text-amber-700 dark:text-amber-300"
+                    : "size-4 shrink-0 translate-y-0.5 text-muted-foreground"
+                }
+              />
               <View class="min-w-0 flex-1 gap-0.5">
                 <AlertTitle title={notice().title} class="text-xs font-medium text-foreground" />
                 <AlertDescription
@@ -169,7 +176,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
         <If when={props.queue.queueHeld()}>
           <Alert
             testID="composer-queue-paused-banner"
-            class="flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
+            class="flex flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
           >
             <View class="flex-row items-center gap-1.5">
               <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
@@ -198,7 +205,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               {(item) => (
                 <Alert
                   testID={`queued-saved-draft-${item().runId}`}
-                  class="flex-row items-center gap-1.5 rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                  class="flex flex-row items-center gap-1.5 rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1"
                 >
                   <AlertDescription
                     description={`Unsaved edit: ${item().preview}`}
@@ -504,9 +511,10 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                               <If when={props.attachments.resolveAttachmentPreviewSrc(att()) === null}>
                                 <AttachmentMedia
                                   variant="icon"
-                                  icon="file"
                                   class={props.cgearAttachmentMediaClass}
-                                />
+                                >
+                                  <UiIcon name="file" class="size-3.5 shrink-0 tint-muted-foreground" />
+                                </AttachmentMedia>
                               </If>
                               <AttachmentContent>
                                 <AttachmentTitle text={att().name} />
@@ -524,7 +532,6 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                             <Attachment size="xs" state="done" class={props.queuedAttachmentClass}>
                               <AttachmentMedia
                                 variant="icon"
-                                icon={null}
                                 class={props.cgearAttachmentMediaClass}
                               >
                                 <UiIcon

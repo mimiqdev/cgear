@@ -583,7 +583,8 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
 
       <If when={panelError()}>
         {(message) => (
-          <Alert variant="destructive" icon="octagon-x">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={message()} />
           </Alert>
         )}
@@ -593,7 +594,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
         <Card>
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="info" />
+              <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No paired servers" />
               <EmptyDescription description="Pair a cgear-server environment to inspect disk usage and run storage cleanup." />
             </EmptyHeader>
@@ -724,7 +725,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
         <Card>
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="info" />
+              <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title={`${selectedMachine()!.displayName} is offline`} />
               <EmptyDescription
                 description={`Reconnect to ${selectedMachine()!.hostPort} to measure disk usage and run storage cleanup.`}
@@ -736,7 +737,8 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
 
       {/* Single selected connected machine error */}
       <If when={!isAllScope() && selectedMachine()?.connected && selectedMachine()?.error && !selectedMachine()?.summary}>
-        <Alert variant="destructive" icon="octagon-x">
+        <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+          <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={`${selectedMachine()!.displayName}: ${selectedMachine()!.error}`}
           />
@@ -765,7 +767,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
         <Card>
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="info" />
+              <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No connected machines" />
               <EmptyDescription description="All paired environments are currently offline. Reconnect to inspect storage usage." />
             </EmptyHeader>

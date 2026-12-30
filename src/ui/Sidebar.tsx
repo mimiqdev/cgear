@@ -17,7 +17,6 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
-  DropdownMenuTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -71,7 +70,7 @@ import {
 } from "./ThreadNotificationsControl";
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { CGearMark, createIconHover, HoverButton, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
+import { CGearMark, createIconHover, HoverButton, HoverDropdownMenuTrigger, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
   dispatchChecked,
@@ -2101,34 +2100,32 @@ export function Sidebar(props: SidebarProps) {
                   text="Back"
                   side="bottom"
                   trigger={
-                    <Button
+                    <HoverButton
                       ref={(el) => { backButton = el; }}
                       variant="ghost"
                       size="icon-xs"
-                      icon="arrow-left"
                       testID="sidebar-nav-back"
                       accessibilityLabel="Navigate back"
                       disabled={!props.registry.canGoBack()}
                       onPress={() => navigate(true)}
                       class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
-                    />
+                    ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
                   }
                 />
                 <UiTooltip
                   text="Forward"
                   side="bottom"
                   trigger={
-                    <Button
+                    <HoverButton
                       ref={(el) => { forwardButton = el; }}
                       variant="ghost"
                       size="icon-xs"
-                      icon="arrow-right"
                       testID="sidebar-nav-forward"
                       accessibilityLabel="Navigate forward"
                       disabled={!props.registry.canGoForward()}
                       onPress={() => navigate(false)}
                       class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
-                    />
+                    ><UiIcon name="arrowRight" class="size-3 shrink-0 text-current" /></HoverButton>
                   }
                 />
               </View>
@@ -2139,18 +2136,17 @@ export function Sidebar(props: SidebarProps) {
                   text="Add project"
                   side="bottom"
                   trigger={
-                    <Button
+                    <HoverButton
                       ref={(el) => {
                         headerAddProjectRef = el;
                       }}
                       variant="ghost"
                       size="icon-xs"
-                      icon="plus"
                       accessibilityLabel="Add project"
                       onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
                       testID="sidebar-add-project"
                       class="size-7 rounded-md text-muted-foreground hover:bg-accent/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    />
+                    ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
                   }
                 />
               </If>
@@ -2673,26 +2669,28 @@ export function Sidebar(props: SidebarProps) {
             sideOffset={4}
             contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
             trigger={
-              <DropdownMenuTrigger
+              <HoverDropdownMenuTrigger
                 variant="ghost"
                 size="icon-xs"
-                icon="chevron-down"
                 accessibilityLabel="More ways to create"
                 testID="sidebar-new-menu"
                 class="h-7 w-4 rounded-md text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
+              >
+                <UiIcon name="chevronDown" class="size-3 shrink-0 text-current" />
+              </HoverDropdownMenuTrigger>
             }
           >
             <DropdownMenuItem
-              label="New thread"
-              icon="square-pen"
               disabled={newThreadTarget() === null}
               testID="sidebar-new-menu-thread"
               onSelect={() => {
                 newMenuOpen.set(false);
                 createGlobalThread();
               }}
-            />
+            >
+              <UiIcon name="squarePen" class="size-3.5 shrink-0 text-muted-foreground" />
+              <Text>New thread</Text>
+            </DropdownMenuItem>
             <DropdownMenuSub
               label="New thread in…"
               inset
@@ -2702,27 +2700,29 @@ export function Sidebar(props: SidebarProps) {
               <Each of={newThreadInProjects()} key={(item) => item.key}>
                 {(item) => (
                   <DropdownMenuItem
-                    label={item().label}
-                    icon="folder"
                     testID={`sidebar-new-menu-thread-in-${item().projectId}`}
                     onSelect={() => {
                       newMenuOpen.set(false);
                       void createThread(item().environmentId, item().projectId);
                     }}
-                  />
+                  >
+                    <UiIcon name="folder" class="size-3.5 shrink-0 text-muted-foreground" />
+                    <Text>{item().label}</Text>
+                  </DropdownMenuItem>
                 )}
               </Each>
             </DropdownMenuSub>
             <DropdownMenuSeparator class="my-1" />
             <DropdownMenuItem
-              label="New Topic…"
-              icon="gallery-vertical-end"
               testID="sidebar-new-topic"
               onSelect={() => {
                 newMenuOpen.set(false);
                 newTopicDialogOpen.set(true);
               }}
-            />
+            >
+              <UiIcon name="galleryVerticalEnd" class="size-3.5 shrink-0 text-muted-foreground" />
+              <Text>New Topic…</Text>
+            </DropdownMenuItem>
           </DropdownMenu>
         </ButtonGroup>
       </View>
@@ -3323,7 +3323,7 @@ export function Sidebar(props: SidebarProps) {
                     <If when={empty().variant === "search"}>
                       <Empty class="border-0 px-2 py-4">
                         <EmptyHeader>
-                          <EmptyMedia variant="icon" icon="search" />
+                          <EmptyMedia variant="icon"><UiIcon name="search" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                           <EmptyTitle
                             title={empty().title}
                             class="text-xs font-medium text-muted-foreground"
@@ -3474,16 +3474,16 @@ export function Sidebar(props: SidebarProps) {
                   () => row() as Extract<SidebarListRow, { kind: "settled_show_more" }>,
                 );
                 return (
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="xs"
-                    icon="chevron-down"
                     label={`Show ${more().nextBatchCount} more`}
                     testID="sidebar-settled-show-more"
                     accessibilityLabel={`Show ${more().nextBatchCount} more settled threads`}
                     onPress={showMoreSettled}
                     class="h-7 w-full justify-start gap-2 rounded-md px-3 text-xs font-medium text-muted-foreground"
-                  />
+                    leading={<UiIcon name="chevronDown" class="size-3 shrink-0 text-current" />}
+                   />
                 );
               }}
             </If>
@@ -3556,13 +3556,12 @@ export function Sidebar(props: SidebarProps) {
                         {env().hostPort}
                       </Text>
                     </View>
-                    <Button
+                    <HoverButton
                       ref={(el) => {
                         envAddRef = el;
                       }}
                       variant={addProjectEnvId() === env().environmentId ? "secondary" : "ghost"}
                       size="icon-xs"
-                      icon="plus"
                       accessibilityLabel={`Add project on ${env().displayName}`}
                       onPress={() => openEnvAddProject(env().environmentId, envAddRef)}
                       testID={
@@ -3571,7 +3570,7 @@ export function Sidebar(props: SidebarProps) {
                           : `add-project-${env().environmentId}`
                       }
                       class="size-6 rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    />
+                    ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
                   </View>
                 );
               }}

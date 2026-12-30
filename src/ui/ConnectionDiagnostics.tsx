@@ -419,7 +419,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
           <Card>
             <Empty>
               <EmptyHeader>
-                <EmptyMedia variant="icon" icon="info" />
+                <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                 <EmptyTitle title="No active server selected" />
                 <EmptyDescription description="Pair or select a cgear-server environment to inspect live connection diagnostics and recovery actions." />
               </EmptyHeader>
@@ -449,26 +449,31 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                     variant={badgeVariantForTone(model().statusTone)}
                     class={badgeToneClass(model().statusTone)}
                   />
-                  <Button
+                  <HoverButton
                     size="sm"
                     variant="outline"
                     label="Refresh"
-                    icon={refreshing() ? undefined : "refresh-cw"}
                     disabled={refreshing()}
-                    leading={refreshing() ? <Spinner class="size-3.5" /> : undefined}
+                    leading={
+                      refreshing() ? (
+                        <Spinner class="size-3.5" />
+                      ) : (
+                        <UiIcon name="refresh" class="size-3.5 shrink-0 text-current" />
+                      )
+                    }
                     accessibilityLabel="Refresh diagnostics"
                     onPress={() => void handleRefresh()}
                     testID="diagnostics-refresh"
                   />
-                  <Button
+                  <HoverButton
                     size="sm"
                     variant="outline"
                     label={copied() ? "Copied" : "Copy"}
-                    icon={copied() ? "check" : "copy"}
                     accessibilityLabel="Copy redacted diagnostics"
                     onPress={() => void handleCopy()}
                     testID="diagnostics-copy"
-                  />
+                    leading={<UiIcon name={copied() ? "check" : "copy"} class="size-3.5 shrink-0 text-current" />}
+                   />
                 </View>
               </CardAction>
             }
@@ -675,14 +680,16 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
             {/* Feedback banners */}
             <If when={actionError() !== null}>
               <View role="alert" testID="diagnostics-action-error">
-                <Alert variant="destructive" icon="octagon-x">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={actionError() ?? ""} />
                 </Alert>
               </View>
             </If>
             <If when={actionNotice() !== null}>
               <View role="status" testID="diagnostics-action-notice">
-                <Alert variant="default" icon="info">
+                <Alert variant="default" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={actionNotice() ?? ""} />
                 </Alert>
               </View>
@@ -747,7 +754,8 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
               </If>
               <If when={sessionCheckError() !== null}>
                 <View role="alert" testID="diagnostics-session-error">
-                  <Alert variant="destructive" icon="octagon-x">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                    <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={sessionCheckError() ?? ""} />
                   </Alert>
                 </View>
@@ -833,7 +841,8 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
           <If when={model().lastError !== null}>
             <Separator />
             <View role="alert" testID="diagnostics-error-banner" class="px-6 py-3">
-              <Alert variant="destructive" icon="octagon-x">
+              <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription description={model().lastError ?? ""} />
               </Alert>
             </View>

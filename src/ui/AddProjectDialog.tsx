@@ -26,7 +26,6 @@ import {
   Spinner,
   Tabs,
   TabsList,
-  TabsTrigger,
   toast,
 } from "nsh-shadcn";
 
@@ -50,7 +49,7 @@ import {
   validateCloneDestinationPath,
   validateGitCloneUrl,
 } from "./addProjectClone";
-import { UiIcon } from "./icons";
+import { HoverButton, HoverTabsTrigger, UiIcon } from "./icons";
 import { connectionMeta, describeError, formatHostPort } from "./logic";
 
 export {
@@ -767,16 +766,15 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               <DialogTitle text="Add or open project" />
               <DialogDescription text="Open an existing project, connect a folder path, clone a Git URL, or start a scratch workspace." />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               disabled={anyBusy()}
               accessibilityLabel="Close add project dialog"
               onPress={requestClose}
               testID="add-project-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           <View class="shrink-0 flex-row items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2">
@@ -823,9 +821,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
           <If when={targetEntry() !== null && targetConnectionState() !== "connected" && mode() !== "existing"}>
             <Alert
               testID="add-project-env-offline-note"
-              icon="triangle-alert"
-              class="shrink-0 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+              class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
             >
+              <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription
                 description={`${targetEntry()!.saved.displayName} is ${connectionMeta(targetConnectionState()).label.toLowerCase()}. Requests may fail until it reconnects.`}
                 class="text-xs text-amber-800 dark:text-amber-200"
@@ -849,34 +847,38 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
             class="shrink-0"
           >
             <TabsList class="w-full" accessibilityLabel="Project entry mode">
-              <TabsTrigger
+              <HoverTabsTrigger
                 value="path"
-                icon="folder"
-                label="Folder path"
                 testID="add-project-tab-path"
                 class="flex-1"
-              />
-              <TabsTrigger
+              >
+                <UiIcon name="folder" class="size-3.5 shrink-0 text-current" />
+                <Text>Folder path</Text>
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="existing"
-                icon="search"
-                label={`Existing (${existingItems().length})`}
                 testID="add-project-tab-existing"
                 class="flex-1"
-              />
-              <TabsTrigger
+              >
+                <UiIcon name="search" class="size-3.5 shrink-0 text-current" />
+                <Text>{`Existing (${existingItems().length})`}</Text>
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="clone"
-                icon="git-branch"
-                label="Clone URL"
                 testID="add-project-tab-clone"
                 class="flex-1"
-              />
-              <TabsTrigger
+              >
+                <UiIcon name="gitBranch" class="size-3.5 shrink-0 text-current" />
+                <Text>Clone URL</Text>
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="scratch"
-                icon="sparkles"
-                label="Scratch"
                 testID="add-project-tab-scratch"
                 class="flex-1"
-              />
+              >
+                <UiIcon name="sparkles" class="size-3.5 shrink-0 text-current" />
+                <Text>Scratch</Text>
+              </HoverTabsTrigger>
             </TabsList>
           </Tabs>
 
@@ -933,7 +935,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   </View>
                   <If when={browseError() !== null}>
                     <View class="shrink-0 p-3 gap-2">
-                      <Alert variant="destructive" icon="circle-alert" class="py-2">
+                      <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
+                        <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                         <AlertDescription description={browseError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row justify-end">
@@ -1019,9 +1022,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                 {(dup) => (
                   <Alert
                     testID="add-project-dup-path-warning"
-                    icon="triangle-alert"
-                    class="shrink-0 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                    class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
                   >
+                    <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription class="w-full">
                       <View class="w-full flex-row items-center justify-between gap-2">
                         <Text class="flex-1 min-w-0 text-xs text-amber-800 dark:text-amber-200">
@@ -1046,9 +1049,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               <If when={duplicatePathProject() === null && sameTitlePeers().length > 0}>
                 <Alert
                   testID="add-project-same-name-hint"
-                  icon="info"
-                  class="shrink-0 border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
+                  class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
                 >
+                  <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={`Another project named “${effectiveTitle()}” already exists on this server. A separate project will be created and distinguished by its path.`}
                     class="text-xs text-sky-800 dark:text-sky-200"
@@ -1058,7 +1061,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
               <If when={error() !== null}>
                 <View testID="add-project-error" class="shrink-0 gap-2">
-                  <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={error()} class="text-xs" />
                   </Alert>
                   <If when={workspaceRoot().trim() !== ""}>
@@ -1147,10 +1151,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   class={`${SHADCN_INPUT_CLASS} pl-9 pr-9`}
                 />
                 <If when={existingQuery().trim() !== ""}>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="x"
                     accessibilityLabel="Clear existing project search"
                     onPress={() => {
                       existingQuery.set("");
@@ -1158,7 +1161,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                       existingSearchRef?.focus();
                     }}
                     class="absolute right-1.5"
-                  />
+                  ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
                 </If>
               </View>
 
@@ -1343,7 +1346,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
               <If when={cloneError() !== null}>
                 <View testID="add-project-clone-error" class="shrink-0">
-                  <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={cloneError()} class="text-xs" />
                   </Alert>
                 </View>
@@ -1401,9 +1405,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                 {(existing) => (
                   <Alert
                     testID="add-project-scratch-reuse-hint"
-                    icon="info"
-                    class="shrink-0 border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
+                    class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
                   >
+                    <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription
                       description={`Reuses existing scratch project “${existing().title}” at ${existing().workspaceRoot}.`}
                       class="text-xs text-sky-800 dark:text-sky-200"
@@ -1413,7 +1417,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
               </If>
 
               <If when={existingScratchProject() === null}>
-                <Alert icon="info" class="shrink-0 bg-muted/40 py-2.5">
+                <Alert class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 bg-muted/40 py-2.5">
+                  <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description="Creates a managed temporary folder on the selected server. Threads started in it keep their conversation and files together."
                     class="text-xs"
@@ -1423,7 +1428,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
               <If when={scratchError() !== null}>
                 <View testID="add-project-error" class="shrink-0 gap-2">
-                  <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={scratchError()} class="text-xs" />
                   </Alert>
                   <View class="flex-row justify-end">

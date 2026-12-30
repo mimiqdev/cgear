@@ -120,7 +120,7 @@ export function FilesTreePanel(props: FilesTreePanelProps) {
           >
             <Empty class="py-8">
               <EmptyHeader>
-                <EmptyMedia variant="icon" icon="folder" />
+                <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                 <EmptyTitle title="This folder is empty." />
                 <EmptyDescription description="No files found in the workspace root." />
               </EmptyHeader>

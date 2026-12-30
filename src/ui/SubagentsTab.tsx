@@ -442,7 +442,7 @@ function SubagentsListView(props: {
         <If when={entries().length === 0}>
           <Empty class="py-10 px-4 border-0">
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="bot" />
+              <EmptyMedia variant="icon"><UiIcon name="bot" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No subagents yet" class="text-xs font-medium" />
               <EmptyDescription
                 description="Delegated tasks and subagent threads for this conversation appear here."
@@ -1151,15 +1151,14 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             <Tooltip
               side="bottom"
               trigger={
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="arrow-left"
                   onPress={() => props.onBackToSubagents?.()}
                   accessibilityLabel="Back to subagents"
                   testID="subagent-pane-back"
                   class={`size-6 shrink-0 rounded-md ${FOCUS_RING_CLASS}`}
-                />
+                ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent text="Back to subagents" />

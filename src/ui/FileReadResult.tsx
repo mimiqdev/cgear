@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   Separator,
   Tooltip,
@@ -117,15 +116,15 @@ export function FileReadResult(props: {
       </View>
       <If when={visible() < props.excerpt.lines.length}>
         <Separator />
-        <Button
+        <HoverButton
           variant="ghost"
           size="xs"
-          icon="chevron-down"
           label="Show more lines"
           testID="file-read-more"
           class="h-7 w-full justify-center rounded-none text-xs text-muted-foreground hover:text-foreground"
           onPress={() => visible.update(n => n + CHUNK)}
-        />
+          leading={<UiIcon name="chevronDown" class="size-3 shrink-0 text-current" />}
+         />
       </If>
       <If when={!!props.excerpt.note}>
         <Separator />

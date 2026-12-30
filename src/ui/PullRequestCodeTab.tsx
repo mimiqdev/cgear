@@ -23,7 +23,6 @@ import {
   Checkbox,
   Collapsible,
   CollapsibleContent,
-  CollapsibleTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -44,7 +43,7 @@ import type {
   PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
+import { HoverBaseButton, HoverCollapsibleTrigger, UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import {
@@ -870,7 +869,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       <If when={anchoredAndOrphanThreads().orphans.length > 0}>
         <View class="shrink-0 border-b border-border/60">
           <Collapsible open={orphansOpen()} onOpenChange={({ open }) => orphansOpen.set(open)}>
-            <CollapsibleTrigger
+            <HoverCollapsibleTrigger
               testID="pr-code-orphans-toggle"
               class="w-full flex-row items-center gap-1.5 px-4 py-2 text-xs text-muted-foreground transition hover:bg-muted/30"
             >
@@ -884,7 +883,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               <Text class="text-xs tabular-nums text-muted-foreground">
                 {String(anchoredAndOrphanThreads().orphans.length)}
               </Text>
-            </CollapsibleTrigger>
+            </HoverCollapsibleTrigger>
             <CollapsibleContent>
               <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 px-4 pb-3">
                 <Each of={anchoredAndOrphanThreads().orphans} key={(thread) => thread.id}>
@@ -916,9 +915,9 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
         <View class="shrink-0 border-b border-border/60 px-4 py-1.5">
           <Alert
             variant="default"
-            icon="triangle-alert"
-            class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5"
+            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5"
           >
+            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description="Diff truncated at 100 changed files. Open on host to view the remaining files."
               class="text-xs text-amber-800 dark:text-amber-300"
@@ -947,7 +946,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       <If when={!loading() && error() === null && diff() !== null && allFiles().length === 0}>
         <Empty class="flex-1 py-8">
           <EmptyHeader>
-            <EmptyMedia variant="icon" icon="file-code" />
+            <EmptyMedia variant="icon"><UiIcon name="fileCode" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle title="No changed files" class="text-xs font-medium" />
             <EmptyDescription
               description="No changed files in this pull request."
@@ -972,7 +971,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             <If when={filteredFiles().length === 0}>
               <Empty class="flex-1 py-8">
                 <EmptyHeader>
-                  <EmptyMedia variant="icon" icon="search" />
+                  <EmptyMedia variant="icon"><UiIcon name="search" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                   <EmptyTitle title="No matching files" class="text-xs font-medium" />
                   <EmptyDescription
                     description={

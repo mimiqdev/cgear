@@ -24,7 +24,7 @@ import { buildSearchLineHighlight, syntaxTokenClass } from "./filesHighlight";
 import { previewCategoryIconName } from "./filesPreviewMode";
 import { formatByteLength } from "./filesSearch";
 import { ENTRY_MODE_ITEMS, type FilesSearchController } from "./filesSearchController";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
@@ -69,14 +69,13 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
         <If when={search.searchActive() || search.searchQuery() !== ""}>
           <Tooltip
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="x"
                 accessibilityLabel="Clear search"
                 onPress={search.clearSearch}
                 testID="files-search-clear"
-              />
+              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Clear search" />
@@ -108,17 +107,16 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
           side="bottom"
           align="end"
           trigger={
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-xs"
-              icon="refresh-cw"
               accessibilityLabel={
                 props.treeLoading() || search.searching() ? "Refreshing files" : "Refresh files"
               }
               disabled={props.treeLoading() || search.searching()}
               onPress={props.onRefresh}
               testID="files-refresh"
-            />
+            ><UiIcon name="refresh" class="size-3 shrink-0 text-current" /></HoverButton>
           }
         />
       </View>
@@ -251,7 +249,8 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
         </View>
 
         <If when={!!search.regexWarning()}>
-          <Alert icon="triangle-alert" class="my-0.5 py-1.5">
+          <Alert class="grid-cols-[1rem_1fr] gap-x-3 my-0.5 py-1.5">
+            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description={`Searching as literal text. ${search.regexWarning()}`}
               testID="files-search-regex-warning"
@@ -262,10 +261,10 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
         <If when={search.searchError() !== null}>
           <Alert
             variant="destructive"
-            icon="circle-alert"
             testID="files-search-error"
-            class="my-0.5 py-1.5"
+            class="grid-cols-[1rem_1fr] gap-x-3 my-0.5 py-1.5"
           >
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={search.searchError() ?? ""} />
             <View class="pt-1">
               <Button
@@ -300,7 +299,7 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
         >
           <Empty testID="files-search-empty" class="py-6">
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="search" />
+              <EmptyMedia variant="icon"><UiIcon name="search" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title={search.searchEmptyLabel()} />
               <EmptyDescription description="Try a different query or search mode." />
             </EmptyHeader>

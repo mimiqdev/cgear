@@ -46,15 +46,24 @@ export function ComposerStashNoticeBanner(props: ComposerStashNoticeBannerProps)
       {(notice) => (
         <Alert
           variant={notice().tone === "error" ? "destructive" : "default"}
-          icon={notice().tone === "info" ? "info" : "triangle-alert"}
           testID="composer-stash-notice"
-          class="flex-row items-start gap-2 rounded-lg px-2.5 py-1.5"
+          class="flex flex-row items-start gap-2 rounded-lg px-2.5 py-1.5"
           classList={{
             "border-red-500/35 bg-red-500/10": notice().tone === "error",
             "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
             "border-border/70 bg-muted/40": notice().tone === "info",
           }}
         >
+          <UiIcon
+            name={notice().tone === "info" ? "info" : "alertTriangle"}
+            class={
+              notice().tone === "error"
+                ? "size-4 shrink-0 translate-y-0.5 text-red-700 dark:text-red-300"
+                : notice().tone === "warning"
+                  ? "size-4 shrink-0 translate-y-0.5 text-amber-800 dark:text-amber-300"
+                  : "size-4 shrink-0 translate-y-0.5 text-foreground"
+            }
+          />
           <View class="min-w-0 flex-1 gap-0.5">
             <AlertTitle
               title={notice().title}
@@ -247,10 +256,11 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
                     <If when={stashEntryFileCount(entry()) > 0}>
                       <Badge
                         variant="secondary"
-                        icon="file"
-                        label={`${stashEntryFileCount(entry())}`}
                         class="shrink-0 gap-0.5 rounded px-1 py-0 font-mono text-[10px]"
-                      />
+                      >
+                        <UiIcon name="file" class="size-3 shrink-0 text-current" />
+                        <Text>{`${stashEntryFileCount(entry())}`}</Text>
+                      </Badge>
                     </If>
                   </Button>
                   <Tooltip

@@ -23,6 +23,7 @@ import {
   type TimelineMinimapItem,
   type TimelineMinimapMark,
 } from "./timelineMinimapLogic";
+import { HoverButton, UiIcon } from "./icons";
 
 export interface TimelineMinimapProps {
   items: Accessor<readonly TimelineMinimapItem[]>;
@@ -274,7 +275,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
             side="right"
             delayDuration={350}
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
                 disabled={navTargets().previous === null}
@@ -301,8 +302,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                   "opacity-100": showControls(),
                   "opacity-0": !showControls(),
                 }}
-                icon="chevron-up"
-              />
+              ><UiIcon name="chevronUp" class="size-3 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Previous turn" />
@@ -439,7 +439,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
             side="right"
             delayDuration={350}
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
                 disabled={navTargets().next === null}
@@ -466,8 +466,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                   "opacity-100": showControls(),
                   "opacity-0": !showControls(),
                 }}
-                icon="chevron-down"
-              />
+              ><UiIcon name="chevronDown" class="size-3 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Next turn" />

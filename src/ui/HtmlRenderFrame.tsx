@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   ButtonGroup,
   Card,
   Dialog,
@@ -28,7 +27,7 @@ import {
   type HtmlRenderCardData,
   type HtmlRenderConsoleMessage,
 } from "./htmlRenderCards";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
 const ZOOM_MIN = 0.5;
@@ -136,16 +135,16 @@ export function HtmlRenderFrame(props: HtmlRenderFrameProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <Button
+              <HoverButton
                 variant="outline"
                 size="xs"
-                icon="arrow-up-right"
                 label="Expand"
                 accessibilityLabel={`Expand ${props.card.title}`}
                 onPress={() => expanded.set(true)}
                 testID={`html-render-expand-${props.card.attachmentId}`}
                 class="h-6 px-2 text-xs"
-              />
+                leading={<UiIcon name="arrowUpRight" class="size-3 shrink-0 text-current" />}
+               />
             }
           >
             <TooltipContent text="Open full-size view" />
@@ -340,7 +339,8 @@ export function HtmlRenderDialog(props: HtmlRenderDialogProps) {
                 </View>
               </If>
               <If when={!isImage()}>
-                <Alert icon="info" class="w-full">
+                <Alert class="grid-cols-[1rem_1fr] gap-x-3 w-full">
+                  <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={`HTML preview artifact stored at ${props.card.attachmentUrl}. Run html_render to capture a static PNG screenshot.`}
                   />

@@ -21,7 +21,6 @@ import {
   DropdownMenu,
   DropdownMenuItem,
   DropdownMenuSeparator,
-  DropdownMenuTrigger,
   Input,
   Kbd,
   Separator,
@@ -43,7 +42,7 @@ import type {
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { resolveApprovalPresentation } from "./approvalPresentation";
 import { statusMarkStyle } from "./cgearTheme";
-import { UiIcon, UiIconButton, HoverView } from "./icons";
+import { UiIcon, UiIconButton, HoverView, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import {
   attentionNotice,
   attentionViewKey,
@@ -449,9 +448,8 @@ function RequestErrorRow(props: RequestErrorRowProps) {
   return (
     <Alert
       variant={props.tone === "error" ? "destructive" : "default"}
-      icon={props.tone === "error" ? "circle-alert" : "triangle-alert"}
       testID={props.testID}
-      class="flex-row items-center gap-2 rounded-lg px-2.5 py-1.5"
+      class="flex flex-row items-center gap-2 rounded-lg px-2.5 py-1.5"
       classList={{
         "border-red-500/30 bg-red-500/10 text-red-700 dark:border-red-400/30 dark:text-red-300":
           props.tone === "error",
@@ -459,6 +457,10 @@ function RequestErrorRow(props: RequestErrorRowProps) {
           props.tone === "warning",
       }}
     >
+      <UiIcon
+        name={props.tone === "error" ? "alertCircle" : "alertTriangle"}
+        class="size-4 shrink-0 text-current"
+      />
       <AlertDescription
         description={props.message()}
         class="flex-1 min-w-0 text-xs leading-relaxed select-text"
@@ -1073,15 +1075,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   />
                 </If>
                 <If when={topicAttentionItems().length > 1}>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="chevron-left"
                     accessibilityLabel="Previous attention request"
                     testID="approval-switcher-prev"
                     class="size-6 text-muted-foreground hover:text-foreground"
                     onPress={() => stepFocusedAttention(-1)}
-                  />
+                  ><UiIcon name="chevronLeft" class="size-3 shrink-0 text-current" /></HoverButton>
                 </If>
                 <Text
                   testID="approval-switcher-counter"
@@ -1090,15 +1091,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   {`${topicAttentionFocus().focusedIndex + 1} / ${topicAttentionItems().length}`}
                 </Text>
                 <If when={topicAttentionItems().length > 1}>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="chevron-right"
                     accessibilityLabel="Next attention request"
                     testID="approval-switcher-next"
                     class="size-6 text-muted-foreground hover:text-foreground"
                     onPress={() => stepFocusedAttention(1)}
-                  />
+                  ><UiIcon name="chevronRight" class="size-3 shrink-0 text-current" /></HoverButton>
                 </If>
                 <If
                   when={
@@ -2132,10 +2132,9 @@ function RequestCard(props: RequestCardProps) {
             </View>
           </If>
           <If when={questionMode() && totalQuestions() > 0}>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-xs"
-              icon={isCollapsed() ? "chevron-down" : "chevron-up"}
               accessibilityLabel={
                 isCollapsed()
                   ? "Show the question and its options"
@@ -2145,7 +2144,7 @@ function RequestCard(props: RequestCardProps) {
               onPress={toggleCollapsed}
               testID={`question-toggle-${targetRequestId}`}
               class="size-6 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name={isCollapsed() ? "chevronDown" : "chevronUp"} class="size-3 shrink-0 text-current" /></HoverButton>
           </If>
           <If when={awaitingSync() && isPending()}>
             <UiBadge
@@ -2163,15 +2162,14 @@ function RequestCard(props: RequestCardProps) {
           </If>
           <If when={topicAttention() !== null}>
             <If when={(topicAttention()?.total ?? 0) > 1}>
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="chevron-left"
                 accessibilityLabel="Previous attention request"
                 testID="approval-switcher-prev"
                 class="size-6 text-muted-foreground hover:text-foreground"
                 onPress={() => topicAttention()?.onStep(-1)}
-              />
+              ><UiIcon name="chevronLeft" class="size-3 shrink-0 text-current" /></HoverButton>
             </If>
             <Text
               testID="approval-switcher-counter"
@@ -2180,15 +2178,14 @@ function RequestCard(props: RequestCardProps) {
               {`${(topicAttention()?.index ?? 0) + 1} / ${topicAttention()?.total ?? 1}`}
             </Text>
             <If when={(topicAttention()?.total ?? 0) > 1}>
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="chevron-right"
                 accessibilityLabel="Next attention request"
                 testID="approval-switcher-next"
                 class="size-6 text-muted-foreground hover:text-foreground"
                 onPress={() => topicAttention()?.onStep(1)}
-              />
+              ><UiIcon name="chevronRight" class="size-3 shrink-0 text-current" /></HoverButton>
             </If>
           </If>
           <If when={topicAttention()?.isCrossThread === true}>
@@ -2226,10 +2223,10 @@ function RequestCard(props: RequestCardProps) {
         <If when={modeCeilingExceeded()}>
           <Alert
             variant="default"
-            icon="triangle-alert"
             testID={`approval-mode-limit-${targetRequestId}`}
-            class="border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5"
+            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5"
           >
+            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description={`This session (${runtimeModeLabel(callerMaxMode())}) cannot respond to a ${runtimeModeLabel(requestRuntimeMode())} request.`}
               class="text-xs text-amber-800 dark:text-amber-200"
@@ -2474,10 +2471,9 @@ function RequestCard(props: RequestCardProps) {
                             class={`${SHADCN_INPUT_CLASS} flex-1`}
                           />
                           <If when={question().isSecret === true}>
-                            <Button
+                            <HoverButton
                               variant="ghost"
                               size="icon-xs"
-                              icon={isSecretQuestionRevealed(question().id) ? "eye-off" : "eye"}
                               disabled={actionsDisabled()}
                               testID={`answer-secret-toggle-${targetRequestId}-${question().id}`}
                               accessibilityLabel={
@@ -2486,7 +2482,7 @@ function RequestCard(props: RequestCardProps) {
                                   : "Show secret answer"
                               }
                               onPress={() => toggleSecretQuestionReveal(question().id)}
-                            />
+                            ><UiIcon name={isSecretQuestionRevealed(question().id) ? "eyeOff" : "eye"} class="size-3 shrink-0 text-current" /></HoverButton>
                           </If>
                         </View>
                       </If>
@@ -2686,17 +2682,16 @@ function RequestCard(props: RequestCardProps) {
                 testID={`feedback-${targetRequestId}`}
                 class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30"
               />
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="x"
                 accessibilityLabel="Close feedback input"
                 onPress={() => {
                   feedbackOpen.set(false);
                   feedbackText.set("");
                 }}
                 class="size-6 text-muted-foreground hover:text-foreground"
-              />
+              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
             </View>
           </If>
 
@@ -2753,15 +2748,16 @@ function RequestCard(props: RequestCardProps) {
               sideOffset={4}
               contentClass="min-w-48"
               trigger={
-                <DropdownMenuTrigger
+                <HoverDropdownMenuTrigger
                   variant="ghost"
                   size="icon-sm"
-                  icon="ellipsis"
                   accessibilityLabel="More approval options"
                   testID={`approval-more-${targetRequestId}`}
                   class="size-7 text-muted-foreground hover:bg-accent/70 hover:text-foreground"
                   classList={{ "pointer-events-none opacity-50": actionsDisabled() }}
-                />
+                >
+                  <UiIcon name="ellipsis" class="size-3.5 shrink-0 text-current" />
+                </HoverDropdownMenuTrigger>
               }
             >
               <If when={canGrantPersistent("acceptForSession")}>

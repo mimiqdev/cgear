@@ -290,7 +290,8 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
 
         <CardContent class="gap-3">
           <If when={loadError() !== null}>
-            <Alert variant="destructive" icon="circle-alert">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={loadError() ?? ""} />
             </Alert>
           </If>
@@ -570,7 +571,8 @@ export function WorkerPresetsPanel(props: WorkerPresetsPanelProps) {
             </View>
 
             <If when={formError() !== null}>
-              <Alert variant="destructive" icon="circle-alert">
+              <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription description={formError() ?? ""} />
               </Alert>
             </If>

@@ -399,7 +399,12 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
       </If>
 
       <If when={review.localReviewWrite() === "failed"}>
-        <Alert variant="destructive" icon="circle-alert" class="px-2 py-1.5" testID="vcs-review-storage-failed">
+        <Alert
+          variant="destructive"
+          class="grid-cols-[1rem_1fr] gap-x-3 px-2 py-1.5"
+          testID="vcs-review-storage-failed"
+        >
+          <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description="Could not save reviews on this device. Recent edits may be lost on reload."
             class="text-xs"
@@ -409,10 +414,10 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
       <If when={review.reviewOpenNotice() !== null}>
         <Alert
           variant="default"
-          icon="triangle-alert"
-          class="border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
           testID="vcs-review-open-notice"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={review.reviewOpenNotice() ?? ""}
             class="text-xs text-amber-800 dark:text-amber-300"
@@ -422,10 +427,10 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
       <If when={review.detachedDraft() !== null}>
         <Alert
           variant="default"
-          icon="triangle-alert"
-          class="border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
           testID="vcs-review-draft-kept"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription class="gap-1">
             <Text
               class="text-xs text-amber-800 dark:text-amber-300"

@@ -262,10 +262,10 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
       <If when={redactionWarning() !== null}>
         <Alert
           variant="default"
-          icon="triangle-alert"
           testID="pasted-secret-redaction-warning"
-          class="border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={redactionWarning() ?? ""}
             class="text-xs text-amber-900 dark:text-amber-200"
@@ -330,7 +330,8 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
               </View>
 
               <If when={saveError() !== null}>
-                <Alert variant="destructive" icon="circle-alert">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={saveError() ?? ""} />
                 </Alert>
               </If>

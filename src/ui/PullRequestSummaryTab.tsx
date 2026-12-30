@@ -8,7 +8,6 @@ import {
   CardContent,
   Collapsible,
   CollapsibleContent,
-  CollapsibleTrigger,
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuLabel,
@@ -26,7 +25,7 @@ import type {
   PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton, HoverDropdownMenuTrigger } from "./icons";
+import { UiIcon, HoverButton, HoverCollapsibleTrigger, HoverDropdownMenuTrigger } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiBadge, UiErrorBanner } from "./primitives";
@@ -486,13 +485,13 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
           open={descriptionOpen()}
           onOpenChange={({ open }) => descriptionOpen.set(open)}
         >
-          <CollapsibleTrigger class="w-full flex-row items-center gap-1.5 px-4 py-2.5 transition hover:opacity-80">
+          <HoverCollapsibleTrigger class="w-full flex-row items-center gap-1.5 px-4 py-2.5 transition hover:opacity-80">
             <Text class="text-xs font-medium text-muted-foreground">Description</Text>
             <UiIcon
               name={descriptionOpen() ? "chevronDown" : "chevronRight"}
               class="size-3.5 shrink-0 tint-muted-foreground/70"
             />
-          </CollapsibleTrigger>
+          </HoverCollapsibleTrigger>
           <CollapsibleContent class="px-4 pb-4">
             <If when={bodyText() !== ""}>
               <TimelineMarkdown
@@ -516,7 +515,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
           open={checksOpen()}
           onOpenChange={({ open }) => checksOpen.set(open)}
         >
-          <CollapsibleTrigger class="w-full flex-row items-center justify-between gap-2 px-4 py-2.5 transition hover:opacity-80">
+          <HoverCollapsibleTrigger class="w-full flex-row items-center justify-between gap-2 px-4 py-2.5 transition hover:opacity-80">
             <View class="flex-row items-center gap-1.5">
               <Text class="text-xs font-medium text-muted-foreground">Checks</Text>
               <UiIcon
@@ -529,7 +528,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 {`${props.pr.checksPassed}/${props.pr.checks.length} passed`}
               </Text>
             </If>
-          </CollapsibleTrigger>
+          </HoverCollapsibleTrigger>
           <CollapsibleContent class="px-4 pb-4">
             <PullRequestChecksSectionBody
               pr={props.pr}
@@ -556,7 +555,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
           onOpenChange={({ open }) => commentsOpen.set(open)}
         >
           <View class="flex-row items-center justify-between gap-2 pr-4">
-            <CollapsibleTrigger class="min-w-0 flex-1 flex-row items-center gap-1.5 px-4 py-2.5 transition hover:opacity-80">
+            <HoverCollapsibleTrigger class="min-w-0 flex-1 flex-row items-center gap-1.5 px-4 py-2.5 transition hover:opacity-80">
               <Text class="text-xs font-medium text-muted-foreground">
                 {loading() ? "Comments (…)" : `Comments (${totalCommentCount()})`}
               </Text>
@@ -564,7 +563,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
                 name={commentsOpen() ? "chevronDown" : "chevronRight"}
                 class="size-3.5 shrink-0 tint-muted-foreground/70"
               />
-            </CollapsibleTrigger>
+            </HoverCollapsibleTrigger>
 
             <View class="shrink-0 flex-row items-center gap-1">
               <DropdownMenu

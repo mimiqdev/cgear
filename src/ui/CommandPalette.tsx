@@ -13,7 +13,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -73,7 +72,7 @@ import {
   type SearchScore,
   type ShownOrderState,
 } from "./commandPaletteLogic";
-import { UiIcon, type IconName } from "./icons";
+import { UiIcon, type IconName, HoverButton } from "./icons";
 import {
   keybindingsStore as defaultKeybindingsStore,
   type KeybindingsStore,
@@ -1837,7 +1836,8 @@ export function CommandPalette(props: CommandPaletteProps) {
           header={
             <If when={!isInSubmenu() && environmentCount() === 0}>
               <View class="shrink-0 px-3 pt-2.5">
-                <Alert variant="default" icon="info" class="py-2">
+                <Alert variant="default" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
+                  <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description="No machines paired yet. Pair a machine to browse its projects and threads here."
                     class="text-xs"
@@ -1849,17 +1849,16 @@ export function CommandPalette(props: CommandPaletteProps) {
           searchPrefix={
             <View class="shrink-0 flex-row items-center gap-2">
               <If when={isInSubmenu()}>
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="arrow-left"
                   onPress={() => {
                     popSubmenu();
                   }}
                   accessibilityLabel="Back to command palette"
                   testID="command-palette-back"
                   class="size-6 shrink-0"
-                />
+                ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
                 <Badge
                   variant="secondary"
                   label={currentSubmenu()?.title ?? ""}
@@ -1877,15 +1876,14 @@ export function CommandPalette(props: CommandPaletteProps) {
               <If when={isMessageLoading()}>
                 <Spinner class="size-3 text-muted-foreground" />
               </If>
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="x"
                 accessibilityLabel="Close command palette"
                 onPress={() => close()}
                 testID="command-palette-close"
                 class="size-6 shrink-0"
-              />
+              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
             </View>
           }
           renderGroup={({ heading }) => (
@@ -1911,7 +1909,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           empty={
             <Empty class="py-10">
               <EmptyHeader>
-                <EmptyMedia variant="icon" icon="search" />
+                <EmptyMedia variant="icon"><UiIcon name="search" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                 <EmptyTitle
                   title={
                     query().trim() === ""
@@ -1941,14 +1939,16 @@ export function CommandPalette(props: CommandPaletteProps) {
             <View class="shrink-0 flex-col">
               <If when={actionError() !== null}>
                 <View class="px-3 pb-2" testID="command-palette-error">
-                  <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={actionError() ?? ""} class="text-xs" />
                   </Alert>
                 </View>
               </If>
               <If when={statusMessage() !== null}>
                 <View class="px-3 pb-2" testID="command-palette-status">
-                  <Alert variant="default" icon="info" class="py-1.5">
+                  <Alert variant="default" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
+                    <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={statusMessage() ?? ""} class="text-xs" />
                   </Alert>
                 </View>

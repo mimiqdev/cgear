@@ -23,6 +23,7 @@ import type { ClientRegistry } from "../runtime";
 import { mergeBranchSnapshot } from "./branchToolbarLogic";
 import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import { describeError, resolvePiModelSelection } from "./logic";
+import { HoverButton, UiIcon } from "./icons";
 
 const SHADCN_INPUT_CLASS =
   "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
@@ -257,15 +258,14 @@ export function WorktreeBaseDialog(props: {
                 text={props.description ?? project()?.workspaceRoot ?? "Project no longer available"}
               />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               accessibilityLabel="Close new worktree dialog"
               disabled={busy()}
               onPress={props.onClose}
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           <If
@@ -317,7 +317,12 @@ export function WorktreeBaseDialog(props: {
                       </View>
                     </If>
                     <If when={!!prError()}>
-                      <Alert variant="destructive" icon="circle-alert" testID="worktree-pr-error" class="py-2.5">
+                      <Alert
+                        variant="destructive"
+                        testID="worktree-pr-error"
+                        class="grid-cols-[1rem_1fr] gap-x-3 py-2.5"
+                      >
+                        <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                         <AlertDescription description={prError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row">
@@ -365,7 +370,8 @@ export function WorktreeBaseDialog(props: {
                   </If>
                   <If when={!!folderError()}>
                     <View class="gap-2 shrink-0">
-                      <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                      <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                        <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                         <AlertDescription description={folderError()} class="text-xs" />
                       </Alert>
                       <View class="flex-row">
@@ -571,10 +577,10 @@ export function WorktreeBaseDialog(props: {
                 <If when={invalidBranch()}>
                   <Alert
                     variant="destructive"
-                    icon="circle-alert"
                     testID="worktree-branch-error"
-                    class="shrink-0 py-2"
+                    class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 py-2"
                   >
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription
                       description="Enter a valid short branch name, such as feature/login."
                       class="text-xs"
@@ -582,7 +588,8 @@ export function WorktreeBaseDialog(props: {
                   </Alert>
                 </If>
                 <If when={!prMode() && !!error()}>
-                  <Alert variant="destructive" icon="circle-alert" class="shrink-0 py-2">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 py-2">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={error()} class="text-xs" />
                   </Alert>
                 </If>
@@ -623,7 +630,8 @@ export function WorktreeBaseDialog(props: {
           >
             <View class="flex-1 justify-between gap-4">
               <View class="gap-3">
-                <Alert variant="destructive" icon="circle-alert">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={error()} />
                 </Alert>
                 <Text class="text-sm text-foreground">

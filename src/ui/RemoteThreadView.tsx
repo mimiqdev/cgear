@@ -144,10 +144,10 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
         {(message) => (
           <Alert
             variant="destructive"
-            icon="circle-alert"
             testID="remote-thread-relay-error"
-            class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b px-3 py-1"
+            class="flex shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b px-3 py-1"
           >
+            <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
             <AlertDescription description={message()} class="flex-1 min-w-0 text-xs" />
             <If when={!linkRevoked()}>
               <Button size="xs" variant="outline" label="Retry" onPress={retryStream} testID="remote-thread-relay-retry" />

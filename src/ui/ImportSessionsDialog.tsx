@@ -29,7 +29,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { HoverBaseButton, UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon, HoverButton } from "./icons";
 import {
   PROVIDER_FILTER_OPTIONS,
   filterAgentSessions,
@@ -214,16 +214,15 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps) {
               <DialogTitle text="Import CLI agent sessions" />
               <DialogDescription text="Scan local Codex, Claude Code, and Antigravity transcripts on the active server and import selected conversations as threads." />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               disabled={importing()}
               accessibilityLabel="Close import sessions dialog"
               onPress={handleClose}
               testID="import-sessions-close"
               class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           {/* Controls: provider filter, search input, refresh button */}

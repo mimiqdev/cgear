@@ -30,6 +30,7 @@ import {
   type TerminalContextChip,
 } from "./terminalContextChips";
 import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { HoverButton, UiIcon } from "./icons";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -327,7 +328,7 @@ export function TerminalTab(props: TerminalTabProps) {
         else={
           <Empty testID="terminal-topic-lead-empty" class="flex-1 p-6">
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="terminal" />
+              <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No workspace terminal in Topic Lead" />
               <EmptyDescription description="Topic Lead runs in read-only coordination mode with no local shell. Open Overview or a Worker thread to run commands." />
             </EmptyHeader>
@@ -380,15 +381,14 @@ export function TerminalTab(props: TerminalTabProps) {
                     {canOperate() ? (
                       <Tooltip
                         trigger={
-                          <Button
+                          <HoverButton
                             variant="ghost"
                             size="icon-xs"
-                            icon="x"
                             disabled={busy()}
                             accessibilityLabel="Close terminal"
                             onPress={() => void closeTerminal(item.id)}
                             class="size-4 shrink-0"
-                          />
+                          ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
                         }
                       >
                         <TooltipContent text="Close terminal" />
@@ -419,17 +419,17 @@ export function TerminalTab(props: TerminalTabProps) {
             side="bottom"
             delayDuration={400}
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="xs"
-                icon="paperclip"
                 label="Attach to chat"
                 disabled={busy() || (activeBuffer()?.output ?? "").trim() === ""}
                 accessibilityLabel="Attach terminal output to chat"
                 onPress={attachActiveOutputToChat}
                 testID="terminal-attach-to-chat"
                 class="h-6 shrink-0 px-2 text-xs"
-              />
+                leading={<UiIcon name="paperclip" class="size-3 shrink-0 text-current" />}
+               />
             }
           >
             <TooltipContent text="Attach recent terminal output (up to 80 lines) to chat" />
@@ -439,15 +439,14 @@ export function TerminalTab(props: TerminalTabProps) {
           canOperate() ? (
             <Tooltip
               trigger={
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="plus"
                   disabled={busy()}
                   accessibilityLabel="New terminal"
                   onPress={() => void spawnTerminal()}
                   testID="terminal-new"
-                />
+                ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent text="New terminal" />
@@ -459,7 +458,8 @@ export function TerminalTab(props: TerminalTabProps) {
       {() =>
         error() !== null ? (
           <View class="shrink-0 px-2.5 pt-2">
-            <Alert variant="destructive" icon="circle-alert" class="py-2">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={error()} />
             </Alert>
           </View>
@@ -470,20 +470,20 @@ export function TerminalTab(props: TerminalTabProps) {
         activeSession() === null ? (
           <Empty class="flex-1 p-6">
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="terminal" />
+              <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No active terminal" />
               <EmptyDescription description="Interactive PTY shell for this workspace." />
             </EmptyHeader>
             {canOperate() ? (
               <EmptyContent>
-                <Button
+                <HoverButton
                   variant="secondary"
                   size="sm"
-                  icon="plus"
                   label="New terminal"
                   disabled={busy()}
                   onPress={() => void spawnTerminal()}
-                />
+                  leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
+                 />
               </EmptyContent>
             ) : null}
           </Empty>
