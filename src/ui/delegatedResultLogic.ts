@@ -172,3 +172,41 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
     userDecision,
   };
 }
+
+export function hasResultCardDetails(view: ResultCardView): boolean {
+  return (
+    view.requirements.length > 0 ||
+    view.waiver !== null ||
+    view.evidence.length > 0 ||
+    view.notChecked !== null ||
+    view.unverified.length > 0 ||
+    view.missing.length > 0 ||
+    view.note !== null
+  );
+}
+
+export function summarizeResultCardDetails(view: ResultCardView): string | null {
+  const parts: string[] = [];
+  if (view.requirements.length > 0) {
+    parts.push(
+      `${view.requirements.length} ${view.requirements.length === 1 ? "requirement" : "requirements"}`,
+    );
+  }
+  let artifacts = 0;
+  let commits = 0;
+  let checks = 0;
+  for (const row of view.evidence) {
+    if (row.kind === "artifact") artifacts += 1;
+    else if (row.kind === "commit") commits += 1;
+    else if (row.kind === "check") checks += 1;
+  }
+  if (artifacts > 0) parts.push(`${artifacts} ${artifacts === 1 ? "file" : "files"}`);
+  if (commits > 0) parts.push(`${commits} ${commits === 1 ? "commit" : "commits"}`);
+  if (checks > 0) parts.push(`${checks} ${checks === 1 ? "check" : "checks"}`);
+  if (view.missing.length > 0) parts.push(`${view.missing.length} missing`);
+  if (view.unverified.length > 0) parts.push(`${view.unverified.length} unverified`);
+  if (view.waiver !== null) parts.push("waived");
+  if (view.notChecked !== null) parts.push("not checked");
+  if (parts.length === 0 && view.note !== null) parts.push("note");
+  return parts.length > 0 ? parts.join(" · ") : null;
+}

@@ -1,6 +1,6 @@
 import { colorScheme, mount, setColorScheme, signal, Text, View } from "nsh";
 import { UiIcon, resolveEffectiveIconHover, useIconHover } from "./icons";
-import { UiButton } from "./primitives";
+import { UiButton, UiErrorBanner } from "./primitives";
 
 function HoverText(props: { testID: string }) {
   const inherited = useIconHover();
@@ -10,6 +10,7 @@ function HoverText(props: { testID: string }) {
 function PrimitivesFixture() {
   const presses = signal(0);
   const lastPressed = signal("none");
+  const bannerError = signal<string | null>("Sample dismissible error");
   const trigger = (name: string) => {
     presses.set(presses() + 1);
     lastPressed.set(name);
@@ -104,6 +105,12 @@ function PrimitivesFixture() {
           onPress={() => setColorScheme(colorScheme() === "dark" ? "light" : "dark")}
         />
       </View>
+      <UiErrorBanner
+        testID="primitives-error-banner"
+        message={bannerError()}
+        onDismiss={() => bannerError.set(null)}
+        dismissTestID="primitives-error-banner-dismiss"
+      />
       <View testID="btn-away" style={{ width: 20, height: 20 }} />
       <Text testID="btn-press-count">{String(presses())}</Text>
       <Text testID="btn-last-pressed">{lastPressed()}</Text>

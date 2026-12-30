@@ -217,13 +217,86 @@ const OTHER_TOPIC: TopicShell = {
   title: "Other Failing Topic",
 };
 
+const FAILED_WORKER_A: DelegatedTaskRecord = {
+  taskId: "task-failed-1",
+  parentThreadId: LEAD_ID,
+  parentRunId: "run-lead-2",
+  childThreadId: "th-worker-failed-1" as ThreadId,
+  childRunId: "run-worker-failed-1",
+  title: "Build linux package",
+  role: "implementation",
+  modelSelection: { instanceId: "codex", model: "gpt-5.4", options: [] },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  status: "failed",
+  workState: "failed",
+  hasPendingApproval: false,
+  hasPendingQuestion: false,
+  createdAt: "2026-12-26T10:12:00Z",
+  updatedAt: "2026-12-26T10:13:00Z",
+  completedAt: "2026-12-26T10:13:00Z",
+};
+
+const FAILED_WORKER_B: DelegatedTaskRecord = {
+  ...FAILED_WORKER_A,
+  taskId: "task-failed-2",
+  childThreadId: "th-worker-failed-2" as ThreadId,
+  childRunId: "run-worker-failed-2",
+  title: "Run integration smoke check",
+  updatedAt: "2026-12-26T10:14:00Z",
+  completedAt: "2026-12-26T10:14:00Z",
+};
+
+const RESULT_CARD_TASK: DelegatedTaskRecord = {
+  taskId: "task-result-1",
+  parentThreadId: LEAD_ID,
+  parentRunId: "run-lead-3",
+  childThreadId: "th-worker-result-1" as ThreadId,
+  childRunId: "run-worker-result-1",
+  title: "Audit theme tokens",
+  role: "review",
+  modelSelection: { instanceId: "codex", model: "gpt-5.4", options: [] },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  status: "completed",
+  workState: "completed",
+  summary: "Verified all theme tokens across light and dark palettes.",
+  hasPendingApproval: false,
+  hasPendingQuestion: false,
+  acceptance: {
+    policy: {
+      acceptor: "user",
+      requiredArtifacts: ["src/ui/cgearTheme.ts"],
+      criteria: ["Keep zero border-l accent bars"],
+    },
+    state: "pending",
+    evidence: {
+      childRunId: "run-worker-result-1",
+      revision: "1234567890abcdef",
+      submitted: true,
+      artifacts: [{ reference: "src/ui/cgearTheme.ts", required: true, present: true }],
+      checks: [{ name: "check-repo", exitCode: 0 }],
+      unverified: ["macOS native titlebar"],
+      missing: [],
+      recordedAt: "2026-12-26T10:15:00Z",
+    },
+  },
+  createdAt: "2026-12-26T10:14:00Z",
+  updatedAt: "2026-12-26T10:15:00Z",
+  completedAt: "2026-12-26T10:15:00Z",
+};
+
 export default function TopicOverviewPageFixture() {
+  const ls = (globalThis as { localStorage?: { removeItem?: (k: string) => void } }).localStorage;
+  ls?.removeItem?.("cgear.ui.dismissedTopicAlerts.topic-design-system");
   const events = signal<string[]>([]);
   const record = (ev: string) => events.update((prev) => [...prev, ev]);
   const activeTopic = signal<TopicShell>(INITIAL_TOPIC);
   const constrainWidth = signal(false);
   let failNextUsage = false;
   let hasActiveWorker = false;
+  let hasFailedWorkers = false;
+  let hasResultCard = false;
   let leadWaiting = false;
   let fixtureMemories: TopicMemoryEntry[] = [...MEMORIES];
 
@@ -241,6 +314,11 @@ export default function TopicOverviewPageFixture() {
       status: leadWaiting ? "waiting_approval" : "idle",
       pendingRequestCount: leadWaiting ? 1 : 0,
     };
+    const delegatedTasks: DelegatedTaskRecord[] = [
+      ...(hasActiveWorker ? [ACTIVE_WORKER_TASK] : []),
+      ...(hasFailedWorkers ? [FAILED_WORKER_A, FAILED_WORKER_B] : []),
+      ...(hasResultCard ? [RESULT_CARD_TASK] : []),
+    ];
     store.threadDetails.set(LEAD_ID, {
       thread: lead,
       items: [],
@@ -249,12 +327,17 @@ export default function TopicOverviewPageFixture() {
       pendingApprovals: [],
       pendingQuestions: [],
       pendingSecretRequests: [],
-      delegatedTasks: hasActiveWorker ? [ACTIVE_WORKER_TASK] : [],
+      delegatedTasks,
       checkpoints: [],
       queuedMessages: [],
       workspaceNotes: [],
       latestReviewSummary: null,
     } as never);
+    (
+      store as unknown as {
+        detailsRevision: { update: (fn: (revision: number) => number) => void };
+      }
+    ).detailsRevision.update((revision) => revision + 1);
     // Force reactive bump on threads list so computed dependencies re-read threadDetails.
     store.threads.set([
       lead,
@@ -655,6 +738,28 @@ export default function TopicOverviewPageFixture() {
           }}
         >
           <Text class="text-[10px]">Toggle Active Worker</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-failed-workers"
+          onPress={() => {
+            hasFailedWorkers = !hasFailedWorkers;
+            syncThreads();
+          }}
+        >
+          <Text class="text-[10px]">Toggle Failed Workers</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-result-card"
+          onPress={() => {
+            hasResultCard = !hasResultCard;
+            syncThreads();
+          }}
+        >
+          <Text class="text-[10px]">Toggle Result Card</Text>
         </View>
         <View
           role="button"

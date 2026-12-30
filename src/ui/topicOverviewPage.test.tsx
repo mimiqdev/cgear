@@ -331,4 +331,67 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       }
     });
   }
+
+  test("collapses DelegatedResultCard by default, expands on toggle, dismisses failed rows/Clear failed, and dismisses usage error banner", async () => {
+    const app = await open("./topicOverviewPage.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 920,
+    });
+    try {
+      await app.waitFor("id:topic-overview-header");
+
+      // Show a DelegatedResultCard inside Live & Needs Attention strip.
+      await app.press("id:fixture-toggle-result-card");
+      await app.waitFor("id:topic-worker-result-th-worker-result-1");
+      // Collapsed by default: summary and outcome show, details/evidence/requirements stay hidden.
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-summary")).toBe(true);
+      expect(
+        app.texts("id:topic-worker-result-th-worker-result-1-summary").join(" "),
+      ).toContain("1 requirement · 1 file · 1 check · 1 unverified");
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-details")).toBe(false);
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-evidence")).toBe(false);
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-requirements")).toBe(false);
+      // Decision buttons remain accessible while collapsed.
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-accept")).toBe(true);
+
+      // Expand details on toggle click.
+      await app.press("id:topic-worker-result-th-worker-result-1-details-toggle");
+      await app.waitFor("id:topic-worker-result-th-worker-result-1-details");
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-evidence")).toBe(true);
+      expect(app.shows("id:topic-worker-result-th-worker-result-1-requirements")).toBe(true);
+
+      // Dismiss the result card and confirm strip hides cleanly when empty.
+      await app.press("id:topic-worker-result-th-worker-result-1-dismiss");
+      await app.waitUntil(() => !app.shows("id:topic-overview-live-strip"));
+
+      // Show failed workers; dismissing one row removes only that row without navigating.
+      await app.press("id:fixture-toggle-failed-workers");
+      await app.waitFor("id:topic-live-strip-worker-th-worker-failed-1");
+      await app.waitFor("id:topic-live-strip-worker-th-worker-failed-2");
+      expect(app.shows("id:topic-live-strip-clear-failed")).toBe(true);
+      await app.press("id:topic-live-strip-dismiss-th-worker-failed-1");
+      await app.waitUntil(() => !app.shows("id:topic-live-strip-worker-th-worker-failed-1"));
+      expect(app.shows("id:topic-live-strip-worker-th-worker-failed-2")).toBe(true);
+      expect(app.texts("id:overview-page-events")[0]).toBe("NONE");
+
+      // Clear failed removes the remaining failed row and hides the strip.
+      await app.press("id:topic-live-strip-clear-failed");
+      await app.waitUntil(() => !app.shows("id:topic-overview-live-strip"));
+
+      // Active running workers never show a dismiss button.
+      await app.press("id:fixture-toggle-active-worker");
+      await app.waitFor("id:topic-live-strip-worker-th-worker-live");
+      expect(app.shows("id:topic-live-strip-dismiss-th-worker-live")).toBe(false);
+      expect(app.shows("id:topic-live-strip-clear-failed")).toBe(false);
+
+      // Switching to a topic whose 7d usage request fails shows a dismissible banner.
+      await app.press("id:fixture-switch-topic");
+      await app.waitFor("id:topic-usage7d-error-dismiss");
+      await app.press("id:topic-usage7d-error-dismiss");
+      await app.waitUntil(() => !app.shows("id:topic-usage7d-error-dismiss"));
+    } finally {
+      app.dispose();
+    }
+  });
 });

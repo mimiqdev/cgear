@@ -130,3 +130,86 @@ export function memoryKindTextClass(kind: TopicMemoryKind): string {
       return "text-muted-foreground";
   }
 }
+
+interface WebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+const DISMISSED_TOPIC_ALERTS_KEY_PREFIX = "cgear.ui.dismissedTopicAlerts.";
+const dismissedTopicAlertsMemory = new Map<string, string[]>();
+
+function dismissedAlertsStorageKey(topicId: string): string {
+  return `${DISMISSED_TOPIC_ALERTS_KEY_PREFIX}${encodeURIComponent(topicId)}`;
+}
+
+function resolveDefaultStorage(): WebStorageLike | undefined {
+  try {
+    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
+    if (
+      storage !== undefined &&
+      storage !== null &&
+      typeof storage.getItem === "function" &&
+      typeof storage.setItem === "function"
+    ) {
+      return storage;
+    }
+  } catch {
+    // Blocked by privacy settings; use memory fallback.
+  }
+  return undefined;
+}
+
+export function attentionDismissKey(task: DelegatedTaskRecord): string {
+  return `${task.taskId}:${task.status}:${task.updatedAt}:${task.acceptance?.state ?? ""}`;
+}
+
+export function isTaskDismissible(task: DelegatedTaskRecord): boolean {
+  return task.status !== "running" && task.status !== "queued";
+}
+
+export function loadDismissedTopicAlerts(
+  topicId: string,
+  storage?: WebStorageLike | null,
+): Set<string> {
+  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
+  if (resolved !== undefined && resolved !== null) {
+    try {
+      const raw = resolved.getItem(dismissedAlertsStorageKey(topicId));
+      if (raw === null) return new Set();
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const keys = parsed.filter((item): item is string => typeof item === "string");
+        dismissedTopicAlertsMemory.set(topicId, keys);
+        return new Set(keys);
+      }
+      return new Set();
+    } catch {
+      return new Set();
+    }
+  }
+  return new Set(dismissedTopicAlertsMemory.get(topicId) ?? []);
+}
+
+export function saveDismissedTopicAlerts(
+  topicId: string,
+  keys: ReadonlySet<string>,
+  storage?: WebStorageLike | null,
+): void {
+  const list = [...keys];
+  dismissedTopicAlertsMemory.set(topicId, list);
+  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
+  if (resolved !== undefined && resolved !== null) {
+    try {
+      const storageKey = dismissedAlertsStorageKey(topicId);
+      if (list.length === 0 && typeof resolved.removeItem === "function") {
+        resolved.removeItem(storageKey);
+      } else {
+        resolved.setItem(storageKey, JSON.stringify(list));
+      }
+    } catch {
+      // Ignore quota / privacy errors; memory fallback already updated.
+    }
+  }
+}
