@@ -1,6 +1,6 @@
 mod cli;
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -103,6 +103,9 @@ struct ServeArgs {
     /// Comma-separated additional allowed origins (`scheme://host[:port]`) for `preview_*` tools.
     #[arg(long)]
     preview_allowed_origins: Option<String>,
+    /// Emit a single structured JSON readiness line to stdout once bound and ready (logs go to stderr).
+    #[arg(long)]
+    ready_json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -186,8 +189,7 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".cgear")
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -200,15 +202,37 @@ async fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
     };
+    if matches!(cli.command, Commands::Serve(_)) {
+        // Resolve login-shell PATH before starting the multithreaded Tokio runtime.
+        cgear_server::login_path::ensure_macos_login_shell_path();
+    }
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
     let outcome = match cli.command {
-        Commands::Serve(args) => from_result(run_serve(data_dir, args).await),
+        Commands::Serve(args) => {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    return CliOutcome::error(format!("failed to start async runtime: {err}"))
+                        .into_exit_code();
+                }
+            };
+            from_result(rt.block_on(run_serve(data_dir, args)))
+        }
         Commands::Invite(args) => from_result(run_invite(data_dir, args)),
         Commands::Status(args) => cli::run_status(&data_dir, args.json),
         Commands::Doctor(args) => cli::doctor::run_doctor(&data_dir, args.json, args.strict),
         Commands::Revoke(args) => from_result(run_revoke(data_dir, args)),
-        Commands::PeerPair(args) => from_result(run_peer_pair(data_dir, args).await),
+        Commands::PeerPair(args) => {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    return CliOutcome::error(format!("failed to start async runtime: {err}"))
+                        .into_exit_code();
+                }
+            };
+            from_result(rt.block_on(run_peer_pair(data_dir, args)))
+        }
     };
     outcome.into_exit_code()
 }
@@ -220,8 +244,28 @@ fn from_result(result: anyhow::Result<()>) -> CliOutcome {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadyEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    host: String,
+    port: u16,
+    environment_id: cgear_contracts::EnvironmentId,
+    server_public_key: String,
+    version: String,
+}
+
 async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt().with_target(false).try_init();
+    if args.ready_json {
+        // Keep stdout reserved for the structured readiness JSON line.
+        let _ = tracing_subscriber::fmt()
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_target(false).try_init();
+    }
     cgear_core::persistence::ensure_private_dir(&data_dir)
         .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
     let mut server_lock = ServerLock::acquire(&data_dir, &args.host, args.port)?;
@@ -238,7 +282,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         },
     );
     orchestrator.set_topic_cwd_root(data_dir.join("topic-cwd"));
-    let _meta = orchestrator.get_or_init_environment_meta()?;
+    let meta = orchestrator.get_or_init_environment_meta()?;
     if let Some(ref name) = args.name {
         let now = cgear_contracts::IsoDateTime::now();
         let db = orchestrator.db().lock().expect("database mutex poisoned");
@@ -394,6 +438,21 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         mcp_endpoint = state.mcp_registry.endpoint(),
         "cgear listening"
     );
+
+    if args.ready_json {
+        let event = ReadyEvent {
+            kind: "ready",
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            environment_id: meta.environment_id.clone(),
+            server_public_key: state.identity.public_key_b64().to_owned(),
+            version: state.version.clone(),
+        };
+        let line = serde_json::to_string(&event)?;
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{line}")?;
+        stdout.flush()?;
+    }
 
     let result = start_server_with_shutdown(listener, state, async move {
         shutdown_signal().await;

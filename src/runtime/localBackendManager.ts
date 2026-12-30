@@ -13,6 +13,7 @@ import type { SavedEnvironment } from "./storage";
 export const DEFAULT_LOCAL_BACKEND_HOST = "127.0.0.1";
 export const DEFAULT_LOCAL_BACKEND_PORT = 7319;
 export const DEFAULT_TRUSTED_CGEAR_PATHS = [
+  "asset:/bin/cgear",
   "/opt/homebrew/bin/cgear",
   "/usr/local/bin/cgear",
   "/usr/bin/cgear",
@@ -22,7 +23,7 @@ export const DEFAULT_MAX_LOG_LINES = 500;
 export const DEFAULT_MAX_LOG_LINE_LENGTH = 2_048;
 export const DEFAULT_READINESS_INTERVAL_MS = 200;
 export const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
-export const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 export const DEFAULT_INVITE_TIMEOUT_MS = 10_000;
 export const DEFAULT_INITIAL_BACKOFF_MS = 500;
 export const DEFAULT_MAX_BACKOFF_MS = 10_000;
@@ -142,6 +143,9 @@ interface OwnedChild {
   intentionallyStopped: boolean;
   exited: boolean;
   exitWaiters: Array<() => void>;
+  readyEvent: ProbedEnvironment | null;
+  readyError: LocalBackendSecurityError | null;
+  readyWaiters: Array<() => void>;
 }
 
 class LocalBackendSecurityError extends Error {
@@ -177,20 +181,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isEnoentError(error: unknown): boolean {
+function isFallbackBinaryError(error: unknown): boolean {
   if (typeof error === "object" && error !== null && "code" in error) {
-    if ((error as { code?: unknown }).code === "ENOENT") return true;
+    const code = (error as { code?: unknown }).code;
+    if (code === "ENOENT" || code === "ERR_ACCESS_DENIED") return true;
   }
   const message = error instanceof Error ? error.message : String(error);
-  return /\bENOENT\b/i.test(message);
+  return /\b(?:ENOENT|ERR_ACCESS_DENIED)\b/i.test(message);
 }
 
 function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
   if (!isPlainRecord(value)) return null;
+  if (value.ok === false) return null;
   const environmentId = typeof value.environmentId === "string" ? value.environmentId.trim() : "";
   if (environmentId === "") return null;
   const looksLikeCgear =
-    typeof value.protocolVersion === "number" || typeof value.requiresPairing === "boolean";
+    typeof value.protocolVersion === "number" ||
+    typeof value.requiresPairing === "boolean" ||
+    value.ok === true;
   if (!looksLikeCgear) return null;
   const serverPublicKey =
     typeof value.serverPublicKey === "string" ? value.serverPublicKey.trim() : "";
@@ -203,6 +211,47 @@ function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
     environmentId,
     serverPublicKey,
   };
+}
+
+function parseReadyEvent(line: string, expectedPort: number): ProbedEnvironment | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed) || parsed.type !== "ready") return null;
+  if (parsed.port !== undefined && parsed.port !== expectedPort) {
+    throw new LocalBackendSecurityError(
+      `Local server ready event port mismatch (expected ${expectedPort}, got ${String(parsed.port)}).`,
+    );
+  }
+  const environmentId =
+    typeof parsed.environmentId === "string" ? parsed.environmentId.trim() : "";
+  if (environmentId === "") {
+    throw new LocalBackendSecurityError(
+      "Local server ready event rejected: missing required environmentId.",
+    );
+  }
+  const serverPublicKey =
+    typeof parsed.serverPublicKey === "string" ? parsed.serverPublicKey.trim() : "";
+  if (serverPublicKey === "") {
+    throw new LocalBackendSecurityError(
+      "Local server ready event rejected: missing required serverPublicKey.",
+    );
+  }
+  return {
+    environmentId,
+    serverPublicKey,
+  };
+}
+
+function wakeReadyWaiters(owned: OwnedChild): void {
+  const waiters = owned.readyWaiters;
+  owned.readyWaiters = [];
+  for (const resolve of waiters) resolve();
 }
 
 function parseInviteBootstrap(stdout: string): InviteBootstrapPayload {
@@ -292,14 +341,24 @@ function validatePort(port: number): number {
   return port;
 }
 
+function isValidBinaryPath(entry: string): boolean {
+  if (entry.includes("\0")) return false;
+  if (entry.startsWith("/")) return true;
+  if (entry.startsWith("asset:/")) {
+    const assetPath = entry.slice("asset:/".length);
+    return assetPath !== "" && !assetPath.includes("..");
+  }
+  return false;
+}
+
 function validateBinaryPaths(paths: readonly string[]): readonly string[] {
   const cleaned = paths.map((entry) => entry.trim()).filter((entry) => entry !== "");
   if (cleaned.length === 0) {
-    throw new Error("Local backend binaryPaths must contain at least one absolute path.");
+    throw new Error("Local backend binaryPaths must contain at least one absolute or asset:/ path.");
   }
   for (const entry of cleaned) {
-    if (!entry.startsWith("/") || entry.includes("\0")) {
-      throw new Error(`Local backend binary path must be an absolute path: ${entry}`);
+    if (!isValidBinaryPath(entry)) {
+      throw new Error(`Local backend binary path must be an absolute path or asset:/ path: ${entry}`);
     }
   }
   return cleaned;
@@ -389,6 +448,10 @@ export class LocalBackendManager {
     }));
   }
 
+  private healthzUrl(): string {
+    return `http://${this.host}:${this.port}/healthz`;
+  }
+
   private environmentUrl(): string {
     return `http://${this.host}:${this.port}/api/environment`;
   }
@@ -399,22 +462,22 @@ export class LocalBackendManager {
 
   private spawnTrustedServe(args: string[]): ChildProcessLike {
     const candidates = this.candidateBinaryPaths();
-    let lastEnoent: unknown = null;
+    let lastFallbackError: unknown = null;
     for (const candidate of candidates) {
       try {
         const child = this.deps.spawn(candidate, args, { lines: true });
         this.resolvedBinaryPath = candidate;
         return child;
       } catch (error) {
-        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
-          lastEnoent = error;
+        if (isFallbackBinaryError(error) && this.resolvedBinaryPath === null) {
+          lastFallbackError = error;
           continue;
         }
         throw error;
       }
     }
     throw (
-      lastEnoent ??
+      lastFallbackError ??
       new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
     );
   }
@@ -424,7 +487,7 @@ export class LocalBackendManager {
     args: string[],
   ): Promise<LocalBackendProcessRunResult | null> {
     const candidates = this.candidateBinaryPaths();
-    let lastEnoent: unknown = null;
+    let lastFallbackError: unknown = null;
     for (const candidate of candidates) {
       if (gen !== this.activeGeneration || !this.desiredRunning) {
         return null;
@@ -440,15 +503,15 @@ export class LocalBackendManager {
         if (gen !== this.activeGeneration || !this.desiredRunning) {
           return null;
         }
-        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
-          lastEnoent = error;
+        if (isFallbackBinaryError(error) && this.resolvedBinaryPath === null) {
+          lastFallbackError = error;
           continue;
         }
         throw error;
       }
     }
     throw (
-      lastEnoent ??
+      lastFallbackError ??
       new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
     );
   }
@@ -680,7 +743,7 @@ export class LocalBackendManager {
       return;
     }
 
-    const args = ["serve", "--host", this.host, "--port", String(this.port)];
+    const args = ["serve", "--host", this.host, "--port", String(this.port), "--ready-json"];
     let child: ChildProcessLike;
     try {
       child = this.spawnTrustedServe(args);
@@ -698,6 +761,9 @@ export class LocalBackendManager {
       intentionallyStopped: false,
       exited: false,
       exitWaiters: [],
+      readyEvent: null,
+      readyError: null,
+      readyWaiters: [],
     };
     this.activeChild = owned;
     this.adopted.set(false);
@@ -710,6 +776,20 @@ export class LocalBackendManager {
     child.on("stdout", (line) => {
       if (owned.generation === this.activeGeneration || this.activeChild === owned) {
         this.appendLog("stdout", line);
+        if (owned.readyEvent === null && owned.readyError === null) {
+          try {
+            const ready = parseReadyEvent(line, this.port);
+            if (ready !== null) {
+              owned.readyEvent = ready;
+              wakeReadyWaiters(owned);
+            }
+          } catch (error) {
+            if (error instanceof LocalBackendSecurityError) {
+              owned.readyError = error;
+              wakeReadyWaiters(owned);
+            }
+          }
+        }
       }
     });
     child.on("stderr", (line) => {
@@ -804,6 +884,7 @@ export class LocalBackendManager {
     const waiters = owned.exitWaiters;
     owned.exitWaiters = [];
     for (const resolve of waiters) resolve();
+    wakeReadyWaiters(owned);
 
     try {
       owned.child.dispose();
@@ -967,16 +1048,50 @@ export class LocalBackendManager {
     return paired.environmentId;
   }
 
-  private async probeEnvironment(): Promise<ProbedEnvironment | null> {
+  private async fetchProbeUrl(
+    url: string,
+    timeoutMs: number,
+    externalSignal?: AbortSignal,
+  ): Promise<Response | null> {
+    if (timeoutMs <= 0 || externalSignal?.aborted) return null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const onExternalAbort = controller !== null && externalSignal !== undefined
+      ? () => controller.abort()
+      : null;
+    if (onExternalAbort !== null && externalSignal !== undefined) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timer = controller !== null
-      ? this.deps.setTimeout(() => controller.abort(), this.probeTimeoutMs)
+      ? this.deps.setTimeout(() => controller.abort(), timeoutMs)
       : null;
     try {
-      const response = await this.deps.fetch(this.environmentUrl(), {
+      return await this.deps.fetch(url, {
         method: "GET",
         ...(controller !== null ? { signal: controller.signal } : {}),
       });
+    } finally {
+      if (timer !== null) this.deps.clearTimeout(timer);
+      if (onExternalAbort !== null && externalSignal !== undefined) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+
+  private async probeEnvironment(
+    timeoutMs = this.probeTimeoutMs,
+    externalSignal?: AbortSignal,
+  ): Promise<ProbedEnvironment | null> {
+    if (timeoutMs <= 0 || externalSignal?.aborted) return null;
+    const deadline = this.deps.now() + timeoutMs;
+    try {
+      let response = await this.fetchProbeUrl(this.healthzUrl(), timeoutMs, externalSignal);
+      if (response === null) return null;
+      if (response.status === 404) {
+        const remainingMs = deadline - this.deps.now();
+        if (remainingMs <= 0 || externalSignal?.aborted) return null;
+        response = await this.fetchProbeUrl(this.environmentUrl(), remainingMs, externalSignal);
+        if (response === null) return null;
+      }
       if (!response.ok) return null;
       const body = (await response.json()) as unknown;
       return parseProbedEnvironment(body);
@@ -985,8 +1100,6 @@ export class LocalBackendManager {
         throw error;
       }
       return null;
-    } finally {
-      if (timer !== null) this.deps.clearTimeout(timer);
     }
   }
 
@@ -1001,7 +1114,14 @@ export class LocalBackendManager {
       this.activeChild === owned &&
       !owned.exited
     ) {
-      const probed = await this.probeEnvironment();
+      if (owned.readyError !== null) throw owned.readyError;
+      if (owned.readyEvent !== null) return owned.readyEvent;
+
+      const remainingMs = deadline - this.deps.now();
+      if (remainingMs <= 0) return null;
+
+      const probeBudgetMs = Math.min(this.probeTimeoutMs, remainingMs);
+      const probed = await this.probeOrReady(owned, probeBudgetMs);
       if (
         gen !== this.activeGeneration ||
         !this.desiredRunning ||
@@ -1010,16 +1130,63 @@ export class LocalBackendManager {
       ) {
         return null;
       }
+      if (owned.readyError !== null) throw owned.readyError;
+      if (owned.readyEvent !== null) return owned.readyEvent;
       if (probed !== null) return probed;
-      if (this.deps.now() >= deadline) return null;
-      await this.delay(this.readinessIntervalMs);
+
+      const afterProbeRemaining = deadline - this.deps.now();
+      if (afterProbeRemaining <= 0) return null;
+      await this.waitForReadyOrDelay(owned, Math.min(this.readinessIntervalMs, afterProbeRemaining));
     }
     return null;
   }
 
-  private delay(ms: number): Promise<void> {
+  private async probeOrReady(
+    owned: OwnedChild,
+    probeBudgetMs: number,
+  ): Promise<ProbedEnvironment | null> {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let settled = false;
+    let waiter!: () => void;
+    const readyPromise = new Promise<null>((resolve) => {
+      waiter = () => {
+        if (settled) return;
+        controller?.abort();
+        resolve(null);
+      };
+    });
+    owned.readyWaiters.push(waiter);
+    const probePromise = this.probeEnvironment(probeBudgetMs, controller?.signal).catch((error) => {
+      if (owned.readyEvent !== null || owned.readyError !== null || owned.exited) {
+        return null;
+      }
+      throw error;
+    });
+    try {
+      return await Promise.race([probePromise, readyPromise]);
+    } finally {
+      settled = true;
+      const idx = owned.readyWaiters.indexOf(waiter);
+      if (idx !== -1) owned.readyWaiters.splice(idx, 1);
+    }
+  }
+
+  private waitForReadyOrDelay(owned: OwnedChild, ms: number): Promise<void> {
+    if (owned.readyEvent !== null || owned.readyError !== null || owned.exited || ms <= 0) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
-      this.deps.setTimeout(resolve, ms);
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.deps.clearTimeout(timer);
+        const idx = owned.readyWaiters.indexOf(finish);
+        if (idx !== -1) owned.readyWaiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = this.deps.setTimeout(finish, ms);
+      owned.readyWaiters.push(finish);
     });
   }
 

@@ -1100,3 +1100,90 @@ fn serve_writes_private_lockfile_rejects_duplicate_and_allows_reacquire_after_si
         "unexpected restarted exit status: {restart_status:?}"
     );
 }
+
+#[test]
+fn serve_ready_json_emits_structured_event_and_healthz_endpoint() {
+    use std::io::{BufRead as _, BufReader};
+    use std::sync::mpsc;
+
+    let root = TempDir::new("serve-ready-json");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    let mut child = base_cmd(&home)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--ready-json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cgear serve --ready-json");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_ok() {
+            let _ = tx.send(line);
+        }
+    });
+
+    let mut guard = ChildGuard::new(child);
+    let ready_line = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for --ready-json stdout line");
+    let ready: Value = serde_json::from_str(ready_line.trim())
+        .unwrap_or_else(|err| panic!("ready line was not valid JSON ({err}): {ready_line:?}"));
+
+    assert_eq!(ready["type"].as_str(), Some("ready"));
+    assert_eq!(ready["host"].as_str(), Some("127.0.0.1"));
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+    assert!(port > 0, "expected ephemeral bound port > 0");
+    let env_id = ready["environmentId"].as_str().expect("environmentId");
+    assert!(!env_id.is_empty());
+    let server_pub = ready["serverPublicKey"].as_str().expect("serverPublicKey");
+    assert!(!server_pub.is_empty());
+    let version = ready["version"].as_str().expect("version");
+    assert!(!version.is_empty());
+
+    let lock_path = data_dir.join(cgear_server::lock::LOCK_FILE_NAME);
+    let lock_doc = parse_json(&std::fs::read(&lock_path).expect("read lock"), "lock json");
+    assert_eq!(lock_doc["port"].as_u64(), Some(u64::from(port)));
+
+    // Verify GET /healthz returns 200 with expected identity fields and matches ready event.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect /healthz");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).expect("send /healthz");
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).expect("read /healthz");
+    assert!(resp.starts_with("HTTP/1.1 200"), "unexpected /healthz response: {resp}");
+    let (_, body) = resp.split_once("\r\n\r\n").expect("split HTTP body");
+    let health: Value = serde_json::from_str(body).expect("parse /healthz json");
+    assert_eq!(health["ok"].as_bool(), Some(true));
+    assert_eq!(health["environmentId"].as_str(), Some(env_id));
+    assert_eq!(health["serverPublicKey"].as_str(), Some(server_pub));
+    assert_eq!(health["version"].as_str(), Some(version));
+    assert_eq!(
+        health["protocolVersion"].as_u64(),
+        Some(u64::from(cgear_contracts::PROTOCOL_VERSION))
+    );
+    assert!(health["name"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let status = guard.terminate_gracefully(Duration::from_secs(10));
+    assert!(status.success() || status.code() == Some(0), "unexpected exit status: {status:?}");
+}

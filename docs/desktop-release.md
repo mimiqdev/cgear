@@ -79,7 +79,20 @@ See [`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-relea
 - `MACOS_SIGN_IDENTITY` — optional Developer ID Application signing identity for signed `.app` bundles and update archives.
 - `MACOS_CERT_P12_BASE64` and `MACOS_CERT_PASSWORD` — optional base64-encoded `.p12` certificate and password if importing into an ephemeral macOS runner keychain.
 
-## 6. Runtime Behavior Summary
+## 6. Local Sidecar Bundling & Startup Flow
+
+When packaging `c-gear.app`, you can optionally bundle the compiled `cgear` server binary as a desktop sidecar at `asset:/bin/cgear` (and include `"asset:/bin/cgear"` in `capabilities.process.execute` inside `nsh.json` when bundled).
+
+- **Binary resolution order:** `LocalBackendManager` tries `asset:/bin/cgear` first and falls back to `/opt/homebrew/bin/cgear`, `/usr/local/bin/cgear`, and `/usr/bin/cgear` on `ENOENT` or `ERR_ACCESS_DENIED` (for example in dev builds without a bundled sidecar). Once a binary resolves, that exact path is pinned for both `cgear serve` and `cgear invite --json`.
+- **Readiness handshake (`--ready-json`):** `LocalBackendManager` launches `cgear serve --host 127.0.0.1 --port <port> --ready-json`. With `--ready-json`, tracing logs are routed to `stderr` and `cgear serve` emits a single flushed JSON line on `stdout` once the socket is bound and `cgear.lock` is updated:
+  ```json
+  {"type":"ready","host":"127.0.0.1","port":7319,"environmentId":"...","serverPublicKey":"...","version":"..."}
+  ```
+  The desktop client consumes this event immediately to avoid waiting on HTTP polling, validating `port`, `environmentId`, and `serverPublicKey` before pairing.
+- **Liveness probe (`GET /healthz`):** For adopting already-running external servers (and as fallback while waiting for `--ready-json`), `LocalBackendManager` probes `GET /healthz` (returning `{ ok, environmentId, name, version, protocolVersion, serverPublicKey }` without invoking provider CLI discovery), falling back to `GET /api/environment` only if `/healthz` returns `404`. Probe timeout defaults to `10_000` ms and is capped by the remaining readiness deadline.
+- **macOS login-shell `PATH` resolution:** When `cgear serve` starts on macOS with a minimal environment (such as Finder / LaunchServices `PATH`), it resolves the user's login-shell `PATH` once at startup (2 s timeout, fail-open) and merges missing directories before launching the runtime so provider CLIs, `git`, and `gh` remain discoverable.
+
+## 7. Runtime Behavior Summary
 
 - **Web & dev/unconfigured builds:** `desktopUpdater` initializes as `unsupported` with no timers started and no crash on manual checks. The Settings Updates card and update banner stay hidden on Web.
 - **Packaged desktop builds with `updater` configured:**

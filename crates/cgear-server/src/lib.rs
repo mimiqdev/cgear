@@ -12,6 +12,7 @@ pub mod http_ws;
 pub mod inbox_api;
 pub mod keep_awake;
 pub mod lock;
+pub mod login_path;
 pub mod mcp;
 pub mod mcp_probe;
 pub mod peer;
