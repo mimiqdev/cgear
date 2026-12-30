@@ -1,0 +1,1121 @@
+//! Self-updater for `cgear` server binaries and bundled Web UI assets.
+//!
+//! Fetches `SHA256SUMS` and the platform tarball (`cgear-<ver>-<target>.tar.gz`)
+//! directly from GitHub Releases (or `CGEAR_RELEASE_BASE_URL` for tests and
+//! self-hosted mirrors), verifies SHA256 strictly in Rust before extracting,
+//! validates archive entries against path traversal and special files, and
+//! atomically swaps the executable and `web/` directory with rollback on failure.
+
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "linux"))]
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/mimiqdev/cgear/releases";
+const CHECKSUM_TIMEOUT_SECS: u64 = 30;
+const ARCHIVE_TIMEOUT_SECS: u64 = 180;
+const MAX_VERSION_TAG_LEN: usize = 64;
+#[cfg(not(target_os = "linux"))]
+const RESTART_DELAY_SECS: u64 = 1;
+#[cfg(target_os = "linux")]
+const RESTART_DELAY_ARG: &str = "1.5";
+const SYSTEMD_SERVICE_NAME: &str = "cgear.service";
+
+/// Shared in-flight guard preventing concurrent remote self-update calls.
+#[derive(Debug, Default)]
+pub struct UpdateLock {
+    in_flight: AtomicBool,
+}
+
+impl UpdateLock {
+    pub fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<UpdateLockGuard<'_>> {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(UpdateLockGuard { lock: self })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct UpdateLockGuard<'a> {
+    lock: &'a UpdateLock,
+}
+
+impl Drop for UpdateLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Configuration for release checking and installation.
+#[derive(Debug, Clone)]
+pub struct UpdaterConfig {
+    pub base_url: String,
+    pub target: String,
+    pub current_version: String,
+    pub bin_dest: PathBuf,
+    pub web_dest: Option<PathBuf>,
+}
+
+impl UpdaterConfig {
+    /// Builds default runtime configuration using the current executable path
+    /// and optional data directory for locating the bundled `web/` folder.
+    pub fn from_runtime(data_dir: Option<&Path>, active_web_dir: Option<&Path>) -> Result<Self> {
+        let bin_dest =
+            std::env::current_exe().context("failed to determine current cgear executable path")?;
+        let web_dest = resolve_update_web_dest(&bin_dest, data_dir, active_web_dir);
+        Ok(Self {
+            base_url: default_release_base_url(),
+            target: current_target_name()?.to_owned(),
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            bin_dest,
+            web_dest,
+        })
+    }
+}
+
+/// Resolves the release base URL from `CGEAR_RELEASE_BASE_URL` (for tests/mirrors)
+/// or falls back to the official GitHub Releases endpoint.
+pub fn default_release_base_url() -> String {
+    if let Ok(raw) = std::env::var("CGEAR_RELEASE_BASE_URL") {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    DEFAULT_RELEASE_BASE_URL.to_owned()
+}
+
+/// Maps the compile-time OS/architecture to the PR #306 release tarball target.
+pub fn current_target_name() -> Result<&'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok("linux-x86_64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Ok("linux-aarch64")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok("macos-universal")
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        target_os = "macos"
+    )))]
+    {
+        bail!(
+            "unsupported platform for self-update: {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+}
+
+/// Chooses which `web/` directory to update alongside `bin_dest`.
+///
+/// Prefers `<exe_dir>/web` when it already looks like a packaged Web UI
+/// (`index.html` exists), then `<data_dir>/web` when `data_dir` is provided,
+/// and finally `active_web_dir` only if it matches one of the standard install
+/// layouts (so running from a dev checkout never clobbers `.nsh/out/web`).
+pub fn resolve_update_web_dest(
+    bin_dest: &Path,
+    data_dir: Option<&Path>,
+    active_web_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let exe_dir = bin_dest.parent();
+    if let Some(dir) = exe_dir {
+        let sibling_web = dir.join("web");
+        if sibling_web.join("index.html").is_file() {
+            return Some(sibling_web);
+        }
+        let share_web = dir.join("..").join("share").join("cgear").join("web");
+        if share_web.join("index.html").is_file() {
+            return Some(share_web);
+        }
+    }
+    if let Some(data_dir) = data_dir {
+        let data_web = data_dir.join("web");
+        if data_web.join("index.html").is_file() {
+            return Some(data_web);
+        }
+        if active_web_dir.is_none() {
+            return Some(data_web);
+        }
+    }
+    if let (Some(active), Some(dir)) = (active_web_dir, exe_dir) {
+        let sibling_web = dir.join("web");
+        if active == sibling_web {
+            return Some(sibling_web);
+        }
+    }
+    if let (Some(active), Some(data_dir)) = (active_web_dir, data_dir) {
+        let data_web = data_dir.join("web");
+        if active == data_web {
+            return Some(data_web);
+        }
+    }
+    data_dir.map(|dir| dir.join("web"))
+}
+
+/// Validates a requested release tag against `^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$`.
+/// Returns `(tag_with_v, plain_version)`.
+pub fn validate_version_tag(raw: &str) -> Result<(String, String)> {
+    if raw.is_empty() {
+        bail!("version must not be empty");
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        bail!("version tag must not contain whitespace or control characters");
+    }
+    let trimmed = raw;
+    if trimmed.len() > MAX_VERSION_TAG_LEN {
+        bail!("version tag is too long (max {MAX_VERSION_TAG_LEN} characters)");
+    }
+    let plain = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let (core, suffix) = match plain.find(['.', '-']) {
+        Some(_) => {
+            // Find the end of MAJOR.MINOR.PATCH.
+            let mut dot_count = 0usize;
+            let mut split_at = plain.len();
+            for (idx, ch) in plain.char_indices() {
+                if ch == '.' {
+                    dot_count += 1;
+                    if dot_count == 3 {
+                        split_at = idx;
+                        break;
+                    }
+                } else if ch == '-' {
+                    split_at = idx;
+                    break;
+                }
+            }
+            (&plain[..split_at], &plain[split_at..])
+        }
+        None => bail!("invalid version `{trimmed}`; expected semver like v0.2.0"),
+    };
+
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.len() != 3
+        || core_parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("invalid version `{trimmed}`; expected semver like v0.2.0");
+    }
+
+    if !suffix.is_empty() {
+        let mut rest = suffix;
+        while !rest.is_empty() {
+            let Some(after_sep) = rest
+                .strip_prefix('.')
+                .or_else(|| rest.strip_prefix('-'))
+            else {
+                bail!("invalid version `{trimmed}`; unexpected suffix `{rest}`");
+            };
+            let next_sep = after_sep.find(['.', '-']).unwrap_or(after_sep.len());
+            let ident = &after_sep[..next_sep];
+            if ident.is_empty() || !ident.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                bail!("invalid version `{trimmed}`; expected alphanumeric suffix identifiers");
+            }
+            rest = &after_sep[next_sep..];
+        }
+    }
+
+    Ok((format!("v{plain}"), plain.to_owned()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    let without_v = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let without_build = without_v.split('+').next()?;
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre = match pre_str {
+        None => Vec::new(),
+        Some("") => return None,
+        Some(p) => {
+            let idents: Vec<String> = p.split('.').map(ToOwned::to_owned).collect();
+            if idents.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            idents
+        }
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn compare_semver_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_num = a.parse::<u64>().ok();
+    let b_num = b.parse::<u64>().ok();
+    match (a_num, b_num) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
+/// Compares two semantic version strings (with optional leading `v`).
+/// Returns `None` if either string is not valid semver.
+pub fn compare_semver(current: &str, candidate: &str) -> Option<std::cmp::Ordering> {
+    let a = parse_semver(current)?;
+    let b = parse_semver(candidate)?;
+    match (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch)) {
+        std::cmp::Ordering::Equal => {}
+        ord => return Some(ord),
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => Some(std::cmp::Ordering::Equal),
+        (true, false) => Some(std::cmp::Ordering::Greater),
+        (false, true) => Some(std::cmp::Ordering::Less),
+        (false, false) => {
+            for (ia, ib) in a.pre.iter().zip(b.pre.iter()) {
+                match compare_semver_ident(ia, ib) {
+                    std::cmp::Ordering::Equal => {}
+                    ord => return Some(ord),
+                }
+            }
+            Some(a.pre.len().cmp(&b.pre.len()))
+        }
+    }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    matches!(
+        compare_semver(current, candidate),
+        Some(std::cmp::Ordering::Less)
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub version: String,
+    pub filename: String,
+    pub sha256: String,
+}
+
+/// Parses a `SHA256SUMS` file and selects the entry for `target` (and optional exact `plain_version`).
+pub fn parse_sha256sums_for_target(
+    content: &str,
+    target: &str,
+    expected_plain_version: Option<&str>,
+) -> Result<ReleaseAsset> {
+    let expected_name = expected_plain_version.map(|v| format!("cgear-{v}-{target}.tar.gz"));
+    let suffix = format!("-{target}.tar.gz");
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let Some(raw_sha) = fields.next() else {
+            continue;
+        };
+        let Some(raw_file) = fields.next() else {
+            continue;
+        };
+        let without_star = raw_file.strip_prefix('*').unwrap_or(raw_file);
+        let file = without_star.strip_prefix("./").unwrap_or(without_star);
+
+        let matched = match expected_name.as_deref() {
+            Some(want) => file == want,
+            None => file.starts_with("cgear-") && file.ends_with(&suffix),
+        };
+        if !matched {
+            continue;
+        }
+
+        if file.contains('/') || file.contains('\\') || file.contains("..") {
+            bail!("refusing suspicious archive name from SHA256SUMS: {file}");
+        }
+        let sha256 = raw_sha.to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid SHA256 value in SHA256SUMS for {file}");
+        }
+        let version = file
+            .strip_prefix("cgear-")
+            .and_then(|s| s.strip_suffix(&suffix))
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("could not extract version from archive name {file}"))?
+            .to_owned();
+        if parse_semver(&version).is_none() {
+            bail!("archive name {file} does not contain a valid semver version");
+        }
+
+        return Ok(ReleaseAsset {
+            version,
+            filename: file.to_owned(),
+            sha256,
+        });
+    }
+
+    match expected_plain_version {
+        Some(v) => bail!("no release archive for version '{v}' and target '{target}' found in SHA256SUMS"),
+        None => bail!("no release archive for target '{target}' found in SHA256SUMS"),
+    }
+}
+
+/// Computes the lowercase hex SHA256 digest of a file using streaming reads.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open {} for SHA256 verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn release_download_dir_url(base_url: &str, requested_version: Option<&str>) -> Result<(String, Option<String>)> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        bail!("release base URL must not be empty");
+    }
+    match requested_version {
+        Some(raw) => {
+            let (tag, plain) = validate_version_tag(raw)?;
+            Ok((format!("{base}/download/{tag}"), Some(plain)))
+        }
+        None => Ok((format!("{base}/latest/download"), None)),
+    }
+}
+
+fn curl_download_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>> {
+    let output = Command::new("curl")
+        .arg("-fsSL")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("--")
+        .arg(url)
+        .output()
+        .with_context(|| "failed to execute `curl`; ensure curl is installed")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("failed to download {url}: {}", stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
+fn curl_download_to_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<()> {
+    let output = Command::new("curl")
+        .arg("-fsSL")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("-o")
+        .arg(dest)
+        .arg("--")
+        .arg(url)
+        .output()
+        .with_context(|| "failed to execute `curl`; ensure curl is installed")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("failed to download {url}: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// Validates a tar archive entry path against absolute paths, parent traversal,
+/// and backslashes.
+pub fn validate_archive_entry_path(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        bail!("refusing unsafe archive entry path: {raw:?}");
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        bail!("refusing absolute archive entry path: {raw}");
+    }
+    for comp in path.components() {
+        match comp {
+            Component::CurDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("refusing unsafe archive entry path: {raw}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_and_extract_tarball(archive_path: &Path, extract_dir: &Path) -> Result<()> {
+    // 1. Validate member paths with `tar -tzf`.
+    let list_out = Command::new("tar")
+        .arg("-tzf")
+        .arg(archive_path)
+        .output()
+        .context("failed to execute `tar -tzf`")?;
+    if !list_out.status.success() {
+        bail!(
+            "failed to list archive {}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        );
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let mut saw_entry = false;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_entry = true;
+        validate_archive_entry_path(trimmed)?;
+    }
+    if !saw_entry {
+        bail!("release archive is empty");
+    }
+
+    // 2. Reject symlinks, hardlinks, FIFOs, and device nodes via `tar -tvzf`.
+    let verbose_out = Command::new("tar")
+        .arg("-tvzf")
+        .arg(archive_path)
+        .output()
+        .context("failed to execute `tar -tvzf`")?;
+    if !verbose_out.status.success() {
+        bail!(
+            "failed to inspect archive {}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&verbose_out.stderr).trim()
+        );
+    }
+    for line in String::from_utf8_lossy(&verbose_out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let kind = trimmed.as_bytes().first().copied().unwrap_or(b'?');
+        if kind != b'-' && kind != b'd' {
+            bail!("refusing archive containing non-regular entry: {trimmed}");
+        }
+    }
+
+    // 3. Extract into the isolated temp directory.
+    fs::create_dir_all(extract_dir)
+        .with_context(|| format!("failed to create extraction dir {}", extract_dir.display()))?;
+    let extract_out = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .output()
+        .context("failed to execute `tar -xzf`")?;
+    if !extract_out.status.success() {
+        bail!(
+            "failed to extract archive {}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&extract_out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn find_extracted_payload(extract_dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let root_bin = extract_dir.join("cgear");
+    if root_bin.is_file() {
+        let root_web = extract_dir.join("web");
+        let web = if root_web.is_dir() {
+            Some(root_web)
+        } else {
+            None
+        };
+        return Ok((root_bin, web));
+    }
+    for entry in fs::read_dir(extract_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            let nested_bin = path.join("cgear");
+            if nested_bin.is_file() {
+                let nested_web = path.join("web");
+                let web = if nested_web.is_dir() {
+                    Some(nested_web)
+                } else {
+                    None
+                };
+                return Ok((nested_bin, web));
+            }
+        }
+    }
+    bail!("extracted archive does not contain a `cgear` binary")
+}
+
+fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            bail!("refusing symlink inside extracted web bundle: {}", src_path.display());
+        }
+        let dst_path = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_no_symlinks(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        } else {
+            bail!("refusing special file inside extracted web bundle: {}", src_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Stages both the new binary and optional `web/` directory in their target parent
+/// directories, then atomically swaps them with rollback if the `web/` swap fails.
+pub fn stage_and_swap_install(
+    src_bin: &Path,
+    src_web: Option<&Path>,
+    bin_dest: &Path,
+    web_dest: Option<&Path>,
+) -> Result<()> {
+    if let Some(web_dir) = src_web
+        && !web_dir.join("index.html").is_file()
+    {
+        bail!("extracted `web/` directory is missing index.html");
+    }
+    let bin_meta = fs::symlink_metadata(src_bin)?;
+    if !bin_meta.file_type().is_file() {
+        bail!("extracted `cgear` binary is not a regular file");
+    }
+
+    let bin_parent = bin_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .with_context(|| format!("invalid binary destination {}", bin_dest.display()))?;
+    fs::create_dir_all(bin_parent)?;
+
+    let swap_web = match (src_web, web_dest) {
+        (Some(s), Some(d)) => {
+            let web_parent = d
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .with_context(|| format!("invalid web destination {}", d.display()))?;
+            fs::create_dir_all(web_parent)?;
+            Some((s, d, web_parent))
+        }
+        _ => None,
+    };
+
+    let nonce = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let bin_tmp = bin_parent.join(format!(".cgear.tmp.{nonce}"));
+    let bin_old = bin_parent.join(format!(".cgear.old.{nonce}"));
+    let web_tmp = swap_web
+        .as_ref()
+        .map(|(_, _, parent)| parent.join(format!(".web.tmp.{nonce}")));
+    let web_old = swap_web
+        .as_ref()
+        .map(|(_, _, parent)| parent.join(format!(".web.old.{nonce}")));
+
+    let cleanup = |bin_tmp: &Path, bin_old: &Path, web_tmp: Option<&Path>, web_old: Option<&Path>| {
+        let _ = fs::remove_file(bin_tmp);
+        let _ = fs::remove_file(bin_old);
+        if let Some(p) = web_tmp {
+            let _ = fs::remove_dir_all(p);
+        }
+        if let Some(p) = web_old {
+            let _ = fs::remove_dir_all(p);
+        }
+    };
+
+    // 1. Stage binary and web bundle before mutating either live path.
+    if let Err(err) = fs::copy(src_bin, &bin_tmp).and_then(|_| make_executable(&bin_tmp).map_err(io::Error::other)) {
+        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        return Err(err).with_context(|| format!("failed to stage new binary at {}", bin_tmp.display()));
+    }
+
+    if let (Some((src_w, _, _)), Some(tmp_w)) = (&swap_web, &web_tmp)
+        && let Err(err) = copy_dir_no_symlinks(src_w, tmp_w)
+    {
+        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        return Err(err).with_context(|| format!("failed to stage new Web UI at {}", tmp_w.display()));
+    }
+
+    // 2. Back up the existing binary when we also need to swap `web/`.
+    let bin_was_present = bin_dest.exists();
+    if swap_web.is_some() && bin_was_present {
+        let backup_ok = fs::hard_link(bin_dest, &bin_old)
+            .or_else(|_| fs::copy(bin_dest, &bin_old).map(|_| ()));
+        if let Err(err) = backup_ok {
+            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+            return Err(err).with_context(|| {
+                format!("failed to back up existing binary at {}", bin_dest.display())
+            });
+        }
+    }
+
+    // 3. Atomically replace binary.
+    if let Err(err) = fs::rename(&bin_tmp, bin_dest) {
+        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        return Err(err).with_context(|| {
+            format!("failed to replace binary at {}", bin_dest.display())
+        });
+    }
+
+    // 4. Atomically swap web directory; roll back binary if anything fails.
+    if let (Some((_, dst_w, _)), Some(tmp_w), Some(old_w)) = (&swap_web, &web_tmp, &web_old) {
+        let rollback_bin = || {
+            if bin_was_present && bin_old.exists() {
+                let _ = fs::rename(&bin_old, bin_dest);
+            } else {
+                let _ = fs::remove_file(bin_dest);
+            }
+        };
+
+        let web_existed = dst_w.exists();
+        if web_existed && let Err(err) = fs::rename(dst_w, old_w) {
+            rollback_bin();
+            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+            return Err(err).with_context(|| {
+                format!("failed to move existing Web UI aside at {}", dst_w.display())
+            });
+        }
+        if let Err(err) = fs::rename(tmp_w, dst_w) {
+            if web_existed && old_w.exists() {
+                let _ = fs::rename(old_w, dst_w);
+            }
+            rollback_bin();
+            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+            return Err(err).with_context(|| {
+                format!("failed to move new Web UI into {}", dst_w.display())
+            });
+        }
+    }
+
+    cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+    Ok(())
+}
+
+/// Checks whether this server process can restart itself automatically.
+pub fn can_self_restart() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("INVOCATION_ID").is_ok_and(|v| !v.trim().is_empty()) {
+            return true;
+        }
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", SYSTEMD_SERVICE_NAME])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("XPC_SERVICE_NAME")
+            .ok()
+            .is_some_and(|v| {
+                let trimmed = v.trim();
+                !trimmed.is_empty() && trimmed != "0" && trimmed.contains("cgear")
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Restarts `cgear.service` via `systemctl --user restart cgear.service`.
+pub fn restart_systemd_service() -> Result<()> {
+    let output = Command::new("systemctl")
+        .args(["--user", "restart", SYSTEMD_SERVICE_NAME])
+        .output()
+        .context("failed to execute `systemctl --user restart cgear.service`")?;
+    if !output.status.success() {
+        bail!(
+            "systemctl --user restart {SYSTEMD_SERVICE_NAME} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Schedules a detached 1.5s delayed restart so the HTTP response finishes flushing first.
+pub fn schedule_delayed_restart() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let script = format!("sleep {RESTART_DELAY_ARG}; exec systemctl --user restart {SYSTEMD_SERVICE_NAME}");
+        Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to schedule detached service restart")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let delay = Duration::from_secs(RESTART_DELAY_SECS) + Duration::from_millis(500);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = restart_systemd_service();
+        });
+        Ok(())
+    }
+}
+
+/// Outcome of a check-only update probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckUpdateResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub can_self_restart: bool,
+    pub target: String,
+    pub asset: ReleaseAsset,
+}
+
+/// Checks `SHA256SUMS` at the configured release base URL without downloading the archive.
+pub fn check_for_update_blocking(
+    config: &UpdaterConfig,
+    requested_version: Option<&str>,
+) -> Result<CheckUpdateResult> {
+    let (dir_url, plain_version) = release_download_dir_url(&config.base_url, requested_version)?;
+    let checksums_url = format!("{dir_url}/SHA256SUMS");
+    let checksums_bytes = curl_download_bytes(&checksums_url, CHECKSUM_TIMEOUT_SECS)?;
+    let checksums_text = String::from_utf8(checksums_bytes)
+        .context("SHA256SUMS response is not valid UTF-8")?;
+    let asset = parse_sha256sums_for_target(
+        &checksums_text,
+        &config.target,
+        plain_version.as_deref(),
+    )?;
+    let update_available = is_newer_version(&config.current_version, &asset.version);
+    Ok(CheckUpdateResult {
+        current_version: config.current_version.clone(),
+        latest_version: Some(asset.version.clone()),
+        update_available,
+        can_self_restart: can_self_restart(),
+        target: config.target.clone(),
+        asset,
+    })
+}
+
+/// Outcome of applying an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerformUpdateResult {
+    pub previous_version: String,
+    pub target_version: String,
+    pub updated: bool,
+    pub web_updated: bool,
+    pub sha256: String,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Downloads, strictly verifies SHA256, safely extracts, and atomically installs
+/// the requested (or latest) release tarball.
+pub fn perform_update_blocking(
+    config: &UpdaterConfig,
+    requested_version: Option<&str>,
+) -> Result<PerformUpdateResult> {
+    let (dir_url, plain_version) = release_download_dir_url(&config.base_url, requested_version)?;
+    let checksums_url = format!("{dir_url}/SHA256SUMS");
+    let checksums_bytes = curl_download_bytes(&checksums_url, CHECKSUM_TIMEOUT_SECS)?;
+    let checksums_text = String::from_utf8(checksums_bytes)
+        .context("SHA256SUMS response is not valid UTF-8")?;
+    let asset = parse_sha256sums_for_target(
+        &checksums_text,
+        &config.target,
+        plain_version.as_deref(),
+    )?;
+
+    // When checking latest (no explicit version pin), skip download if already up to date.
+    if requested_version.is_none() && !is_newer_version(&config.current_version, &asset.version) {
+        return Ok(PerformUpdateResult {
+            previous_version: config.current_version.clone(),
+            target_version: asset.version,
+            updated: false,
+            web_updated: false,
+            sha256: asset.sha256,
+        });
+    }
+
+    let tmp = TempDirGuard::new("cgear-update")?;
+    let archive_path = tmp.path().join(&asset.filename);
+    let archive_url = format!("{dir_url}/{}", asset.filename);
+    curl_download_to_file(&archive_url, &archive_path, ARCHIVE_TIMEOUT_SECS)?;
+
+    let actual_sha = compute_file_sha256(&archive_path)?;
+    if actual_sha != asset.sha256 {
+        bail!(
+            "SHA256 mismatch for {}: expected {}, got {}",
+            asset.filename,
+            asset.sha256,
+            actual_sha
+        );
+    }
+
+    let extract_dir = tmp.path().join("extract");
+    verify_and_extract_tarball(&archive_path, &extract_dir)?;
+    let (src_bin, src_web) = find_extracted_payload(&extract_dir)?;
+    let web_updated = src_web.is_some() && config.web_dest.is_some();
+
+    stage_and_swap_install(
+        &src_bin,
+        src_web.as_deref(),
+        &config.bin_dest,
+        config.web_dest.as_deref(),
+    )?;
+
+    Ok(PerformUpdateResult {
+        previous_version: config.current_version.clone(),
+        target_version: asset.version,
+        updated: true,
+        web_updated,
+        sha256: actual_sha,
+    })
+}
+
+pub async fn check_for_update(
+    config: UpdaterConfig,
+    requested_version: Option<String>,
+) -> Result<CheckUpdateResult> {
+    tokio::task::spawn_blocking(move || {
+        check_for_update_blocking(&config, requested_version.as_deref())
+    })
+    .await
+    .context("update check task panicked")?
+}
+
+pub async fn perform_update(
+    config: UpdaterConfig,
+    requested_version: Option<String>,
+) -> Result<PerformUpdateResult> {
+    tokio::task::spawn_blocking(move || {
+        perform_update_blocking(&config, requested_version.as_deref())
+    })
+    .await
+    .context("update install task panicked")?
+}
+
+/// Checks whether a test or caller should skip invoking `systemctl` during restarts.
+/// Always `true` in production; tests can construct `AppState` with
+/// `disable_auto_restart_for_tests()` so POST /api/server/update returns `restarting`
+/// without restarting the host's live `cgear.service`.
+#[derive(Debug, Clone)]
+pub struct SelfUpdatePolicy {
+    pub base_url: Option<String>,
+    pub target: Option<String>,
+    pub bin_dest: Option<PathBuf>,
+    pub web_dest: Option<PathBuf>,
+    pub force_can_self_restart: Option<bool>,
+    pub spawn_restart: bool,
+}
+
+impl Default for SelfUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            target: None,
+            bin_dest: None,
+            web_dest: None,
+            force_can_self_restart: None,
+            spawn_restart: true,
+        }
+    }
+}
+
+impl SelfUpdatePolicy {
+    pub fn resolve_config(
+        &self,
+        current_version: &str,
+        data_dir: Option<&Path>,
+        active_web_dir: Option<&Path>,
+    ) -> Result<UpdaterConfig> {
+        let bin_dest = match &self.bin_dest {
+            Some(p) => p.clone(),
+            None => std::env::current_exe()
+                .context("failed to determine current cgear executable path")?,
+        };
+        let web_dest = match &self.web_dest {
+            Some(p) => Some(p.clone()),
+            None => resolve_update_web_dest(&bin_dest, data_dir, active_web_dir),
+        };
+        let base_url = self
+            .base_url
+            .clone()
+            .unwrap_or_else(default_release_base_url);
+        let target = match &self.target {
+            Some(t) => t.clone(),
+            None => current_target_name()?.to_owned(),
+        };
+        Ok(UpdaterConfig {
+            base_url,
+            target,
+            current_version: current_version.to_owned(),
+            bin_dest,
+            web_dest,
+        })
+    }
+
+    pub fn can_self_restart(&self) -> bool {
+        self.force_can_self_restart.unwrap_or_else(can_self_restart)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_version_tag_accepts_semver_and_rejects_injection() {
+        assert_eq!(
+            validate_version_tag("v0.2.0").unwrap(),
+            ("v0.2.0".to_owned(), "0.2.0".to_owned())
+        );
+        assert_eq!(
+            validate_version_tag("0.2.0").unwrap(),
+            ("v0.2.0".to_owned(), "0.2.0".to_owned())
+        );
+        assert_eq!(
+            validate_version_tag("v1.2.3-rc.1").unwrap(),
+            ("v1.2.3-rc.1".to_owned(), "1.2.3-rc.1".to_owned())
+        );
+        for bad in [
+            "",
+            "latest",
+            "v0.2",
+            "v0.2.0/../../etc",
+            "https://evil.example/v0.2.0",
+            "v0.2.0;rm -rf /",
+            "v0.2.0\n",
+            "v0.2.0-",
+            "v0.2.0..",
+        ] {
+            assert!(validate_version_tag(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn semver_comparison_handles_prerelease_and_numeric_order() {
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("v0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.1.9", "0.1.10"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-alpha.2", "0.2.0-alpha.10"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer_version("0.1.0", "not-semver"));
+    }
+
+    #[test]
+    fn parse_sha256sums_selects_target_and_rejects_bad_entries() {
+        let sha = "a".repeat(64);
+        let sums = format!(
+            "{sha}  cgear-0.2.0-linux-aarch64.tar.gz\n\
+             {sha} *./cgear-0.2.0-linux-x86_64.tar.gz\n\
+             {sha}  C-Gear-0.2.0-universal.dmg\n"
+        );
+        let asset = parse_sha256sums_for_target(&sums, "linux-x86_64", None).unwrap();
+        assert_eq!(asset.version, "0.2.0");
+        assert_eq!(asset.filename, "cgear-0.2.0-linux-x86_64.tar.gz");
+        assert_eq!(asset.sha256, sha);
+
+        let exact = parse_sha256sums_for_target(&sums, "linux-aarch64", Some("0.2.0")).unwrap();
+        assert_eq!(exact.filename, "cgear-0.2.0-linux-aarch64.tar.gz");
+
+        assert!(parse_sha256sums_for_target(&sums, "macos-universal", None).is_err());
+        assert!(parse_sha256sums_for_target(&sums, "linux-x86_64", Some("0.3.0")).is_err());
+
+        let bad_sha = "zzzz  cgear-0.2.0-linux-x86_64.tar.gz\n";
+        assert!(parse_sha256sums_for_target(bad_sha, "linux-x86_64", None).is_err());
+
+        let bad_path = format!("{sha}  ../cgear-0.2.0-linux-x86_64.tar.gz\n");
+        assert!(parse_sha256sums_for_target(&bad_path, "linux-x86_64", None).is_err());
+    }
+
+    #[test]
+    fn validate_archive_entry_path_blocks_traversal() {
+        assert!(validate_archive_entry_path("cgear").is_ok());
+        assert!(validate_archive_entry_path("./web/index.html").is_ok());
+        assert!(validate_archive_entry_path("cgear-0.2.0/web/app.js").is_ok());
+        assert!(validate_archive_entry_path("/etc/passwd").is_err());
+        assert!(validate_archive_entry_path("../evil").is_err());
+        assert!(validate_archive_entry_path("web/../../evil").is_err());
+        assert!(validate_archive_entry_path("web\\index.html").is_err());
+    }
+}

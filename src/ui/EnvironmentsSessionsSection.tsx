@@ -21,8 +21,10 @@ import type {
   CreateInviteResponse,
   EnvironmentId,
   RuntimeMode,
+  ServerUpdateStatus,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { DEFAULT_APP_VERSION } from "../runtime/desktopUpdater";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   HoverCollapsibleTrigger,
@@ -31,6 +33,10 @@ import {
 } from "./icons";
 import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
 import { UiButton, UiTooltip } from "./primitives";
+import {
+  deriveServerUpdatePresentation,
+  type ServerUpdatePhase,
+} from "./serverUpdateLogic";
 import {
   deviceIconForSession,
   formatDeviceMetaLabel,
@@ -137,6 +143,174 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   const serverRenameError = signal<string | null>(null);
   const serverRenameNote = signal<string | null>(null);
 
+  const serverUpdatePhase = signal<ServerUpdatePhase>("idle");
+  const serverUpdateStatus = signal<ServerUpdateStatus | null>(null);
+  const serverUpdateError = signal<string | null>(null);
+  const serverUpdateNotice = signal<string | null>(null);
+  const updateCmdCopied = signal(false);
+  let updateCmdCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  let updateRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  let sawRestartDisconnect = false;
+
+  const clearUpdateCmdCopyTimer = () => {
+    if (updateCmdCopyTimer !== null) {
+      clearTimeout(updateCmdCopyTimer);
+      updateCmdCopyTimer = null;
+    }
+    updateCmdCopied.set(false);
+  };
+
+  const clearUpdateRestartTimer = () => {
+    if (updateRestartTimer !== null) {
+      clearTimeout(updateRestartTimer);
+      updateRestartTimer = null;
+    }
+    sawRestartDisconnect = false;
+  };
+
+  const activeServerStore = computed(() => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null) return null;
+    const store = props.registry.activeStore?.() ?? null;
+    if (store === null) return null;
+    const desc = store.descriptor();
+    if (desc !== null && desc.environmentId !== envId) return null;
+    return store;
+  });
+
+  const activeServerVersion = computed(() => {
+    const desc = activeServerStore()?.descriptor() ?? null;
+    return desc?.version ?? null;
+  });
+
+  const serverUpdatePresentation = computed(() =>
+    deriveServerUpdatePresentation({
+      serverVersion: activeServerVersion(),
+      clientVersion: DEFAULT_APP_VERSION,
+      status: serverUpdateStatus(),
+      maxRuntimeMode: activeServer()?.maxRuntimeMode ?? null,
+      phase: serverUpdatePhase(),
+    }),
+  );
+
+  const checkServerUpdate = async () => {
+    const envId = props.activeEnvironmentId;
+    if (
+      envId === null ||
+      serverUpdatePhase() === "checking" ||
+      serverUpdatePhase() === "updating" ||
+      serverUpdatePhase() === "restarting"
+    ) {
+      return;
+    }
+    serverUpdatePhase.set("checking");
+    serverUpdateError.set(null);
+    serverUpdateNotice.set(null);
+    try {
+      const status = await props.registry.fetchServerUpdateStatus(envId);
+      if (props.activeEnvironmentId !== envId) return;
+      serverUpdateStatus.set(status);
+      serverUpdatePhase.set("idle");
+    } catch (error) {
+      if (props.activeEnvironmentId !== envId) return;
+      serverUpdatePhase.set("error");
+      serverUpdateError.set(describeError(error));
+    }
+  };
+
+  const confirmServerUpdate = async () => {
+    const envId = props.activeEnvironmentId;
+    if (
+      envId === null ||
+      serverUpdatePhase() === "updating" ||
+      serverUpdatePhase() === "restarting"
+    ) {
+      return;
+    }
+    clearUpdateRestartTimer();
+    serverUpdatePhase.set("updating");
+    serverUpdateError.set(null);
+    serverUpdateNotice.set(null);
+    try {
+      const res = await props.registry.triggerServerUpdate(envId);
+      if (props.activeEnvironmentId !== envId) return;
+      if (!res.updated) {
+        serverUpdatePhase.set("idle");
+        serverUpdateNotice.set(`Server is already up to date (v${res.targetVersion}).`);
+        return;
+      }
+      if (res.restarting) {
+        sawRestartDisconnect = false;
+        serverUpdatePhase.set("restarting");
+        serverUpdateNotice.set(
+          `Updated v${res.previousVersion} → v${res.targetVersion}. Restarting server…`,
+        );
+        updateRestartTimer = setTimeout(() => {
+          updateRestartTimer = null;
+          if (serverUpdatePhase() === "restarting") {
+            serverUpdatePhase.set("idle");
+            serverUpdateNotice.set(
+              `Update installed (v${res.targetVersion}). Reconnect or run \`systemctl --user restart cgear.service\` if it has not come back yet.`,
+            );
+          }
+        }, 60_000);
+        return;
+      }
+      serverUpdatePhase.set("idle");
+      serverUpdateStatus.set(null);
+      serverUpdateNotice.set(
+        `Updated v${res.previousVersion} → v${res.targetVersion}. Restart the server to run the new version.`,
+      );
+      toast.success(`Server updated to v${res.targetVersion}.`);
+    } catch (error) {
+      if (props.activeEnvironmentId !== envId) return;
+      serverUpdatePhase.set("error");
+      serverUpdateError.set(describeError(error));
+    }
+  };
+
+  const copyUpdateCommand = async () => {
+    clearUpdateCmdCopyTimer();
+    const cmd = serverUpdatePresentation().cliCommand;
+    try {
+      const ok = await copyTextToClipboard(cmd);
+      if (ok) {
+        updateCmdCopied.set(true);
+        toast.success("Update command copied");
+      } else {
+        toast.error("Failed to copy command");
+      }
+    } catch {
+      toast.error("Failed to copy command");
+    }
+    updateCmdCopyTimer = setTimeout(() => {
+      updateCmdCopyTimer = null;
+      updateCmdCopied.set(false);
+    }, 1800);
+  };
+
+  // Detect WebSocket disconnect + reconnect after triggering a remote restart.
+  effect(() => {
+    if (serverUpdatePhase() !== "restarting") return;
+    const state = activeServerStore()?.connectionState() ?? null;
+    if (state === null) return;
+    if (state !== "connected") {
+      sawRestartDisconnect = true;
+      return;
+    }
+    if (sawRestartDisconnect) {
+      clearUpdateRestartTimer();
+      serverUpdatePhase.set("idle");
+      serverUpdateStatus.set(null);
+      const envId = props.activeEnvironmentId;
+      serverUpdateNotice.set("Server restarted and reconnected.");
+      toast.success("Server restarted and reconnected.");
+      if (envId !== null) {
+        void checkServerUpdate();
+      }
+    }
+  });
+
   effect(() => {
     const current = activeServer();
     serverNameDraft.set(current?.displayName ?? "");
@@ -181,6 +355,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   cleanup(() => {
     resetEndpointCopyStatus();
     resetInviteCopyStatus();
+    clearUpdateCmdCopyTimer();
+    clearUpdateRestartTimer();
   });
 
   // Tick every second only while an invite is displayed and the section is open.
@@ -209,6 +385,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     sessionsActionError.set(null);
     historyOpen.set(false);
     historyLoadedEnvId.set(null);
+    serverUpdatePhase.set("idle");
+    serverUpdateStatus.set(null);
+    serverUpdateError.set(null);
+    serverUpdateNotice.set(null);
+    clearUpdateCmdCopyTimer();
+    clearUpdateRestartTimer();
   });
 
   const partitioned = computed(() =>
@@ -604,6 +786,161 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                   </View>
                   <ToneAlert message={serverRenameError()} />
                   <ToneAlert message={serverRenameNote()} tone="warning" />
+                  <Separator />
+                  <View class="gap-2.5">
+                    <View class="flex-row flex-wrap items-center justify-between gap-2">
+                      <View class="flex-row items-center gap-2 min-w-0">
+                        <Text class="text-xs font-medium text-muted-foreground">
+                          Server version
+                        </Text>
+                        <Text
+                          testID="settings-server-version"
+                          class="font-mono text-xs text-foreground tabular-nums"
+                        >
+                          {serverUpdatePresentation().currentVersionLabel}
+                        </Text>
+                        <If when={serverUpdatePresentation().isOutdatedVsClient && serverUpdateStatus() === null}>
+                          <Badge
+                            label={`Client v${DEFAULT_APP_VERSION}`}
+                            variant="secondary"
+                            class={badgeToneClass("warning")}
+                          />
+                        </If>
+                      </View>
+                      <View class="flex-row items-center gap-1.5">
+                        <UiButton
+                          size="xs"
+                          variant="ghost"
+                          label={
+                            serverUpdatePhase() === "checking"
+                              ? "Checking…"
+                              : serverUpdatePhase() === "updating"
+                                ? "Updating…"
+                                : serverUpdatePhase() === "restarting"
+                                  ? "Restarting…"
+                                  : "Check for update"
+                          }
+                          disabled={
+                            serverUpdatePhase() === "checking" ||
+                            serverUpdatePhase() === "updating" ||
+                            serverUpdatePhase() === "restarting"
+                          }
+                          leading={
+                            <UiIcon
+                              name="refresh"
+                              motion={
+                                serverUpdatePhase() === "checking" ||
+                                serverUpdatePhase() === "updating" ||
+                                serverUpdatePhase() === "restarting"
+                                  ? "spin"
+                                  : undefined
+                              }
+                              class="size-3.5 shrink-0 text-current"
+                            />
+                          }
+                          onPress={() => void checkServerUpdate()}
+                          testID="settings-server-update-check"
+                        />
+                        <If when={serverUpdatePresentation().canRemoteUpdate}>
+                          <If
+                            when={serverUpdatePhase() === "confirming"}
+                            else={
+                              <UiButton
+                                size="xs"
+                                variant="primary"
+                                label={
+                                  serverUpdatePhase() === "updating"
+                                    ? "Updating…"
+                                    : serverUpdatePhase() === "restarting"
+                                      ? "Restarting server…"
+                                      : "Update & Restart"
+                                }
+                                disabled={
+                                  serverUpdatePhase() === "checking" ||
+                                  serverUpdatePhase() === "updating" ||
+                                  serverUpdatePhase() === "restarting"
+                                }
+                                leading={
+                                  serverUpdatePhase() === "updating" ||
+                                  serverUpdatePhase() === "restarting" ? (
+                                    <Spinner class="size-3" />
+                                  ) : (
+                                    <UiIcon name="download" class="size-3.5 shrink-0 text-current" />
+                                  )
+                                }
+                                onPress={() => {
+                                  serverUpdateError.set(null);
+                                  serverUpdatePhase.set("confirming");
+                                }}
+                                testID="settings-server-update-start"
+                              />
+                            }
+                          >
+                            <UiButton
+                              size="xs"
+                              variant="primary"
+                              label="Confirm update"
+                              onPress={() => void confirmServerUpdate()}
+                              testID="settings-server-update-confirm"
+                            />
+                            <UiButton
+                              size="xs"
+                              variant="ghost"
+                              label="Cancel"
+                              onPress={() => serverUpdatePhase.set("idle")}
+                              testID="settings-server-update-cancel"
+                            />
+                          </If>
+                        </If>
+                      </View>
+                    </View>
+                    <If when={serverUpdatePresentation().noticeText !== null && serverUpdateNotice() === null}>
+                      <ToneAlert
+                        message={serverUpdatePresentation().noticeText}
+                        tone={serverUpdatePresentation().updateAvailable ? "warning" : "success"}
+                      />
+                    </If>
+                    <ToneAlert
+                      message={serverUpdateNotice()}
+                      tone={serverUpdatePhase() === "restarting" ? "info" : "success"}
+                    />
+                    <ToneAlert message={serverUpdateError()} />
+                    <If when={serverUpdatePresentation().showCliFallback || serverUpdateError() !== null}>
+                      <View class="flex-row items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-2">
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <Text class="text-xs text-muted-foreground">
+                            {server().maxRuntimeMode !== "full-access"
+                              ? "This session does not have full-access permission. Update on the server:"
+                              : "Update directly on the server host:"}
+                          </Text>
+                          <Text
+                            testID="settings-server-update-command"
+                            class="font-mono text-xs text-foreground select-text"
+                          >
+                            {serverUpdatePresentation().cliCommand}
+                          </Text>
+                        </View>
+                        <UiButton
+                          size="xs"
+                          variant="ghost"
+                          label={updateCmdCopied() ? "Copied" : "Copy"}
+                          leading={
+                            updateCmdCopied() ? (
+                              <UiIcon
+                                name="check"
+                                motion="pop"
+                                class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                              />
+                            ) : (
+                              <UiIcon name="copy" class="size-3.5 shrink-0 text-current" />
+                            )
+                          }
+                          onPress={() => void copyUpdateCommand()}
+                          testID="settings-server-update-copy-cmd"
+                        />
+                      </View>
+                    </If>
+                  </View>
                 </View>
               </SettingsGroup>
             )}
