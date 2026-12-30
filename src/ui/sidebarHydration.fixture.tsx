@@ -200,12 +200,21 @@ setTimeout(() => {
   });
 }, 80);
 
+const activePage = signal("chat");
+
 mount(() => (
   <View class="h-full w-full flex-row">
     <View style={{ width: 280 }} class="h-full flex-col">
-      <Sidebar registry={registry} onOpenPairing={() => {}} onOpenSettings={() => {}} />
+      <Sidebar
+        registry={registry}
+        onOpenPairing={() => {}}
+        onOpenSettings={() => {}}
+        activePage={activePage as () => "home" | "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues"}
+        onOpenPage={(page) => activePage.set(page)}
+      />
     </View>
     <View class="flex-col gap-2">
+      <Text testID="active-page">{activePage()}</Text>
       <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
       <Text testID="dispatched-commands">{() => JSON.stringify(dispatchedCommands())}</Text>
       <View

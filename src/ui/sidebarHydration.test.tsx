@@ -381,4 +381,20 @@ describe("Sidebar shell snapshot hydration", () => {
       app.dispose();
     }
   });
+
+  test("clicking the C-Gear brand mark in the header navigates to the home radar page", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-cgear-home");
+      expect(app.texts("id:active-page")).toContain("chat");
+      await app.press("id:sidebar-cgear-home");
+      await app.waitUntil(() => app.texts("id:active-page").includes("home"));
+    } finally {
+      app.dispose();
+    }
+  });
 });
