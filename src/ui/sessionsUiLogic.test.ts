@@ -1,7 +1,9 @@
 import { describe, expect, test } from "nsh/test";
 
 import type { AuthorizedSessionInfo } from "../contracts";
+import { chamferClipPath } from "./cgearTheme";
 import {
+  MECHA_CHAMFER_STYLE,
   deviceIconForSession,
   formatDeviceMetaLabel,
   formatExpiryCountdown,
@@ -23,6 +25,15 @@ function makeSession(overrides: Partial<AuthorizedSessionInfo> & { sessionId: st
     ...overrides,
   };
 }
+
+describe("MECHA_CHAMFER_STYLE", () => {
+  test("reuses the unified single-corner 45-degree chamfer clipPath", () => {
+    expect(MECHA_CHAMFER_STYLE).toEqual({
+      borderRadius: 0,
+      clipPath: chamferClipPath(6),
+    });
+  });
+});
 
 describe("parsePairingInput", () => {
   test("parses invite JSON with endpoint and E2E key", () => {
