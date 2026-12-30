@@ -61,7 +61,7 @@ cgear invite --max-permission full-access --json
 cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
-Open `http://<HOST>:7319` in a browser (or launch the Mac app), enter the host, port, and invite code, and pair.
+Open `http://<HOST>:7319` in a browser (or launch the Mac app), enter the host and port, paste either the invite code or the full `--json` payload (for encrypted direct-IP pairing over plain HTTP/WS), and pair.
 
 ### Self-update
 
@@ -75,7 +75,7 @@ cgear update --restart   # Download, verify, replace binary, and restart cgear.s
 ### Build & package
 
 ```sh
-cargo build --release --offline --bin cgear
+cargo build --release --bin cgear
 nsh package . --target web -o .nsh/out/web
 ```
 
