@@ -3099,6 +3099,7 @@ export function ChangesTab(props: ChangesTabProps) {
 
             <Scroll
               class="shrink-0"
+              smoothWheel
               style={{ maxHeight: 280 }}
               contentClass="gap-2 p-3"
             >
@@ -3683,6 +3684,7 @@ export function ChangesTab(props: ChangesTabProps) {
                         ref={(node) => {
                           diffListRef = node;
                         }}
+                        smoothWheel
                         each={changesModel().visibleEntries}
                         keyExtractor={(entry) => entry.path}
                         estimatedItemSize={32}

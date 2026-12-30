@@ -183,6 +183,14 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 
 升级本地 CLI 与 CI（`.github/workflows/build-release.yml`）至 **NSH 0.12.0（`7b4d3a7`）**，并为 `nsh update-manifest` 补充 `--channel "$RELEASE_CHANNEL"` 以满足 0.12.0 通道校验。`nsh.lock`（已是 `"version": 2`）无需重写；`vendor/kubai-icons-nsh/Cargo.toml` 标注 `tested = "0.12.0"`。
 
+- **NSH 0.12.0 体验打磨与 `nsh-shadcn 0.1.9` 升级（#328）**：
+  - `nsh-shadcn` 从 `^0.1.5` 升级至 `^0.1.9`（启用组件级按需链接；`scripts/check-repo.mjs` 同步更新 `pub icon: Prop<IconSource>` 组件列表并纳入 `CodeBlockTitle`、`TraceIcon`）。
+  - **Web 产物体积对比**：`nsh package . --target web` 原始包 **`19.05 MB` → `18.19 MB`（-0.86 MB / -4.5%）**，含 `.br`/`.gz` 总计 **`31.94 MB` → `30.64 MB`（-1.30 MB / -4.1%）**，主 WASM **`12.98 MB` → `12.11 MB`**（`.br` `3.88 MB` → `3.70 MB`，`.gz` `4.79 MB` → `4.53 MB`）。
+  - **`DropdownMenu` 兼容性修复**：`nsh-shadcn 0.1.9` 将 `<DropdownMenu>` 的 `trigger` 外包了一层无样式 `view().role(AccessibilityRole::Button)`（无 `min-w-0`/`shrink`），导致 `ChatHeader.tsx` 标题菜单在窄宽度下溢出覆盖 `Chat | Overview`（`topicLeadUi.test.tsx` `597 > 239`）；将标题菜单切至 `nsh/base` 的 `<Menu class="min-w-0 shrink">` + `<MenuItem>` 后恢复截断并消除嵌套 `role="button"`。
+  - **`smoothWheel` 落位**：NSH `0.12.0` 的 `smoothWheel` 定义在 `ScrollingHostProps`（`<Scroll>` / `<List>`）而非 `<Window>`，已在 `Timeline.tsx`、`Sidebar.tsx`、`ChangesTab.tsx`、`FilesEditorPane.tsx`、`settings/SettingsPage.tsx`、`settings/SettingsSidebarNav.tsx` 启用。
+  - **`WebView.focus()`**：`PreviewPanel.tsx` 已绑定 `webViewRef` 并在 `navigate()` 后调用 `webViewRef?.focus()`（不抢占 `onLoad` 焦点），无需额外改动。
+  - **文档清理**：`docs/desktop-release.md` 为手动 `nsh update-manifest` 补充 `--channel stable` 并修正通道开关路径为 **Settings → Servers & Access → Desktop Updates**；`README.md` 显式标注 `--web-dir`、`--check`、`--restart`、`--json`、`--strict` 为可选参数。
+
 - **已验证（无头 NSH 0.12.0 + TS 7.1.2）**：`node scripts/check-repo.mjs`（12/12，0 违规）、`nsh check`（TypeScript 7.1.2 零错误，`kubai-icons-nsh` 与 `nsh-shadcn` 编译通过）、`nsh test`（821 项：819 通过、0 失败、2 跳过为 `vendor/kubai-icons-nsh` 的 `pictures`/`speed`）、`nsh package . --target web`（打包成功，19.0 MB，对比此前 19.1 MB；`nsh-shadcn 0.1.5` 提示仍全量链接 243 个组件中未使用的 162 个，留待独立 PR 评估升级 `0.1.9`）。
 - **破坏性变更排查**：
   - `TitleBar` 水平内边距累加（#8994）：`src/ui/ChatHeader.tsx` 的 `px-3` 位于 `<TitleBar>` 内层 `<View>` 而非 `<TitleBar>` 本身，不产生双重 padding，与 `Workspace.tsx` 的 `titleBarLeadingOffset` 对齐一致。

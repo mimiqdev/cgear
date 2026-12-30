@@ -119,7 +119,7 @@ export function SettingsSidebarNav(props: SettingsSidebarNavProps) {
         <Separator class="bg-sidebar-border/60" />
       </View>
 
-      <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-2.5 pb-4 pt-1">
+      <Scroll class="flex-1 min-h-0" smoothWheel contentClass="gap-4 px-2.5 pb-4 pt-1">
         <If
           when={isSearching()}
           else={
