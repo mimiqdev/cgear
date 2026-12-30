@@ -353,6 +353,11 @@ impl OrchestratorMcpService {
                     }
                 };
 
+                if thread_strategy == ScheduledThreadStrategy::NewThread && project_id.is_none() {
+                    return Err(McpToolError::invalid(
+                        "Cannot create a `new_thread` scheduled task on a Topic with no bound project. Bind a project first or use `reuse`.",
+                    ));
+                }
                 if let Some(ref pid) = project_id {
                     let project_exists = ProjectionStore::get_project_shell(conn, pid)
                         .map_err(|e| McpToolError::internal(e.to_string()))?

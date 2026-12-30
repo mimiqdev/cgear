@@ -1042,6 +1042,16 @@ pub(crate) async fn post_scheduled_task(
             "Missing required `projectId` (or `threadId` for a Topic Lead).",
         ));
     }
+    if thread_strategy == cgear_contracts::ScheduledThreadStrategy::NewThread
+        && project_id.is_none()
+    {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "topic_no_bound_project",
+            "Cannot create a `new_thread` scheduled task on a Topic with no bound project. Bind a project first or use `reuse`.",
+            false,
+        ));
+    }
 
     let now = IsoDateTime::now();
     let next_run_at = run_at.clone().or_else(|| {
@@ -1178,6 +1188,16 @@ pub(crate) async fn put_scheduled_task(
     }
     if let Some(ws_mode) = parse_optional_workspace_mode_field(obj)? {
         task.workspace_mode = ws_mode;
+    }
+    if task.thread_strategy == cgear_contracts::ScheduledThreadStrategy::NewThread
+        && task.project_id.is_none()
+    {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "topic_no_bound_project",
+            "Cannot use `new_thread` strategy on a scheduled task with no bound project. Bind a project first or use `reuse`.",
+            false,
+        ));
     }
     if recompute_next {
         task.next_run_at = task.run_at.clone().or_else(|| {

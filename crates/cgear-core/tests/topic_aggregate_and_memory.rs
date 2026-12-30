@@ -1091,10 +1091,24 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(hijack_lead.status, CommandReceiptStatus::Rejected);
 
-    // TopicCreate whose scratch root is covered by an existing user project is rejected.
+    // A user project enclosing the server-internal `topic-cwd` root is rejected.
     let (orch_overlap, tmp_overlap) = setup_orchestrator();
     let covering_root = tmp_overlap.path().to_string_lossy().into_owned();
-    create_user_project(&orch_overlap, "proj_cover_all", "Covering", &covering_root).await;
+    let covering_res = orch_overlap
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: ProjectId::new("proj_cover_all"),
+            title: "Covering".to_owned(),
+            workspace_root: covering_root,
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(covering_res.status, CommandReceiptStatus::Rejected);
+
+    // Sibling user project outside `topic-cwd` is accepted and TopicCreate inserts zero projects.
+    let sibling_root = tmp_overlap.path().join("repo-sibling").to_string_lossy().into_owned();
+    create_user_project(&orch_overlap, "proj_sibling", "Sibling", &sibling_root).await;
     let overlap_topic = orch_overlap
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),

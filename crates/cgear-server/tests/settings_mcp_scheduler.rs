@@ -1158,6 +1158,79 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
             .any(|item| item["id"] == mcp_task_id.as_str())
     );
 
+    // 0-project Topic Lead: `new_thread` scheduled task rejected at creation/update, `reuse` accepted.
+    let unbound_lead_id = ThreadId::new("thread_lead_sched_unbound");
+    let topic_rec = orchestrator
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: cgear_contracts::TopicId::new("topic_sched_unbound"),
+            slug: "sched-unbound".to_owned(),
+            title: "Sched Unbound".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: unbound_lead_id.clone(),
+            scratch_project_id: None,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "mock".to_owned(),
+                options: Vec::new(),
+            },
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .expect("topic create");
+    assert_eq!(topic_rec.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/scheduled-tasks",
+        Some(&admin_token),
+        Some(&json!({
+            "threadId": unbound_lead_id.as_str(),
+            "threadStrategy": "new_thread",
+            "name": "Bad unbound new_thread",
+            "prompt": "hi",
+            "cronExpression": "0 4 * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, 409, "expected 409 for unbound new_thread task: {body}");
+    assert!(body.contains("topic_no_bound_project"), "body={body}");
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/scheduled-tasks",
+        Some(&admin_token),
+        Some(&json!({
+            "threadId": unbound_lead_id.as_str(),
+            "threadStrategy": "reuse",
+            "name": "Good unbound reuse",
+            "prompt": "hi",
+            "cronExpression": "0 4 * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "expected 200 for unbound reuse task: {body}");
+    let reuse_task: Value = serde_json::from_str(&body).expect("reuse task json");
+    let reuse_id = reuse_task["id"].as_str().expect("reuse task id");
+
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/api/scheduled-tasks/{reuse_id}"),
+        Some(&admin_token),
+        Some(&json!({ "threadStrategy": "new_thread" })),
+    )
+    .await;
+    assert_eq!(status, 409, "expected 409 switching unbound task to new_thread: {body}");
+    assert!(body.contains("topic_no_bound_project"), "body={body}");
+
     worker.shutdown().await;
     server_handle.abort();
 }

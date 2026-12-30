@@ -322,7 +322,7 @@ impl Orchestrator {
         };
         let root = normalize(&self.effective_topic_cwd_root());
         let candidate = normalize(std::path::Path::new(trimmed));
-        candidate == root || candidate.starts_with(&root)
+        candidate == root || candidate.starts_with(&root) || root.starts_with(&candidate)
     }
 
     /// Freezes provider event ingestion during graceful shutdown so late callbacks
@@ -7618,10 +7618,39 @@ fn build_command(
                 || topic_scratch_root
                     .and_then(|p| p.parent().map(|parent| parent.join("topic-cwd")))
                     .is_some_and(|cwd_root| {
-                        let cand = std::path::Path::new(&workspace_root);
-                        let norm_root = std::fs::canonicalize(&cwd_root).unwrap_or(cwd_root);
-                        let norm_cand = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf());
-                        norm_cand == norm_root || norm_cand.starts_with(&norm_root)
+                        let normalize = |p: &std::path::Path| -> std::path::PathBuf {
+                            let mut cur = p.to_path_buf();
+                            let mut suffix = Vec::new();
+                            while !cur.exists() {
+                                let Some(name) = cur.file_name() else {
+                                    break;
+                                };
+                                suffix.push(name.to_os_string());
+                                if !cur.pop() {
+                                    break;
+                                }
+                            }
+                            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+                            for part in suffix.into_iter().rev() {
+                                base.push(part);
+                            }
+                            let mut out = std::path::PathBuf::new();
+                            for comp in base.components() {
+                                match comp {
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => {
+                                        out.pop();
+                                    }
+                                    other => out.push(other.as_os_str()),
+                                }
+                            }
+                            out
+                        };
+                        let norm_root = normalize(&cwd_root);
+                        let norm_cand = normalize(std::path::Path::new(&workspace_root));
+                        norm_cand == norm_root
+                            || norm_cand.starts_with(&norm_root)
+                            || norm_root.starts_with(&norm_cand)
                     })
             {
                 return Ok(CommandDecision::Reject {

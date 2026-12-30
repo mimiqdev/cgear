@@ -146,7 +146,7 @@ impl OrchestratorMcpService {
 
         if let Some(tid) = thread_id_arg {
             let target = self.ensure_thread_in_project(&tid)?;
-            let root = {
+            let (target_project_id, root) = {
                 let db = self
                     .orchestrator
                     .db()
@@ -176,17 +176,7 @@ impl OrchestratorMcpService {
                     )));
                 }
                 ensure_not_scratch_path(conn, &root)?;
-                root
-            };
-            let target_project_id = match target.project_id.clone() {
-                Some(pid) => pid,
-                None => {
-                    let db = self.orchestrator.db().lock().expect("database mutex poisoned");
-                    ProjectionStore::resolve_effective_project_id(db.connection(), &target)
-                        .ok()
-                        .flatten()
-                        .expect("effective project resolved above")
-                }
+                (project.id, root)
             };
             return Ok(ResolvedRepoTarget {
                 project_id: target_project_id,

@@ -1367,6 +1367,31 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         assert!(is_err, "Lead cgear_thread_list must reject `{bad_pid}`: {res}");
     }
 
+    // 1b. Topic Lead cgear_thread_search includes its own project_id=NULL Lead thread
+    //     while still hiding other Topics' threads.
+    let (is_err, lead_search) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_search",
+        json!({ "query": "Lead" }),
+    )
+    .await;
+    assert!(!is_err, "Lead cgear_thread_search failed: {lead_search}");
+    let search_ids: Vec<&str> = lead_search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["threadId"].as_str())
+        .collect();
+    assert!(
+        search_ids.contains(&lead_tid.as_str()),
+        "Lead cgear_thread_search must include its own project_id=NULL Lead thread: {lead_search}"
+    );
+    assert!(
+        !search_ids.contains(&other_worker_tid.as_str()),
+        "Lead cgear_thread_search must hide other topic workers: {lead_search}"
+    );
+
     // 2. pull_request_merge succeeds for Read-only Lead targeting:
     //    (a) its own full-access child Worker (with expectedHeadSha to exercise pre-merge gh pr view),
     //    (b) an explicit bound projectId,

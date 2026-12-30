@@ -696,6 +696,20 @@ impl Database {
                     .context("failed to detach Topic Lead threads from topic_scratch projects")?;
                 }
 
+                if rebuild_threads || rebuild_topics || rebuild_scheduled {
+                    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+                    let violations: Vec<(String, i64, String, i64)> = stmt
+                        .query_map([], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    if !violations.is_empty() {
+                        anyhow::bail!(
+                            "foreign key check failed during nullable project_id migration: {violations:?}"
+                        );
+                    }
+                }
+
                 Ok(())
             })();
 
@@ -717,20 +731,6 @@ impl Database {
                 .context("failed to re-enable foreign_keys after nullable project_id migration")?;
         }
         migration_result?;
-
-        if rebuild_threads || rebuild_topics || rebuild_scheduled {
-            let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
-            let violations: Vec<(String, i64, String, i64)> = stmt
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if !violations.is_empty() {
-                anyhow::bail!(
-                    "foreign key check failed after nullable project_id migration: {violations:?}"
-                );
-            }
-        }
         Ok(())
     }
 
@@ -1210,6 +1210,99 @@ mod tests {
                 .count() as i64;
             assert_eq!(fk_errors, 0, "pass {pass} foreign_key_check");
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_rolls_back_on_foreign_key_violation() {
+        let root = std::env::temp_dir().join(format!("cgear-db-mig-rb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("cgear.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    project_kind TEXT NOT NULL DEFAULT 'user',
+                    default_model_selection_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    creation_source TEXT NOT NULL,
+                    provider_instance_id TEXT NOT NULL,
+                    model_selection_json TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    relationship_to_parent TEXT,
+                    root_thread_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    active_run_id TEXT,
+                    latest_run_id TEXT,
+                    active_provider_thread_id TEXT,
+                    pending_request_count INTEGER NOT NULL DEFAULT 0,
+                    item_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    latest_message_preview TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    workspace_json TEXT,
+                    link_origin_json TEXT,
+                    handoff_json TEXT,
+                    session_epoch INTEGER NOT NULL DEFAULT 1,
+                    attached_topic_id TEXT,
+                    context_policy TEXT NOT NULL DEFAULT 'normal'
+                );
+                CREATE TABLE scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT,
+                    name TEXT NOT NULL,
+                    cron_expression TEXT,
+                    run_at TEXT,
+                    prompt TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT,
+                    next_run_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO threads (id, project_id, title, created_by, creation_source, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, root_thread_id, status, created_at, updated_at)
+                    VALUES ('t_orphan', 'missing_proj', 'Orphan', 'user', 'client', 'pi', '{}', 'approval-required', 'default', 't_orphan', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed orphan legacy db");
+        }
+
+        let err = Database::open(&db_path)
+            .err()
+            .expect("migration must fail on FK violation");
+        assert!(
+            err.to_string().contains("foreign key check failed"),
+            "unexpected error: {err}"
+        );
+
+        let verify = Connection::open(&db_path).expect("reopen after rollback");
+        assert!(
+            Database::column_is_not_null(&verify, "threads", "project_id").unwrap(),
+            "threads.project_id must remain NOT NULL after rollback"
+        );
+        let orphan_pid: String = verify
+            .query_row("SELECT project_id FROM threads WHERE id = 't_orphan'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphan_pid, "missing_proj");
 
         let _ = std::fs::remove_dir_all(&root);
     }

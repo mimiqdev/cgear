@@ -2976,28 +2976,12 @@ async fn execute_effect(
                                         }
                                     })
                                     .collect::<Vec<_>>();
-                                let full_mode_cwd = detail
-                                    .topic
-                                    .projects
-                                    .iter()
-                                    .find(|b| b.is_primary)
-                                    .or_else(|| {
-                                        if detail.topic.projects.len() == 1 {
-                                            detail.topic.projects.first()
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .and_then(|binding| {
-                                        ProjectionStore::get_project_shell(
-                                            conn,
-                                            &binding.project_id,
-                                        )
+                                let full_mode_cwd =
+                                    ProjectionStore::resolve_effective_project(conn, &thread)
                                         .ok()
                                         .flatten()
                                         .map(|p| p.workspace_root)
-                                        .filter(|root| !root.trim().is_empty())
-                                    });
+                                        .filter(|root| !root.trim().is_empty());
                                 (detail, bound_projects, full_mode_cwd)
                             })
                         } else {
