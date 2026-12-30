@@ -16,6 +16,7 @@ import {
   type CGearChromePalette,
 } from "./cgearTheme";
 import { CGearHexButton } from "./CGearHexButton";
+import { HUD_FONT_FAMILY } from "./fonts";
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { CGearMark } from "./icons";
 import { findModelInfoForSelection } from "./logic";
@@ -28,7 +29,7 @@ import { resolveContextWindowUsage } from "./tokenUsageFormat";
 const FRAME_INSET = 30;
 const ROW_MIN_HEIGHT = 36;
 const METER_SEGMENTS = 12;
-const LCD_FONT = "ui-monospace, \"SF Mono\", \"JetBrains Mono\", Menlo, monospace";
+const LCD_FONT = HUD_FONT_FAMILY;
 
 export interface CGearFrameProps {
   registry: ClientRegistry;
@@ -196,7 +197,7 @@ function CGearTopRow(props: {
       <View class="flex-1" />
       <View class="flex-row items-center gap-2" accessible role="text" accessibilityLabel="C-Gear">
         <CGearMark class="size-4 shrink-0" dark />
-        <Text style={{ color: p().chromeForeground, fontSize: 12, fontWeight: "800", letterSpacing: 3.6 }}>C-GEAR</Text>
+        <Text style={{ color: p().chromeForeground, fontFamily: HUD_FONT_FAMILY, fontSize: 12, fontWeight: "700", letterSpacing: 3.6 }}>C-GEAR</Text>
       </View>
       <View class="flex-1" />
       <View
@@ -453,13 +454,21 @@ function lcdText(p: CGearChromePalette, size: number) {
     fontFamily: LCD_FONT,
     fontSize: size,
     fontWeight: "700" as const,
+    fontVariant: ["tabular-nums" as const],
     letterSpacing: 0.6,
     textShadow: `0 0 6px ${withAlpha(p.lcd, 0.6)}`,
   };
 }
 
 function capText(color: string) {
-  return { color, fontFamily: LCD_FONT, fontSize: 10, fontWeight: "700" as const, letterSpacing: 0.8 };
+  return {
+    color,
+    fontFamily: LCD_FONT,
+    fontSize: 10,
+    fontWeight: "700" as const,
+    fontVariant: ["tabular-nums" as const],
+    letterSpacing: 0.8,
+  };
 }
 
 function svgUri(svg: string): string {

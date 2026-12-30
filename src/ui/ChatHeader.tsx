@@ -49,6 +49,7 @@ import {
   issueLinkKey,
   issueStateDotClass,
 } from "./threadIssues";
+import { HUD_MEDIUM_FONT_FAMILY } from "./fonts";
 import { type IconName, UiIcon, UiIconButton, HoverButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
@@ -1586,7 +1587,8 @@ export function ChatHeader(props: ChatHeaderProps) {
             {(usage) => (
               <Text
                 testID="header-token-usage"
-                class="mr-1 shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/80"
+                class="mr-1 shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground/80"
+                style={{ fontFamily: HUD_MEDIUM_FONT_FAMILY, fontVariant: ["tabular-nums"] }}
               >
                 {`${formatTokenCount(usage().totalTokens)} tok`}
               </Text>
