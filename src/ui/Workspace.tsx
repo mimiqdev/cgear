@@ -817,6 +817,22 @@ export function Workspace(props: WorkspaceProps) {
     pairingOpen.set(true);
   };
 
+  const openServersSettings = () => {
+    closeOverlaysForDialog();
+    settingsInitialTarget.set(undefined);
+    settingsInitialSection.set("environments");
+    settingsInitialProjectId.set(null);
+    settingsOpen.set(true);
+  };
+
+  const openServersOrPairing = () => {
+    if (environments().length > 0) {
+      openServersSettings();
+    } else {
+      openPairingDialog();
+    }
+  };
+
   const openCommandPaletteDialog = () => {
     closeOverlaysForDialog();
     commandPaletteOpen.set(true);
@@ -1685,7 +1701,7 @@ export function Workspace(props: WorkspaceProps) {
       onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
       onOpenSettings={() => openGeneralSettings()}
       onOpenCommandPalette={openCommandPaletteDialog}
-      onOpenServers={openPairingDialog}
+      onOpenServers={openServersOrPairing}
       activePage={activeMainPage()}
       onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
       notifications={notifications}
@@ -1757,7 +1773,7 @@ export function Workspace(props: WorkspaceProps) {
               <Sidebar
                 notifications={notifications}
                 registry={registry}
-                onOpenPairing={openPairingDialog}
+                onOpenPairing={openServersOrPairing}
                 onOpenCommandPalette={openCommandPaletteDialog}
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
@@ -1826,7 +1842,7 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
                 onOpenRunning={() => registry.navigate({ page: "all-topics", needsYouTopic: null })}
-                onOpenServers={openPairingDialog}
+                onOpenServers={openServersOrPairing}
                 onNewTopic={() => homeNewTopicOpen.set(true)}
                 onAddProject={openAddProject}
               />
@@ -2211,7 +2227,7 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
                 onOpenRunning={() => registry.navigate({ page: "all-topics", needsYouTopic: null })}
-                onOpenPairing={openPairingDialog}
+                onOpenPairing={openServersOrPairing}
               />
             </If>
             </If>
@@ -2324,7 +2340,7 @@ export function Workspace(props: WorkspaceProps) {
             <Sidebar
               notifications={notifications}
               registry={registry}
-              onOpenPairing={openPairingDialog}
+              onOpenPairing={openServersOrPairing}
               onOpenCommandPalette={openCommandPaletteDialog}
               onOpenSettings={openGeneralSettings}
               onOpenProjectSettings={openProjectSettings}

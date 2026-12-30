@@ -80,15 +80,79 @@ function EnvironmentsSessionsFixture() {
   const revokedIds = signal<string[]>([]);
   const historyFetches = signal(0);
   const purgeCalls = signal(0);
+  const inviteCalls = signal<string[]>([]);
+
+  const mockEnvironments = [
+    {
+      environmentId: "env-1",
+      displayName: "Primary Studio",
+      host: "192.168.1.10",
+      port: 7319,
+      useTls: false,
+      maxRuntimeMode: "full-access" as const,
+      sessionId: "sess-self",
+      serverPublicKey: "x25519-pub-key-sample",
+    },
+    {
+      environmentId: "env-2",
+      displayName: "Offline Box",
+      host: "10.0.0.8",
+      port: 7319,
+      useTls: false,
+      maxRuntimeMode: "approval-required" as const,
+      sessionId: "sess-other-box",
+    },
+  ];
+
+  const env1Store = {
+    connectionState: () => "connected",
+    lastError: () => null,
+    descriptor: () => ({
+      environmentId: "env-1",
+      name: "Primary Studio",
+      version: "0.9.1",
+      protocolVersion: 1,
+      listenAddr: "192.168.1.10:7319",
+      requiresPairing: true,
+      providers: [],
+    }),
+    peerLinks: () => [],
+  };
+
+  const env2Store = {
+    connectionState: () => "disconnected",
+    lastError: () => null,
+    descriptor: () => ({
+      environmentId: "env-2",
+      name: "Offline Box",
+      version: "0.8.0",
+      protocolVersion: 1,
+      listenAddr: "10.0.0.8:7319",
+      requiresPairing: true,
+      providers: [],
+    }),
+    peerLinks: () => [],
+  };
 
   const mockRegistry = {
-    createPairingInvite: async (): Promise<CreateInviteResponse> => ({
-      code: "INV-268-XYZ",
-      expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      label: "Test Device",
-      maxRuntimeMode: "approval-required",
-      serverPublicKey: "x25519-pub-key-sample",
-    }),
+    environments: () => mockEnvironments,
+    activeEnvironmentId: () => "env-2",
+    activeStore: () => env2Store,
+    getStore: (envId: string) => (envId === "env-1" ? env1Store : envId === "env-2" ? env2Store : null),
+    getConnection: (envId: string) => {
+      const store = envId === "env-1" ? env1Store : envId === "env-2" ? env2Store : null;
+      return store ? { store } : null;
+    },
+    createPairingInvite: async (envId: string): Promise<CreateInviteResponse> => {
+      inviteCalls.update((list) => [...list, envId]);
+      return {
+        code: "INV-268-XYZ",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        label: "Test Device",
+        maxRuntimeMode: "approval-required",
+        serverPublicKey: "x25519-pub-key-sample",
+      };
+    },
     revokeAuthorizedSession: async (_envId: string, sessionId: string) => {
       revokedIds.update((list) => [...list, sessionId]);
       return { ok: true };
@@ -105,6 +169,7 @@ function EnvironmentsSessionsFixture() {
         <Text testID="fixture-history-fetches">{String(historyFetches())}</Text>
         <Text testID="fixture-purge-calls">{String(purgeCalls())}</Text>
         <Text testID="fixture-revoked-ids">{revokedIds().join(",")}</Text>
+        <Text testID="fixture-invite-calls">{inviteCalls().join(",")}</Text>
         <EnvironmentsSessionsSection
           registry={mockRegistry}
           activeEnvironmentId="env-1"

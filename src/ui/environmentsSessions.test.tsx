@@ -18,8 +18,9 @@ describe("EnvironmentsSessionsSection", () => {
       expect(app.texts()).toContain("Peer server links (1)");
       expect(app.texts()).toContain("This device");
 
-      // No redundant green Active pill on every row.
-      expect(app.texts()).not.toContain("Active");
+      // No redundant green Active pill on every session row.
+      expect(app.texts("id:settings-sessions-group-devices")).not.toContain("Active");
+      expect(app.texts("id:settings-sessions-group-peers")).not.toContain("Active");
 
       // Raw scopes are hidden until toggled open.
       expect(app.texts()).not.toContain("orchestration:operate");
@@ -94,6 +95,25 @@ describe("EnvironmentsSessionsSection", () => {
       await app.press("id:settings-invite-details-toggle");
       await app.waitFor("id:settings-invite-server-public-key");
       expect(app.shows("id:settings-invite-json-payload")).toBe(true);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("reads target server store via getStore and offers one-click Invite on connected paired servers only", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:settings-paired-servers-list");
+      // Viewing env-1 while workspace activeEnvironmentId is env-2 must read env-1's version (0.9.1, not 0.8.0).
+      expect(app.texts("id:settings-server-version").join(" ")).toContain("0.9.1");
+      expect(app.texts("id:settings-server-version").join(" ")).not.toContain("0.8.0");
+
+      // Connected row (env-1) shows one-click Invite; disconnected row (env-2) does not.
+      expect(app.shows("id:pairing-env-invite-env-1")).toBe(true);
+      expect(app.shows("id:pairing-env-invite-env-2")).toBe(false);
+
+      await app.press("id:pairing-env-invite-env-1");
+      await app.waitUntil(() => app.texts("id:fixture-invite-calls")[0] === "env-1");
     } finally {
       app.dispose();
     }
