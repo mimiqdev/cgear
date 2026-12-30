@@ -1669,6 +1669,7 @@ export function RightPanel(props: RightPanelProps) {
             <IssueDetailPanel
               registry={props.registry}
               targetIssue={requestedIssueTarget()}
+              onClearTargetIssue={() => requestedIssueTarget.set(null)}
               onOpenTopicOverview={props.onOpenTopicOverview}
               onSelectIssue={(link) =>
                 requestedIssueTarget.set({

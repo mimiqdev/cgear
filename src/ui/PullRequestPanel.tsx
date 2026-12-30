@@ -24,9 +24,11 @@ import {
 
 import type {
   CiCheckStatus,
+  GlobalPullRequestEntry,
+  ProjectId,
+  ProjectShell,
   PullRequestCheck,
   PullRequestInfo,
-  PullRequestReviewState,
   PullRequestState,
   ThreadPullRequestLink,
 } from "../contracts";
@@ -34,7 +36,8 @@ import type { ClientRegistry, PullRequestMergeMethod } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
 import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
-import { describeError, type Tone } from "./logic";
+import { prCiBadge, prReviewBadge, prStateBadge } from "./inboxLogic";
+import { describeError } from "./logic";
 import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
@@ -46,7 +49,14 @@ import {
   type PullRequestTimelineStats,
 } from "./PullRequestTimelineTab";
 import type { PullRequestSortOrder } from "./pullRequestTimeline";
-import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { TopicBoundPullRequestsList } from "./TopicBoundInboxLists";
+import {
+  isTopicLeadThread,
+  resolveEffectiveProjectId,
+  resolveTopicBoundProjectIds,
+} from "./topicUiLogic";
+
+export { prCiBadge, prReviewBadge, prStateBadge };
 
 export function prCiSummary(pr: PullRequestInfo): string | null {
   if (pr.ciStatus === "none") return null;
@@ -63,19 +73,6 @@ export function prCiColorClass(status: CiCheckStatus): Record<string, boolean> {
     "text-amber-600 dark:text-amber-400": status === "pending",
     "text-muted-foreground": status === "neutral" || status === "none",
   };
-}
-
-export function prStateBadge(state: PullRequestState): { label: string; tone: Tone } {
-  switch (state) {
-    case "open":
-      return { label: "Open", tone: "success" };
-    case "draft":
-      return { label: "Draft", tone: "neutral" };
-    case "merged":
-      return { label: "Merged", tone: "accent" };
-    case "closed":
-      return { label: "Closed", tone: "danger" };
-  }
 }
 
 function prStateVisual(state: PullRequestState): {
@@ -121,36 +118,6 @@ function prStateVisual(state: PullRequestState): {
         numberTextClass: "text-muted-foreground",
         badgeClass: "border-border bg-muted text-muted-foreground",
       };
-  }
-}
-
-export function prReviewBadge(state: PullRequestReviewState): { label: string; tone: Tone } | null {
-  switch (state) {
-    case "approved":
-      return { label: "Approved", tone: "success" };
-    case "changes_requested":
-      return { label: "Changes requested", tone: "danger" };
-    case "review_required":
-      return { label: "Review required", tone: "warning" };
-    case "commented":
-      return { label: "Commented", tone: "info" };
-    case "none":
-      return null;
-  }
-}
-
-export function prCiBadge(status: CiCheckStatus): { label: string; tone: Tone } | null {
-  switch (status) {
-    case "passing":
-      return { label: "CI passing", tone: "success" };
-    case "failing":
-      return { label: "CI failing", tone: "danger" };
-    case "pending":
-      return { label: "CI pending", tone: "warning" };
-    case "neutral":
-      return { label: "CI neutral", tone: "neutral" };
-    case "none":
-      return null;
   }
 }
 
@@ -209,6 +176,7 @@ export function openExternalUrl(url: string): void {
 export interface TargetPullRequestRequest {
   readonly reference: string;
   readonly url?: string;
+  readonly projectId?: ProjectId;
   readonly nonce: number;
 }
 
@@ -319,6 +287,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const mergeBusy = signal(false);
 
   const resolvedTargetPr = signal<PullRequestInfo | null>(null);
+  const selectedTopicPr = signal<TargetPullRequestRequest | null>(null);
   const targetLoading = signal(false);
   const targetError = signal<string | null>(null);
   const quickPreviewFile = signal<FileQuickPreviewTarget | null>(null);
@@ -352,9 +321,10 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     abortTargetLookup();
   });
 
+  const envId = computed(() => props.registry.activeEnvironmentId());
   const activeStore = computed(() => {
-    const envId = props.registry.activeEnvironmentId();
-    return envId !== null ? (props.registry.getStore(envId) ?? null) : null;
+    const env = envId();
+    return env !== null ? (props.registry.getStore(env) ?? null) : null;
   });
   const activeThread = computed(() => {
     const threadId = props.registry.activeThreadId();
@@ -374,6 +344,15 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       topicByLeadThread: activeTopic(),
     }),
   );
+  const boundProjects = computed<ProjectShell[]>(() => {
+    if (!isTopicLead()) return [];
+    const projects = activeStore()?.projects() ?? [];
+    const ids = resolveTopicBoundProjectIds(activeTopic(), projects);
+    const byId = new Map(projects.map((project) => [project.id, project]));
+    return ids
+      .map((id) => byId.get(id))
+      .filter((project): project is ProjectShell => project !== undefined);
+  });
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: activeThread(),
@@ -382,38 +361,58 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       fallbackProjectId: props.registry.activeProjectId(),
     }),
   );
+  const activeTarget = computed<TargetPullRequestRequest | null>(
+    () => props.targetPullRequest ?? selectedTopicPr(),
+  );
+  const targetProjectId = computed<ProjectId | null>(() => {
+    if (!isTopicLead()) return effectiveProjectId();
+    const targetPid = activeTarget()?.projectId;
+    if (targetPid && boundProjects().some((project) => project.id === targetPid)) {
+      return targetPid;
+    }
+    return effectiveProjectId();
+  });
   const effectiveProjectRoot = computed(() => {
-    const pid = effectiveProjectId();
+    const pid = targetProjectId();
     if (pid === null) return null;
     return activeStore()?.projects().find((entry) => entry.id === pid)?.workspaceRoot ?? null;
   });
-  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const needsBoundProject = computed(() => isTopicLead() && boundProjects().length === 0);
   const isArchived = computed(() => (activeThread()?.archivedAt ?? null) !== null);
+  const showTopicPrList = computed(
+    () =>
+      isTopicLead() &&
+      !needsBoundProject() &&
+      activeTarget() === null &&
+      envId() !== null,
+  );
 
   const prSnapshot = computed(() => {
-    if (needsBoundProject()) return null;
-    const envId = props.registry.activeEnvironmentId();
+    if (needsBoundProject() || isTopicLead()) return null;
+    const env = envId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null) return null;
-    return props.registry.getThreadPullRequest(envId, threadId);
+    if (env === null || threadId === null) return null;
+    return props.registry.getThreadPullRequest(env, threadId);
   });
-  const pullRequest = computed(() => resolvedTargetPr() ?? prSnapshot()?.pullRequest ?? null);
+  const pullRequest = computed(() =>
+    showTopicPrList() ? null : (resolvedTargetPr() ?? prSnapshot()?.pullRequest ?? null),
+  );
 
   const viewingLinkedPr = computed(
     () =>
-      props.targetPullRequest != null &&
+      activeTarget() !== null &&
       (resolvedTargetPr() !== null || targetLoading() || targetError() !== null),
   );
   const isForeignLinkedPr = computed(() => resolvedTargetPr() !== null);
   const readOnlyProjectId = computed(() =>
-    !needsBoundProject() && isTopicLead() && viewingLinkedPr() ? effectiveProjectId() : null,
+    !needsBoundProject() && isTopicLead() && viewingLinkedPr() ? targetProjectId() : null,
   );
 
   const targetBannerLabel = computed(() => {
     if (targetLoading()) return "Resolving PR…";
     const resolved = resolvedTargetPr();
     if (resolved !== null) return `Viewing PR #${resolved.number}`;
-    const target = props.targetPullRequest;
+    const target = activeTarget();
     const refNum = target ? extractPrNumberFromReference(target.reference) : null;
     return refNum !== null ? `PR #${refNum}` : "Linked PR";
   });
@@ -514,7 +513,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
   const resolveTargetPullRequest = async (target: TargetPullRequestRequest) => {
     const envId = props.registry.activeEnvironmentId();
-    const projectId = effectiveProjectId();
+    const projectId =
+      target.projectId &&
+      (!isTopicLead() || boundProjects().some((project) => project.id === target.projectId))
+        ? target.projectId
+        : effectiveProjectId();
     abortTargetLookup();
     const generation = targetGeneration;
     if (envId === null || projectId === null) {
@@ -553,25 +556,38 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     }
   };
 
+  const handleSelectTopicPr = (pr: GlobalPullRequestEntry) => {
+    selectedTopicPr.set({
+      reference: `#${pr.number}`,
+      url: pr.url,
+      projectId: pr.projectId,
+      nonce: Date.now(),
+    });
+  };
+
   const clearTargetPullRequest = () => {
     abortTargetLookup();
     lastTargetKey = "";
+    selectedTopicPr.set(null);
     resolvedTargetPr.set(null);
     targetLoading.set(false);
     targetError.set(null);
     condensed.set(false);
-    props.onClearTargetPullRequest?.();
+    if (props.targetPullRequest != null) {
+      props.onClearTargetPullRequest?.();
+    }
   };
 
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
-    if (viewingLinkedPr() && props.targetPullRequest) {
+    const target = activeTarget();
+    if (viewingLinkedPr() && target !== null) {
       const generation = ++prGeneration;
       prRefreshing.set(true);
       try {
-        await resolveTargetPullRequest(props.targetPullRequest);
+        await resolveTargetPullRequest(target);
         if (generation !== prGeneration) return;
         activityRevision.update((value) => value + 1);
       } finally {
@@ -579,7 +595,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       }
       return;
     }
-    if (needsBoundProject()) {
+    if (needsBoundProject() || isTopicLead()) {
       return;
     }
     const generation = ++prGeneration;
@@ -617,19 +633,22 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   });
 
   effect(() => {
-    const envId = props.registry.activeEnvironmentId();
+    const env = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     const projectId = effectiveProjectId();
+    const topicLead = isTopicLead();
+    const boundKey = topicLead ? boundProjects().map((p) => p.id).join(",") : "";
     const unbound = needsBoundProject();
-    const scope = `${envId ?? ""}:${threadId ?? ""}:${projectId ?? ""}`;
+    const scope = `${env ?? ""}:${threadId ?? ""}:${projectId ?? ""}:${boundKey}`;
     if (scope === lastThreadScope) return;
     lastThreadScope = scope;
     previousBranch = undefined;
     previousPrUrl = undefined;
     linkedPullRequests.set([]);
+    selectedTopicPr.set(null);
     resetUiState();
     untracked(() => {
-      if (envId !== null && threadId !== null && !unbound) {
+      if (env !== null && threadId !== null && !unbound && !topicLead) {
         void refreshPullRequest(false);
         void loadLinkedPullRequests();
       }
@@ -637,11 +656,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   });
 
   effect(() => {
-    const target = props.targetPullRequest ?? null;
-    const envId = props.registry.activeEnvironmentId();
-    const projectId = effectiveProjectId();
+    const target = activeTarget();
+    const env = props.registry.activeEnvironmentId();
+    const projectId = target?.projectId ?? effectiveProjectId();
     const key = target
-      ? `${envId ?? ""}:${projectId ?? ""}:${target.nonce}:${target.reference}:${target.url ?? ""}`
+      ? `${env ?? ""}:${projectId ?? ""}:${target.nonce}:${target.reference}:${target.url ?? ""}`
       : "";
     if (key === lastTargetKey) return;
     lastTargetKey = key;
@@ -898,6 +917,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         void resolveTargetPullRequest({
           reference: target.reference,
           ...(target.url !== undefined ? { url: target.url } : {}),
+          ...(targetProjectId() ? { projectId: targetProjectId()! } : {}),
           nonce: Date.now(),
         });
         return;
@@ -916,7 +936,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
     }
     if (isTopicLead()) {
-      const projectId = effectiveProjectId();
+      const projectId = targetProjectId();
       if (projectId === null) {
         return Promise.reject(new Error("Bind a project to this Topic to preview files."));
       }
@@ -957,14 +977,18 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 {targetBannerLabel()}
               </Text>
             </View>
-            <Button
+            <HoverButton
               size="xs"
               variant="ghost"
-              label="Back to thread PR"
-              testID="pr-linked-back"
-              class="h-6 shrink-0 px-2 text-xs"
+              testID={isTopicLead() ? "pr-back-to-list" : "pr-linked-back"}
+              class="h-6 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
               onPress={clearTargetPullRequest}
-            />
+            >
+              <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
+              <Text class="text-xs font-medium text-foreground">
+                {isTopicLead() ? "Pull Requests" : "Back to thread PR"}
+              </Text>
+            </HoverButton>
           </View>
           <If when={targetError() !== null}>
             <Alert
@@ -975,14 +999,14 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 description={targetError()}
                 class="min-w-0 flex-1 text-xs leading-relaxed select-text"
               />
-              <If when={isHttpUrl(props.targetPullRequest?.url)}>
+              <If when={isHttpUrl(activeTarget()?.url)}>
                 <Button
                   size="xs"
                   variant="outline"
                   label="Open in browser"
                   testID="pr-linked-open-browser"
                   class="h-6 shrink-0 px-2 text-xs"
-                  onPress={() => openExternalUrl(props.targetPullRequest?.url ?? "")}
+                  onPress={() => openExternalUrl(activeTarget()?.url ?? "")}
                 />
               </If>
             </Alert>
@@ -1016,20 +1040,37 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 >
                   <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                     <If when={viewingLinkedPr()}>
-                      <UiTooltip
-                        text="Back to thread PR"
-                        side="bottom"
-                        align="start"
-                        trigger={
-                          <UiIconButton
-                            icon="arrowLeft"
-                            size="xs"
-                            accessibilityLabel="Back to thread PR"
-                            onPress={clearTargetPullRequest}
-                            testID="pr-linked-back"
+                      <If
+                        when={isTopicLead()}
+                        else={
+                          <UiTooltip
+                            text="Back to thread PR"
+                            side="bottom"
+                            align="start"
+                            trigger={
+                              <UiIconButton
+                                icon="arrowLeft"
+                                size="xs"
+                                accessibilityLabel="Back to thread PR"
+                                onPress={clearTargetPullRequest}
+                                testID="pr-linked-back"
+                              />
+                            }
                           />
                         }
-                      />
+                      >
+                        <HoverButton
+                          variant="ghost"
+                          size="xs"
+                          onPress={clearTargetPullRequest}
+                          testID="pr-back-to-list"
+                          accessibilityLabel="Back to Pull Requests"
+                          class="h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
+                          <Text class="text-xs font-medium text-foreground">Pull Requests</Text>
+                        </HoverButton>
+                      </If>
                     </If>
 
                     <If
@@ -1662,7 +1703,16 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         }}
       </If>
 
-      <If when={pullRequest() === null && !targetLoading() && targetError() === null}>
+      <If when={showTopicPrList()}>
+        <TopicBoundPullRequestsList
+          registry={props.registry}
+          environmentId={envId()!}
+          boundProjects={boundProjects()}
+          onSelectPullRequest={handleSelectTopicPr}
+        />
+      </If>
+
+      <If when={!showTopicPrList() && pullRequest() === null && !targetLoading() && targetError() === null}>
         <If when={prActionError() !== null || prActionFeedback() !== null}>
           <View class="shrink-0 gap-1.5 border-b border-border/60 px-4 py-2">
             <UiErrorBanner message={prActionError()} />

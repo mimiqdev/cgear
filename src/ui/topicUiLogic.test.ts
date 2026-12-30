@@ -22,6 +22,7 @@ import {
   resolveDefaultLeadEnvironmentId,
   resolveEffectiveProjectId,
   resolveTopicBoundProjectId,
+  resolveTopicBoundProjectIds,
   resolveTopicEnforcementBadge,
   resolveTopicProjectsIndicator,
   saveLastUsedLeadModel,
@@ -352,6 +353,21 @@ describe("topicUiLogic", () => {
     expect(resolveTopicBoundProjectId(primaryTopic, projects)).toBe("proj_b");
     expect(resolveTopicBoundProjectId(noPrimaryTopic, projects)).toBe("proj_a");
     expect(resolveTopicBoundProjectId(unboundTopic, projects)).toBe(null);
+
+    expect(
+      resolveTopicBoundProjectIds(
+        makeTopic({
+          projects: [
+            { topicId: "topic_1", projectId: "proj_a", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+            { topicId: "topic_1", projectId: "proj_missing", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+            { topicId: "topic_1", projectId: "proj_b", isPrimary: true, note: "", addedAt: "2026-12-26T10:00:00Z" },
+            { topicId: "topic_1", projectId: "proj_a", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+          ],
+        }),
+        projects,
+      ),
+    ).toEqual(["proj_b", "proj_a"]);
+    expect(resolveTopicBoundProjectIds(unboundTopic, projects)).toEqual([]);
 
     expect(
       resolveEffectiveProjectId({

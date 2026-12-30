@@ -12,6 +12,8 @@ import {
   formatInboxRelativeTime,
   groupIssues,
   groupPullRequests,
+  mergeAndDedupeIssues,
+  mergeAndDedupePullRequests,
   parseProjectFilterValue,
   projectFilterSelectValue,
 } from "./inboxLogic";
@@ -172,5 +174,91 @@ describe("inboxLogic", () => {
     expect(parseProjectFilterValue("proj-a")).toBe("proj-a");
     expect(projectFilterSelectValue(null)).toBe(ALL_PROJECTS_SENTINEL);
     expect(projectFilterSelectValue("proj-a")).toBe("proj-a");
+  });
+
+  test("merges, deduplicates by host/repository/number, and sorts multi-repo issues and pull requests", () => {
+    const mergedIssues = mergeAndDedupeIssues([
+      {
+        issues: [
+          makeIssue({
+            projectId: "proj-a",
+            host: "github.com",
+            repository: "acme/shared",
+            number: 10,
+            title: "Older copy",
+            updatedAt: "2026-12-25T10:00:00Z",
+          }),
+          makeIssue({
+            projectId: "proj-a",
+            host: "github.com",
+            repository: "acme/alpha",
+            number: 12,
+            title: "Alpha latest",
+            updatedAt: "2026-12-25T15:00:00Z",
+          }),
+        ],
+        errors: [{ projectId: "proj-c", projectTitle: "Gamma", message: "timeout" }],
+        truncated: false,
+      },
+      {
+        issues: [
+          makeIssue({
+            projectId: "proj-b",
+            host: "GitHub.com",
+            repository: "Acme/Shared",
+            number: 10,
+            title: "Newer copy",
+            updatedAt: "2026-12-25T13:00:00Z",
+          }),
+        ],
+        errors: [],
+        truncated: true,
+      },
+    ]);
+    expect(mergedIssues.issues.map((i) => i.title)).toEqual(["Alpha latest", "Newer copy"]);
+    expect(mergedIssues.errors.length).toBe(1);
+    expect(mergedIssues.truncated).toBe(true);
+
+    const mergedPrs = mergeAndDedupePullRequests([
+      {
+        pullRequests: [
+          makePr({
+            projectId: "proj-a",
+            host: "github.com",
+            repository: "acme/shared",
+            number: 5,
+            title: "Older PR",
+            updatedAt: "2026-12-25T08:00:00Z",
+          }),
+          makePr({
+            projectId: "proj-a",
+            host: "github.com",
+            repository: "acme/alpha",
+            number: 8,
+            title: "Alpha PR",
+            updatedAt: "2026-12-25T14:00:00Z",
+          }),
+        ],
+        errors: [],
+        truncated: false,
+      },
+      {
+        pullRequests: [
+          makePr({
+            projectId: "proj-b",
+            host: "github.com",
+            repository: "acme/shared",
+            number: 5,
+            title: "Newer PR",
+            updatedAt: "2026-12-25T12:00:00Z",
+          }),
+        ],
+        errors: [{ projectId: "proj-d", projectTitle: "Delta", message: "auth failed" }],
+        truncated: false,
+      },
+    ]);
+    expect(mergedPrs.pullRequests.map((p) => p.title)).toEqual(["Alpha PR", "Newer PR"]);
+    expect(mergedPrs.errors.length).toBe(1);
+    expect(mergedPrs.truncated).toBe(false);
   });
 });

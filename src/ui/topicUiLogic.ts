@@ -449,6 +449,35 @@ export function isTopicLeadThread(input: {
 }
 
 /**
+ * Resolve all known bound project IDs for a Topic, deduplicated with the
+ * primary bound project first.
+ */
+export function resolveTopicBoundProjectIds(
+  topic: Pick<TopicShell, "projects"> | null | undefined,
+  projects?: readonly Pick<ProjectShell, "id">[],
+): ProjectId[] {
+  const bindings = topic?.projects ?? [];
+  if (bindings.length === 0) return [];
+  const isKnownProject = (projectId: ProjectId): boolean => {
+    if (!projects) return true;
+    return projects.some((entry) => entry.id === projectId);
+  };
+  const primary: ProjectId[] = [];
+  const rest: ProjectId[] = [];
+  const seen = new Set<string>();
+  for (const binding of bindings) {
+    if (seen.has(binding.projectId) || !isKnownProject(binding.projectId)) continue;
+    seen.add(binding.projectId);
+    if (binding.isPrimary) {
+      primary.push(binding.projectId);
+    } else {
+      rest.push(binding.projectId);
+    }
+  }
+  return [...primary, ...rest];
+}
+
+/**
  * Resolve the primary bound project ID for a Topic (falling back to the first
  * bound project when none is marked primary, or `null` when zero are bound).
  */
@@ -456,18 +485,7 @@ export function resolveTopicBoundProjectId(
   topic: Pick<TopicShell, "projects"> | null | undefined,
   projects?: readonly Pick<ProjectShell, "id">[],
 ): ProjectId | null {
-  const bindings = topic?.projects ?? [];
-  if (bindings.length === 0) return null;
-  const isKnownProject = (projectId: ProjectId): boolean => {
-    if (!projects) return true;
-    return projects.some((entry) => entry.id === projectId);
-  };
-  const primary = bindings.find(
-    (binding) => binding.isPrimary && isKnownProject(binding.projectId),
-  );
-  if (primary) return primary.projectId;
-  const firstBound = bindings.find((binding) => isKnownProject(binding.projectId));
-  return firstBound?.projectId ?? null;
+  return resolveTopicBoundProjectIds(topic, projects)[0] ?? null;
 }
 
 /**

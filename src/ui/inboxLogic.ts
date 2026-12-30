@@ -2,13 +2,18 @@
 // (apps/web/src/components/pullRequest/pullRequestList.logic.ts,
 //  apps/web/src/components/issue/issuesSearch.logic.ts)
 import type {
+  CiCheckStatus,
   GlobalIssueEntry,
+  GlobalIssueListResponse,
   GlobalPullRequestEntry,
+  GlobalPullRequestListResponse,
   GlobalPullRequestListState,
   InboxProjectError,
   IssueState,
+  PullRequestReviewState,
   PullRequestState,
 } from "../contracts";
+import type { Tone } from "./logic";
 
 export type InboxGroupMode = "none" | "project" | "status";
 export type InboxSortMode = "updated" | "number";
@@ -308,4 +313,109 @@ export function parseProjectFilterValue(value: string | null | undefined): strin
 
 export function projectFilterSelectValue(projectId: string | null): string {
   return projectId ?? ALL_PROJECTS_SENTINEL;
+}
+
+export function prStateBadge(state: PullRequestState): { label: string; tone: Tone } {
+  switch (state) {
+    case "open":
+      return { label: "Open", tone: "success" };
+    case "draft":
+      return { label: "Draft", tone: "neutral" };
+    case "merged":
+      return { label: "Merged", tone: "accent" };
+    case "closed":
+      return { label: "Closed", tone: "danger" };
+  }
+}
+
+export function prReviewBadge(state: PullRequestReviewState): { label: string; tone: Tone } | null {
+  switch (state) {
+    case "approved":
+      return { label: "Approved", tone: "success" };
+    case "changes_requested":
+      return { label: "Changes requested", tone: "danger" };
+    case "review_required":
+      return { label: "Review required", tone: "warning" };
+    case "commented":
+      return { label: "Commented", tone: "info" };
+    case "none":
+      return null;
+  }
+}
+
+export function prCiBadge(status: CiCheckStatus): { label: string; tone: Tone } | null {
+  switch (status) {
+    case "passing":
+      return { label: "CI passing", tone: "success" };
+    case "failing":
+      return { label: "CI failing", tone: "danger" };
+    case "pending":
+      return { label: "CI pending", tone: "warning" };
+    case "neutral":
+      return { label: "CI neutral", tone: "neutral" };
+    case "none":
+      return null;
+  }
+}
+
+function repoItemDedupeKey(item: {
+  host: string;
+  repository: string;
+  number: number;
+}): string {
+  return `${item.host.toLowerCase()}:${item.repository.toLowerCase()}#${item.number}`;
+}
+
+export function mergeAndDedupeIssues(
+  responses: readonly GlobalIssueListResponse[],
+): GlobalIssueListResponse {
+  const byKey = new Map<string, GlobalIssueEntry>();
+  const errors: InboxProjectError[] = [];
+  let truncated = false;
+  for (const response of responses) {
+    if (response.truncated) truncated = true;
+    errors.push(...response.errors);
+    for (const issue of response.issues) {
+      const key = repoItemDedupeKey(issue);
+      const existing = byKey.get(key);
+      if (
+        !existing ||
+        parseTimestampMs(issue.updatedAt) > parseTimestampMs(existing.updatedAt)
+      ) {
+        byKey.set(key, issue);
+      }
+    }
+  }
+  const issues = [...byKey.values()].sort((a, b) => {
+    const diff = parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt);
+    return diff !== 0 ? diff : b.number - a.number;
+  });
+  return { issues, errors, truncated };
+}
+
+export function mergeAndDedupePullRequests(
+  responses: readonly GlobalPullRequestListResponse[],
+): GlobalPullRequestListResponse {
+  const byKey = new Map<string, GlobalPullRequestEntry>();
+  const errors: InboxProjectError[] = [];
+  let truncated = false;
+  for (const response of responses) {
+    if (response.truncated) truncated = true;
+    errors.push(...response.errors);
+    for (const pr of response.pullRequests) {
+      const key = repoItemDedupeKey(pr);
+      const existing = byKey.get(key);
+      if (
+        !existing ||
+        parseTimestampMs(pr.updatedAt) > parseTimestampMs(existing.updatedAt)
+      ) {
+        byKey.set(key, pr);
+      }
+    }
+  }
+  const pullRequests = [...byKey.values()].sort((a, b) => {
+    const diff = parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt);
+    return diff !== 0 ? diff : b.number - a.number;
+  });
+  return { pullRequests, errors, truncated };
 }
