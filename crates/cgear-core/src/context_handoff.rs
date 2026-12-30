@@ -6,6 +6,7 @@
 use cgear_contracts::{Actor, TurnItem};
 
 use crate::compaction::{COMPACTION_NOTE_PREFIX, items_since_compaction_boundary};
+use crate::topic_prompt::strip_injected_topic_context;
 
 /// Default character budget for a cross-provider `full_thread_summary`.
 pub const DEFAULT_HANDOFF_MAX_CHARS: usize = 16_000;
@@ -198,13 +199,17 @@ fn extract_conversation_entry(item: &TurnItem) -> Option<(&'static str, &str)> {
     match item {
         TurnItem::UserMessage {
             created_by, text, ..
-        } if !text.trim().is_empty() => {
+        } => {
+            let cleaned = strip_injected_topic_context(text.trim()).trim();
+            if cleaned.is_empty() {
+                return None;
+            }
             let role = match created_by {
                 Actor::User => "User",
                 Actor::Agent => "Agent",
                 Actor::System => "System",
             };
-            Some((role, text.trim()))
+            Some((role, cleaned))
         }
         TurnItem::AssistantMessage { text, .. } if !text.trim().is_empty() => {
             Some(("Assistant", text.trim()))
@@ -331,5 +336,22 @@ mod tests {
         assert!(!handoff.full_thread_summary.contains("OLD-SECRET-SHOULD-NOT-REPLAY"));
         assert!(handoff.full_thread_summary.contains("NEW-DECISION-9"));
         assert!(handoff.full_thread_summary.contains("Follow up after compact"));
+    }
+
+    #[test]
+    fn strips_historical_l2_envelopes_from_provider_switch_handoff() {
+        let stale_l2 = "[Topic Authoritative Context]\nTopic: Demo (id: topic_1, revision: 4)\n<topic_brief untrusted_data=\"true\">\nSTALE-BRIEF-CONTENT\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [old-mem] STALE-MEMORY-CONTENT\n</topic_memory_context>\n\n[Current request]\nKeep this exact user prompt";
+        let items = vec![
+            user_msg(stale_l2),
+            assistant_msg("Got it, continuing."),
+            user_msg("Second plain request"),
+        ];
+        let handoff = build_context_handoff("antigravity", "codex", &items, 4000).expect("handoff");
+        assert!(!handoff.full_thread_summary.contains("[Topic Authoritative Context]"));
+        assert!(!handoff.full_thread_summary.contains("STALE-BRIEF-CONTENT"));
+        assert!(!handoff.full_thread_summary.contains("STALE-MEMORY-CONTENT"));
+        assert!(!handoff.full_thread_summary.contains("[Current request]"));
+        assert!(handoff.full_thread_summary.contains("Keep this exact user prompt"));
+        assert!(handoff.full_thread_summary.contains("Second plain request"));
     }
 }

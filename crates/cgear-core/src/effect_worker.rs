@@ -1058,6 +1058,43 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
     }
 }
 
+/// Low-frequency safety refresh interval for providers without a native compaction event
+/// (`Antigravity`).
+pub const L2_REFRESH_FALLBACK_TURNS: u64 = 20;
+
+#[allow(clippy::too_many_arguments)]
+fn should_inject_topic_l2(
+    driver: ProviderDriverKind,
+    reused_existing: bool,
+    open_disposition: Option<cgear_contracts::SessionOpenDisposition>,
+    observed_compaction_generation: u64,
+    last_injected_compaction_generation: u64,
+    turns_since_last_l2_inject: u64,
+    has_pending_compaction_note: bool,
+    last_injected_topic_revision: Option<u64>,
+    topic_rev: u64,
+) -> bool {
+    let fresh_session = !reused_existing
+        && matches!(
+            open_disposition,
+            Some(
+                cgear_contracts::SessionOpenDisposition::Created
+                    | cgear_contracts::SessionOpenDisposition::Unconfirmed
+            )
+        );
+    let compacted_since_last_inject =
+        observed_compaction_generation > last_injected_compaction_generation;
+    let provider_lacks_compaction_signal = matches!(driver, ProviderDriverKind::Antigravity);
+    let fallback_refresh_due = provider_lacks_compaction_signal
+        && turns_since_last_l2_inject >= L2_REFRESH_FALLBACK_TURNS;
+
+    fresh_session
+        || compacted_since_last_inject
+        || fallback_refresh_due
+        || has_pending_compaction_note
+        || last_injected_topic_revision != Some(topic_rev)
+}
+
 struct ActiveSession {
     session_id: SessionId,
     session_epoch: u64,
@@ -1072,9 +1109,42 @@ struct ActiveSession {
     last_injected_topic_revision: Option<u64>,
     compaction_generation: u64,
     last_injected_compaction_generation: u64,
+    turns_since_last_l2_inject: u64,
     pending_topic_snapshot_injection: Option<(RunId, u64, u64)>,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
+}
+
+/// Applies Topic L2 injection counters when a turn settles.
+///
+/// NOTE: We deliberately do NOT infer compaction from `TurnSettled.usage`, because
+/// `Antigravity` reports turn-cumulative billing usage on `session/prompt` (so a
+/// multi-tool turn followed by a single-call turn looks like a >50% drop without
+/// any compaction). Providers without a native `ContextCompacted` event rely on
+/// `L2_REFRESH_FALLBACK_TURNS`, `topic_rev` changes, and fresh/unconfirmed sessions.
+fn apply_settled_turn_l2_state(
+    pending_topic_snapshot_injection: &mut Option<(RunId, u64, u64)>,
+    last_injected_topic_revision: &mut Option<u64>,
+    last_injected_compaction_generation: &mut u64,
+    turns_since_last_l2_inject: &mut u64,
+    settled_run_id: &RunId,
+    was_interrupted: bool,
+) {
+    let mut injected_this_turn = false;
+    if let Some((pending_rid, topic_rev, observed_gen)) = pending_topic_snapshot_injection.take() {
+        if &pending_rid == settled_run_id && !was_interrupted {
+            *last_injected_topic_revision = Some(topic_rev);
+            *last_injected_compaction_generation =
+                (*last_injected_compaction_generation).max(observed_gen);
+            *turns_since_last_l2_inject = 0;
+            injected_this_turn = true;
+        } else if &pending_rid != settled_run_id {
+            *pending_topic_snapshot_injection = Some((pending_rid, topic_rev, observed_gen));
+        }
+    }
+    if !injected_this_turn && !was_interrupted {
+        *turns_since_last_l2_inject = turns_since_last_l2_inject.saturating_add(1);
+    }
 }
 
 /// Outcome of resolving and ensuring a provider session via a single transition decision.
@@ -1092,6 +1162,7 @@ pub struct SessionAcquisition {
     pub last_injected_topic_revision: Option<u64>,
     pub observed_compaction_generation: u64,
     pub last_injected_compaction_generation: u64,
+    pub turns_since_last_l2_inject: u64,
 }
 
 struct TurnTransitionContext<'a> {
@@ -1559,6 +1630,7 @@ impl ProviderSessionManager {
                         observed_compaction_generation: existing.compaction_generation,
                         last_injected_compaction_generation: existing
                             .last_injected_compaction_generation,
+                        turns_since_last_l2_inject: existing.turns_since_last_l2_inject,
                     }));
                 }
                 ProviderSessionTransition::SwitchModelInSession
@@ -1570,6 +1642,7 @@ impl ProviderSessionManager {
                         last_injected_topic_revision,
                         observed_compaction_generation,
                         last_injected_compaction_generation,
+                        turns_since_last_l2_inject,
                     ) = {
                         let existing = map.get(thread_id).expect("live session checked above");
                         (
@@ -1578,6 +1651,7 @@ impl ProviderSessionManager {
                             existing.last_injected_topic_revision,
                             existing.compaction_generation,
                             existing.last_injected_compaction_generation,
+                            existing.turns_since_last_l2_inject,
                         )
                     };
                     {
@@ -1610,6 +1684,7 @@ impl ProviderSessionManager {
                         last_injected_topic_revision,
                         observed_compaction_generation,
                         last_injected_compaction_generation,
+                        turns_since_last_l2_inject,
                     }));
                 }
                 ProviderSessionTransition::Reuse
@@ -1700,6 +1775,7 @@ impl ProviderSessionManager {
                     observed_compaction_generation: existing.compaction_generation,
                     last_injected_compaction_generation: existing
                         .last_injected_compaction_generation,
+                    turns_since_last_l2_inject: existing.turns_since_last_l2_inject,
                 };
                 drop(map);
                 let _ = tokio::time::timeout(
@@ -1813,6 +1889,7 @@ impl ProviderSessionManager {
                 last_injected_topic_revision: None,
                 compaction_generation: 0,
                 last_injected_compaction_generation: 0,
+                turns_since_last_l2_inject: 0,
                 pending_topic_snapshot_injection: None,
                 adapter: Arc::clone(&adapter),
                 ingestor,
@@ -1832,6 +1909,7 @@ impl ProviderSessionManager {
             last_injected_topic_revision: None,
             observed_compaction_generation: 0,
             last_injected_compaction_generation: 0,
+            turns_since_last_l2_inject: 0,
         }))
     }
 
@@ -2033,9 +2111,9 @@ impl ProviderEventIngestor {
                     _ => None,
                 };
                 let settled_run_info = match &event {
-                    ProviderEvent::TurnSettled { run_id, summary, .. } => {
-                        Some((run_id.clone(), summary.as_deref() == Some("Interrupted")))
-                    }
+                    ProviderEvent::TurnSettled {
+                        run_id, summary, ..
+                    } => Some((run_id.clone(), summary.as_deref() == Some("Interrupted"))),
                     _ => None,
                 };
                 let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
@@ -2069,19 +2147,14 @@ impl ProviderEventIngestor {
                     if let Some(active) = map.get_mut(&thread_id)
                         && active.session_id == session_id
                     {
-                        if let Some((pending_rid, topic_rev, observed_gen)) =
-                            active.pending_topic_snapshot_injection.take()
-                        {
-                            if pending_rid == settled_run_id && !was_interrupted {
-                                active.last_injected_topic_revision = Some(topic_rev);
-                                active.last_injected_compaction_generation = active
-                                    .last_injected_compaction_generation
-                                    .max(observed_gen);
-                            } else if pending_rid != settled_run_id {
-                                active.pending_topic_snapshot_injection =
-                                    Some((pending_rid, topic_rev, observed_gen));
-                            }
-                        }
+                        apply_settled_turn_l2_state(
+                            &mut active.pending_topic_snapshot_injection,
+                            &mut active.last_injected_topic_revision,
+                            &mut active.last_injected_compaction_generation,
+                            &mut active.turns_since_last_l2_inject,
+                            &settled_run_id,
+                            was_interrupted,
+                        );
                     }
                 }
 
@@ -3456,24 +3529,17 @@ async fn execute_effect(
                     }
                 }
                 if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
-                    let provider_lacks_compaction_signal = matches!(
+                    let should_inject_l2 = should_inject_topic_l2(
                         acquisition.adapter.driver(),
-                        ProviderDriverKind::Antigravity | ProviderDriverKind::Pi
+                        acquisition.reused_existing,
+                        acquisition.open_disposition,
+                        acquisition.observed_compaction_generation,
+                        acquisition.last_injected_compaction_generation,
+                        acquisition.turns_since_last_l2_inject,
+                        pending_compaction_note.is_some(),
+                        acquisition.last_injected_topic_revision,
+                        topic_rev,
                     );
-                    let compacted_since_last_inject = acquisition.observed_compaction_generation
-                        > acquisition.last_injected_compaction_generation;
-                    let should_inject_l2 = (!acquisition.reused_existing
-                        && matches!(
-                            acquisition.open_disposition,
-                            Some(
-                                cgear_contracts::SessionOpenDisposition::Created
-                                    | cgear_contracts::SessionOpenDisposition::Unconfirmed
-                            )
-                        ))
-                        || compacted_since_last_inject
-                        || provider_lacks_compaction_signal
-                        || pending_compaction_note.is_some()
-                        || acquisition.last_injected_topic_revision != Some(topic_rev);
                     if should_inject_l2 {
                         sections.push(assembled.authoritative_snapshot.clone());
                         has_labeled_context = true;
@@ -4657,5 +4723,170 @@ fn maybe_schedule_usage_limit_retry(
             error = %err,
             "failed to persist usage-limit recovery state"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgear_contracts::SessionOpenDisposition;
+
+    #[test]
+    fn only_antigravity_uses_turn_count_fallback_refresh() {
+        let driver = ProviderDriverKind::Antigravity;
+        // Reused session, unchanged revision, no compaction, turns 0..19 -> skip L2.
+        for turns in 0..L2_REFRESH_FALLBACK_TURNS {
+            assert!(
+                !should_inject_topic_l2(driver, true, None, 0, 0, turns, false, Some(7), 7),
+                "{driver:?} should skip L2 at turn {turns}"
+            );
+        }
+        // At fallback interval (20 turns) -> refresh L2.
+        assert!(should_inject_topic_l2(
+            driver,
+            true,
+            None,
+            0,
+            0,
+            L2_REFRESH_FALLBACK_TURNS,
+            false,
+            Some(7),
+            7,
+        ));
+        // Immediate triggers override fallback skip.
+        assert!(should_inject_topic_l2(
+            driver,
+            false,
+            Some(SessionOpenDisposition::Created),
+            0,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver,
+            false,
+            Some(SessionOpenDisposition::Unconfirmed),
+            0,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 1, 0, 0, false, Some(7), 7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, true, Some(7), 7,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, false, Some(7), 8,
+        ));
+        assert!(should_inject_topic_l2(
+            driver, true, None, 0, 0, 0, false, None, 7,
+        ));
+
+        // Providers with native ContextCompacted events (including Pi) do not run
+        // turn-count fallback refresh.
+        for native_driver in [
+            ProviderDriverKind::Pi,
+            ProviderDriverKind::Codex,
+            ProviderDriverKind::ClaudeAgent,
+        ] {
+            assert!(
+                !should_inject_topic_l2(
+                    native_driver,
+                    true,
+                    None,
+                    0,
+                    0,
+                    L2_REFRESH_FALLBACK_TURNS + 5,
+                    false,
+                    Some(7),
+                    7,
+                ),
+                "{native_driver:?} emits native ContextCompacted and must skip fallback refresh"
+            );
+            assert!(should_inject_topic_l2(
+                native_driver,
+                true,
+                None,
+                1,
+                0,
+                0,
+                false,
+                Some(7),
+                7,
+            ));
+        }
+    }
+
+    #[test]
+    fn turn_settled_tracking_resets_and_increments_without_usage_false_positives() {
+        let mut last_rev = None;
+        let mut last_injected_gen = 0;
+        let mut turns_since_inject = 5;
+
+        // Turn 1: confirmed L2 inject resets turns_since_last_l2_inject to 0.
+        let r1 = RunId::generate();
+        let mut pending = Some((r1.clone(), 3, 1));
+        apply_settled_turn_l2_state(
+            &mut pending,
+            &mut last_rev,
+            &mut last_injected_gen,
+            &mut turns_since_inject,
+            &r1,
+            false,
+        );
+        assert_eq!(last_rev, Some(3));
+        assert_eq!(last_injected_gen, 1);
+        assert_eq!(turns_since_inject, 0);
+        assert!(pending.is_none());
+
+        // Turn 2: skipped L2 increments turns_since_last_l2_inject by 1.
+        let r2 = RunId::generate();
+        apply_settled_turn_l2_state(
+            &mut pending,
+            &mut last_rev,
+            &mut last_injected_gen,
+            &mut turns_since_inject,
+            &r2,
+            false,
+        );
+        assert_eq!(turns_since_inject, 1);
+
+        // Turn 3: interrupted turn leaves counter unchanged and preserves pending for another run.
+        let other = RunId::generate();
+        let r3 = RunId::generate();
+        pending = Some((other.clone(), 4, 2));
+        apply_settled_turn_l2_state(
+            &mut pending,
+            &mut last_rev,
+            &mut last_injected_gen,
+            &mut turns_since_inject,
+            &r3,
+            true,
+        );
+        assert_eq!(turns_since_inject, 1);
+        assert_eq!(last_rev, Some(3));
+        assert_eq!(last_injected_gen, 1);
+        assert_eq!(pending, Some((other.clone(), 4, 2)));
+
+        // Turn 4: settling the matching run resets counter and catches up compaction generation.
+        apply_settled_turn_l2_state(
+            &mut pending,
+            &mut last_rev,
+            &mut last_injected_gen,
+            &mut turns_since_inject,
+            &other,
+            false,
+        );
+        assert_eq!(turns_since_inject, 0);
+        assert_eq!(last_rev, Some(4));
+        assert_eq!(last_injected_gen, 2);
+        assert!(pending.is_none());
     }
 }

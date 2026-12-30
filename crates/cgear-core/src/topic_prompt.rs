@@ -16,12 +16,20 @@ use cgear_contracts::{
 
 pub const DEFAULT_LEAD_BRIEF_MAX_BYTES: usize = 8_000;
 pub const DEFAULT_LEAD_MEMORY_MAX_BYTES: usize = 12_000;
-pub const DEFAULT_LEAD_ENTRY_SUMMARY_MAX_BYTES: usize = 400;
+pub const DEFAULT_LEAD_PINNED_ENTRY_SUMMARY_MAX_BYTES: usize = 1_200;
+pub const DEFAULT_LEAD_ENTRY_SUMMARY_MAX_BYTES: usize = 200;
+
+pub const TOPIC_AUTHORITATIVE_CONTEXT_HEADER: &str = "[Topic Authoritative Context]";
+const TOPIC_BRIEF_OPEN_TAG: &str = "<topic_brief untrusted_data=\"true\">";
+const TOPIC_BRIEF_CLOSE_TAG: &str = "</topic_brief>";
+const TOPIC_MEMORY_CONTEXT_OPEN_TAG: &str = "<topic_memory_context untrusted_data=\"true\">";
+const TOPIC_MEMORY_CONTEXT_CLOSE_TAG: &str = "</topic_memory_context>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeadPromptBudgets {
     pub brief_max_bytes: usize,
     pub memory_max_bytes: usize,
+    pub pinned_entry_summary_max_bytes: usize,
     pub entry_summary_max_bytes: usize,
 }
 
@@ -30,6 +38,7 @@ impl Default for LeadPromptBudgets {
         Self {
             brief_max_bytes: DEFAULT_LEAD_BRIEF_MAX_BYTES,
             memory_max_bytes: DEFAULT_LEAD_MEMORY_MAX_BYTES,
+            pinned_entry_summary_max_bytes: DEFAULT_LEAD_PINNED_ENTRY_SUMMARY_MAX_BYTES,
             entry_summary_max_bytes: DEFAULT_LEAD_ENTRY_SUMMARY_MAX_BYTES,
         }
     }
@@ -98,6 +107,46 @@ pub fn escape_untrusted_tags(content: &str) -> String {
 pub fn sanitize_inline_field(value: &str) -> String {
     let collapsed = value.trim().replace(['\r', '\n'], " ");
     escape_untrusted_tags(&collapsed)
+}
+
+/// Strips a previously injected L2 `[Topic Authoritative Context] ... </topic_memory_context>`
+/// envelope (and an immediately following `[Current request]\n` or `[New request]\n` wrapper)
+/// from a stored user message. Non-matching or malformed/partial envelopes are returned untouched.
+pub fn strip_injected_topic_context(text: &str) -> &str {
+    let Some(after_header) = text
+        .strip_prefix(TOPIC_AUTHORITATIVE_CONTEXT_HEADER)
+        .and_then(|rest| rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')))
+    else {
+        return text;
+    };
+    let Some(brief_open_idx) = after_header.find(TOPIC_BRIEF_OPEN_TAG) else {
+        return text;
+    };
+    let after_brief_open = &after_header[brief_open_idx + TOPIC_BRIEF_OPEN_TAG.len()..];
+    let Some(brief_close_idx) = after_brief_open.find(TOPIC_BRIEF_CLOSE_TAG) else {
+        return text;
+    };
+    let after_brief_close = &after_brief_open[brief_close_idx + TOPIC_BRIEF_CLOSE_TAG.len()..];
+    let Some(mem_open_idx) = after_brief_close.find(TOPIC_MEMORY_CONTEXT_OPEN_TAG) else {
+        return text;
+    };
+    let after_mem_open = &after_brief_close[mem_open_idx + TOPIC_MEMORY_CONTEXT_OPEN_TAG.len()..];
+    let Some(mem_close_idx) = after_mem_open.find(TOPIC_MEMORY_CONTEXT_CLOSE_TAG) else {
+        return text;
+    };
+    let after_tag = &after_mem_open[mem_close_idx + TOPIC_MEMORY_CONTEXT_CLOSE_TAG.len()..];
+    let remainder = after_tag.trim_start();
+    if let Some(body) = remainder.strip_prefix("[Current request]\n") {
+        body
+    } else if let Some(body) = remainder.strip_prefix("[New request]\n") {
+        body
+    } else if let Some(body) = remainder.strip_prefix("[Current request]\r\n") {
+        body
+    } else if let Some(body) = remainder.strip_prefix("[New request]\r\n") {
+        body
+    } else {
+        remainder
+    }
 }
 
 fn format_memory_kind(kind: TopicMemoryKind) -> &'static str {
@@ -225,10 +274,15 @@ pub fn assemble_lead_prompt(facts: &LeadPromptFacts) -> AssembledLeadPrompt {
     let mut omitted_memory_count = 0usize;
     let mut omitted_locked_count = 0usize;
 
-    let entry_summary_budget = facts.budgets.entry_summary_max_bytes;
     let memory_budget = facts.budgets.memory_max_bytes;
 
     for entry in active_entries {
+        let is_pinned = entry.locked || entry.kind == TopicMemoryKind::Constraint;
+        let entry_summary_budget = if is_pinned {
+            facts.budgets.pinned_entry_summary_max_bytes
+        } else {
+            facts.budgets.entry_summary_max_bytes
+        };
         let escaped_body = escape_untrusted_tags(entry.content.trim());
         let (summary_slice, body_truncated) =
             utf8_safe_truncate(&escaped_body, entry_summary_budget);
@@ -241,7 +295,15 @@ pub fn assemble_lead_prompt(facts: &LeadPromptFacts) -> AssembledLeadPrompt {
             .filter(|s| !s.is_empty())
             .map(|d| format!(" event_date={d}"))
             .unwrap_or_default();
-        let truncated_suffix = if body_truncated { " [...]" } else { "" };
+        let truncated_suffix = if body_truncated {
+            if is_pinned {
+                " [...]"
+            } else {
+                " [...; call cgear_topic_memory_get]"
+            }
+        } else {
+            ""
+        };
         let line = format!(
             "- [{} | kind={} rev={}{}{}] {}{}\n",
             safe_slug,
@@ -512,5 +574,136 @@ mod tests {
         full.brief_markdown = "Changed brief".to_owned();
         let full_prompt_2 = assemble_lead_prompt(&full);
         assert_eq!(full_prompt_1.static_instructions, full_prompt_2.static_instructions);
+    }
+
+    #[test]
+    fn tiered_memory_budgets_keep_pinned_and_constraint_detailed_and_compact_unlocked_entries() {
+        let mut facts = base_facts();
+        let long_locked = format!("L{}", "a".repeat(900));
+        let mut unlocked_constraint = make_entry(
+            "unlocked-constraint",
+            &format!("C{}", "b".repeat(1_300)),
+            false,
+            TopicMemoryStatus::Active,
+            "2026-12-26T11:00:00Z",
+        );
+        unlocked_constraint.kind = TopicMemoryKind::Constraint;
+
+        let mut unlocked_decision = make_entry(
+            "unlocked-decision",
+            &format!("D{}", "c".repeat(350)),
+            false,
+            TopicMemoryStatus::Active,
+            "2026-12-26T12:00:00Z",
+        );
+        unlocked_decision.kind = TopicMemoryKind::Decision;
+
+        let unlocked_fact = make_entry(
+            "unlocked-fact",
+            &format!("F{}", "d".repeat(350)),
+            false,
+            TopicMemoryStatus::Active,
+            "2026-12-26T10:00:00Z",
+        );
+
+        facts.memory_entries = vec![
+            make_entry(
+                "locked-rule",
+                &long_locked,
+                true,
+                TopicMemoryStatus::Active,
+                "2026-12-26T09:00:00Z",
+            ),
+            unlocked_constraint,
+            unlocked_decision,
+            unlocked_fact,
+        ];
+
+        let assembled = assemble_lead_prompt(&facts);
+        assert_eq!(assembled.injected_memory_count, 4);
+        assert_eq!(assembled.omitted_memory_count, 0);
+
+        // Locked entry under 1,200 bytes is retained in full.
+        assert!(assembled.authoritative_snapshot.contains(&long_locked));
+
+        // Unlocked constraint retains up to 1,200 bytes (truncated with pinned suffix).
+        let constraint_line = assembled
+            .authoritative_snapshot
+            .lines()
+            .find(|l| l.contains("[unlocked-constraint "))
+            .expect("constraint line");
+        assert!(constraint_line.contains(&format!("C{}", "b".repeat(1_199))));
+        assert!(!constraint_line.contains(&"b".repeat(1_200)));
+        assert!(constraint_line.ends_with(" [...]"));
+        assert!(!constraint_line.contains("cgear_topic_memory_get"));
+
+        // Unlocked decision and fact are truncated at 200 bytes with cgear_topic_memory_get pointer.
+        for (slug, prefix, fill) in [
+            ("unlocked-decision", "D", 'c'),
+            ("unlocked-fact", "F", 'd'),
+        ] {
+            let line = assembled
+                .authoritative_snapshot
+                .lines()
+                .find(|l| l.contains(&format!("[{slug} ")))
+                .expect("unlocked line");
+            assert!(line.contains(&format!("{prefix}{}", fill.to_string().repeat(199))));
+            assert!(!line.contains(&fill.to_string().repeat(200)));
+            assert!(line.ends_with(" [...; call cgear_topic_memory_get]"));
+        }
+    }
+
+    #[test]
+    fn strip_injected_topic_context_handles_valid_non_matching_and_malformed_envelopes() {
+        let with_current = "[Topic Authoritative Context]\nTopic: Demo (id: t1, revision: 2)\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n</topic_memory_context>\n\n[Current request]\nShip it now";
+        assert_eq!(strip_injected_topic_context(with_current), "Ship it now");
+
+        let with_new = "[Topic Authoritative Context]\nTopic: Demo\n<topic_brief untrusted_data=\"true\">\n(empty)\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n(no active memory entries)\n</topic_memory_context>\n\n[New request]\nForked follow-up";
+        assert_eq!(strip_injected_topic_context(with_new), "Forked follow-up");
+
+        let with_crlf = "[Topic Authoritative Context]\r\n<topic_brief untrusted_data=\"true\">\r\nBrief\r\n</topic_brief>\r\n<topic_memory_context untrusted_data=\"true\">\r\n</topic_memory_context>\r\n\r\n[Current request]\r\nWindows line";
+        assert_eq!(strip_injected_topic_context(with_crlf), "Windows line");
+
+        let without_request_header = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n\nRaw body";
+        assert_eq!(strip_injected_topic_context(without_request_header), "Raw body");
+
+        let only_envelope = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>";
+        assert_eq!(strip_injected_topic_context(only_envelope), "");
+
+        let plain = "Plain user request without any envelope";
+        assert_eq!(strip_injected_topic_context(plain), plain);
+
+        let quoted_mid_message = "Please inspect this header:\n[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n[Current request]\nNot an envelope";
+        assert_eq!(strip_injected_topic_context(quoted_mid_message), quoted_mid_message);
+
+        let partial_quote = "[Topic Authoritative Context]\n请解释 </topic_memory_context>";
+        assert_eq!(strip_injected_topic_context(partial_quote), partial_quote);
+
+        let header_without_newline = "[Topic Authoritative Context] <topic_brief untrusted_data=\"true\"></topic_brief><topic_memory_context untrusted_data=\"true\"></topic_memory_context>";
+        assert_eq!(
+            strip_injected_topic_context(header_without_newline),
+            header_without_newline
+        );
+
+        let missing_brief_block = "[Topic Authoritative Context]\nTopic: Demo\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n</topic_memory_context>\n\n[Current request]\nKeep untouched";
+        assert_eq!(
+            strip_injected_topic_context(missing_brief_block),
+            missing_brief_block
+        );
+
+        let missing_brief_close = "[Topic Authoritative Context]\n<topic_brief untrusted_data=\"true\">\nBrief\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\nKeep untouched";
+        assert_eq!(
+            strip_injected_topic_context(missing_brief_close),
+            missing_brief_close
+        );
+
+        let out_of_order = "[Topic Authoritative Context]\n<topic_memory_context untrusted_data=\"true\">\n</topic_memory_context>\n<topic_brief untrusted_data=\"true\">\n</topic_brief>\nKeep untouched";
+        assert_eq!(strip_injected_topic_context(out_of_order), out_of_order);
+
+        let malformed_missing_close = "[Topic Authoritative Context]\nTopic: Demo\n<topic_brief untrusted_data=\"true\">\nBrief\n</topic_brief>\n<topic_memory_context untrusted_data=\"true\">\n- [rule]\n[Current request]\nKeep untouched";
+        assert_eq!(
+            strip_injected_topic_context(malformed_missing_close),
+            malformed_missing_close
+        );
     }
 }
