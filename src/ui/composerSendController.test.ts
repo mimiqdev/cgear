@@ -1,0 +1,195 @@
+import { signal } from "nsh";
+import { describe, expect, test } from "nsh/test";
+
+import type { ChatAttachment, EnvironmentId, ThreadDetail, ThreadId, ThreadShell } from "../contracts";
+import type { ClientRegistry, EnvironmentStore } from "../runtime";
+import { composerContextKey } from "./composerDraftState";
+import { createComposerSendController } from "./composerSendController";
+
+function setup(options: {
+  running?: boolean;
+  effectiveRunningMode?: "steer" | "queue";
+  dispatch?: (env: string, command: Record<string, unknown>) => Promise<void>;
+  onSideChat?: (input: { prompt: string }) => Promise<boolean>;
+} = {}) {
+  const envId = "env-send" as EnvironmentId;
+  const threadId = `th-send-${Math.random().toString(36).slice(2)}` as ThreadId;
+  const ctxKey = composerContextKey(envId, threadId);
+  const draft = signal("");
+  const error = signal<string | null>(null);
+  const attachments = signal<ChatAttachment[]>([]);
+  const attachmentStatuses = signal<Record<string, { status: "ready"; source: "uploaded" }>>({});
+  const pendingImages = signal(0);
+  const imeComposing = signal(false);
+  const mentionMenuOpen = signal(false);
+  const dispatched: Array<Record<string, unknown>> = [];
+  const optimisticAdded: string[] = [];
+  const optimisticRemoved: string[] = [];
+  const historyRecorded: string[] = [];
+  let clearCount = 0;
+
+  const thread = signal<ThreadShell>({
+    id: threadId,
+    title: "Send test",
+    projectId: "proj-1",
+    archivedAt: null,
+    status: options.running ? "running" : "idle",
+    activeRunId: options.running ? "run-active" : null,
+    queueHeld: false,
+    runtimeMode: "approval-required",
+    modelSelection: { instanceId: "pi", model: "default" },
+    workspace: { mode: "local" },
+  } as unknown as ThreadShell);
+
+  const detail = signal<ThreadDetail>({
+    thread: thread(),
+    runs: options.running ? [{ id: "run-active", status: "running" }] : [],
+    items: [],
+  } as unknown as ThreadDetail);
+
+  const store = {
+    providers: () => [],
+    addOptimisticUserMessage: (_tid: string, runId: string) => {
+      optimisticAdded.push(runId);
+      return runId;
+    },
+    removeOptimisticUserMessage: (_tid: string, runId: string) => {
+      optimisticRemoved.push(runId);
+    },
+  } as unknown as EnvironmentStore;
+
+  const registry = {
+    activeEnvironmentId: () => envId,
+    getConnection: () => ({ id: "conn-1" }),
+    getDraft: () => draft(),
+    setDraft: async (_e: string, _t: string, v: string) => {
+      draft.set(v);
+    },
+    dispatchCommand: async (env: string, command: Record<string, unknown>) => {
+      dispatched.push(command);
+      if (options.dispatch) await options.dispatch(env, command);
+      return { status: "accepted" };
+    },
+  } as unknown as ClientRegistry;
+
+  const ctrl = createComposerSendController({
+    registry,
+    store: () => store,
+    activeContextKey: () => ctxKey,
+    currentComposerKey: () => ctxKey,
+    targetThreadId: () => threadId,
+    activeThread: thread,
+    detail,
+    draft,
+    error,
+    attachments,
+    attachmentStatuses,
+    pendingImages,
+    composerAttachmentBlockReason: () => null,
+    effortState: () => null,
+    supportsActiveSteering: () => true,
+    effectiveRunningMode: () => options.effectiveRunningMode ?? "steer",
+    queueHeld: () => false,
+    queuedCount: () => 0,
+    canPromoteHeadQueued: () => false,
+    imeComposing,
+    mentionMenuOpen,
+    acceptMention: () => undefined,
+    getPendingQuote: () => null,
+    getPendingTerminalContexts: () => [],
+    getOnSideChat: () => options.onSideChat,
+    getSideChatDisabledReason: () => null,
+    clearComposer: (_clearAtt, target) => {
+      clearCount += 1;
+      if (target?.clearDraftText !== false) draft.set("");
+      if (_clearAtt) attachments.set([]);
+    },
+    recordSentHistoryForContext: (_k, text) => historyRecorded.push(text),
+    setRowDraft: () => undefined,
+  });
+
+  return {
+    ctrl,
+    draft,
+    error,
+    attachments,
+    attachmentStatuses,
+    dispatched,
+    optimisticAdded,
+    optimisticRemoved,
+    historyRecorded,
+    getClearCount: () => clearCount,
+  };
+}
+
+describe("createComposerSendController", () => {
+  test("send dispatches runSendMessage, records history, and rolls back on failure", async () => {
+    let fail = false;
+    const s = setup({
+      dispatch: async () => {
+        if (fail) throw new Error("server rejected");
+      },
+    });
+    expect(s.ctrl.canSend()).toBe(false);
+
+    s.draft.set("hello world");
+    expect(s.ctrl.canSend()).toBe(true);
+    await s.ctrl.runAction("send");
+    expect(s.dispatched.length).toBe(1);
+    expect(s.dispatched[0]?.type).toBe("runSendMessage");
+    expect(s.optimisticAdded.length).toBe(1);
+    expect(s.historyRecorded).toEqual(["hello world"]);
+    expect(s.draft()).toBe("");
+
+    fail = true;
+    s.draft.set("retry me");
+    await s.ctrl.runAction("send");
+    expect(s.optimisticRemoved.length).toBe(1);
+    expect(s.draft()).toBe("retry me");
+    expect(s.error()).toContain("server rejected");
+  });
+
+  test("steer blocks attachments and queue allows attachments while running", async () => {
+    const s = setup({ running: true, effectiveRunningMode: "steer" });
+    s.draft.set("follow up");
+    s.attachments.set([{ id: "a1", name: "a.txt", mimeType: "text/plain" }]);
+    s.attachmentStatuses.set({ a1: { status: "ready", source: "uploaded" } });
+
+    await s.ctrl.runAction("steer");
+    expect(s.error()).toBe("Steering only sends text. Queue the message to include attachments.");
+    expect(s.dispatched.length).toBe(0);
+
+    await s.ctrl.runAction("queue");
+    expect(s.dispatched.length).toBe(1);
+    expect(s.dispatched[0]?.queueIfRunning).toBe(true);
+    expect(s.getClearCount()).toBe(1);
+  });
+
+  test("submitFromKeyboard routes /side command to onSideChat even when running", async () => {
+    const sidePrompts: string[] = [];
+    const s = setup({
+      running: true,
+      onSideChat: async ({ prompt }) => {
+        sidePrompts.push(prompt);
+        return true;
+      },
+    });
+    s.draft.set("/side explain this");
+    s.ctrl.submitFromKeyboard();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sidePrompts).toEqual(["explain this"]);
+    expect(s.dispatched.length).toBe(0);
+    expect(s.draft()).toBe("");
+  });
+
+  test("handleRedactSecrets replaces matched secret text in draft", () => {
+    const s = setup();
+    const token = "sk-proj-1234567890abcdefghijklmnop123456";
+    s.draft.set(`key=${token}`);
+    const secrets = s.ctrl.detectedSecrets();
+    expect(secrets.length).toBeGreaterThan(0);
+    const ok = s.ctrl.handleRedactSecrets(secrets, () => "[REDACTED]");
+    expect(ok).toBe(true);
+    expect(s.draft()).toBe("key=[REDACTED]");
+  });
+});

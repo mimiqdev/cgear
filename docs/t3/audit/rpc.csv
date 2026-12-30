@@ -21,10 +21,10 @@ workspace.approveLayoutCommands,T/packages/contracts/src/rpc.ts:566,T/apps/serve
 filesystem.getMetadata,T/packages/contracts/src/rpc.ts:567,T/apps/server/src/ws.ts:4763,A70 文件读取,C/crates/cgear-workspace/src/filesystem.rs:183
 agentSessions.scan,T/packages/contracts/src/rpc.ts:568,T/apps/server/src/ws.ts:4793,B41 外部线程导入,C/crates/cgear-core/src/orchestrator.rs:903
 agentSessions.import,T/packages/contracts/src/rpc.ts:569,T/apps/server/src/ws.ts:4794,B41 外部线程导入,C/crates/cgear-core/src/orchestrator.rs:903
-assets.createUrl,T/packages/contracts/src/rpc.ts:570,T/apps/server/src/ws.ts:4796,A31 图片,C/src/ui/ChatComposer.tsx:921
-assets.persistChatAttachments,T/packages/contracts/src/rpc.ts:571,T/apps/server/src/ws.ts:4878,A31 图片,C/src/ui/ChatComposer.tsx:921
-attachments.createUploadUrl,T/packages/contracts/src/rpc.ts:572,T/apps/server/src/ws.ts:4791,A31 图片,C/src/ui/ChatComposer.tsx:921
-attachments.delete,T/packages/contracts/src/rpc.ts:573,T/apps/server/src/ws.ts:4792,A31 图片,C/src/ui/ChatComposer.tsx:921
+assets.createUrl,T/packages/contracts/src/rpc.ts:570,T/apps/server/src/ws.ts:4796,A31 图片,C/src/ui/composerAttachmentsController.ts:621
+assets.persistChatAttachments,T/packages/contracts/src/rpc.ts:571,T/apps/server/src/ws.ts:4878,A31 图片,C/src/ui/composerAttachmentsController.ts:621
+attachments.createUploadUrl,T/packages/contracts/src/rpc.ts:572,T/apps/server/src/ws.ts:4791,A31 图片,C/src/ui/composerAttachmentsController.ts:621
+attachments.delete,T/packages/contracts/src/rpc.ts:573,T/apps/server/src/ws.ts:4792,A31 图片,C/src/ui/composerAttachmentsController.ts:621
 mcpApps.callTool,T/packages/contracts/src/rpc.ts:575,T/apps/server/src/ws.ts:4221,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1980
 mcpApps.toolInfo,T/packages/contracts/src/rpc.ts:576,T/apps/server/src/ws.ts:4222,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1980
 mcpApps.readResource,T/packages/contracts/src/rpc.ts:577,T/apps/server/src/ws.ts:4225,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1980
@@ -281,4 +281,4 @@ orchestration.launchThread,T/packages/contracts/src/orchestrationV2.ts:4510,T/ap
 orchestration.subscribeShell,T/packages/contracts/src/orchestrationV2.ts:4511,T/apps/server/src/ws.ts:3201,A46 历史读取,C/crates/cgear-core/src/projection.rs:600
 orchestration.subscribeThread,T/packages/contracts/src/orchestrationV2.ts:4512,T/apps/server/src/ws.ts:3203,A46 历史读取,C/crates/cgear-core/src/projection.rs:600
 orchestration.subscribeCommandOutput,T/packages/contracts/src/orchestrationV2.ts:4513,T/apps/server/src/ws.ts:3210,A47 命令输出订阅,C/crates/cgear-server/src/http_ws.rs:659
-orchestration.subscribePromptSuggestion,T/packages/contracts/src/orchestrationV2.ts:4514,T/apps/server/src/ws.ts:3997,A33 发送提示,C/src/ui/ChatComposer.tsx:606
+orchestration.subscribePromptSuggestion,T/packages/contracts/src/orchestrationV2.ts:4514,T/apps/server/src/ws.ts:3997,A33 发送提示,C/src/ui/composerSendController.ts:256

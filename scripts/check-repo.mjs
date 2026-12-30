@@ -323,7 +323,7 @@ function rel(file) {
 {
   const ceilings = {
     "src/ui/ChangesTab.tsx": 4250,
-    "src/ui/ChatComposer.tsx": 6500,
+    "src/ui/ChatComposer.tsx": 1250,
     "src/ui/Sidebar.tsx": 6250,
     "src/ui/FilesTab.tsx": 750,
     "src/ui/SettingsDialog.tsx": 3750,
