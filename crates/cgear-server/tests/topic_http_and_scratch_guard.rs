@@ -1194,31 +1194,37 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         }
 
         let _home_guard = EnvGuard::set("HOME", tmp.path().as_os_str());
-        let tilde_jpg_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/api/threads/{unbound_lead_id}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
-                    ))
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(tilde_jpg_resp.status(), StatusCode::OK);
-        assert_eq!(
-            tilde_jpg_resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok()),
-            Some("image/jpeg")
-        );
-        let tilde_jpg_body = axum::body::to_bytes(tilde_jpg_resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        assert_eq!(tilde_jpg_body.as_ref(), jpg_bytes);
+        for target_tid in [lead_thread_id.clone(), unbound_lead_id.clone()] {
+            let tilde_jpg_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/threads/{target_tid}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
+                        ))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                tilde_jpg_resp.status(),
+                StatusCode::OK,
+                "tilde raster preview must succeed for {target_tid}"
+            );
+            assert_eq!(
+                tilde_jpg_resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/jpeg")
+            );
+            let tilde_jpg_body = axum::body::to_bytes(tilde_jpg_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(tilde_jpg_body.as_ref(), jpg_bytes);
+        }
 
         let scratch_rel = std::path::Path::new(&scratch_root)
             .strip_prefix(tmp.path())
@@ -1239,25 +1245,27 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         blocked_tilde_paths.push(
             "~/providers/antigravity/brain/conv-123/evil.png".to_owned(),
         );
-        for tilde_path in &blocked_tilde_paths {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!(
-                            "/api/threads/{unbound_lead_id}/files/raw?path={tilde_path}"
-                        ))
-                        .header("authorization", format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::FORBIDDEN,
-                "lead raw fetch must block {tilde_path}"
-            );
+        for target_tid in [lead_thread_id.clone(), unbound_lead_id.clone()] {
+            for tilde_path in &blocked_tilde_paths {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/threads/{target_tid}/files/raw?path={tilde_path}"
+                            ))
+                            .header("authorization", format!("Bearer {token}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::FORBIDDEN,
+                    "raw fetch for {target_tid} must block {tilde_path}"
+                );
+            }
         }
     }
 

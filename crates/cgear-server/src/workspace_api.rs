@@ -1697,46 +1697,59 @@ fn resolve_raw_file_path(
 
     let input = std::path::Path::new(candidate_str);
     let is_absolute = is_file_url || input.is_absolute();
+    let resolve_tilde_raster = |candidate: &str| -> Result<PathBuf, ApiError> {
+        let expanded = expand_leading_tilde(candidate).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                "Invalid home-relative image path.",
+                false,
+            )
+        })?;
+        let normalized = validate_absolute_local_path(&expanded)?;
+        if internal_ctx.is_internal(&normalized) {
+            return Err(server_internal_error());
+        }
+        ensure_unbound_lead_raster_image(&normalized)?;
+        let target = std::fs::canonicalize(&normalized)
+            .map_err(|err| map_canonicalize_error(err, trimmed))?;
+        if internal_ctx.is_internal(&target) {
+            return Err(server_internal_error());
+        }
+        ensure_unbound_lead_raster_image(&target)?;
+        Ok(target)
+    };
     let canonical_target = match access {
         RawFileAccess::UnboundLeadRasterOnly => {
-            let expanded_home = if !is_file_url && candidate_str.starts_with("~/") {
-                Some(expand_leading_tilde(candidate_str).ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "path_forbidden",
-                        "Invalid home-relative image path.",
-                        false,
-                    )
-                })?)
+            if !is_file_url && candidate_str.starts_with("~/") {
+                resolve_tilde_raster(candidate_str)?
             } else {
-                None
-            };
-            let resolved_candidate = expanded_home.as_deref().unwrap_or(candidate_str);
-            let candidate_is_absolute =
-                is_file_url || std::path::Path::new(resolved_candidate).is_absolute();
-            if !candidate_is_absolute {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "topic_no_bound_project",
-                    "Topic has no bound project. Bind a project first.",
-                    false,
-                ));
+                if !is_absolute {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "topic_no_bound_project",
+                        "Topic has no bound project. Bind a project first.",
+                        false,
+                    ));
+                }
+                let normalized = validate_absolute_local_path(candidate_str)?;
+                if internal_ctx.is_internal(&normalized) {
+                    return Err(server_internal_error());
+                }
+                ensure_unbound_lead_raster_image(&normalized)?;
+                let target = std::fs::canonicalize(&normalized)
+                    .map_err(|err| map_canonicalize_error(err, trimmed))?;
+                if internal_ctx.is_internal(&target) {
+                    return Err(server_internal_error());
+                }
+                ensure_unbound_lead_raster_image(&target)?;
+                target
             }
-            let normalized = validate_absolute_local_path(resolved_candidate)?;
-            if internal_ctx.is_internal(&normalized) {
-                return Err(server_internal_error());
-            }
-            ensure_unbound_lead_raster_image(&normalized)?;
-            let target = std::fs::canonicalize(&normalized)
-                .map_err(|err| map_canonicalize_error(err, trimmed))?;
-            if internal_ctx.is_internal(&target) {
-                return Err(server_internal_error());
-            }
-            ensure_unbound_lead_raster_image(&target)?;
-            target
         }
         RawFileAccess::Workspace { root } => {
-            if is_absolute {
+            if !is_file_url && candidate_str.starts_with("~/") {
+                resolve_tilde_raster(candidate_str)?
+            } else if is_absolute {
                 // Absolute local paths outside workspaceRoot are allowed read-only,
                 // excluding UNC/network paths, `..` traversal, and server-internal files.
                 let normalized = validate_absolute_local_path(candidate_str)?;

@@ -619,7 +619,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   effect(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    const scope = `${envId ?? ""}:${threadId ?? ""}`;
+    const projectId = effectiveProjectId();
+    const unbound = needsBoundProject();
+    const scope = `${envId ?? ""}:${threadId ?? ""}:${projectId ?? ""}`;
     if (scope === lastThreadScope) return;
     lastThreadScope = scope;
     previousBranch = undefined;
@@ -627,7 +629,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     linkedPullRequests.set([]);
     resetUiState();
     untracked(() => {
-      if (envId !== null && threadId !== null) {
+      if (envId !== null && threadId !== null && !unbound) {
         void refreshPullRequest(false);
         void loadLinkedPullRequests();
       }

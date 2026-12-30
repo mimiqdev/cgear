@@ -502,7 +502,9 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const threadId = props.registry.activeThreadId();
     const envId = props.registry.activeEnvironmentId();
-    const scope = JSON.stringify([envId, threadId]);
+    const projectId = effectiveProjectId();
+    const unbound = needsBoundProject();
+    const scope = JSON.stringify([envId, threadId, projectId]);
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
       clearTitleClickTimer();
@@ -522,11 +524,12 @@ export function ChatHeader(props: ChatHeaderProps) {
         resetPrUiState();
         resetMergeForkState();
       });
-      if (envId !== null && threadId !== null) {
+      if (envId !== null && threadId !== null && !unbound) {
         const timer = setTimeout(() => {
           if (
             props.registry.activeEnvironmentId() === envId &&
-            props.registry.activeThreadId() === threadId
+            props.registry.activeThreadId() === threadId &&
+            effectiveProjectId() === projectId
           ) {
             void refreshPullRequest(false);
           }
@@ -541,7 +544,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const env = props.registry.activeEnvironmentId();
     const tid = props.registry.activeThreadId();
     const streams = store()?.pullRequestStreams;
-    if (!streams || !env || !tid || lifecycle() === "background" || !remoteAvailable()) return;
+    if (!streams || !env || !tid || needsBoundProject() || lifecycle() === "background" || !remoteAvailable()) return;
     cleanup(streams.watch(tid, snapshot => {
       if (snapshot) props.registry.applyPullRequestStatus(env, tid, snapshot);
     }));
@@ -568,6 +571,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const scriptThreadScope = computed(() => JSON.stringify([
     props.registry.activeEnvironmentId(),
     props.registry.activeThreadId(),
+    effectiveProjectId(),
     activeThread()?.workspace?.rootPath ?? null,
   ]));
   const scriptsScope = computed(() => JSON.stringify([scriptThreadScope(), scriptsRefresh()]));
@@ -1657,7 +1661,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-edit-${script().id}`}
                       accessibilityLabel={`Edit ${script().name}`}
-                      disabled={scriptsSaving()}
+                      disabled={scriptsSaving() || needsBoundProject()}
                       onSelect={() => openEditScriptEditor(script())}
                       class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
                     >
@@ -1682,7 +1686,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-import-${script().id}`}
                       accessibilityLabel={`Import ${script().name}`}
-                      disabled={scriptsSaving()}
+                      disabled={scriptsSaving() || needsBoundProject()}
                       onSelect={() => void importRepositoryScript(script())}
                       class="h-auto gap-2 rounded-sm px-2 py-1.5"
                     >
@@ -1706,7 +1710,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               <DropdownMenuItem
                 testID="project-script-add"
                 accessibilityLabel="Add project script"
-                disabled={scriptsSaving()}
+                disabled={scriptsSaving() || needsBoundProject()}
                 onSelect={openAddScriptEditor}
                 class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
               >

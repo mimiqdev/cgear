@@ -83,6 +83,7 @@ export function FilesTab(props: FilesTabProps) {
   let lastRequestedPath: string | null = null;
   let sessionEnv = "";
   let sessionTid = "";
+  let sessionProjectId: string | null = null;
   let sessionNeedsBoundProject = false;
 
   const isCurrentContext = (env: string, tid: string, epoch: number) =>
@@ -130,15 +131,20 @@ export function FilesTab(props: FilesTabProps) {
   // thread (#178).
   const rememberCurrentView = () => {
     if (sessionEnv === "" || sessionTid === "" || sessionNeedsBoundProject) return;
-    rememberFilesViewState(sessionEnv, sessionTid, {
-      ...tree.snapshotViewState(),
-      ...search.snapshotViewState(),
-    });
+    rememberFilesViewState(
+      sessionEnv,
+      sessionTid,
+      {
+        ...tree.snapshotViewState(),
+        ...search.snapshotViewState(),
+      },
+      sessionProjectId,
+    );
   };
 
   /** Reapplies the saved tree and search intent, then fetches listings and results again. */
-  const restoreView = (env: string, tid: string) => {
-    const saved = recallFilesViewState(env, tid);
+  const restoreView = (env: string, tid: string, projectId: string | null) => {
+    const saved = recallFilesViewState(env, tid, projectId);
     if (saved === null) return;
     tree.restoreView(env, tid, saved.expandedDirs, saved.selectedTreeId);
     search.restoreView(saved);
@@ -180,8 +186,9 @@ export function FilesTab(props: FilesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
+    const effectivePid = effectiveProjectId();
     const unbound = needsBoundProject();
-    const contextKey = JSON.stringify([env, tid, unbound]);
+    const contextKey = JSON.stringify([env, tid, effectivePid, unbound]);
     if (contextKey === lastContext) return;
     const focusWasEditor = editor.isEditorFocused();
     editor.captureCurrentFileState();
@@ -192,13 +199,14 @@ export function FilesTab(props: FilesTabProps) {
     tree.reset();
     search.reset();
     lastRequestedPath = null;
-    editor.beginContext(env ?? "", tid ?? "");
+    editor.beginContext(env ?? "", tid ?? "", effectivePid);
     sessionEnv = env ?? "";
     sessionTid = tid ?? "";
+    sessionProjectId = effectivePid;
     sessionNeedsBoundProject = unbound;
     if (env !== null && tid !== null && !unbound) {
       void tree.loadDirectory(env, tid, null);
-      untracked(() => restoreView(env, tid));
+      untracked(() => restoreView(env, tid, effectivePid));
       editor.restoreLastOpenedFile(env, tid, contextEpoch, {
         focusEditor: focusWasEditor,
         hasRequestedFile: () => (props.requestedFilePath ?? null) !== null,

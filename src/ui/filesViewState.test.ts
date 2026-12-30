@@ -82,3 +82,14 @@ test("Files view state evicts the least recently saved thread past the limit", (
   expect(recallFilesViewState("env-cap", "thread-new")).not.toBeNull();
   forgetFilesViewEnvironment("env-cap");
 });
+
+test("Files view state and session keys isolate by effective projectId", () => {
+  forgetFilesViewEnvironment("env-lead");
+  rememberFilesViewState("env-lead", "th-lead", viewState({ searchQuery: "repo-a" }), "proj-a");
+  rememberFilesViewState("env-lead", "th-lead", viewState({ searchQuery: "repo-b" }), "proj-b");
+
+  expect(recallFilesViewState("env-lead", "th-lead", "proj-a")?.searchQuery).toBe("repo-a");
+  expect(recallFilesViewState("env-lead", "th-lead", "proj-b")?.searchQuery).toBe("repo-b");
+  expect(recallFilesViewState("env-lead", "th-lead", "proj-c")).toBeNull();
+  forgetFilesViewEnvironment("env-lead");
+});

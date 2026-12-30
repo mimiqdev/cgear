@@ -53,8 +53,13 @@ export function emptyFilesContextState(): FilesContextState {
 export function filesContextStorageKey(
   environmentId: string,
   threadId: string,
+  projectId?: string | null,
 ): string {
-  return `cgear.files.session.${JSON.stringify([environmentId, threadId])}`;
+  const parts =
+    projectId !== undefined && projectId !== null && projectId !== ""
+      ? [environmentId, threadId, projectId]
+      : [environmentId, threadId];
+  return `cgear.files.session.${JSON.stringify(parts)}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -219,10 +224,11 @@ export function serializeFilesContextState(
 export async function loadFilesContextState(
   environmentId: string,
   threadId: string,
+  projectId?: string | null,
 ): Promise<FilesContextState> {
   try {
     const raw = await readFileSession(
-      filesContextStorageKey(environmentId, threadId),
+      filesContextStorageKey(environmentId, threadId, projectId),
     );
     return parseFilesContextState(raw);
   } catch {
@@ -234,8 +240,9 @@ export async function saveFilesContextState(
   environmentId: string,
   threadId: string,
   state: FilesContextState,
+  projectId?: string | null,
 ): Promise<void> {
-  const key = filesContextStorageKey(environmentId, threadId);
+  const key = filesContextStorageKey(environmentId, threadId, projectId);
   const serialized = serializeFilesContextState(state);
   try {
     await writeFileSession(key, serialized);

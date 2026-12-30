@@ -768,11 +768,12 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const occupiedThread = computed(() => {
     const path = occupied()?.worktreePath;
     const source = activeThread();
-    if (!source || !path || source.workspace?.rootPath === path) return null;
+    const projectId = effectiveProjectId();
+    if (!source || !path || projectId === null || source.workspace?.rootPath === path) return null;
     const owners = threads().filter(
       (t) =>
         t.id !== source.id &&
-        t.projectId === source.projectId &&
+        t.projectId === projectId &&
         t.archivedAt === null &&
         t.workspace?.rootPath === path,
     );

@@ -46,6 +46,7 @@ import {
   parseIssueInput,
 } from "./threadIssues";
 import { UiTooltip } from "./primitives";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   cacheHitRatePercent,
   formatCompactTurnUsage,
@@ -377,9 +378,30 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
       compacting.set(false);
     }
   };
+  const activeTopic = computed(() => {
+    const s = store();
+    const tid = registry.activeThreadId();
+    if (!s || !tid) return null;
+    return s.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: registry.activeThreadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: registry.activeProjectId(),
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
   const activeProject = computed(() => {
     const s = store();
-    const projectId = activeThread()?.projectId ?? registry.activeProjectId();
+    const projectId = effectiveProjectId();
     if (!s || !projectId) return null;
     return s.projects().find((p) => p.id === projectId) ?? null;
   });
@@ -391,8 +413,10 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const showScripts = visibility().scripts;
     const envId = registry.activeEnvironmentId();
     const tid = registry.activeThreadId();
+    const _pid = effectiveProjectId();
+    const unbound = needsBoundProject();
     projectScripts.set([]);
-    if (!isOpen || !showScripts || !envId || !tid) return;
+    if (!isOpen || !showScripts || !envId || !tid || unbound) return;
     const controller = new AbortController();
     void registry
       .listProjectScripts(envId, tid, controller.signal)
@@ -413,8 +437,10 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const showBranch = visibility().branch;
     const s = store();
     const tid = registry.activeThreadId();
+    const _pid = effectiveProjectId();
+    const unbound = needsBoundProject();
     liveBranch.set(null);
-    if (!isOpen || !showBranch || !s || !tid) return;
+    if (!isOpen || !showBranch || !s || !tid || unbound) return;
     const release = untracked(() =>
       s.vcsBranchStreams.watch(tid, (snapshot) => {
         liveBranch.set(snapshot);
@@ -430,8 +456,10 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const showChanges = visibility().changes;
     const s = store();
     const tid = registry.activeThreadId();
+    const _pid = effectiveProjectId();
+    const unbound = needsBoundProject();
     liveStatus.set(null);
-    if (!isOpen || !showChanges || !s || !tid) return;
+    if (!isOpen || !showChanges || !s || !tid || unbound) return;
     const release = untracked(() =>
       s.vcsStatusStreams.watch(tid, (snapshot) => {
         liveStatus.set(snapshot);
@@ -448,7 +476,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const showAutomations = visibility().automations;
     const envId = registry.activeEnvironmentId();
     const tid = registry.activeThreadId();
-    const pid = activeThread()?.projectId ?? registry.activeProjectId();
+    const pid = effectiveProjectId();
     const seq = ++scheduleRequestSeq;
     scheduledTasks.set([]);
     if (!isOpen || !showAutomations || !envId || !tid) return;

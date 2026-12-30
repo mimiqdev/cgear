@@ -2119,10 +2119,6 @@ export class ClientRegistry {
   }
 
   applyPullRequestStatus(environmentId: EnvironmentId, threadId: ThreadId, snapshot: ThreadPullRequestSnapshot) {
-    const connection = this.connections.get(environmentId);
-    if (connection !== undefined && connection.store.getTopicByLeadThreadId(threadId) !== null) {
-      return;
-    }
     const key = JSON.stringify([environmentId, threadId]);
     const current = this.getThreadPullRequest(environmentId, threadId);
     // A checkout clears this slot until its new HTTP read returns. Never replay the old branch.
@@ -2151,8 +2147,7 @@ export class ClientRegistry {
     if (
       !signal?.aborted &&
       this.prReads.get(key) === read &&
-      this.connections.get(environmentId) === connection &&
-      connection.store.getTopicByLeadThreadId(threadId) === null
+      this.connections.get(environmentId) === connection
     ) {
       const current = this.getThreadPullRequest(environmentId, threadId);
       if (current && Date.parse(current.fetchedAt) > Date.parse(snapshot.fetchedAt)) return current;
