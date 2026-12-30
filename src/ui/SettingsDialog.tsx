@@ -74,6 +74,7 @@ import type { KeybindingsStore } from "./keybindings";
 import type { VimModeStore } from "./vimMode";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { EnvironmentsSessionsSection } from "./EnvironmentsSessionsSection";
+import { isSessionInactive } from "./sessionsUiLogic";
 import { HostResourcesCard } from "./HostResourcesCard";
 import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
@@ -1148,8 +1149,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
         return providers().length > 0 ? String(providers().length) : null;
       case "mcp":
         return mcpServers().length > 0 ? String(mcpServers().length) : null;
-      case "environments":
-        return sessions().length > 0 ? String(sessions().length) : null;
+      case "environments": {
+        const activeCount = sessions().filter((entry) => !isSessionInactive(entry)).length;
+        return activeCount > 0 ? String(activeCount) : null;
+      }
       case "scheduler":
         return scheduledTasks.tasks().length > 0 ? String(scheduledTasks.tasks().length) : null;
       case "general":

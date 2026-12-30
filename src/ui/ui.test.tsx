@@ -97,6 +97,21 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
     );
     expect(app.texts("id:pairing-summary").join(" ")).toContain("E2E key pinned");
 
+    // Pasting a payload without serverPublicKey clears the previously pinned key.
+    await app.clear("id:pairing-code");
+    await app.type(
+      "id:pairing-code",
+      JSON.stringify({
+        code: "invite-no-key",
+        host: "10.0.0.9",
+        port: 7321,
+      }),
+    );
+    await app.waitUntil(() =>
+      app.texts("id:pairing-summary").join(" ").includes("10.0.0.9:7321"),
+    );
+    expect(app.texts("id:pairing-summary").join(" ")).not.toContain("E2E key pinned");
+
     // Loopback shortcut resets the target to 127.0.0.1:7319.
     await app.press("id:pairing-use-loopback");
     await app.waitUntil(() =>

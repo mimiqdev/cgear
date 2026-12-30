@@ -50,6 +50,13 @@ describe("EnvironmentsSessionsSection", () => {
       // Header count stays active-only (4).
       expect(app.texts()).toContain("Authorized Sessions (4)");
 
+      // Collapsing, refreshing active-only, then re-expanding history reloads ?includeRevoked=true.
+      await app.press("id:settings-sessions-history-toggle");
+      await app.press("id:settings-sessions-refresh");
+      await app.press("id:settings-sessions-history-toggle");
+      await app.waitUntil(() => app.texts("id:fixture-history-fetches")[0] === "2");
+      await app.waitFor("id:settings-session-history-sess-revoked-1");
+
       // Clear history confirms and calls purgeRevokedSessions.
       await app.press("id:settings-sessions-clear-history");
       await app.waitFor("id:settings-sessions-clear-history-confirm");

@@ -139,7 +139,6 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   effect(() => {
     const invite = generatedInvite();
     if (!props.open || invite === null) return;
-    nowMs.set(Date.now());
     const timer = setInterval(() => {
       nowMs.set(Date.now());
     }, 1000);
@@ -315,6 +314,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   const toggleHistory = (open: boolean) => {
     historyOpen.set(open);
     confirmingPurge.set(false);
+    nowMs.set(Date.now());
     const envId = props.activeEnvironmentId;
     if (open && envId !== null && historyLoadedEnvId() !== envId) {
       historyLoadedEnvId.set(envId);
@@ -354,47 +354,52 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     () => sessionsActionError() ?? props.sessionsError,
   );
 
-  const renderSessionRow = (entry: AuthorizedSessionInfo, showDivider: boolean) => {
-    const isSelf = () => entry.sessionId === props.currentSessionId;
-    const isRevoking = () => revokingSessionId() === entry.sessionId;
-    const isConfirming = () => confirmingSessionId() === entry.sessionId;
+  const renderSessionRow = (
+    entry: () => AuthorizedSessionInfo,
+    showDivider: boolean,
+  ) => {
+    const isSelf = () => entry().sessionId === props.currentSessionId;
+    const isRevoking = () => revokingSessionId() === entry().sessionId;
+    const isConfirming = () => confirmingSessionId() === entry().sessionId;
     const metaParts = () => {
-      const parts = [runtimeModeLabel(entry.maxRuntimeMode)];
-      const deviceMeta = formatDeviceMetaLabel(entry);
+      const current = entry();
+      const parts = [runtimeModeLabel(current.maxRuntimeMode)];
+      const deviceMeta = formatDeviceMetaLabel(current);
       if (deviceMeta !== null) parts.push(deviceMeta);
       parts.push(
-        entry.lastSeenAt !== null
-          ? `Last seen ${formatRelativeTime(entry.lastSeenAt, nowMs())}`
+        current.lastSeenAt !== null
+          ? `Last seen ${formatRelativeTime(current.lastSeenAt, nowMs())}`
           : "Never seen",
       );
-      parts.push(`Created ${formatRelativeTime(entry.createdAt, nowMs())}`);
+      parts.push(`Created ${formatRelativeTime(current.createdAt, nowMs())}`);
       return parts.join(" · ");
     };
     const exactTooltipLines = () => {
+      const current = entry();
       const lines = [
-        `Created: ${formatTimestamp(entry.createdAt)}`,
-        `Last seen: ${entry.lastSeenAt !== null ? formatTimestamp(entry.lastSeenAt) : "Never"}`,
+        `Created: ${formatTimestamp(current.createdAt)}`,
+        `Last seen: ${current.lastSeenAt !== null ? formatTimestamp(current.lastSeenAt) : "Never"}`,
       ];
-      if (entry.expiresAt) lines.push(`Expires: ${formatTimestamp(entry.expiresAt)}`);
+      if (current.expiresAt) lines.push(`Expires: ${formatTimestamp(current.expiresAt)}`);
       return lines;
     };
 
     return (
       <View
-        testID={`settings-session-row-${entry.sessionId}`}
+        testID={`settings-session-row-${entry().sessionId}`}
         class="flex-row items-center gap-3 px-6 py-3.5"
         classList={{ "border-t border-border/60": showDivider }}
       >
         <View class="size-8 shrink-0 items-center justify-center rounded-md bg-muted/60">
           <UiIcon
-            name={deviceIconForSession(entry)}
+            name={deviceIconForSession(entry())}
             class="size-4 shrink-0 tint-muted-foreground"
           />
         </View>
         <View class="flex-1 min-w-0 gap-0.5">
           <View class="flex-row flex-wrap items-center gap-2">
             <Text class="text-sm font-medium text-foreground truncate">
-              {entry.label}
+              {entry().label}
             </Text>
             <If when={isSelf()}>
               <Badge label="This device" variant="secondary" />
@@ -413,7 +418,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                 </View>
               }
             />
-            <If when={entry.scopes.length > 0}>
+            <If when={entry().scopes.length > 0}>
               <Popover
                 side="bottom"
                 align="start"
@@ -421,12 +426,12 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                   <HoverView
                     role="button"
                     focusable
-                    testID={`settings-session-scopes-${entry.sessionId}`}
-                    accessibilityLabel={`Show scopes for ${entry.label}`}
+                    testID={`settings-session-scopes-${entry().sessionId}`}
+                    accessibilityLabel={`Show scopes for ${entry().label}`}
                     class="flex-row items-center gap-0.5 rounded px-1 py-0.5 text-muted-foreground hover:bg-accent/70 hover:text-foreground"
                   >
                     <Text class="text-xs text-current">
-                      {formatScopeCountLabel(entry.scopes)}
+                      {formatScopeCountLabel(entry().scopes)}
                     </Text>
                     <UiIcon name="chevronRight" class="size-3 shrink-0 text-current" />
                   </HoverView>
@@ -437,7 +442,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     Authorized scopes
                   </Text>
                   <View class="gap-1">
-                    <Each of={entry.scopes} key={(scope) => scope}>
+                    <Each of={entry().scopes} key={(scope) => scope}>
                       {(scope) => (
                         <Text class="font-mono text-xs text-muted-foreground select-text">
                           {scope()}
@@ -464,11 +469,11 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     <UiIcon name="logOut" class="size-3.5 shrink-0 text-current" />
                   ) : undefined
                 }
-                onPress={() => confirmingSessionId.set(entry.sessionId)}
+                onPress={() => confirmingSessionId.set(entry().sessionId)}
                 testID={
                   isSelf()
-                    ? `settings-session-signout-${entry.sessionId}`
-                    : `settings-session-revoke-${entry.sessionId}`
+                    ? `settings-session-signout-${entry().sessionId}`
+                    : `settings-session-revoke-${entry().sessionId}`
                 }
                 class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} ${
                   isSelf() ? "" : "hover:text-red-600 dark:hover:text-red-400"
@@ -482,8 +487,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
               label={isSelf() ? "Confirm sign out" : "Confirm revoke"}
               disabled={revokingSessionId() !== null}
               leading={isRevoking() ? <Spinner class="size-3" /> : undefined}
-              onPress={() => void revokeSession(entry)}
-              testID={`settings-session-confirm-${entry.sessionId}`}
+              onPress={() => void revokeSession(entry())}
+              testID={`settings-session-confirm-${entry().sessionId}`}
               style={MECHA_CHAMFER_STYLE}
               class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
             />
@@ -927,6 +932,10 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                     onPress={() => {
                       const envId = props.activeEnvironmentId;
                       if (envId !== null) {
+                        nowMs.set(Date.now());
+                        if (!historyOpen()) {
+                          historyLoadedEnvId.set(null);
+                        }
                         props.onRefreshSessions(
                           envId,
                           historyOpen() ? { includeRevoked: true } : undefined,
@@ -966,7 +975,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                       </Text>
                     </View>
                     <Each of={partitioned().devices} key={(entry) => entry.sessionId}>
-                      {(entry, index) => renderSessionRow(entry(), index() > 0)}
+                      {(entry, index) => renderSessionRow(entry, index() > 0)}
                     </Each>
                   </View>
                 </If>
@@ -982,7 +991,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                       </Text>
                     </View>
                     <Each of={partitioned().peerLinks} key={(entry) => entry.sessionId}>
-                      {(entry, index) => renderSessionRow(entry(), index() > 0)}
+                      {(entry, index) => renderSessionRow(entry, index() > 0)}
                     </Each>
                   </View>
                 </If>

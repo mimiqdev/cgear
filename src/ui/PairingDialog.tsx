@@ -392,7 +392,9 @@ export function PairingDialog(props: PairingDialogProps) {
     }
 
     const brokeredTarget = selectedBrokeredTarget();
-    const useBrokered = brokeredTarget !== null && canBrokerSelectedTarget();
+    const hasManualInput = peerManualOpen() || peerCode().trim() !== "";
+    const useBrokered =
+      brokeredTarget !== null && canBrokerSelectedTarget() && !hasManualInput;
 
     if (!useBrokered && !peerManualOpen()) {
       peerManualOpen.set(true);
@@ -435,7 +437,7 @@ export function PairingDialog(props: PairingDialogProps) {
         maxRuntimeMode: peerMode(),
         ...(peerUseTls() ? { useTls: true } : {}),
         ...(labelValue !== "" ? { label: labelValue } : {}),
-        ...(brokeredTarget !== null
+        ...(brokeredTarget !== null && !peerManualOpen()
           ? { expectedEnvironmentId: brokeredTarget.environmentId }
           : {}),
       });
@@ -517,7 +519,7 @@ export function PairingDialog(props: PairingDialogProps) {
     if (parsed.port !== undefined) port.set(String(parsed.port));
     if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
     if (parsed.code !== undefined) code.set(parsed.code);
-    if (parsed.serverPublicKey !== undefined) serverPublicKey.set(parsed.serverPublicKey);
+    serverPublicKey.set(parsed.serverPublicKey ?? "");
     parsedFromPayload.set(true);
     error.set(null);
     return true;
@@ -537,6 +539,8 @@ export function PairingDialog(props: PairingDialogProps) {
     port.set(String(saved.port));
     useTls.set(saved.useTls);
     code.set("");
+    serverPublicKey.set("");
+    parsedFromPayload.set(false);
     manualOpen.set(true);
     error.set(null);
     section.set("pair");
@@ -1142,7 +1146,9 @@ export function PairingDialog(props: PairingDialogProps) {
 
                   <If
                     when={
-                      selectedBrokeredTarget() !== null && canBrokerSelectedTarget()
+                      selectedBrokeredTarget() !== null &&
+                      canBrokerSelectedTarget() &&
+                      !peerManualOpen()
                     }
                   >
                     <Text class="text-xs text-muted-foreground">
