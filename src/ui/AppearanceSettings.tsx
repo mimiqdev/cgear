@@ -438,7 +438,8 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       {/* Save error with Retry */}
       <If when={props.state.error}>
         {(error) => (
-          <Alert variant="destructive" icon="octagon-x">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <View class="flex-row items-center justify-between gap-3">
               <AlertDescription description={error()} class="flex-1" />
               <If when={props.state.failedTheme !== null}>

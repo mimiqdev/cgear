@@ -4,6 +4,7 @@ import { Alert, AlertDescription, AlertTitle, Badge, Button } from "nsh-shadcn";
 import type { LimitRecoveryState } from "../contracts";
 import { describeError } from "./logic";
 import { computeUsageLimitRecoveryBannerState } from "./usageLimitRecoveryLogic";
+import { UiIcon } from "./icons";
 
 export interface UsageLimitRecoveryBannerProps {
   recovery: LimitRecoveryState;
@@ -54,9 +55,9 @@ export function UsageLimitRecoveryBanner(props: UsageLimitRecoveryBannerProps) {
     <Alert
       role="status"
       testID="timeline-limit-recovery-banner"
-      icon="clock"
-      class="mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
+      class="grid-cols-[1rem_1fr] gap-x-3 mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
     >
+      <UiIcon name="clock" class="size-4 shrink-0 translate-y-0.5 text-current" />
       <View class="col-start-2 flex-row flex-wrap items-center gap-1.5">
         <AlertTitle
           title={state().title}

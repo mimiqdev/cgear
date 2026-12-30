@@ -390,7 +390,12 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
       {/* Error notices */}
       <If when={fetchError() !== null}>
         <View class="shrink-0 px-4 pt-3">
-          <Alert variant="destructive" icon="circle-alert" testID="pull-requests-error">
+          <Alert
+            variant="destructive"
+            testID="pull-requests-error"
+            class="grid-cols-[1rem_1fr] gap-x-3"
+          >
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={fetchError() ?? ""} class="text-xs" />
           </Alert>
         </View>
@@ -398,7 +403,8 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
 
       <If when={projectErrorsSummary() !== null}>
         <View class="shrink-0 px-4 pt-3">
-          <Alert icon="triangle-alert" testID="pull-requests-partial-errors">
+          <Alert testID="pull-requests-partial-errors" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={projectErrorsSummary() ?? ""} class="text-xs text-muted-foreground" />
           </Alert>
         </View>

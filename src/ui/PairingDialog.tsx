@@ -549,15 +549,14 @@ export function PairingDialog(props: PairingDialogProps) {
               }
             />
           </DialogHeader>
-          <Button
+          <HoverButton
             variant="ghost"
             size="icon-sm"
-            icon="x"
             accessibilityLabel="Close pairing dialog"
             onPress={() => props.onOpenChange(false)}
             testID="pairing-close"
             class="absolute top-3.5 right-4 text-muted-foreground hover:text-foreground"
-          />
+          ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
         </View>
 
         <View class="px-5">
@@ -684,7 +683,8 @@ export function PairingDialog(props: PairingDialogProps) {
             </FieldGroup>
 
             <If when={error() !== null}>
-              <Alert variant="destructive" icon="circle-alert">
+              <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription description={error()} />
               </Alert>
             </If>
@@ -735,7 +735,7 @@ export function PairingDialog(props: PairingDialogProps) {
               >
                 <Empty class="gap-2 rounded-lg border border-dashed border-border p-4 md:p-4">
                   <EmptyHeader class="gap-1.5">
-                    <EmptyMedia variant="icon" icon="cloud" class="mb-0" />
+                    <EmptyMedia variant="icon" class="mb-0"><UiIcon name="cloud" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                     <EmptyTitle title="No servers paired yet" />
                     <EmptyDescription description="Use loopback or enter the host address and invite code above." />
                   </EmptyHeader>
@@ -776,20 +776,22 @@ export function PairingDialog(props: PairingDialogProps) {
               </View>
 
               <If when={peerLinksError() !== null}>
-                <Alert variant="destructive" icon="circle-alert">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={peerLinksError()} />
                 </Alert>
               </If>
               <If when={peerError() !== null}>
-                <Alert variant="destructive" icon="circle-alert">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={peerError()} />
                 </Alert>
               </If>
               <If when={peerWarning() !== null}>
                 <Alert
-                  icon="triangle-alert"
-                  class="border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100"
+                  class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100"
                 >
+                  <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={peerWarning()}
                     class="text-amber-800 dark:text-amber-200"
@@ -798,9 +800,9 @@ export function PairingDialog(props: PairingDialogProps) {
               </If>
               <If when={peerSuccess() !== null}>
                 <Alert
-                  icon="circle-check"
-                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
+                  class="grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
                 >
+                  <UiIcon name="checkCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={peerSuccess()}
                     class="text-emerald-800 dark:text-emerald-200"
@@ -1214,9 +1216,9 @@ function EnvironmentRow(props: EnvironmentRowProps) {
 
         <If when={connectionState() === "auth_error"}>
           <Alert
-            icon="triangle-alert"
-            class="border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100 py-2"
+            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100 py-2"
           >
+            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description="This device session was rejected or revoked. Forget the server and pair again with a fresh invite code."
               class="text-xs text-amber-800 dark:text-amber-200"
@@ -1245,7 +1247,8 @@ function EnvironmentRow(props: EnvironmentRowProps) {
         </View>
 
         <If when={rowError() !== null}>
-          <Alert variant="destructive" icon="circle-alert" class="py-2">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={rowError()} class="text-xs" />
           </Alert>
         </If>

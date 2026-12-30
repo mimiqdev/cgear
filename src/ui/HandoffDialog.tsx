@@ -39,6 +39,7 @@ import {
   handoffStatusMeta,
   shortCommit,
 } from "./logic";
+import { HoverButton, UiIcon } from "./icons";
 
 function statusBadgeStyle(tone: ReturnType<typeof handoffStatusMeta>["tone"]): {
   variant: "default" | "secondary" | "destructive" | "outline";
@@ -770,15 +771,14 @@ export function HandoffDialog(props: HandoffDialogProps) {
             <DialogTitle text="Handoff thread" />
             <DialogDescription text="Move execution of this thread to another paired environment. The source copy stays intact until released." />
           </DialogHeader>
-          <Button
+          <HoverButton
             variant="ghost"
             size="icon-sm"
-            icon="x"
             accessibilityLabel="Close handoff dialog"
             onPress={() => props.onOpenChange(false)}
             testID="handoff-close"
             class="absolute top-4 right-4 text-muted-foreground hover:text-foreground"
-          />
+          ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
         </View>
 
         <Separator />
@@ -891,7 +891,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
                 </If>
                 <If when={adoptError() !== null}>
                   <View testID="handoff-adopt-error">
-                    <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                    <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                      <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                       <AlertDescription description={adoptError()} class="text-xs" />
                     </Alert>
                   </View>
@@ -903,9 +904,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
           <If when={adoptSuccess() && !isOriginFenced()}>
             <View testID="handoff-adopt-success">
               <Alert
-                icon="circle-check"
-                class="border-emerald-500/30 bg-emerald-500/10 py-2.5 text-emerald-900 dark:text-emerald-100"
+                class="grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 py-2.5 text-emerald-900 dark:text-emerald-100"
               >
+                <UiIcon name="checkCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription
                   description="This thread is now a normal thread and can be handed off again."
                   class="text-xs text-emerald-800 dark:text-emerald-200"
@@ -951,9 +952,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
                     <If when={record().status === "released"}>
                       <Alert
                         testID="handoff-readonly-banner"
-                        icon="triangle-alert"
-                        class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                        class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
                       >
+                        <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                         <AlertDescription
                           description={
                             isUnknownHandoffResult(record())
@@ -1059,7 +1060,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
           </If>
 
           <If when={actionError() !== null}>
-            <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={actionError()} class="text-xs" />
             </Alert>
           </If>
@@ -1088,7 +1090,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   />
                 </View>
                 <If when={linksError() !== null}>
-                  <Alert variant="destructive" icon="circle-alert" class="py-2">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={linksError()} class="text-xs" />
                   </Alert>
                 </If>
@@ -1143,7 +1146,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   </Text>
                 </View>
                 <If when={previewError() !== null}>
-                  <Alert variant="destructive" icon="circle-alert" class="py-2 mt-1">
+                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2 mt-1">
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                     <AlertDescription description={previewError()} class="text-xs" />
                   </Alert>
                 </If>
@@ -1193,11 +1197,12 @@ export function HandoffDialog(props: HandoffDialogProps) {
                             </Text>
                             <View class="flex-row flex-wrap items-center gap-2">
                               <Badge
-                                label={source().branch ?? "detached"}
                                 variant="outline"
-                                icon="git-branch"
                                 class="border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                              />
+                              >
+                                <UiIcon name="gitBranch" class="size-3 shrink-0 text-current" />
+                                <Text>{source().branch ?? "detached"}</Text>
+                              </Badge>
                               <Text class="text-xs text-muted-foreground">
                                 {`HEAD ${shortCommit(source().headCommit)}`}
                               </Text>
@@ -1238,9 +1243,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
 
               <If when={bundleTooLarge()}>
                 <Alert
-                  icon="triangle-alert"
-                  class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                  class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
                 >
+                  <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription
                     description={`Estimated workspace bundle (${bundleEstimateLabel()}) exceeds the 50 MiB handoff limit. Choose conversation-only or reduce workspace size.`}
                     class="text-xs text-amber-800 dark:text-amber-200"
@@ -1278,13 +1283,16 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   </Text>
                 </If>
                 <Alert
-                  icon={mode() === "conversation-only" ? "triangle-alert" : "info"}
                   class={
                     mode() === "conversation-only"
-                      ? "border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
-                      : "border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
+                      ? "grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                      : "grid-cols-[1rem_1fr] gap-x-3 border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
                   }
                 >
+                  <UiIcon
+                    name={mode() === "conversation-only" ? "alertTriangle" : "info"}
+                    class="size-4 shrink-0 translate-y-0.5 text-current"
+                  />
                   <AlertDescription
                     description={
                       mode() === "conversation-only"

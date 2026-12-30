@@ -230,7 +230,8 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
 
         <CardContent class="gap-3">
           <If when={loadError() !== null}>
-            <Alert variant="destructive" icon="circle-alert">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={loadError() ?? ""} />
             </Alert>
           </If>
@@ -414,15 +415,14 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
                   class={SHADCN_MASKED_INPUT_CLASS}
                   testID="secret-dialog-value"
                 />
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-sm"
-                  icon={formRevealed() ? "eye-off" : "eye"}
                   disabled={formSaving()}
                   accessibilityLabel={formRevealed() ? "Hide secret value" : "Show secret value"}
                   onPress={() => formRevealed.update((v) => !v)}
                   testID="secret-dialog-toggle-value"
-                />
+                ><UiIcon name={formRevealed() ? "eyeOff" : "eye"} class="size-3.5 shrink-0 text-current" /></HoverButton>
               </View>
             </View>
 
@@ -439,7 +439,8 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
             </View>
 
             <If when={formError() !== null}>
-              <Alert variant="destructive" icon="circle-alert">
+              <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription description={formError() ?? ""} />
               </Alert>
             </If>

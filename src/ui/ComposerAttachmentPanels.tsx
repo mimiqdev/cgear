@@ -4,7 +4,6 @@ import { Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Attachment,
-  AttachmentAction,
   AttachmentActions,
   AttachmentContent,
   AttachmentDescription,
@@ -29,7 +28,7 @@ import {
   toAttachmentState,
   type ComposerAttachmentsController,
 } from "./composerAttachmentsController";
-import { UiIcon, UiIconButton } from "./icons";
+import { HoverButton, UiIcon, UiIconButton } from "./icons";
 import { formatBytes } from "./logic";
 import {
   COMPACT_TABS_LIST_CLASS,
@@ -236,20 +235,26 @@ export function ComposerAttachmentsStrip(props: ComposerAttachmentsStripProps) {
                     </AttachmentContent>
                     <AttachmentActions>
                       <If when={props.controller.attachmentStatuses()[item().id]?.status === "failed"}>
-                        <AttachmentAction
-                          icon="refresh-cw"
+                        <HoverButton
+                          variant="ghost"
+                          size="icon-xs"
                           accessibilityLabel={`Retry upload for ${item().name}`}
                           onPress={() => props.controller.retryAttachmentUpload(item().id)}
                           class={props.cgearAttachmentActionClass}
                           testID={`composer-retry-attachment-${item().id}`}
-                        />
+                        >
+                          <UiIcon name="refresh" class="size-3 shrink-0 text-current" />
+                        </HoverButton>
                       </If>
-                      <AttachmentAction
-                        icon="x"
+                      <HoverButton
+                        variant="ghost"
+                        size="icon-xs"
                         accessibilityLabel={`Remove ${item().name}`}
                         onPress={() => props.controller.removeAttachment(item().id)}
                         class={props.cgearAttachmentActionClass}
-                      />
+                      >
+                        <UiIcon name="x" class="size-3 shrink-0 text-current" />
+                      </HoverButton>
                     </AttachmentActions>
                     <AttachmentTrigger
                       accessibilityLabel={`Preview ${item().name}`}
@@ -272,13 +277,13 @@ export function ComposerAttachmentsStrip(props: ComposerAttachmentsStripProps) {
                 >
                   <AttachmentMedia
                     variant="icon"
-                    icon={
-                      props.controller.attachmentStatuses()[item().id]?.status === "failed"
-                        ? "circle-alert"
-                        : null
-                    }
                     class={props.cgearAttachmentMediaClass}
                   >
+                    <If
+                      when={props.controller.attachmentStatuses()[item().id]?.status === "failed"}
+                    >
+                      <UiIcon name="alertCircle" class="size-3.5 shrink-0 text-destructive" />
+                    </If>
                     <If
                       when={props.controller.attachmentStatuses()[item().id]?.status === "uploading"}
                     >
@@ -314,20 +319,26 @@ export function ComposerAttachmentsStrip(props: ComposerAttachmentsStripProps) {
                   </AttachmentContent>
                   <AttachmentActions>
                     <If when={props.controller.attachmentStatuses()[item().id]?.status === "failed"}>
-                      <AttachmentAction
-                        icon="refresh-cw"
+                      <HoverButton
+                        variant="ghost"
+                        size="icon-xs"
                         accessibilityLabel={`Retry upload for ${item().name}`}
                         onPress={() => props.controller.retryAttachmentUpload(item().id)}
                         class={props.cgearAttachmentActionClass}
                         testID={`composer-retry-attachment-${item().id}`}
-                      />
+                      >
+                        <UiIcon name="refresh" class="size-3 shrink-0 text-current" />
+                      </HoverButton>
                     </If>
-                    <AttachmentAction
-                      icon="x"
+                    <HoverButton
+                      variant="ghost"
+                      size="icon-xs"
                       accessibilityLabel={`Remove ${item().name}`}
                       onPress={() => props.controller.removeAttachment(item().id)}
                       class={props.cgearAttachmentActionClass}
-                    />
+                    >
+                      <UiIcon name="x" class="size-3 shrink-0 text-current" />
+                    </HoverButton>
                   </AttachmentActions>
                   <AttachmentTrigger
                     accessibilityLabel={`Preview ${item().name}`}

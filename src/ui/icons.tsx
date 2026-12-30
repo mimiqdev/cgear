@@ -6,14 +6,18 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
+  ArrowRight,
   ArrowUp,
   ArrowUpDown,
+  ArrowUpRight,
   Bell,
   Bookmark,
   Bot,
   Calendar,
+  ChartPie,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   ChevronsDownUp,
@@ -23,6 +27,7 @@ import {
   CircleDot,
   CircleX,
   Clock,
+  Cloud,
   Code,
   Command,
   Copy,
@@ -37,11 +42,14 @@ import {
   FileDiff,
   FileTerminal,
   FileText,
+  FileWarning,
   Film,
   Filter,
   FlaskOff,
   Folder,
   FolderOpen,
+  Frame,
+  GalleryVerticalEnd,
   GitBranch,
   GitCommit,
   GitFork,
@@ -50,7 +58,10 @@ import {
   Globe,
   HardDrive,
   Image as KubaiImageIcon,
+  Inbox,
+  Info,
   KeyRound,
+  Keyboard,
   LineIcon,
   ListPlus,
   ListTree,
@@ -64,6 +75,7 @@ import {
   Moon,
   MoreHorizontal,
   Music,
+  OctagonX,
   Package,
   PanelRight,
   Paperclip,
@@ -103,7 +115,7 @@ import {
   X,
 } from "kubai-icons-nsh/line";
 import { Button as BaseButton } from "nsh/base";
-import { Button, DropdownMenuTrigger } from "nsh-shadcn";
+import { Button, CollapsibleTrigger, DropdownMenuTrigger } from "nsh-shadcn";
 import {
   buildRotateSpringSpec,
   firstNumericKeyframeValue,
@@ -167,12 +179,16 @@ export const ICONS = {
   archive: kubai(Archive),
   paperclip: kubai(Paperclip),
   arrowUp: kubai(ArrowUp),
+  arrowUpRight: kubai(ArrowUpRight),
   arrowLeft: kubai(ArrowLeft),
+  arrowRight: kubai(ArrowRight),
   fileDiff: kubai(FileDiff),
   checkCircle: kubai(CircleCheck),
   xCircle: kubai(CircleX),
+  octagonX: kubai(OctagonX),
   square: kubai(Square),
   chevronDown: kubai(ChevronDown),
+  chevronLeft: kubai(ChevronLeft),
   chevronRight: kubai(ChevronRight),
   check: kubai(Check),
   copy: kubai(Copy),
@@ -227,10 +243,18 @@ export const ICONS = {
   chevronsUpDown: kubai(ChevronsUpDown),
   file: kubai(File),
   fileText: kubai(FileText),
+  fileWarning: kubai(FileWarning),
+  frame: kubai(Frame),
+  galleryVerticalEnd: kubai(GalleryVerticalEnd),
   image: kubai(KubaiImageIcon),
+  inbox: kubai(Inbox),
+  info: kubai(Info),
+  keyboard: kubai(Keyboard),
   film: kubai(Film),
   music: kubai(Music),
   table: kubai(Table),
+  chartPie: kubai(ChartPie),
+  cloud: kubai(Cloud),
   slidersHorizontal: kubai(Sliders),
   alertCircle: kubai(CircleAlert),
   alertTriangle: kubai(TriangleAlert),
@@ -428,6 +452,28 @@ export function HoverDropdownMenuTrigger(props: HoverDropdownMenuTriggerProps) {
     >
       <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
     </DropdownMenuTrigger>
+  );
+}
+
+export type HoverCollapsibleTriggerProps = Parameters<typeof CollapsibleTrigger>[0];
+
+/** `nsh-shadcn` `CollapsibleTrigger` that propagates hover state to descendant `UiIcon`s. */
+export function HoverCollapsibleTrigger(props: HoverCollapsibleTriggerProps) {
+  const iconHover = createIconHover();
+  return (
+    <CollapsibleTrigger
+      {...props}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </CollapsibleTrigger>
   );
 }
 

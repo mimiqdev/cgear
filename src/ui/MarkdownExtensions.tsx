@@ -34,7 +34,7 @@ import {
 } from "nsh-shadcn";
 
 import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 import {
   computeInlineMarkdownImageSize,
@@ -229,26 +229,26 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
         </View>
         <ButtonGroup accessibilityLabel="Code block actions" class="shrink-0 items-center gap-0.5">
           <If when={meta().kind === "svg" && canPreviewSvg()}>
-            <Button
+            <HoverButton
               size="xs"
               variant={activeSvgMode() === "preview" ? "secondary" : "ghost"}
-              icon="eye"
               label="Preview"
               accessibilityLabel="Show SVG preview"
               onPress={() => svgMode.set("preview")}
               testID="markdown-svg-toggle-preview"
               class="h-6 px-2 text-xs"
-            />
-            <Button
+              leading={<UiIcon name="eye" class="size-3 shrink-0 text-current" />}
+             />
+            <HoverButton
               size="xs"
               variant={activeSvgMode() === "source" ? "secondary" : "ghost"}
-              icon="code"
               label="Source"
               accessibilityLabel="Show SVG source"
               onPress={() => svgMode.set("source")}
               testID="markdown-svg-toggle-source"
               class="h-6 px-2 text-xs"
-            />
+              leading={<UiIcon name="code" class="size-3 shrink-0 text-current" />}
+             />
           </If>
           <If when={meta().canPreviewHtml && props.onOpenHtmlPreview !== undefined}>
             <If when={controlsHovered()} else={renderPreviewButton()}>
@@ -277,9 +277,9 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <If when={meta().kind === "mermaid"}>
         <Alert
           testID="markdown-code-mermaid-notice"
-          icon="info"
-          class="rounded-none border-x-0 border-t-0 border-b border-border/40 bg-muted/25 px-2.5 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 rounded-none border-x-0 border-t-0 border-b border-border/40 bg-muted/25 px-2.5 py-1.5"
         >
+          <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={
               props.streaming
@@ -294,9 +294,9 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <If when={meta().kind === "svg" && !canPreviewSvg()}>
         <Alert
           testID="markdown-code-svg-notice"
-          icon="triangle-alert"
-          class="rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={
               props.streaming
@@ -314,9 +314,9 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <If when={meta().kind === "svg" && canPreviewSvg() && (svgPreview()?.stripped.length ?? 0) > 0}>
         <Alert
           testID="markdown-code-svg-stripped-notice"
-          icon="triangle-alert"
-          class="rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
+          class="grid-cols-[1rem_1fr] gap-x-3 rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription
             description={`Stripped active/external content (${svgPreview()!.stripped.join(", ")}); rendered as an isolated static image.`}
             class="select-none text-xs text-amber-800 dark:text-amber-200"
@@ -844,9 +844,9 @@ export function HtmlPreviewDialog(props: HtmlPreviewDialogProps) {
 
               <Alert
                 testID="html-preview-isolation-banner"
-                icon="triangle-alert"
-                class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-border/50 bg-amber-500/10 px-4 py-1.5"
+                class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 rounded-none border-x-0 border-t-0 border-b border-border/50 bg-amber-500/10 px-4 py-1.5"
               >
+                <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription
                   description={isolationSummary()}
                   class="text-xs text-amber-800 dark:text-amber-200"
@@ -888,7 +888,7 @@ export function HtmlPreviewDialog(props: HtmlPreviewDialogProps) {
                         class="w-full rounded-lg border border-border/60 bg-muted/30 px-4 py-10"
                       >
                         <EmptyHeader>
-                          <EmptyMedia variant="icon" icon="file-warning" />
+                          <EmptyMedia variant="icon"><UiIcon name="fileWarning" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                           <EmptyTitle title="No safe static content to preview" />
                           <EmptyDescription description="Active elements, scripts, styles, and external resources were removed." />
                         </EmptyHeader>

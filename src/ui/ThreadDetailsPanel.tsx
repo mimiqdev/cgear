@@ -938,7 +938,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         </View>
         <Each of={projectScripts()} key={(s) => s.id}>
           {(script) => (
-            <BaseButton
+            <HoverBaseButton
               testID={`thread-details-script-${script().id}`}
               class={compactRowClass}
               disabled={props.onRunProjectScript === undefined}
@@ -954,7 +954,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               <Text class="max-w-28 shrink-0 truncate font-mono text-xs text-muted-foreground">
                 {script().source}
               </Text>
-            </BaseButton>
+            </HoverBaseButton>
           )}
         </Each>
       </View>

@@ -2894,9 +2894,9 @@ export function Timeline(props: TimelineProps) {
 
             <If when={thread()?.status === "interrupted"}>
               <Alert
-                icon="triangle-alert"
-                class="mb-4 border-amber-500/25 bg-amber-500/10 py-2"
+                class="grid-cols-[1rem_1fr] gap-x-3 mb-4 border-amber-500/25 bg-amber-500/10 py-2"
               >
+                <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertTitle title="Run interrupted" class="text-xs font-medium text-foreground" />
                 <AlertDescription
                   description="The previous response stopped before completion. Send a message below to continue."
@@ -2914,9 +2914,9 @@ export function Timeline(props: TimelineProps) {
             >
               <Alert
                 variant="destructive"
-                icon="circle-alert"
-                class="mb-4 border-red-500/25 bg-red-500/10 py-2"
+                class="grid-cols-[1rem_1fr] gap-x-3 mb-4 border-red-500/25 bg-red-500/10 py-2"
               >
+                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription class="text-xs text-red-800 dark:text-red-200">
                   <Text class="text-xs text-red-800 dark:text-red-200 select-text">
                     {thread()?.lastError}
@@ -2979,7 +2979,7 @@ export function Timeline(props: TimelineProps) {
               <If when={onboardingCtx() === null}>
                 <Empty class="py-16">
                   <EmptyHeader>
-                    <EmptyMedia variant="icon" icon="sparkles" />
+                    <EmptyMedia variant="icon"><UiIcon name="sparkles" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                     <EmptyTitle title="No messages yet" />
                     <EmptyDescription description="Send a message below to begin. Use @ to reference workspace files." />
                   </EmptyHeader>
@@ -3220,15 +3220,14 @@ export function Timeline(props: TimelineProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="x"
                 accessibilityLabel="Dismiss quote selection"
                 onPress={dismissSelectionQuote}
                 testID="timeline-quote-dismiss"
                 class="rounded-full"
-              />
+              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Dismiss" />
@@ -3242,15 +3241,14 @@ export function Timeline(props: TimelineProps) {
             side="top"
             delayDuration={350}
             trigger={
-              <Button
+              <HoverButton
                 variant="outline"
                 size="icon-sm"
-                icon="arrow-down"
                 onPress={jumpToLatest}
                 accessibilityLabel="Jump to latest message"
                 testID="timeline-jump-latest"
                 class="size-8 rounded-full border-border/80 bg-background/95 shadow-sm"
-              />
+              ><UiIcon name="arrowDown" class="size-3.5 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Jump to latest" />
@@ -3464,15 +3462,14 @@ function DelegationNotificationRow(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="external-link"
                   accessibilityLabel={props.notification().childThreadId === null
                     ? "Open subagents" : `Open subagent thread ${props.notification().childThreadId}`}
                   onPress={props.onOpenThread}
                   testID={`timeline-delegation-open-${id()}`}
-                />
+                ><UiIcon name="externalLink" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent
@@ -3507,7 +3504,9 @@ function DelegationNotificationRow(props: {
                 >
                   {(attachment) => (
                     <Attachment size="xs" state="done" class="min-w-0">
-                      <AttachmentMedia variant="icon" icon="paperclip" />
+                      <AttachmentMedia variant="icon">
+                        <UiIcon name="paperclip" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      </AttachmentMedia>
                       <AttachmentContent>
                         <AttachmentTitle text={attachment().name} />
                       </AttachmentContent>
@@ -3876,7 +3875,7 @@ function MessageAttachments(props: {
                 state="done"
                 class="min-w-0 max-w-56 rounded-lg border-border/70 bg-background/80"
               >
-                <AttachmentMedia variant="icon" icon={null}>
+                <AttachmentMedia variant="icon">
                   <UiIcon
                     name={mediaKindIconName(
                       classifyMediaKind(att().mimeType, att().name),
@@ -4153,10 +4152,9 @@ function UserMessageRow(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="copy"
                   accessibilityLabel="Copy message"
                   onPress={() => {
                     const write = writeTextToBrowserClipboard(props.item().text);
@@ -4167,7 +4165,7 @@ function UserMessageRow(props: {
                       );
                     }
                   }}
-                />
+                ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent text="Copy message" />
@@ -4833,14 +4831,13 @@ function ToolCallRow(props: {
                             }
                           />
                         </If>
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
-                          icon="copy"
                           accessibilityLabel="Copy file path"
                           onPress={() => copySectionText(path(), "Path")}
                           class="size-5 shrink-0 rounded text-muted-foreground"
-                        />
+                        ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
                       </View>
                     );
                   }}
@@ -4855,14 +4852,13 @@ function ToolCallRow(props: {
                       ? `Command · ${presentation().commandLineCount} lines`
                       : "Command"}
                   </Text>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="copy"
                     accessibilityLabel="Copy command"
                     onPress={() => copySectionText(presentation().rawCommand!, "Command")}
                     class="size-5 rounded text-muted-foreground"
-                  />
+                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
                 </View>
                 <Scroll style={{ maxHeight: 220 }}>
                   <Text
@@ -4895,14 +4891,13 @@ function ToolCallRow(props: {
               <View class="min-w-0 gap-1" selectable>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs text-muted-foreground">Input</Text>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="copy"
                     accessibilityLabel="Copy input"
                     onPress={() => copySectionText(inputText(), "Input")}
                     class="size-5 rounded text-muted-foreground"
-                  />
+                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
                 </View>
                 <Scroll style={{ maxHeight: 220 }}>
                   <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
@@ -4915,14 +4910,13 @@ function ToolCallRow(props: {
                   <Text class="text-xs text-muted-foreground">
                     {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
                   </Text>
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
-                    icon="copy"
                     accessibilityLabel="Copy output"
                     onPress={() => copySectionText(outputText(), "Output")}
                     class="size-5 rounded text-muted-foreground"
-                  />
+                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
                 </View>
                 <Scroll
                   style={{ maxHeight: 280 }}
@@ -5043,9 +5037,9 @@ function ErrorRow(props: { item: Accessor<ErrorItem> }) {
   return (
     <Alert
       variant="destructive"
-      icon="circle-alert"
-      class="border-red-500/30 bg-red-500/10 py-2.5"
+      class="grid-cols-[1rem_1fr] gap-x-3 border-red-500/30 bg-red-500/10 py-2.5"
     >
+      <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
       <View class="col-start-2 flex-row items-center gap-2">
         <AlertTitle
           title="Error"
@@ -5092,9 +5086,9 @@ function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
       </If>
       <If when={props.item().level === "warning"}>
         <Alert
-          icon="triangle-alert"
-          class="border-amber-500/25 bg-amber-500/10 py-2"
+          class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/25 bg-amber-500/10 py-2"
         >
+          <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertTitle
             title={`Warning · ${formatClock(props.item().createdAt)}`}
             class="text-xs font-medium text-muted-foreground"
@@ -5109,9 +5103,9 @@ function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
       <If when={props.item().level === "error"}>
         <Alert
           variant="destructive"
-          icon="circle-alert"
-          class="border-red-500/25 bg-red-500/10 py-2"
+          class="grid-cols-[1rem_1fr] gap-x-3 border-red-500/25 bg-red-500/10 py-2"
         >
+          <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertTitle
             title={`System error · ${formatClock(props.item().createdAt)}`}
             class="text-xs font-medium text-red-700 dark:text-red-300"

@@ -33,7 +33,7 @@ import { parseFileLineReference } from "./filesSelection";
 import { createFilesTreeController } from "./filesTreeController";
 import { FilesTreePanel } from "./FilesTreePanel";
 import { recallFilesViewState, rememberFilesViewState } from "./filesViewState";
-import { HoverBaseButton, UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon, HoverButton } from "./icons";
 import { HtmlPreviewDialog } from "./MarkdownExtensions";
 import { isTopicLeadScratchThread } from "./topicUiLogic";
 
@@ -286,7 +286,7 @@ export function FilesTab(props: FilesTabProps) {
         >
           <Empty>
             <EmptyHeader>
-              <EmptyMedia variant="icon" icon="folder" />
+              <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No workspace files in Topic Lead" class="text-sm font-medium" />
               <EmptyDescription
                 description="Topic Lead runs in read-only coordination mode with no local code directory. Open Overview or a Worker thread to browse and edit files."
@@ -356,7 +356,8 @@ export function FilesTab(props: FilesTabProps) {
 
         <If when={!search.searchActive() && tree.rootError() !== null}>
           <View class="shrink-0 px-2 pt-2">
-            <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={tree.rootError()} />
             </Alert>
           </View>
@@ -431,10 +432,9 @@ export function FilesTab(props: FilesTabProps) {
                 onMouseLeave={() => editor.setToolbarPointerInside(false)}
                 class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
               >
-                <Button
+                <HoverButton
                   size="xs"
                   variant="ghost"
-                  icon="message-square"
                   label="Quote"
                   accessibilityLabel="Quote selection in composer"
                   disabled={editor.quoting()}
@@ -450,11 +450,11 @@ export function FilesTab(props: FilesTabProps) {
                     );
                   }}
                   testID="file-selection-quote"
-                />
-                <Button
+                  leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
+                 />
+                <HoverButton
                   size="xs"
                   variant="ghost"
-                  icon="message-square"
                   label="Comment"
                   accessibilityLabel="Comment on selection"
                   disabled={editor.quoting()}
@@ -471,7 +471,8 @@ export function FilesTab(props: FilesTabProps) {
                     });
                   }}
                   testID="file-selection-comment"
-                />
+                  leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
+                 />
               </View>
             </Overlay>
           )}

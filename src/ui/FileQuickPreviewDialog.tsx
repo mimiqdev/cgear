@@ -524,7 +524,8 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
               class="flex-1 min-h-0 items-center justify-center p-6"
             >
               <View class="w-full max-w-md flex-col gap-3">
-                <Alert variant="destructive" icon="circle-alert">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={error() ?? "Could not load file."} class="text-xs" />
                 </Alert>
                 <View class="flex-row items-center justify-end gap-2">

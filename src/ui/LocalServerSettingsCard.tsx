@@ -21,6 +21,7 @@ import {
 
 import type { LocalBackendManager, LocalBackendStatus } from "../runtime/localBackendManager";
 import type { Tone } from "./logic";
+import { UiIcon } from "./icons";
 
 function localServerStatusMeta(status: LocalBackendStatus): { label: string; tone: Tone } {
   switch (status) {
@@ -164,7 +165,8 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
 
       <CardContent class="gap-4">
         <If when={props.manager.lastError() !== null}>
-          <Alert variant="destructive" icon="octagon-x">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={props.manager.lastError() ?? ""} />
           </Alert>
         </If>

@@ -20,6 +20,7 @@ import type { PullRequestInfo, PullRequestReviewThread } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
 import { UiErrorBanner } from "./primitives";
+import { UiIcon } from "./icons";
 
 function appendUnique<T extends { id: string }>(before: T[], after: T[]): T[] {
   const byId = new Map(before.map(item => [item.id, item]));
@@ -327,7 +328,7 @@ export function PullRequestDiscussions(props: {
       <If when={!busy() && !error() && !next() && threads().length === 0}>
         <Empty class="gap-1.5 border-0 py-6">
           <EmptyHeader class="gap-1.5">
-            <EmptyMedia variant="icon" icon="message-square" class="size-8 rounded-md" />
+            <EmptyMedia variant="icon" class="size-8 rounded-md"><UiIcon name="messageSquare" class="size-4 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle title="No review threads" class="text-xs font-medium" />
             <EmptyDescription description="No review threads yet." class="text-xs" />
           </EmptyHeader>

@@ -24,7 +24,7 @@ import {
   previewModeLabel,
 } from "./filesPreviewMode";
 import { FilesPreviewViews } from "./FilesPreviewViews";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { COMPACT_TABS_LIST_CLASS, COMPACT_TABS_TRIGGER_CLASS } from "./primitives";
 
 export interface FilesEditorPaneProps {
@@ -37,7 +37,12 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
   return (
     <View class="flex-1 min-h-0 flex-col gap-1.5 bg-background p-2">
       <If when={editor.fileError() !== null}>
-        <Alert variant="destructive" icon="circle-alert" testID="files-file-error" class="py-1.5">
+        <Alert
+          variant="destructive"
+          testID="files-file-error"
+          class="grid-cols-[1rem_1fr] gap-x-3 py-1.5"
+        >
+          <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
           <AlertDescription description={editor.fileError()} />
         </Alert>
       </If>
@@ -103,14 +108,13 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           </If>
           <Tooltip
             trigger={
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="copy"
                 accessibilityLabel="Copy file path"
                 onPress={() => void editor.copyOpenedFilePath()}
                 testID="files-copy-path"
-              />
+              ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
             }
           >
             <TooltipContent text="Copy path" />
@@ -123,17 +127,16 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           >
             <Tooltip
               trigger={
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="icon-xs"
-                  icon="download"
                   accessibilityLabel="Open or download raw file"
                   onPress={() => {
                     const path = editor.openedFile()?.path;
                     if (path) void editor.openOrDownloadRawFile(path);
                   }}
                   testID="files-open-raw"
-                />
+                ><UiIcon name="download" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent text="Open / Download raw" />
@@ -142,15 +145,14 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           <If when={editor.openedFile()?.binary !== true && !editor.isPureBinaryPreview()}>
             <Tooltip
               trigger={
-                <Button
+                <HoverButton
                   variant={editor.quoteOpen() ? "secondary" : "ghost"}
                   size="icon-xs"
-                  icon="message-square"
                   disabled={editor.quoting()}
                   accessibilityLabel="Quote file excerpt to chat"
                   onPress={editor.handleQuoteButton}
                   testID="files-quote-to-chat"
-                />
+                ><UiIcon name="messageSquare" class="size-3 shrink-0 text-current" /></HoverButton>
               }
             >
               <TooltipContent text="Quote to composer" />
@@ -221,13 +223,12 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                 class="h-6 w-14 px-1.5 font-mono text-xs"
               />
               <View class="flex-1" />
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
-                icon="x"
                 accessibilityLabel="Close quote strip"
                 onPress={editor.closeQuoteStrip}
-              />
+              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
             </View>
             <View class="flex-row items-center gap-1.5">
               <BaseInput
@@ -259,7 +260,8 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
         </If>
 
         <If when={editor.saveError() !== null}>
-          <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={editor.saveError()} />
           </Alert>
         </If>
@@ -286,10 +288,10 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
               style={editor.conflictDiffActive() ? undefined : { maxHeight: 240 }}
             >
               <Alert
-                icon="triangle-alert"
                 testID="files-conflict"
-                class="gap-1.5 border-amber-500/30 bg-amber-500/10 py-2"
+                class="grid-cols-[1rem_1fr] gap-x-3 gap-1.5 border-amber-500/30 bg-amber-500/10 py-2"
               >
+                <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertTitle
                   title="External edit conflict"
                   class="text-xs text-amber-800 dark:text-amber-200"
@@ -453,7 +455,8 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
         <FilesPreviewViews editor={editor} />
 
         <If when={editor.openedFile()?.truncated === true && !editor.openedFile()?.binary}>
-          <Alert icon="info" testID="files-preview-truncated" class="py-1.5">
+          <Alert testID="files-preview-truncated" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
+            <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description="First 1 MiB only. This preview is read-only." />
           </Alert>
         </If>

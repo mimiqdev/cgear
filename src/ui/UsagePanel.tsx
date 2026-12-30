@@ -500,7 +500,7 @@ export function UsagePanel(props: UsagePanelProps) {
       <If when={props.environmentId !== null} else={
         <Empty class="border border-dashed border-border py-10">
           <EmptyHeader>
-            <EmptyMedia variant="icon" icon="info" />
+            <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle>No environment connected</EmptyTitle>
             <EmptyDescription>
               Connect to a c-gear server to inspect token and prompt cache usage.
@@ -522,7 +522,7 @@ export function UsagePanel(props: UsagePanelProps) {
             <If when={loading()} else={
               <Empty class="border border-dashed border-border py-10">
                 <EmptyHeader>
-                  <EmptyMedia variant="icon" icon="info" />
+                  <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                   <EmptyTitle>No usage data</EmptyTitle>
                   <EmptyDescription>
                     Token and cache metrics appear once runs complete.
@@ -542,7 +542,7 @@ export function UsagePanel(props: UsagePanelProps) {
             else={
               <Empty class="border border-dashed border-border py-10" testID="usage-empty">
                 <EmptyHeader>
-                  <EmptyMedia variant="icon" icon="info" />
+                  <EmptyMedia variant="icon"><UiIcon name="info" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                   <EmptyTitle>No runs recorded in this range</EmptyTitle>
                   <EmptyDescription>
                     Try expanding the time range to see older activity, or run a thread to start tracking token and cache metrics.

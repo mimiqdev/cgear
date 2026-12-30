@@ -59,6 +59,7 @@ import {
   type McpServerFormMode,
   type McpVariableDraft,
 } from "./mcpServerForm";
+import { HoverButton, UiIcon } from "./icons";
 
 type FocusableEl = { focus?: () => void } | null;
 
@@ -367,15 +368,15 @@ export function McpServerForm(props: McpServerFormProps) {
       <View class="gap-2.5">
         <View class="flex-row items-center justify-between gap-2">
           <FieldLabel label={props.draft.kind === "http" ? "Headers" : "Environment variables"} />
-          <Button
+          <HoverButton
             size="sm"
             variant="outline"
-            icon="plus"
             label={props.draft.kind === "http" ? "Add header" : "Add variable"}
             disabled={isFormDisabled()}
             onPress={addVariable}
             testID={`${fieldPrefix()}-var-add`}
-          />
+            leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
+           />
         </View>
 
         <Each of={activeVars()} key={(item) => item.id}>
@@ -454,17 +455,16 @@ export function McpServerForm(props: McpServerFormProps) {
                         : undefined
                     }
                   />
-                  <Button
+                  <HoverButton
                     size="icon-sm"
                     variant="ghost"
-                    icon="x"
                     disabled={isFormDisabled()}
                     accessibilityLabel={
                       props.draft.kind === "http" ? "Remove header" : "Remove variable"
                     }
                     onPress={() => removeVariable(variable().id)}
                     testID={`${fieldPrefix()}-var-remove-${index()}`}
-                  />
+                  ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
                 </View>
                 <If when={rowProblem()}>
                   {(problem) => (
@@ -493,7 +493,8 @@ export function McpServerForm(props: McpServerFormProps) {
             return id === null ? undefined : `mcp-edit-removed-${id}`;
           })()}
         >
-          <Alert variant="destructive" icon="octagon-x">
+          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description="This MCP server no longer exists." />
           </Alert>
         </View>
@@ -508,7 +509,8 @@ export function McpServerForm(props: McpServerFormProps) {
               return id === null ? "settings-mcp-add-error" : `mcp-edit-error-${id}`;
             })()}
           >
-            <Alert variant="destructive" icon="octagon-x">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={message()} />
             </Alert>
           </View>
@@ -1084,15 +1086,14 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                         editButtonRefs.set(server().id, el as FocusableEl);
                       }}
                     >
-                      <Button
+                      <HoverButton
                         size="icon-sm"
                         variant={editingId() === server().id ? "secondary" : "ghost"}
-                        icon="square-pen"
                         disabled={!writeAllowed() || busyId() !== null || editSaving()}
                         accessibilityLabel={`Edit ${server().name}`}
                         onPress={() => openEdit(server())}
                         testID={`mcp-edit-${server().id}`}
-                      />
+                      ><UiIcon name="squarePen" class="size-3.5 shrink-0 text-current" /></HoverButton>
                     </View>
 
                     <Switch
@@ -1125,7 +1126,8 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                 <If when={getMcpProbeError(probeStates()[server().id])}>
                   {(probeErr) => (
                     <View role="alert" testID={`mcp-server-probe-error-${server().id}`}>
-                      <Alert variant="destructive" icon="octagon-x">
+                      <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                        <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                         <AlertDescription description={probeErr()} />
                       </Alert>
                     </View>
@@ -1178,7 +1180,8 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
 
                 <If when={confirmDeleteId() === server().id}>
                   <View role="alert" testID={`mcp-delete-confirm-row-${server().id}`}>
-                    <Alert variant="destructive" icon="triangle-alert">
+                    <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                      <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                       <View class="flex-row flex-wrap items-center justify-between gap-3">
                         <AlertDescription
                           description={`Remove "${server().name}" from this environment? Agents will stop receiving it.`}
@@ -1318,13 +1321,18 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
             Changes apply immediately to new sessions without restarting cgear.
           </Text>
         </View>
-        <Button
+        <HoverButton
           size="default"
           variant="outline"
           label={isLoading() ? "Loading…" : "Refresh"}
-          icon={isLoading() ? undefined : "refresh-cw"}
           disabled={isLoading() || props.environmentId === null}
-          leading={isLoading() ? <Spinner class="size-3.5" /> : undefined}
+          leading={
+            isLoading() ? (
+              <Spinner class="size-3.5" />
+            ) : (
+              <UiIcon name="refresh" class="size-3.5 shrink-0 text-current" />
+            )
+          }
           onPress={handleRefresh}
           testID="settings-mcp-refresh"
         />
@@ -1336,7 +1344,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           <Card>
             <Empty>
               <EmptyHeader>
-                <EmptyMedia variant="icon" icon="terminal" />
+                <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                 <EmptyTitle title="No environment connected" />
                 <EmptyDescription description="Pair or select an environment to configure MCP servers." />
               </EmptyHeader>
@@ -1359,9 +1367,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
             <View role="alert" testID="settings-mcp-permission-notice">
               <Alert
                 variant="default"
-                icon="triangle-alert"
-                class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
               >
+                <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertDescription
                   description={
                     writeAllowed()
@@ -1376,7 +1384,8 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           <If when={displayedBannerError()}>
             {(message) => (
               <View role="alert" testID="settings-mcp-error">
-                <Alert variant="destructive" icon="octagon-x">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={message()} />
                 </Alert>
               </View>
@@ -1388,9 +1397,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
               <View role="status" testID="settings-mcp-success">
                 <Alert
                   variant="default"
-                  icon="circle-check"
-                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                  class="grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
                 >
+                  <UiIcon name="checkCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={message()} />
                 </Alert>
               </View>

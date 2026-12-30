@@ -9,13 +9,13 @@ import {
 } from "./icons";
 
 describe("kubai icons migration", () => {
-  test("maps 99 icons to Kubai and keeps only python and node as SVG fallbacks", () => {
+  test("maps 111 icons to Kubai and keeps only python and node as SVG fallbacks", () => {
     const entries = Object.entries(ICONS) as Array<[IconName, (typeof ICONS)[IconName]]>;
     const kubaiEntries = entries.filter(([, entry]) => entry.kind === "kubai");
     const svgEntries = entries.filter(([, entry]) => entry.kind === "svg");
 
-    expect(entries.length).toBe(101);
-    expect(kubaiEntries.length).toBe(99);
+    expect(entries.length).toBe(113);
+    expect(kubaiEntries.length).toBe(111);
     expect(svgEntries.map(([name]) => name).sort()).toEqual(["node", "python"]);
 
     for (const [, entry] of kubaiEntries) {

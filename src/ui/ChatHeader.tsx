@@ -1696,12 +1696,13 @@ export function ChatHeader(props: ChatHeaderProps) {
               <DropdownMenuItem
                 testID="project-script-add"
                 accessibilityLabel="Add project script"
-                label="Add project script"
-                icon="plus"
                 disabled={scriptsSaving()}
                 onSelect={openAddScriptEditor}
                 class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
-              />
+              >
+                <UiIcon name="plus" class="size-3.5 shrink-0 text-muted-foreground" />
+                <Text class="text-xs text-foreground">Add project script</Text>
+              </DropdownMenuItem>
               <If when={scriptWarnings().length > 0}>
                 <View>
                   <DropdownMenuSeparator class="my-1" />

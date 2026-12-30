@@ -10,7 +10,6 @@ import {
   CardContent,
   Collapsible,
   CollapsibleContent,
-  CollapsibleTrigger,
   Field,
   FieldDescription,
   FieldLabel,
@@ -20,7 +19,7 @@ import {
 } from "nsh-shadcn";
 
 import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
-import { UiIconButton } from "./icons";
+import { UiIconButton, UiIcon, HoverButton, HoverCollapsibleTrigger } from "./icons";
 import { describeError, formatBytes } from "./logic";
 import type { HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { TimelineMarkdown, type CopyTextFn } from "./MarkdownExtensions";
@@ -329,15 +328,14 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           </Text>
         </View>
         <View class="shrink-0 flex-row items-center gap-1">
-          <Button
+          <HoverButton
             variant="ghost"
             size="icon-xs"
-            icon={copied() ? "check" : "copy"}
             accessibilityLabel={copied() ? "Plan copied" : "Copy plan"}
             onPress={copyPlan}
             testID={`${prefix()}-copy`}
             class="size-6"
-          />
+          ><UiIcon name={copied() ? "check" : "copy"} class="size-3 shrink-0 text-current" /></HoverButton>
           <If when={props.onQuotePlan !== undefined && props.planMarkdown.trim().length > 0}>
             <UiIconButton
               icon="quote"
@@ -418,15 +416,19 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
               </View>
             </CollapsibleContent>
             <View class="flex-row justify-center pt-0.5">
-              <CollapsibleTrigger
+              <HoverCollapsibleTrigger
                 variant="outline"
                 size="xs"
-                icon={expanded() ? "chevron-up" : "chevron-down"}
-                label={expanded() ? "Collapse plan" : "Expand plan"}
                 accessibilityLabel={expanded() ? "Collapse plan" : "Expand plan"}
                 testID={`${prefix()}-toggle`}
                 class="h-6 px-2.5 text-xs"
-              />
+              >
+                <UiIcon
+                  name={expanded() ? "chevronUp" : "chevronDown"}
+                  class="size-3 shrink-0 text-current"
+                />
+                <Text>{expanded() ? "Collapse plan" : "Expand plan"}</Text>
+              </HoverCollapsibleTrigger>
             </View>
           </Collapsible>
         </If>
@@ -434,10 +436,10 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
         <If when={lastSavedPath() !== null}>
           <Alert
             variant="default"
-            icon="circle-check"
             testID={`${prefix()}-saved-banner`}
             class="flex-row items-center gap-1.5 border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
           >
+            <UiIcon name="checkCircle" class="size-4 shrink-0 text-current" />
             <AlertDescription
               description={`Saved to ${lastSavedPath()}`}
               class="min-w-0 flex-1 truncate font-mono text-xs text-emerald-800 dark:text-emerald-200"
@@ -472,16 +474,15 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
                   : "Enter a path relative to the thread workspace root"}
               </Text>
             </View>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-xs"
-              icon="x"
               accessibilityLabel="Close save plan dialog"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID={`${prefix()}-save-close`}
               class="size-7"
-            />
+            ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
           </View>
 
           <Separator />
@@ -513,7 +514,12 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           </Field>
 
           <If when={saveError() !== null}>
-            <Alert variant="destructive" icon="circle-alert" testID={`${prefix()}-save-error`}>
+            <Alert
+              variant="destructive"
+              testID={`${prefix()}-save-error`}
+              class="grid-cols-[1rem_1fr] gap-x-3"
+            >
+              <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={saveError() ?? ""} class="text-xs" />
             </Alert>
           </If>
@@ -522,10 +528,10 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
             {(conflict) => (
               <Alert
                 variant="default"
-                icon="triangle-alert"
                 testID={`${prefix()}-save-conflict`}
-                class="gap-2 border-amber-500/35 bg-amber-500/10 p-3"
+                class="grid-cols-[1rem_1fr] gap-x-3 gap-2 border-amber-500/35 bg-amber-500/10 p-3"
               >
+                <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                 <AlertTitle
                   title={
                     conflict().diskContent === null

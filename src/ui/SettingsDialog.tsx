@@ -16,7 +16,6 @@ import {
   TabsList,
   TabsTrigger,
   toast,
-  type IconName as ShadcnIconName,
 } from "nsh-shadcn";
 
 import type {
@@ -366,10 +365,10 @@ function providerStatusDetail(status: ProviderStatus): string | null {
   return null;
 }
 
-function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
+function settingsNavIcon(id: SettingsSection): IconName {
   switch (id) {
     case "general":
-      return "settings-2";
+      return "slidersHorizontal";
     case "projects":
       return "folder";
     case "providers":
@@ -387,7 +386,7 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
     case "storage":
       return "inbox";
     case "usage":
-      return "chart-pie";
+      return "chartPie";
     case "diagnostics":
       return "command";
   }
@@ -1740,14 +1739,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
               <If when={searchQuery() !== ""}>
-                <Button
+                <HoverButton
                   size="icon-xs"
                   variant="ghost"
-                  icon="x"
                   accessibilityLabel="Clear settings search"
                   onPress={() => clearSearch(true)}
                   testID="settings-search-clear"
-                />
+                ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
               </If>
             </View>
 
@@ -1846,8 +1844,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               {(item) => (
                                 <TabsTrigger
                                   value={item().id}
-                                  label={item().label}
-                                  icon={shadcnNavIcon(item().id)}
+                                  accessibilityLabel={item().label}
                                   testID={
                                     item().id === "projects"
                                       ? "settings-tab-projects"
@@ -1855,6 +1852,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                   }
                                   class="h-8 w-full justify-start gap-2 rounded-md border-0 px-2.5 text-[13px] font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground selected:bg-accent selected:font-medium selected:text-foreground selected:shadow-none dark:selected:border-transparent dark:selected:bg-accent dark:selected:text-foreground"
                                 >
+                                  <UiIcon
+                                    name={settingsNavIcon(item().id)}
+                                    class="size-3.5 shrink-0 text-current"
+                                  />
+                                  <Text>{item().label}</Text>
                                   <If when={navBadgeFor(item().id)}>
                                     {(count) => (
                                       <Text class="ml-auto font-mono text-[11px] tabular-nums text-muted-foreground/75">
@@ -1996,14 +1998,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   testID="settings-saved-pill"
                 />
               </If>
-              <Button
+              <HoverButton
                 size="icon-sm"
                 variant="ghost"
-                icon="x"
                 accessibilityLabel="Close settings dialog"
                 onPress={() => props.onOpenChange(false)}
                 testID="settings-close"
-              />
+              ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
             </View>
           </View>
 

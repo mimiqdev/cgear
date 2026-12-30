@@ -38,6 +38,7 @@ import {
   type KeybindingsStore,
 } from "./keybindings";
 import { vimModeStore, type VimModeStore } from "./vimMode";
+import { UiIcon } from "./icons";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/settings/KeybindingsSettings.tsx
@@ -438,9 +439,9 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
           <View testID="keybindings-warning">
             <Alert
               variant="default"
-              icon="triangle-alert"
-              class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+              class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
             >
+              <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <View class="flex-row items-center justify-between gap-3">
                 <AlertDescription description={warning()} class="flex-1" />
                 <Button
@@ -458,7 +459,8 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
       <If when={inlineError()}>
         {(error) => (
           <View testID="keybindings-error">
-            <Alert variant="destructive" icon="octagon-x">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <View class="flex-row items-center justify-between gap-3">
                 <AlertDescription description={error()} class="flex-1" />
                 <Button
@@ -475,7 +477,8 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
 
       <If when={statusMessage()}>
         {(message) => (
-          <Alert variant="default" icon="info" testID="keybindings-status">
+          <Alert variant="default" testID="keybindings-status" class="grid-cols-[1rem_1fr] gap-x-3">
+            <UiIcon name="info" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={message()} />
           </Alert>
         )}
@@ -484,7 +487,7 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
       <If when={groupedRules().length === 0}>
         <Empty testID="keybindings-empty">
           <EmptyHeader>
-            <EmptyMedia variant="icon" icon="keyboard" />
+            <EmptyMedia variant="icon"><UiIcon name="keyboard" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle title="No matching shortcuts" />
             <EmptyDescription description="No shortcuts match your search." />
           </EmptyHeader>
@@ -632,10 +635,10 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
                         <If when={rule().conflicts.length > 0}>
                           <Alert
                             variant="default"
-                            icon="triangle-alert"
                             testID={`keybinding-conflict-${rule().id}`}
-                            class="border-amber-500/35 bg-amber-500/10 py-2 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                            class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/35 bg-amber-500/10 py-2 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
                           >
+                            <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                             <AlertDescription description={conflictSummary(rule())} />
                           </Alert>
                         </If>

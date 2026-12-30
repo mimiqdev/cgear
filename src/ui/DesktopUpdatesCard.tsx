@@ -229,19 +229,22 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
           {(message) => (
             <Alert
               variant={isErrorBanner() ? "destructive" : "default"}
-              icon={
-                isErrorBanner()
-                  ? "octagon-x"
-                  : state().status === "ready"
-                    ? "circle-check"
-                    : "info"
-              }
               class={
                 !isErrorBanner() && state().status === "ready"
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
-                  : undefined
+                  ? "grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                  : "grid-cols-[1rem_1fr] gap-x-3"
               }
             >
+              <UiIcon
+                name={
+                  isErrorBanner()
+                    ? "octagonX"
+                    : state().status === "ready"
+                      ? "checkCircle"
+                      : "info"
+                }
+                class="size-4 shrink-0 translate-y-0.5 text-current"
+              />
               <AlertDescription description={message()} />
             </Alert>
           )}

@@ -25,6 +25,7 @@ import type {
   PullRequestInfo,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { UiIcon } from "./icons";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { sanitizeHtmlDocument } from "./markdownExtensionsLogic";
@@ -149,12 +150,12 @@ export function PullRequestActivityList(props: {
   const emptyIcon = () => {
     switch (props.kind) {
       case "commits":
-        return "git-branch" as const;
+        return "gitBranch" as const;
       case "artifacts":
-        return "file-text" as const;
+        return "fileText" as const;
       case "comments":
       case "reviews":
-        return "message-square" as const;
+        return "messageSquare" as const;
     }
   };
 
@@ -271,7 +272,9 @@ export function PullRequestActivityList(props: {
       <If when={!props.waitForHead && !busy() && !error() && rows().length === 0}>
         <Empty class="gap-1.5 border-0 py-6">
           <EmptyHeader class="gap-1.5">
-            <EmptyMedia variant="icon" icon={emptyIcon()} class="size-8 rounded-md" />
+            <EmptyMedia variant="icon" class="size-8 rounded-md">
+              <UiIcon name={emptyIcon()} class="size-4 shrink-0 text-foreground" />
+            </EmptyMedia>
             <EmptyTitle
               title={props.kind === "artifacts" ? "No artifacts" : `No ${props.kind}`}
               class="text-xs font-medium"

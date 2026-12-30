@@ -34,6 +34,7 @@ import {
   badgeToneClass,
   formatTimestamp,
 } from "./SettingsPrimitives";
+import { HoverButton, UiIcon } from "./icons";
 
 const SCHEDULE_KIND_ITEMS = [
   { value: "cron", title: "Cron expression" },
@@ -207,14 +208,13 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
                             </If>
                           </View>
                           <View class="shrink-0 flex-row items-center gap-2">
-                            <Button
+                            <HoverButton
                               size="icon-sm"
                               variant={tasks.editingId() === task().id ? "secondary" : "ghost"}
-                              icon="square-pen"
                               accessibilityLabel={`Edit ${task().name}`}
                               onPress={() => tasks.toggleEdit(task())}
                               testID={`schedule-edit-${task().id}`}
-                            />
+                            ><UiIcon name="squarePen" class="size-3.5 shrink-0 text-current" /></HoverButton>
                             <SettingsSwitch
                               checked={task().enabled}
                               onChange={(checked) => void tasks.toggleEnabled(task(), checked)}

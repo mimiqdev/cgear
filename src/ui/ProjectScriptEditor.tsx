@@ -27,7 +27,7 @@ import {
 } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectScript, ThreadId } from "../contracts";
-import { type IconName, UiIcon } from "./icons";
+import { HoverButton, HoverView, type IconName, UiIcon } from "./icons";
 
 export const PROJECT_SCRIPT_ID_PREFIX = "settings:";
 export const PROJECT_SCRIPT_ID_MAX_LENGTH = 100;
@@ -692,16 +692,15 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                 class="text-xs leading-snug"
               />
             </DialogHeader>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-sm"
-              icon="x"
               accessibilityLabel="Close project script editor"
               disabled={busy()}
               onPress={close}
               testID="project-script-close"
               class="absolute -right-1 -top-1 text-muted-foreground hover:text-foreground"
-            />
+            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
           </View>
 
           <Scroll
@@ -722,9 +721,10 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                   align="start"
                   sideOffset={4}
                   trigger={
-                    <View
+                    <HoverView
                       role="button"
                       focusable={!busy()}
+                      disabled={busy()}
                       testID="project-script-icon-trigger"
                       accessibilityLabel="Choose icon"
                       accessibilityState={{ disabled: busy(), expanded: iconPickerOpen() }}
@@ -732,14 +732,14 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                       classList={{ "pointer-events-none opacity-50": busy() }}
                     >
                       <ScriptIcon icon={icon()} class="size-3.5 tint-foreground" />
-                    </View>
+                    </HoverView>
                   }
                 >
                   <PopoverContent class="w-auto rounded-lg border-border bg-popover p-2 shadow-lg">
                     <View class="flex-row flex-wrap gap-1.5" style={{ width: 212 }}>
                       <Each of={PROJECT_SCRIPT_ICONS} key={(option) => option.id}>
                         {(option) => (
-                          <Button
+                          <HoverButton
                             variant={icon() === option().id ? "secondary" : "outline"}
                             size="sm"
                             testID={`project-script-icon-${option().id}`}
@@ -761,7 +761,7 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                           >
                             <ScriptIcon icon={option().id} class="size-3.5 tint-foreground" />
                             <Text class="text-[11px] font-normal text-foreground">{option().label}</Text>
-                          </Button>
+                          </HoverButton>
                         )}
                       </Each>
                     </View>

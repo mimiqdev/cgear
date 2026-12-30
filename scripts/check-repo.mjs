@@ -371,6 +371,99 @@ function rel(file) {
   }
 }
 
+// 10. Forbid nsh-shadcn Lucide `icon=` props and `IconName` imports in non-test `src/ui/*.tsx` files (issue #265).
+//     All UI icons must go through Kubai `<UiIcon>` / `<UiIconButton>` in `src/ui/icons.tsx` (camelCase `IconName`).
+{
+  const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".tsx"]).filter(
+    (file) => !file.endsWith(".test.tsx"),
+  );
+  const shadcnIconComponents = new Set([
+    "Button",
+    "Alert",
+    "DropdownMenuItem",
+    "DropdownMenuTrigger",
+    "ContextMenuItem",
+    "EmptyMedia",
+    "TabsTrigger",
+    "CollapsibleTrigger",
+    "Badge",
+    "AttachmentAction",
+    "AttachmentMedia",
+    "HoverButton",
+    "HoverDropdownMenuTrigger",
+    "HoverCollapsibleTrigger",
+  ]);
+  const shadcnIconImportRe = /import\s+(?:type\s+)?\{[^}]*\bIconName\b[^}]*\}\s+from\s+"nsh-shadcn"/;
+  const openTagRe = /<([A-Z][A-Za-z0-9_]*)\b/g;
+
+  for (const file of uiFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const importMatch = shadcnIconImportRe.exec(content);
+    if (importMatch) {
+      const line = content.slice(0, importMatch.index).split("\n").length;
+      fail(
+        "no-shadcn-icon-prop",
+        rel(file),
+        line,
+        "Importing `IconName` from `nsh-shadcn` leaks Lucide icons instead of Kubai `<UiIcon>`.",
+        "Import `type IconName` from `./icons` and render `<UiIcon name={...} />`.",
+      );
+    }
+
+    for (const match of content.matchAll(openTagRe)) {
+      const tag = match[1];
+      let i = match.index + match[0].length;
+      let quote = null;
+      let braceDepth = 0;
+      let tagEnd = -1;
+      for (; i < content.length; i += 1) {
+        const ch = content[i];
+        if (quote) {
+          if (ch === "\\") {
+            i += 1;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+          quote = ch;
+          continue;
+        }
+        if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === ">" && braceDepth === 0) {
+          tagEnd = i;
+          break;
+        }
+      }
+      if (tagEnd === -1) continue;
+      const openTag = content.slice(match.index, tagEnd + 1);
+      const iconMatch = openTag.match(/\bicon\s*=\s*(?:"([a-z0-9-]+)"|\{([^}]*)\})/);
+      if (!iconMatch) continue;
+      const line = content.slice(0, match.index + iconMatch.index).split("\n").length;
+      const isKebabString = iconMatch[1] !== undefined && iconMatch[1].includes("-");
+      if (shadcnIconComponents.has(tag)) {
+        fail(
+          "no-shadcn-icon-prop",
+          rel(file),
+          line,
+          `Found \`icon=\` prop on \`<${tag}>\`, which renders a Lucide icon instead of Kubai \`<UiIcon>\`.`,
+          "Use `<UiIcon name={...} />` as a child (or `leading={<UiIcon ... />}` on `<HoverButton>`).",
+        );
+      } else if (isKebabString) {
+        fail(
+          "no-shadcn-icon-prop",
+          rel(file),
+          line,
+          `Found kebab-case Lucide icon \`icon="${iconMatch[1]}"\` on \`<${tag}>\`.`,
+          "Use a camelCase Kubai `IconName` key from `src/ui/icons.tsx` (e.g., `gitBranch`, `alertCircle`).",
+        );
+      }
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -381,4 +474,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (9 structural checks, 0 violations)");
+console.log("✓ check-repo passed (10 structural checks, 0 violations)");

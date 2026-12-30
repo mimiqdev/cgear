@@ -15,11 +15,9 @@ import {
 import { ContextMenu } from "nsh/base";
 import {
   Badge,
-  Button,
   DropdownMenu,
   DropdownMenuItem,
   DropdownMenuSeparator,
-  DropdownMenuTrigger,
   toast,
 } from "nsh-shadcn";
 import type {
@@ -35,7 +33,7 @@ import type { WorkspacePage } from "../runtime/navigationHistory";
 import { resolveTopicBoundProjectId, resolveTopicProjectsIndicator } from "./topicUiLogic";
 import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
+import { UiIcon, UiIconButton, HoverButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
 import {
   describeError,
@@ -674,18 +672,17 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       >
         {wakeText()}
       </Text>
-      <Button
+      <HoverButton
         ref={(el) => {
           editRef = el;
         }}
         variant="ghost"
         size="icon-xs"
-        icon="clock"
         accessibilityLabel={`Change snooze time for ${item().thread.title}`}
         onPress={() => props.onOpenSnooze(item(), editRef)}
         testID={`snooze-edit-${item().domId}`}
         class="size-6 rounded-md text-muted-foreground"
-      />
+      ><UiIcon name="clock" class="size-3 shrink-0 text-current" /></HoverButton>
       <UiIconButton
         icon="rotateCcw"
         size="xs"
@@ -1568,13 +1565,12 @@ export function ThreadRow(props: ThreadRowProps) {
                       sideOffset={4}
                       contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
                       trigger={
-                        <DropdownMenuTrigger
+                        <HoverDropdownMenuTrigger
                           ref={(el) => {
                             snoozeButtonRef = el;
                           }}
                           variant={isSnoozed() ? "secondary" : "ghost"}
                           size="icon-xs"
-                          icon="clock"
                           accessibilityLabel={
                             isSnoozed()
                               ? `Change snooze time for ${thread().title}`
@@ -1583,20 +1579,23 @@ export function ThreadRow(props: ThreadRowProps) {
                           testID={`snooze-thread-${thread().id}`}
                           class="size-6 rounded-md text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                           classList={{ "pointer-events-none opacity-35": rowBusy() }}
-                        />
+                        >
+                          <UiIcon name="clock" class="size-3 shrink-0 text-current" />
+                        </HoverDropdownMenuTrigger>
                       }
                     >
                       <If when={isSnoozed()}>
                         <DropdownMenuItem
-                          label="Unsnooze"
-                          icon="rotate-ccw"
                           testID={`snooze-menu-unsnooze-${thread().id}`}
                           onSelect={() => {
                             snoozeMenuOpen.set(false);
                             props.snooze.onUnsnooze(threadKey());
                           }}
                           class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
-                        />
+                        >
+                          <UiIcon name="rotateCcw" class="size-3.5 shrink-0 text-muted-foreground" />
+                          <Text class="text-xs text-foreground">Unsnooze</Text>
+                        </DropdownMenuItem>
                         <DropdownMenuSeparator class="my-1" />
                       </If>
                       <Each of={snoozePresets()} key={(preset) => preset.id}>
@@ -1636,15 +1635,16 @@ export function ThreadRow(props: ThreadRowProps) {
                       </Each>
                       <DropdownMenuSeparator class="my-1" />
                       <DropdownMenuItem
-                        label="Custom…"
-                        icon="calendar"
                         testID={`snooze-menu-custom-${thread().id}`}
                         onSelect={() => {
                           snoozeMenuOpen.set(false);
                           props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef);
                         }}
                         class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
-                      />
+                      >
+                        <UiIcon name="calendar" class="size-3.5 shrink-0 text-muted-foreground" />
+                        <Text class="text-xs text-foreground">Custom…</Text>
+                      </DropdownMenuItem>
                     </DropdownMenu>
                   }
                 />

@@ -42,7 +42,7 @@ import {
   TooltipContent,
 } from "nsh-shadcn";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { CompactSelect } from "./primitives";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
 import { resolveSyncedPreview } from "./previewSync";
@@ -1065,44 +1065,42 @@ export function PreviewPanel(props: {
                 <View class="flex-row flex-wrap items-center gap-1">
                   <Tooltip
                     trigger={
-                      <Button
+                      <HoverButton
                         size="icon-xs"
                         variant="ghost"
-                        icon="arrow-left"
                         accessibilityLabel="Previous address"
                         disabled={index() <= 0}
                         class="size-6"
                         onPress={() => navigate(index() - 1)}
-                      />
+                      ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
                     }
                   >
                     <TooltipContent text="Back" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <Button
+                      <HoverButton
                         size="icon-xs"
                         variant="ghost"
-                        icon="arrow-right"
                         accessibilityLabel="Next address"
                         disabled={index() + 1 >= history().length}
                         class="size-6"
                         onPress={() => navigate(index() + 1)}
-                      />
+                      ><UiIcon name="arrowRight" class="size-3 shrink-0 text-current" /></HoverButton>
                     }
                   >
                     <TooltipContent text="Forward" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <Button
+                      <HoverButton
                         size="xs"
                         variant="ghost"
-                        icon="refresh-cw"
                         label="Reload"
                         class="h-6 px-2 text-xs"
                         onPress={() => navigate(index())}
-                      />
+                        leading={<UiIcon name="refresh" class="size-3 shrink-0 text-current" />}
+                       />
                     }
                   >
                     <TooltipContent text="Reload page" />
@@ -1116,15 +1114,15 @@ export function PreviewPanel(props: {
                       class="h-5 px-1.5 text-[10px] font-medium"
                     />
                   </If>
-                  <Button
+                  <HoverButton
                     size="xs"
                     variant="ghost"
-                    icon="x"
                     testID="preview-close"
                     label="Close"
                     class="h-6 px-2 text-xs"
                     onPress={close}
-                  />
+                    leading={<UiIcon name="x" class="size-3 shrink-0 text-current" />}
+                   />
                 </View>
                 <PreviewViewportToolbar
                   stacked={stackedToolbar}

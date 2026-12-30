@@ -1690,9 +1690,9 @@ export function Workspace(props: WorkspaceProps) {
         {(error) => (
           <Alert
             variant="destructive"
-            icon="circle-alert"
-            class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
+            class="grid-cols-[1rem_1fr] gap-x-3 shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
           >
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription
               description={`Failed to initialize workspace state: ${error()}`}
               class="text-xs"
@@ -1938,10 +1938,10 @@ export function Workspace(props: WorkspaceProps) {
 
             <If when={updater.bannerVisible()}>
               <Alert
-                icon="download"
                 testID="workspace-update-banner"
                 class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
               >
+                <UiIcon name="download" class="size-4 shrink-0 text-current" />
                 <View class="flex-1 min-w-0 flex-row items-center gap-2">
                   <UiBadge
                     label={`v${updater.state().availableVersion ?? ""}`}
@@ -2070,10 +2070,10 @@ export function Workspace(props: WorkspaceProps) {
                   <If when={sideChatErrorBanner() !== null}>
                     <Alert
                       variant="destructive"
-                      icon="circle-alert"
                       testID="workspace-side-chat-error"
                       class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
                     >
+                      <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
                       <AlertDescription
                         description={sideChatErrorBanner() ?? ""}
                         class="flex-1 min-w-0 text-xs"
@@ -2501,7 +2501,7 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
 
         <If when={environments().length > 0 && projects().length === 0}>
           <EmptyHeader>
-            <EmptyMedia variant="icon" icon="folder" />
+            <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle
               title={
                 isLoadingWorkspace()
@@ -2534,7 +2534,7 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
 
         <If when={projects().length > 0}>
           <EmptyHeader>
-            <EmptyMedia variant="icon" icon="message-square" />
+            <EmptyMedia variant="icon"><UiIcon name="messageSquare" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
             <EmptyTitle
               title={
                 activeProjectTitle() !== null

@@ -44,7 +44,7 @@ import {
   findSameTitleProjects,
   shouldReusePendingAttempt,
 } from "./AddProjectDialog";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import {
   decodeModelValue,
   describeError,
@@ -335,7 +335,8 @@ function ProjectFolders(props: {
         <View>
           <Separator />
           <CardContent class="py-4" role="alert">
-            <Alert variant="destructive" icon="octagon-x">
+            <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+              <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={message()} />
             </Alert>
           </CardContent>
@@ -442,7 +443,7 @@ function NoServerPanelNotice(props: { onOpenPairing?: () => void }) {
     <Card>
       <Empty>
         <EmptyHeader>
-          <EmptyMedia variant="icon" icon="folder" />
+          <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
           <EmptyTitle title="No active server selected" />
           <EmptyDescription description="Pair or select a cgear-server environment to inspect and edit project profiles." />
         </EmptyHeader>
@@ -1054,7 +1055,8 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
           <If when={errorMessage()}>
             {(msg) => (
               <View role="alert" testID="settings-project-error">
-                <Alert variant="destructive" icon="octagon-x">
+                <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+                  <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <View class="flex-row items-center justify-between gap-3">
                     <AlertDescription
                       description={
@@ -1082,9 +1084,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
               <View role="status" testID="settings-project-success">
                 <Alert
                   variant="default"
-                  icon="circle-check"
-                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                  class="grid-cols-[1rem_1fr] gap-x-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
                 >
+                  <UiIcon name="checkCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
                   <AlertDescription description={msg()} />
                 </Alert>
               </View>
@@ -1100,17 +1102,16 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                   <View class="gap-5">
                     <Empty>
                       <EmptyHeader>
-                        <EmptyMedia variant="icon" icon="folder" />
+                        <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
                         <EmptyTitle title="Choose a project" />
                         <EmptyDescription
                           description={`Choose a project on ${props.environmentName} to edit its title, default model, metadata, and actions.`}
                         />
                       </EmptyHeader>
                       <EmptyContent>
-                        <Button
+                        <HoverButton
                           size="default"
                           variant="outline"
-                          icon="plus"
                           label="Add project"
                           disabled={props.onOpenAddProject === undefined}
                           onPress={() => {
@@ -1118,7 +1119,8 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             props.onOpenAddProject?.();
                           }}
                           testID="settings-projects-add"
-                        />
+                          leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
+                         />
                       </EmptyContent>
                     </Empty>
 
@@ -1134,13 +1136,12 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             class="flex-1"
                           />
                           <If when={listSearchQuery() !== ""}>
-                            <Button
+                            <HoverButton
                               size="icon"
                               variant="ghost"
-                              icon="x"
                               accessibilityLabel="Clear project filter"
                               onPress={() => listSearchQuery.set("")}
-                            />
+                            ><UiIcon name="x" class="size-3.5 shrink-0 text-current" /></HoverButton>
                           </If>
                         </View>
 
@@ -1354,16 +1355,16 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().workspaceRoot}
                                 </Text>
                               </View>
-                              <Button
+                              <HoverButton
                                 variant="outline"
                                 size="default"
                                 label="Copy"
-                                icon="copy"
                                 onPress={() =>
                                   void copyField("workspace path", project().workspaceRoot)
                                 }
                                 testID="settings-project-copy-path"
-                              />
+                                leading={<UiIcon name="copy" class="size-3.5 shrink-0 text-current" />}
+                               />
                             </View>
                           }
                         />
@@ -1386,14 +1387,14 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().id}
                                 </Text>
                               </View>
-                              <Button
+                              <HoverButton
                                 variant="outline"
                                 size="default"
                                 label="Copy"
-                                icon="copy"
                                 onPress={() => void copyField("project ID", project().id)}
                                 testID="settings-project-copy-id"
-                              />
+                                leading={<UiIcon name="copy" class="size-3.5 shrink-0 text-current" />}
+                               />
                             </View>
                           }
                         />
