@@ -19,7 +19,7 @@
 
 ---
 
-Built in Rust and [NSH 0.11.0](https://nsh.dev) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
+Built in Rust and [NSH 0.12.0](https://nsh.dev) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
 
 ## Features
 

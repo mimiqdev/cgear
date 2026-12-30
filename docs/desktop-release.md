@@ -3,7 +3,7 @@
 C-Gear ships v0.1 releases directly through **GitHub Releases** (`mimiqdev/cgear`):
 
 - **Server (Linux `x86_64`, Linux `aarch64`, macOS `universal`)**: Release tarballs (`cgear-<ver>-<target>.tar.gz`) bundling `cgear` + `web/`, a `SHA256SUMS` manifest, and the one-line installer `scripts/install.sh`. `cgear serve` auto-detects the bundled `web/` directory when `--web-dir` is omitted.
-- **Mac App (direct download, outside the Mac App Store)**: `C-Gear-<ver>-universal.dmg` bundling the universal `cgear` server binary as `asset:/bin/cgear`. Builds run ad-hoc signed today and automatically upgrade to Developer ID signing, notarization, and **NSH 0.11.0** `nsh/updater` manifests (`latest.json`) once signing secrets are configured.
+- **Mac App (direct download, outside the Mac App Store)**: `C-Gear-<ver>-universal.dmg` bundling the universal `cgear` server binary as `asset:/bin/cgear`. Builds run ad-hoc signed today and automatically upgrade to Developer ID signing, notarization, and **NSH 0.12.0** `nsh/updater` manifests (`latest.json`) once signing secrets are configured.
 
 > **Note:** `nsh.json` intentionally does **not** ship a dummy or placeholder `updater.publicKey`. Until a real signing keypair is generated and configured for production releases, `shellInfo().version` is `null` and `checkForUpdate()` resolves to `null`. The desktop UI reports this cleanly as **Unavailable**.
 
@@ -62,7 +62,7 @@ Once the real public key is generated, add an `"updater"` block to `nsh.json`:
 
 ## 3. Package macOS `.app`, Sidecar & `.dmg`
 
-On macOS with NSH 0.11.0 installed and a Developer ID Application certificate imported into the runner keychain:
+On macOS with NSH 0.12.0 installed and a Developer ID Application certificate imported into the runner keychain:
 
 ```bash
 nsh package . \

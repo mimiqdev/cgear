@@ -49,7 +49,7 @@ function createFakeDeps(overrides: Partial<DesktopUpdaterDeps> = {}) {
   const defaultShell: ShellInfo = {
     version: "0.1.0",
     build: 1,
-    nshVersion: "0.11.0",
+    nshVersion: "0.12.0",
     packages: false,
   };
 
@@ -102,7 +102,7 @@ describe("desktopUpdater reducers", () => {
   test("transitions cleanly from idle through check, download, ready, and install error", () => {
     const initial = createInitialDesktopUpdateState({
       currentVersion: "0.1.0",
-      nshVersion: "0.11.0",
+      nshVersion: "0.12.0",
     });
     expect(initial.status).toBe("idle");
     expect(initial.channel).toBe("stable");
@@ -150,7 +150,7 @@ describe("desktopUpdater reducers", () => {
 
   test("preserves available version on download cancel or failure and supports banner dismissal", () => {
     const base = reduceCheckAvailable(
-      createInitialDesktopUpdateState({ currentVersion: "0.1.0", nshVersion: "0.11.0" }),
+      createInitialDesktopUpdateState({ currentVersion: "0.1.0", nshVersion: "0.12.0" }),
       SAMPLE_UPDATE,
       "2026-12-24T12:00:00.000Z",
     );
@@ -183,7 +183,7 @@ describe("desktopUpdater reducers", () => {
   });
 
   test("handles quiet check failure without clobbering idle or ready states", () => {
-    const idle = createInitialDesktopUpdateState({ currentVersion: "0.1.0", nshVersion: "0.11.0" });
+    const idle = createInitialDesktopUpdateState({ currentVersion: "0.1.0", nshVersion: "0.12.0" });
     const quietFail = reduceCheckFailure(idle, "offline", "2026-12-24T12:01:00.000Z", true);
     expect(quietFail.status).toBe("idle");
     expect(quietFail.message).toBeNull();
@@ -214,7 +214,7 @@ describe("createDesktopUpdater", () => {
     let checkCalls = 0;
     const webEnv = createFakeDeps({
       isDesktop: false,
-      shellInfo: () => ({ version: null, build: null, nshVersion: "0.11.0", packages: false }),
+      shellInfo: () => ({ version: null, build: null, nshVersion: "0.12.0", packages: false }),
       checkForUpdate: async () => {
         checkCalls += 1;
         return null;
@@ -231,7 +231,7 @@ describe("createDesktopUpdater", () => {
 
     const devEnv = createFakeDeps({
       isDesktop: true,
-      shellInfo: () => ({ version: null, build: null, nshVersion: "0.11.0", packages: false }),
+      shellInfo: () => ({ version: null, build: null, nshVersion: "0.12.0", packages: false }),
       checkForUpdate: async () => {
         checkCalls += 1;
         return null;

@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  NSH_VERSION: "0.11.0"
+  NSH_VERSION: "0.12.0"
   RELEASE_CHANNEL: ${{ inputs.channel }}
   RELEASE_TAG: ${{ inputs.release_tag }}
   BUILD_REF: ${{ inputs.git_ref }}
@@ -407,6 +407,7 @@ jobs:
           nsh update-manifest \
             --entry . \
             --key "$KEY_PATH" \
+            --channel "$RELEASE_CHANNEL" \
             --base-url "https://github.com/mimiqdev/cgear/releases/download/${RELEASE_TAG}" \
             --notes "$RUNNER_TEMP/release-notes.md" \
             -o dist/manifest \
