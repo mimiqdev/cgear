@@ -86,7 +86,7 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
-  test("aligns sidebar left/right rails and nests expanded Completed children inside Completed header", async () => {
+  test("aligns sidebar left/right rails and omits the Completed shelf", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
       width: 400,
@@ -118,24 +118,26 @@ describe("Sidebar shell snapshot hydration", () => {
       const threadsSection = findNode((node) => node.testID === "sidebar-threads-section");
       const topicsRule = findNode((node) => node.testID === "sidebar-topics-rule");
       const threadsRule = findNode((node) => node.testID === "sidebar-threads-rule");
-      const completedHeader = findNode((node) =>
-        (node.testID ?? "").startsWith("sidebar-topic-completed-header-"),
-      );
-      const completedArchive = findNode((node) =>
-        (node.testID ?? "").startsWith("sidebar-topic-archive-completed-"),
-      );
       if (topicsSection === null || threadsSection === null) {
         throw new Error("Region section headers are not on screen");
       }
       if (topicsRule === null || threadsRule === null) {
         throw new Error("Region hairline rules are not on screen");
       }
-      if (completedHeader === null) {
-        throw new Error("sidebar-topic-completed-header is not on screen");
-      }
-      if (completedArchive === null) {
-        throw new Error("sidebar-topic-archive-completed is not on screen");
-      }
+      // Completed shelf header, bulk archive button, and completed tree guide are gone.
+      expect(
+        findNode((node) => (node.testID ?? "").startsWith("sidebar-topic-completed-header-")),
+      ).toBeNull();
+      expect(
+        findNode((node) => (node.testID ?? "").startsWith("sidebar-topic-archive-completed-")),
+      ).toBeNull();
+      expect(
+        findNode((node) => (node.testID ?? "").startsWith("topic-completed-tree-guide-")),
+      ).toBeNull();
+      expect(app.texts().some((text) => text.startsWith("Completed ("))).toBe(false);
+      // Completed child is hidden by default and childless topic has no expand/collapse chevron.
+      expect(app.count("id:thread-thread-completed-1")).toBe(0);
+      expect(app.count("id:thread-toggle-thread-lead-2")).toBe(0);
       expect(app.count("id:sidebar-topics-toggle")).toBe(0);
       expect(app.count("id:sidebar-threads-toggle")).toBe(0);
       const allTopicsBtn = frameOf(app, "sidebar-all-topics");
@@ -149,27 +151,17 @@ describe("Sidebar shell snapshot hydration", () => {
       const multiProjectMarker = frameOf(app, "sidebar-topic-projects-topic-2");
       const activeChildNode = findNode((node) => node.testID === "thread-thread-worker-1")!;
       const activeChildTitle = firstTextNode(activeChildNode);
-      const completedContent =
-        completedHeader.children.length === 1 && completedHeader.children[0]?.type === "view"
-          ? completedHeader.children[0]
-          : completedHeader;
-      const completedLabel = completedContent.children.find((child) => child.type === "text");
-      const nonTextHeaderChildren = completedContent.children.filter((child) => child.type !== "text");
       if (
         topicsLabel === null ||
         threadsLabel === null ||
         leadTitle === null ||
         emptyLeadTitle === null ||
-        activeChildTitle === null ||
-        completedLabel === undefined
+        activeChildTitle === null
       ) {
         throw new Error("Expected title nodes are missing");
       }
-      // Completed header renders only the chevron + label (no redundant check icon).
-      expect(nonTextHeaderChildren.length).toBe(1);
-      const completedChevron = nonTextHeaderChildren[0]!;
 
-      // Strict left-to-right hierarchy: TOPICS label === THREADS label === Lead toggle < tree guide < Completed chevron < label === active child title.
+      // Strict left-to-right hierarchy: TOPICS label === THREADS label === Lead toggle < tree guide < Lead & active child titles.
       expect(topicsLabel.frame.x).toBe(leadToggle.x);
       expect(threadsLabel.frame.x).toBe(topicsLabel.frame.x);
       expect(Math.abs(workerGuide.x - (leadToggle.x + leadToggle.width / 2)) <= 1).toBe(true);
@@ -181,49 +173,16 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(threadsRule.frame.height).toBe(1);
       expect(threadsRule.frame.x >= rightEdge(threadsLabel.frame)).toBe(true);
       expect(rightEdge(threadsRule.frame) <= rightEdge(allTopicsBtn)).toBe(true);
-      expect(completedChevron.frame.x > leadToggle.x).toBe(true);
-      expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
       expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
       // Childless multi-project Topic Lead keeps its title aligned with Lead & active child titles, with badge after the title.
       expect(emptyLeadTitle.frame.x).toBe(leadTitle.frame.x);
       expect(multiProjectMarker.x >= emptyLeadTitle.frame.x + emptyLeadTitle.frame.width).toBe(true);
-      expect(completedLabel.frame.x < completedHeader.frame.x + completedHeader.frame.width / 2).toBe(
-        true,
-      );
-
-      // Right-edge alignment across TOPICS "All", Completed archive button, and hovered thread row action.
-      expect(Math.abs(rightEdge(allTopicsBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
-      await app.hover("id:thread-thread-normal-1");
-      await app.waitFor("id:archive-thread-thread-normal-1");
-      const normalArchiveBtn = frameOf(app, "archive-thread-thread-normal-1");
-      expect(Math.abs(rightEdge(completedArchive.frame) - rightEdge(normalArchiveBtn)) <= 2).toBe(
-        true,
-      );
-
-      // Expanding reveals completed child nested strictly inside Completed (N) label.
-      await app.press(`id:${completedHeader.testID}`);
-      await app.waitFor("id:thread-thread-completed-1");
-      const completedChildNode = findNode((node) => node.testID === "thread-thread-completed-1")!;
-      const completedChildTitle = firstTextNode(completedChildNode);
-      if (completedChildTitle === null) {
-        throw new Error("Completed child title node is missing");
-      }
-      expect(completedChildTitle.frame.x > completedLabel.frame.x).toBe(true);
-      expect(completedChildNode.frame.y > completedHeader.frame.y).toBe(true);
-
-      // Selecting the completed child keeps it below Completed (1) with the count unchanged.
-      await app.press("id:thread-thread-completed-1");
-      expect(app.texts("id:active-thread")).toContain("thread-completed-1");
-      const completedHeaderAfterSelect = frameOf(app, completedHeader.testID!);
-      const completedChildAfterSelect = frameOf(app, "thread-thread-completed-1");
-      expect(completedChildAfterSelect.y > completedHeaderAfterSelect.y).toBe(true);
-      expect(app.texts(`id:${completedHeader.testID}`)).toContain("Completed (1)");
     } finally {
       app.dispose();
     }
   });
 
-  test("auto-expands collapsed Completed shelf when navigating to a completed child, while manual collapse still works", async () => {
+  test("temporarily shows a selected completed child under its Topic and hides it when navigating away", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
       width: 400,
@@ -232,32 +191,22 @@ describe("Sidebar shell snapshot hydration", () => {
     try {
       await app.waitFor("id:sidebar-topic-topic-1");
       await app.waitFor("id:thread-thread-worker-1");
-      const findCompletedHeader = () => {
-        const pending = [...app.layoutTree()];
-        for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
-          if ((node.testID ?? "").startsWith("sidebar-topic-completed-header-")) return node;
-          pending.push(...node.children);
-        }
-        return null;
-      };
-      const completedHeader = findCompletedHeader();
-      if (completedHeader === null) {
-        throw new Error("sidebar-topic-completed-header is not on screen");
-      }
       expect(app.count("id:thread-thread-completed-1")).toBe(0);
+      expect(app.texts().some((text) => text.startsWith("Completed ("))).toBe(false);
 
-      // Navigating while collapsed auto-expands Completed (1) so the thread is visible below it.
+      // Selecting the completed child shows just that row under its Topic.
       await app.press("id:open-completed-thread");
       await app.waitFor("id:thread-thread-completed-1");
       expect(app.texts("id:active-thread")).toContain("thread-completed-1");
-      const headerAfterNav = frameOf(app, completedHeader.testID!);
-      const childAfterNav = frameOf(app, "thread-thread-completed-1");
-      expect(childAfterNav.y > headerAfterNav.y).toBe(true);
+      const leadFrame = frameOf(app, "sidebar-topic-topic-1");
+      const completedChildFrame = frameOf(app, "thread-thread-completed-1");
+      expect(completedChildFrame.y > leadFrame.y).toBe(true);
+      expect(app.texts().some((text) => text.startsWith("Completed ("))).toBe(false);
 
-      // Manually collapsing Completed (1) still works while the completed thread remains active.
-      await app.press(`id:${completedHeader.testID}`);
+      // Navigating away hides the completed child again.
+      await app.press("id:open-normal-thread");
+      await app.waitUntil(() => app.texts("id:active-thread").includes("thread-normal-1"));
       expect(app.count("id:thread-thread-completed-1")).toBe(0);
-      expect(app.texts("id:active-thread")).toContain("thread-completed-1");
     } finally {
       app.dispose();
     }
@@ -309,7 +258,7 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
-  test("hides the Completed row tree guide in selection mode", async () => {
+  test("hides the Topic tree guide in selection mode", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
       width: 400,
@@ -318,23 +267,12 @@ describe("Sidebar shell snapshot hydration", () => {
     try {
       await app.waitFor("id:sidebar-topic-topic-1");
       await app.waitFor("id:topic-tree-guide-thread-worker-1");
-      const findGuideId = (prefix: string) => {
-        const pending = [...app.layoutTree()];
-        for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
-          if ((node.testID ?? "").startsWith(prefix)) return node.testID!;
-          pending.push(...node.children);
-        }
-        return null;
-      };
-      const completedGuideId = findGuideId("topic-completed-tree-guide-");
-      expect(completedGuideId).not.toBeNull();
 
       await app.press("id:sidebar-project-scope");
       await app.waitFor("id:sidebar-scope-select-mode");
       await app.press("id:sidebar-scope-select-mode");
 
       expect(app.count("id:topic-tree-guide-thread-worker-1")).toBe(0);
-      expect(app.count(`id:${completedGuideId}`)).toBe(0);
     } finally {
       app.dispose();
     }

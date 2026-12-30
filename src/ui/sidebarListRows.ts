@@ -131,66 +131,6 @@ export interface TopicTreeRowResult {
   readonly runningSubagentCount: number;
 }
 
-export interface TopicCompletedShelfMeta {
-  readonly key: string;
-  readonly environmentId: EnvironmentId;
-  readonly environmentName: string;
-  readonly topicId: string;
-  readonly topicTitle: string;
-  readonly count: number;
-  readonly expanded: boolean;
-  readonly threadIds: readonly ThreadId[];
-}
-
-export interface TopicCompletedHeaderRowResult {
-  readonly completedHeader: TopicCompletedShelfMeta;
-}
-
-export type TopicSectionItem = TopicTreeRowResult | TopicCompletedHeaderRowResult;
-
-export function isTopicCompletedHeaderItem(
-  item: TopicSectionItem,
-): item is TopicCompletedHeaderRowResult {
-  return "completedHeader" in item;
-}
-
-export function topicCompletedShelfKey(
-  environmentId: EnvironmentId,
-  topicId: string,
-): string {
-  return `${environmentId}:${topicId}`;
-}
-
-export async function archiveTopicCompletedThreads(input: {
-  readonly environmentId: EnvironmentId;
-  readonly threadIds: readonly ThreadId[];
-  readonly archiveThread: (
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-  ) => Promise<void>;
-  readonly formatError?: (error: unknown) => string;
-}): Promise<{
-  readonly archived: number;
-  readonly failed: number;
-  readonly firstError: string | null;
-}> {
-  let archived = 0;
-  let failed = 0;
-  let firstError: string | null = null;
-  for (const threadId of input.threadIds) {
-    try {
-      await input.archiveThread(input.environmentId, threadId);
-      archived += 1;
-    } catch (err) {
-      failed += 1;
-      if (firstError === null) {
-        firstError = input.formatError ? input.formatError(err) : String(err);
-      }
-    }
-  }
-  return { archived, failed, firstError };
-}
-
 export function isTopicChildActiveOrRelevant(
   thread: ThreadShell,
   attentionThreadIds?: ReadonlySet<ThreadId>,
@@ -219,7 +159,7 @@ export function isTopicChildActiveOrRelevant(
 export interface SidebarTopicsSectionInput {
   readonly showArchived: boolean;
   readonly totalCount: number;
-  readonly rows: readonly TopicSectionItem[];
+  readonly rows: readonly TopicTreeRowResult[];
   readonly showHeader: boolean;
   readonly showEmptyState: boolean;
 }
@@ -408,18 +348,20 @@ export interface BuildTopicTreeRowsInput {
   readonly threadFilter: SidebarThreadFilter;
   readonly collapsedThreadKeys?: ReadonlySet<string>;
   readonly attentionThreadIds?: ReadonlySet<ThreadId>;
-  readonly expandedCompletedTopicKeys?: ReadonlySet<string>;
+  readonly selectedThreadId?: ThreadId | null;
 }
 
 /**
- * Builds the flattened `TopicSectionItem` list for a single Topic Lead and all
+ * Builds the flattened `TopicTreeRowResult` list for a single Topic Lead and all
  * its descendant Workers/attached threads (supporting arbitrary nesting depth).
- * In non-archived views, unarchived idle/completed child threads fold into a
- * collapsible `Completed (N)` row at the bottom of the Topic's children.
+ * In non-archived views without an active search query, only active/relevant
+ * children (and the currently selected completed child, if any) remain visible;
+ * `childCount` reflects only those visible children so idle Topics never show
+ * an empty expand/collapse chevron.
  * Aggregated running/approval state is always computed over all non-archived
  * members regardless of collapse state or search query.
  */
-export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSectionItem[] {
+export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRowResult[] {
   const {
     entry,
     showArchived,
@@ -427,7 +369,7 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
     threadFilter,
     collapsedThreadKeys,
     attentionThreadIds,
-    expandedCompletedTopicKeys,
+    selectedThreadId,
   } = input;
   const {
     environmentId,
@@ -621,13 +563,43 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
   computeIncluded(leadNode, new Set());
   if (included.get(leadNode) !== true) return [];
 
+  const filterToVisible = !showArchived && normalizedQuery === "";
+  const visibleSubtreeMemo = new Map<ThreadId, boolean>();
+  const hasVisibleSubtree = (
+    node: TopicTreeNode,
+    visiting: Set<ThreadId>,
+  ): boolean => {
+    if (node.thread.id === leadThread.id) return true;
+    const cached = visibleSubtreeMemo.get(node.thread.id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(node.thread.id)) return false;
+    visiting.add(node.thread.id);
+    let visible =
+      isTopicChildActiveOrRelevant(node.thread, attentionThreadIds) ||
+      (selectedThreadId != null && node.thread.id === selectedThreadId);
+    if (!visible) {
+      for (const child of node.children) {
+        if (hasVisibleSubtree(child, visiting)) {
+          visible = true;
+          break;
+        }
+      }
+    }
+    visiting.delete(node.thread.id);
+    visibleSubtreeMemo.set(node.thread.id, visible);
+    return visible;
+  };
+
   const scopeKey = `topic:${environmentId}:${topic.id}`;
-  const results: TopicSectionItem[] = [];
+  const results: TopicTreeRowResult[] = [];
   const walk = (node: TopicTreeNode, depth: number, visited: Set<ThreadId>): void => {
     if (visited.has(node.thread.id) || included.get(node) !== true) return;
     visited.add(node.thread.id);
     const visibleChildren = node.children.filter(
-      (child) => !visited.has(child.thread.id) && included.get(child) === true,
+      (child) =>
+        !visited.has(child.thread.id) &&
+        included.get(child) === true &&
+        (!filterToVisible || hasVisibleSubtree(child, new Set([node.thread.id]))),
     );
     const runningSubagentCount =
       depth === 0
@@ -653,97 +625,12 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
       (collapsedThreadKeys?.has(threadIdentityKey(environmentId, node.thread.id)) ?? false);
     if (isCollapsed) return;
 
-    if (depth === 0 && !showArchived && visibleChildren.length > 0) {
-      const nodeActiveMemo = new Map<ThreadId, boolean>();
-      const isNodeActive = (candidate: TopicTreeNode, visiting: Set<ThreadId>): boolean => {
-        const cached = nodeActiveMemo.get(candidate.thread.id);
-        if (cached !== undefined) return cached;
-        if (visiting.has(candidate.thread.id)) return false;
-        visiting.add(candidate.thread.id);
-        let active = isTopicChildActiveOrRelevant(
-          candidate.thread,
-          attentionThreadIds,
-        );
-        if (!active) {
-          for (const child of candidate.children) {
-            if (isNodeActive(child, visiting)) {
-              active = true;
-              break;
-            }
-          }
-        }
-        visiting.delete(candidate.thread.id);
-        nodeActiveMemo.set(candidate.thread.id, active);
-        return active;
-      };
-
-      const activeChildren: TopicTreeNode[] = [];
-      const completedChildren: TopicTreeNode[] = [];
-      for (const child of visibleChildren) {
-        if (isNodeActive(child, new Set([leadNode.thread.id]))) {
-          activeChildren.push(child);
-        } else {
-          completedChildren.push(child);
-        }
-      }
-
-      for (const child of activeChildren) {
-        walk(child, depth + 1, visited);
-      }
-
-      if (completedChildren.length > 0) {
-        const completedThreadIds: ThreadId[] = [];
-        const seenCompleted = new Set<ThreadId>();
-        const collectCompletedIds = (nodeItem: TopicTreeNode): void => {
-          if (seenCompleted.has(nodeItem.thread.id)) return;
-          seenCompleted.add(nodeItem.thread.id);
-          if (included.get(nodeItem) === true && nodeItem.thread.archivedAt === null) {
-            completedThreadIds.push(nodeItem.thread.id);
-          }
-          for (const sub of nodeItem.children) {
-            collectCompletedIds(sub);
-          }
-        };
-        for (const child of completedChildren) {
-          collectCompletedIds(child);
-        }
-
-        const shelfKey = topicCompletedShelfKey(environmentId, topic.id);
-        const expanded =
-          normalizedQuery !== "" || (expandedCompletedTopicKeys?.has(shelfKey) ?? false);
-        results.push({
-          completedHeader: {
-            key: `topic-completed:${shelfKey}`,
-            environmentId,
-            environmentName,
-            topicId: topic.id,
-            topicTitle: topic.title,
-            count: completedThreadIds.length,
-            expanded,
-            threadIds: completedThreadIds,
-          },
-        });
-        if (expanded) {
-          for (const child of completedChildren) {
-            walk(child, depth + 2, visited);
-          }
-        }
-      }
-      return;
-    }
-
     for (const child of visibleChildren) {
       walk(child, depth + 1, visited);
     }
   };
   walk(leadNode, 0, new Set());
   return results;
-}
-
-export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRowResult[] {
-  return buildTopicSectionItems(input).filter(
-    (item): item is TopicTreeRowResult => !isTopicCompletedHeaderItem(item),
-  );
 }
 
 export interface SidebarListEnvironmentInput {
@@ -794,11 +681,6 @@ export type SidebarListRow =
       readonly kind: "threads_section_header";
       readonly key: "sec:threads";
       readonly count: number;
-    }
-  | {
-      readonly kind: "topic_completed_header";
-      readonly key: string;
-      readonly completed: TopicCompletedShelfMeta;
     }
   | {
       readonly kind: "section_divider";
@@ -1020,14 +902,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       }
     } else {
       for (const item of input.topicsSection!.rows) {
-        if (isTopicCompletedHeaderItem(item)) {
-          rows.push({
-            kind: "topic_completed_header",
-            key: item.completedHeader.key,
-            completed: item.completedHeader,
-          });
-          continue;
-        }
         rows.push({
           kind: "tree_thread",
           key: `topic:${item.environmentId}:${item.topicId}:${item.row.thread.id}`,
