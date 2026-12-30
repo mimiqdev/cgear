@@ -15,8 +15,8 @@ use cgear_contracts::{
     GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus,
     GitCommitResult, GitCommitSummary, GitCommitsSnapshot, GitDiffScope, GitFilePatch,
     GitOperationResult, GitRefKind, GitStatusSnapshot, HandoffUntrackedFile,
-    HandoffWorkspaceBundle, HandoffWorkspaceSummary, ThreadId, VcsDiffSnapshot,
-    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    HandoffWorkspaceBundle, HandoffWorkspaceSummary, ProjectGitRemoteInfo, ThreadId,
+    VcsDiffSnapshot, WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
 use crate::filesystem::{
@@ -1747,6 +1747,39 @@ pub(crate) fn primary_remote(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Inspects a project directory's primary Git remote URL (credential-redacted)
+/// and default branch for cross-server cloning.
+pub fn git_remote_info(root_path: impl AsRef<Path>) -> ProjectGitRemoteInfo {
+    let root = root_path.as_ref();
+    if !is_git_worktree(root) {
+        return ProjectGitRemoteInfo {
+            is_git_repo: false,
+            remote_name: None,
+            remote_url: None,
+            default_branch: None,
+        };
+    }
+    let remote_name = primary_remote(root);
+    let (remote_url, default_branch) = match remote_name.as_deref() {
+        Some(name) => {
+            let url = run_git_stdout(root, &["remote", "get-url", name])
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| crate::clone::redact_clone_url(&raw));
+            let branch = resolve_remote_default_branch(root, name).or_else(|| current_branch(root));
+            (url, branch)
+        }
+        None => (None, current_branch(root)),
+    };
+    ProjectGitRemoteInfo {
+        is_git_repo: true,
+        remote_name,
+        remote_url,
+        default_branch,
+    }
+}
+
 fn validate_git_ref_arg(reference: &str, label: &str) -> Result<String> {
     let trimmed = reference.trim();
     if trimmed.is_empty()
@@ -2985,5 +3018,84 @@ mod askpass_env_tests {
             envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")).copied().flatten(),
             Some(std::ffi::OsStr::new("0"))
         );
+    }
+
+    #[test]
+    fn git_remote_info_handles_non_git_no_remote_origin_redaction_and_fallback_remote() {
+        struct LocalTempDir(PathBuf);
+        impl LocalTempDir {
+            fn new(prefix: &str) -> Self {
+                let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for LocalTempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let non_git = LocalTempDir::new("cgear-remote-non-git");
+        assert_eq!(
+            git_remote_info(non_git.path()),
+            ProjectGitRemoteInfo {
+                is_git_repo: false,
+                remote_name: None,
+                remote_url: None,
+                default_branch: None,
+            }
+        );
+
+        let no_remote = LocalTempDir::new("cgear-remote-none");
+        assert!(run_git_output(no_remote.path(), &["init", "-b", "main"]).expect("init").status.success());
+        let info = git_remote_info(no_remote.path());
+        assert!(info.is_git_repo);
+        assert_eq!(info.remote_name, None);
+        assert_eq!(info.remote_url, None);
+        assert_eq!(info.default_branch.as_deref(), Some("main"));
+
+        let with_origin = LocalTempDir::new("cgear-remote-origin");
+        assert!(run_git_output(with_origin.path(), &["init", "-b", "trunk"]).expect("init").status.success());
+        assert!(
+            run_git_output(
+                with_origin.path(),
+                &["remote", "add", "origin", "https://alice:secret@github.com/org/repo.git"],
+            )
+            .expect("add origin")
+            .status
+            .success()
+        );
+        let info = git_remote_info(with_origin.path());
+        assert!(info.is_git_repo);
+        assert_eq!(info.remote_name.as_deref(), Some("origin"));
+        assert_eq!(
+            info.remote_url.as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+        assert_eq!(info.default_branch.as_deref(), Some("trunk"));
+
+        let with_upstream = LocalTempDir::new("cgear-remote-upstream");
+        assert!(run_git_output(with_upstream.path(), &["init", "-b", "develop"]).expect("init").status.success());
+        assert!(
+            run_git_output(
+                with_upstream.path(),
+                &["remote", "add", "upstream", "git@github.com:org/upstream.git"],
+            )
+            .expect("add upstream")
+            .status
+            .success()
+        );
+        let info = git_remote_info(with_upstream.path());
+        assert!(info.is_git_repo);
+        assert_eq!(info.remote_name.as_deref(), Some("upstream"));
+        assert_eq!(
+            info.remote_url.as_deref(),
+            Some("git@github.com:org/upstream.git")
+        );
+        assert_eq!(info.default_branch.as_deref(), Some("develop"));
     }
 }

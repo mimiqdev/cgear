@@ -337,6 +337,15 @@ pub struct GitBranchesSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectGitRemoteInfo {
+    pub is_git_repo: bool,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitFilePatch {
     pub path: String,
     #[serde(default)]

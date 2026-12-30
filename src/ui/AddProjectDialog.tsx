@@ -5,6 +5,7 @@ import {
   Alert,
   AlertDescription,
   Badge,
+  Checkbox,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -33,6 +34,7 @@ import type {
   EnvironmentId,
   FsBrowseResult,
   ProjectId,
+  ProjectScript,
   ProjectShell,
 } from "../contracts";
 import {
@@ -43,10 +45,14 @@ import {
   type SavedEnvironment,
 } from "../runtime";
 import {
+  copyProjectScriptsToTarget,
   inferCloneRepoName,
+  listCrossServerProjects,
+  resolveSourceProjectClonePrefill,
   validateCloneBranchName,
   validateCloneDestinationPath,
   validateGitCloneUrl,
+  type CrossServerProjectCandidate,
 } from "./addProjectClone";
 import { HoverTabsTrigger, UiIcon, UiIconButton } from "./icons";
 import { UiButton } from "./primitives";
@@ -357,6 +363,12 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   const cloneDestination = signal("");
   const cloneBusy = signal(false);
   const cloneError = signal<string | null>(null);
+  const selectedSourceKey = signal<string | null>(null);
+  const selectedSourceUrl = signal<string | null>(null);
+  const sourceLoadingKey = signal<string | null>(null);
+  const sourceNotice = signal<string | null>(null);
+  const sourceScripts = signal<readonly ProjectScript[]>([]);
+  const copyScriptsEnabled = signal(true);
   const existingQuery = signal("");
   const existingHighlight = signal(0);
   const busy = signal(false);
@@ -370,6 +382,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
   let sessionGeneration = 0;
   let browseGeneration = 0;
+  let sourceFetchGeneration = 0;
   let lastPropEnvId: EnvironmentId | null = null;
   let pendingAttempt: PendingCreateAttempt | null = null;
   let pathInputRef: InputRef | null = null;
@@ -437,6 +450,13 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   const existingItems = computed(() =>
     findExistingProjectEntries(entries(), existingQuery(), effectiveEnvId()),
   );
+  const connectedServerCount = computed(
+    () => entries().filter((entry) => entry.store.connectionState() === "connected").length,
+  );
+  const crossServerProjects = computed(() => {
+    if (connectedServerCount() < 2) return [];
+    return listCrossServerProjects(entries(), effectiveEnvId());
+  });
   const clampedExistingHighlight = computed(() => {
     const len = existingItems().length;
     if (len === 0) return -1;
@@ -461,6 +481,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   cleanup(() => {
     sessionGeneration += 1;
     browseGeneration += 1;
+    sourceFetchGeneration += 1;
     if (focusTimer !== null) {
       clearTimeout(focusTimer);
       focusTimer = null;
@@ -485,6 +506,16 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     browseError.set(null);
   };
 
+  const resetSourceSelection = () => {
+    sourceFetchGeneration += 1;
+    selectedSourceKey.set(null);
+    selectedSourceUrl.set(null);
+    sourceLoadingKey.set(null);
+    sourceNotice.set(null);
+    sourceScripts.set([]);
+    copyScriptsEnabled.set(true);
+  };
+
   const switchTargetEnvironment = (nextEnvId: EnvironmentId) => {
     if (nextEnvId === effectiveEnvId() && selectedEnvId() === nextEnvId) return;
     sessionGeneration += 1;
@@ -493,7 +524,54 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     error.set(null);
     cloneError.set(null);
     scratchError.set(null);
+    resetSourceSelection();
     resetBrowseState();
+  };
+
+  const selectSourceProject = async (candidate: CrossServerProjectCandidate) => {
+    if (cloneBusy()) return;
+    const mine = ++sourceFetchGeneration;
+    selectedSourceKey.set(candidate.key);
+    selectedSourceUrl.set(null);
+    sourceLoadingKey.set(candidate.key);
+    sourceNotice.set(null);
+    cloneError.set(null);
+    sourceScripts.set([]);
+    copyScriptsEnabled.set(true);
+    try {
+      const [remote, scriptsResult] = await Promise.all([
+        props.registry.getProjectGitRemote(candidate.environmentId, candidate.project.id),
+        props.registry
+          .getProjectScriptSettings(candidate.environmentId, candidate.project.id)
+          .catch(() => ({ revision: "", scripts: [] as ProjectScript[] })),
+      ]);
+      if (mine !== sourceFetchGeneration || !isOpen()) return;
+      const prefill = resolveSourceProjectClonePrefill(
+        candidate.project.title,
+        candidate.sourceServerLabel,
+        remote,
+        scriptsResult.scripts,
+      );
+      if (!prefill.ok) {
+        sourceNotice.set(prefill.message);
+        sourceScripts.set([]);
+        return;
+      }
+      cloneUrl.set(prefill.url);
+      cloneName.set(prefill.name);
+      cloneBranch.set(prefill.branch);
+      selectedSourceUrl.set(prefill.url);
+      sourceScripts.set(prefill.scripts);
+      copyScriptsEnabled.set(true);
+      sourceNotice.set(null);
+    } catch (err) {
+      if (mine !== sourceFetchGeneration || !isOpen()) return;
+      sourceNotice.set(
+        `Could not read Git info from ${candidate.sourceServerLabel}: ${describeError(err)}`,
+      );
+    } finally {
+      if (mine === sourceFetchGeneration) sourceLoadingKey.set(null);
+    }
   };
 
   effect(() => {
@@ -504,6 +582,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     sessionGeneration += 1;
     pendingAttempt = null;
     resetBrowseState();
+    resetSourceSelection();
     error.set(null);
     cloneError.set(null);
     scratchError.set(null);
@@ -590,7 +669,27 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
         ...(destValue !== "" ? { destinationDir: destValue } : {}),
       });
       if (mySession !== sessionGeneration || !isOpen()) return;
-      toast.success(`Cloned project “${result.project.title}”.`);
+      const scriptsToCopy = sourceScripts();
+      if (copyScriptsEnabled() && scriptsToCopy.length > 0) {
+        const copyResult = await copyProjectScriptsToTarget(
+          props.registry,
+          envId,
+          result.project.id,
+          scriptsToCopy,
+        );
+        if (mySession !== sessionGeneration || !isOpen()) return;
+        if (copyResult.error !== null) {
+          toast.error(
+            `Cloned “${result.project.title}”, but could not copy project scripts: ${copyResult.error}`,
+          );
+        } else {
+          toast.success(
+            `Cloned project “${result.project.title}” and copied ${copyResult.copiedCount} script${copyResult.copiedCount === 1 ? "" : "s"}.`,
+          );
+        }
+      } else {
+        toast.success(`Cloned project “${result.project.title}”.`);
+      }
       openProject(envId, result.project.id);
     } catch (err) {
       if (mySession !== sessionGeneration || !isOpen()) return;
@@ -1285,87 +1384,185 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
           <If when={mode() === "clone"}>
             <View class="flex-1 min-h-0 flex-col gap-3">
-              <FieldGroup class="gap-3 shrink-0">
-                <Field>
-                  <FieldLabel label="Git repository URL" />
-                  <RefInput
-                    ref={(el) => {
-                      cloneUrlRef = el;
-                    }}
-                    autoFocus={isOpen() && mode() === "clone"}
-                    testID="add-project-clone-url"
-                    accessibilityLabel="Git repository URL"
-                    value={cloneUrl()}
-                    onChange={({ value }) => {
-                      cloneUrl.set(value);
-                      cloneError.set(null);
-                    }}
-                    onSubmit={() => void submitClone()}
-                    placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
-                    submitBehavior="submit"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    class={`${SHADCN_INPUT_CLASS} font-mono`}
-                  />
-                </Field>
-                <View class="flex-row gap-3">
-                  <Field class="flex-1 min-w-0">
-                    <FieldLabel label="Project name (optional)" />
-                    <Input
-                      testID="add-project-clone-name"
-                      accessibilityLabel="Cloned project name"
-                      value={cloneName()}
+              <Scroll class="flex-1 min-h-0" contentClass="gap-3 pb-1">
+                <If when={crossServerProjects().length > 0}>
+                  <View
+                    testID="add-project-clone-source-section"
+                    class="shrink-0 flex-col gap-1.5 rounded-lg border border-border bg-muted/25 p-2.5"
+                  >
+                    <View class="flex-row items-center justify-between gap-2 px-0.5">
+                      <View class="flex-row items-center gap-1.5 min-w-0">
+                        <UiIcon name="copy" class="size-3.5 shrink-0 tint-muted-foreground" />
+                        <Text class="text-xs font-medium text-foreground">
+                          Copy from another server
+                        </Text>
+                      </View>
+                      <Text class="text-[11px] text-muted-foreground">
+                        Auto-fills Git URL & branch
+                      </Text>
+                    </View>
+                    <Scroll
+                      class="max-h-28"
+                      contentClass="gap-1"
+                      testID="add-project-clone-source-list"
+                    >
+                      <Each of={crossServerProjects()} key={(item) => item.key}>
+                        {(item) => {
+                          const isSelected = computed(() => selectedSourceKey() === item().key);
+                          const isLoading = computed(() => sourceLoadingKey() === item().key);
+                          return (
+                            <BaseButton
+                              disabled={cloneBusy()}
+                              accessibilityLabel={`Copy ${item().project.title} from ${item().sourceServerLabel}`}
+                              onPress={() => void selectSourceProject(item())}
+                              testID={`add-project-clone-source-${item().environmentId}-${item().project.id}`}
+                              class="w-full flex-row items-center gap-2 rounded-md px-2 py-1.5 transition hover:bg-accent active:opacity-80"
+                              classList={{
+                                "bg-accent": isSelected(),
+                                "bg-transparent": !isSelected(),
+                              }}
+                            >
+                              <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                                {item().project.title}
+                              </Text>
+                              <If when={item().alreadyOnTargetByTitle}>
+                                <Badge variant="outline" label="On target" class="text-[10px]" />
+                              </If>
+                              <Badge
+                                variant="secondary"
+                                label={item().sourceServerLabel}
+                                class="max-w-44 truncate text-[10px] font-mono"
+                              />
+                              <If when={isLoading()}>
+                                <Spinner class="size-3.5 shrink-0" />
+                              </If>
+                              <If when={!isLoading() && isSelected() && sourceNotice() === null}>
+                                <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                              </If>
+                            </BaseButton>
+                          );
+                        }}
+                      </Each>
+                    </Scroll>
+                  </View>
+                </If>
+
+                <If when={sourceNotice() !== null}>
+                  <View testID="add-project-clone-source-notice" class="shrink-0">
+                    <Alert class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 py-2 text-amber-900 dark:text-amber-100">
+                      <UiIcon name="alertTriangle" class="size-4 shrink-0 translate-y-0.5 text-current" />
+                      <AlertDescription
+                        description={sourceNotice()}
+                        class="text-xs text-amber-800 dark:text-amber-200"
+                      />
+                    </Alert>
+                  </View>
+                </If>
+
+                <FieldGroup class="gap-3 shrink-0">
+                  <Field>
+                    <FieldLabel label="Git repository URL" />
+                    <RefInput
+                      ref={(el) => {
+                        cloneUrlRef = el;
+                      }}
+                      autoFocus={isOpen() && mode() === "clone"}
+                      testID="add-project-clone-url"
+                      accessibilityLabel="Git repository URL"
+                      value={cloneUrl()}
                       onChange={({ value }) => {
-                        cloneName.set(value);
+                        cloneUrl.set(value);
+                        cloneError.set(null);
+                        if (selectedSourceUrl() !== null && value.trim() !== selectedSourceUrl()) {
+                          resetSourceSelection();
+                        } else if (sourceNotice() !== null) {
+                          sourceNotice.set(null);
+                        }
+                      }}
+                      onSubmit={() => void submitClone()}
+                      placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
+                      submitBehavior="submit"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      class={`${SHADCN_INPUT_CLASS} font-mono`}
+                    />
+                  </Field>
+                  <View class="flex-row gap-3">
+                    <Field class="flex-1 min-w-0">
+                      <FieldLabel label="Project name (optional)" />
+                      <Input
+                        testID="add-project-clone-name"
+                        accessibilityLabel="Cloned project name"
+                        value={cloneName()}
+                        onChange={({ value }) => {
+                          cloneName.set(value);
+                          cloneError.set(null);
+                        }}
+                        onSubmit={() => void submitClone()}
+                        placeholder={inferredCloneName() || "Auto-inferred from URL"}
+                      />
+                    </Field>
+                    <Field class="flex-1 min-w-0">
+                      <FieldLabel label="Branch (optional)" />
+                      <Input
+                        testID="add-project-clone-branch"
+                        accessibilityLabel="Git branch to clone"
+                        value={cloneBranch()}
+                        onChange={({ value }) => {
+                          cloneBranch.set(value);
+                          cloneError.set(null);
+                        }}
+                        onSubmit={() => void submitClone()}
+                        placeholder="Default branch"
+                      />
+                    </Field>
+                  </View>
+                  <Field>
+                    <FieldLabel label="Destination directory (optional)" />
+                    <Input
+                      testID="add-project-clone-destination"
+                      accessibilityLabel="Clone destination directory"
+                      value={cloneDestination()}
+                      onChange={({ value }) => {
+                        cloneDestination.set(value);
                         cloneError.set(null);
                       }}
                       onSubmit={() => void submitClone()}
-                      placeholder={inferredCloneName() || "Auto-inferred from URL"}
+                      placeholder="Defaults to server projects directory"
+                      class="font-mono"
                     />
+                    <FieldDescription label="Supports https://, http://, ssh://, file://, and git@host:owner/repo.git." />
                   </Field>
-                  <Field class="flex-1 min-w-0">
-                    <FieldLabel label="Branch (optional)" />
-                    <Input
-                      testID="add-project-clone-branch"
-                      accessibilityLabel="Git branch to clone"
-                      value={cloneBranch()}
-                      onChange={({ value }) => {
-                        cloneBranch.set(value);
-                        cloneError.set(null);
-                      }}
-                      onSubmit={() => void submitClone()}
-                      placeholder="Default branch"
+                </FieldGroup>
+
+                <If when={sourceScripts().length > 0}>
+                  <View
+                    testID="add-project-clone-copy-scripts-row"
+                    class="shrink-0 flex-row items-center gap-2 rounded-md border border-border bg-muted/20 px-2.5 py-2"
+                  >
+                    <Checkbox
+                      checked={copyScriptsEnabled()}
+                      disabled={cloneBusy()}
+                      onCheckedChange={({ checked }) => copyScriptsEnabled.set(checked)}
+                      accessibilityLabel={`Also copy project scripts (${sourceScripts().length})`}
+                      testID="add-project-clone-copy-scripts"
                     />
-                  </Field>
-                </View>
-                <Field>
-                  <FieldLabel label="Destination directory (optional)" />
-                  <Input
-                    testID="add-project-clone-destination"
-                    accessibilityLabel="Clone destination directory"
-                    value={cloneDestination()}
-                    onChange={({ value }) => {
-                      cloneDestination.set(value);
-                      cloneError.set(null);
-                    }}
-                    onSubmit={() => void submitClone()}
-                    placeholder="Defaults to server projects directory"
-                    class="font-mono"
-                  />
-                  <FieldDescription label="Supports https://, http://, ssh://, file://, and git@host:owner/repo.git." />
-                </Field>
-              </FieldGroup>
+                    <Text class="text-xs text-foreground">
+                      {`Also copy project scripts (${sourceScripts().length})`}
+                    </Text>
+                  </View>
+                </If>
 
-              <If when={cloneError() !== null}>
-                <View testID="add-project-clone-error" class="shrink-0">
-                  <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
-                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                    <AlertDescription description={cloneError()} class="text-xs" />
-                  </Alert>
-                </View>
-              </If>
-
-              <View class="flex-1" />
+                <If when={cloneError() !== null}>
+                  <View testID="add-project-clone-error" class="shrink-0">
+                    <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2.5">
+                      <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
+                      <AlertDescription description={cloneError()} class="text-xs" />
+                    </Alert>
+                  </View>
+                </If>
+              </Scroll>
 
               <DialogFooter class="shrink-0">
                 <UiButton

@@ -244,6 +244,13 @@ export interface GitBranchesSnapshot {
   totalCount?: number;
 }
 
+export interface ProjectGitRemoteInfo {
+  isGitRepo: boolean;
+  remoteName: string | null;
+  remoteUrl: string | null;
+  defaultBranch: string | null;
+}
+
 export interface GitFilePatch {
   path: string;
   staged: boolean;

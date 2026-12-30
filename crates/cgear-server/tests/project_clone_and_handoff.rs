@@ -208,6 +208,25 @@ fn make_mcp_service(
     .with_projects_root(projects_root.to_path_buf())
 }
 
+async fn http_get_json(addr: SocketAddr, path: &str, token: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.expect("read resp");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let payload: Value = serde_json::from_str(resp_body).unwrap_or_else(|_| json!({ "raw": resp_body }));
+    (status, payload)
+}
+
 async fn http_post_json(addr: SocketAddr, path: &str, token: &str, body: Value) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let body_str = body.to_string();
@@ -371,6 +390,176 @@ async fn http_project_clone_endpoint_clones_and_validates() {
     )
     .await;
     assert_eq!(status, 409);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn http_project_git_remote_and_scripts_endpoints_roundtrip() {
+    let tmp = TempDir::new("cgear-http-remote-scripts");
+    let (_bare, bare_url) = init_bare_repo_fixture(tmp.path(), "source-repo");
+    let plain_dir = tmp.path().join("plain-folder");
+    std::fs::create_dir_all(&plain_dir).expect("mkdir plain");
+
+    let (orch, registry) = make_orchestrator(&tmp);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let bound_addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orch.clone(),
+        registry,
+        bound_addr,
+        tmp.path().join("worktrees"),
+    );
+
+    let invite = {
+        let mut db = state.orchestrator.db().lock().expect("db");
+        create_invite(
+            &mut db,
+            Some("test".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("invite")
+    };
+    let env_desc = EnvironmentDescriptor {
+        environment_id: EnvironmentId::new("env-test"),
+        name: "test".to_owned(),
+        version: "0.1.0".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        listen_addr: bound_addr.to_string(),
+        requires_pairing: true,
+        server_public_key: None,
+        providers: Vec::new(),
+    };
+    let token = {
+        let mut db = state.orchestrator.db().lock().expect("db");
+        exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: invite.code,
+                device_label: "tester".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_desc,
+        )
+        .expect("exchange")
+        .access_token
+    };
+
+    let server_task = tokio::spawn(start_server(listener, state));
+
+    // Register a cloned git project (no threads created).
+    let dest = tmp.path().join("cloned-source");
+    let (status, cloned) = http_post_json(
+        bound_addr,
+        "/api/projects/clone",
+        &token,
+        json!({
+            "url": bare_url,
+            "destinationDir": dest.to_string_lossy(),
+            "name": "Source Repo",
+            "branch": "dev"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "clone response: {cloned}");
+    let git_project_id = cloned["project"]["id"].as_str().expect("project id").to_owned();
+
+    // Register a non-git plain folder project.
+    let plain_id = ProjectId::generate();
+    let receipt = orch
+        .dispatch_with_ceiling(
+            OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: plain_id.clone(),
+                title: "Plain Folder".to_owned(),
+                workspace_root: plain_dir.to_string_lossy().into_owned(),
+                default_model_selection: None,
+            },
+            RuntimeMode::FullAccess,
+        )
+        .await
+        .expect("create plain project");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Git project returns origin URL and branch.
+    let (status, remote) = http_get_json(
+        bound_addr,
+        &format!("/api/projects/{git_project_id}/git/remote"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200, "remote response: {remote}");
+    assert_eq!(remote["isGitRepo"], true);
+    assert_eq!(remote["remoteName"], "origin");
+    assert_eq!(remote["remoteUrl"], bare_url);
+    assert_eq!(remote["defaultBranch"], "main");
+
+    // Non-git project returns isGitRepo: false with null remote fields.
+    let (status, plain_remote) = http_get_json(
+        bound_addr,
+        &format!("/api/projects/{}/git/remote", plain_id.as_str()),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200, "plain remote response: {plain_remote}");
+    assert_eq!(plain_remote["isGitRepo"], false);
+    assert!(plain_remote["remoteUrl"].is_null());
+
+    // Project scripts GET/POST work without any thread.
+    let (status, initial_scripts) = http_get_json(
+        bound_addr,
+        &format!("/api/projects/{git_project_id}/scripts"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200, "initial scripts: {initial_scripts}");
+    assert_eq!(initial_scripts["revision"], "");
+    assert_eq!(initial_scripts["scripts"], json!([]));
+
+    let script = json!({
+        "id": "settings:dev-server",
+        "name": "Dev",
+        "command": "npm run dev",
+        "icon": "play",
+        "runOnWorktreeCreate": false,
+        "source": "settings"
+    });
+    let (status, saved_scripts) = http_post_json(
+        bound_addr,
+        &format!("/api/projects/{git_project_id}/scripts"),
+        &token,
+        json!({
+            "expectedRevision": "",
+            "scripts": [script]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "saved scripts: {saved_scripts}");
+    let rev = saved_scripts["revision"].as_str().expect("revision");
+    assert!(!rev.is_empty());
+    assert_eq!(saved_scripts["scripts"].as_array().expect("scripts array").len(), 1);
+
+    // Stale expectedRevision returns 409 Conflict.
+    let (status, _) = http_post_json(
+        bound_addr,
+        &format!("/api/projects/{git_project_id}/scripts"),
+        &token,
+        json!({
+            "expectedRevision": "",
+            "scripts": []
+        }),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // Unknown project returns 404.
+    let (status, _) = http_get_json(bound_addr, "/api/projects/missing-id/git/remote", &token).await;
+    assert_eq!(status, 404);
+    let (status, _) = http_get_json(bound_addr, "/api/projects/missing-id/scripts", &token).await;
+    assert_eq!(status, 404);
 
     server_task.abort();
 }

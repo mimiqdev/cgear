@@ -905,6 +905,19 @@ pub(crate) async fn get_project_branches(
     list_branches_for_root(project.workspace_root, query).await
 }
 
+pub(crate) async fn get_project_git_remote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> ApiResult<cgear_contracts::ProjectGitRemoteInfo> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = get_project(&state, &ProjectId::new(project_id))?;
+    let info = tokio::task::spawn_blocking(move || vcs::git_remote_info(&project.workspace_root))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(info))
+}
+
 async fn list_branches_for_root(root: String, query: BranchesQuery) -> ApiResult<GitBranchesSnapshot> {
     let ref_kind = match query.ref_kind {
         Some(kind) => kind,
@@ -2471,14 +2484,9 @@ pub(crate) async fn retry_worktree_setup(
     Ok(Json(snapshot))
 }
 
-pub(crate) async fn save_project_scripts(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(thread_id): Path<String>,
-    payload: Result<Json<SaveProjectScriptsRequest>, JsonRejection>,
-) -> ApiResult<ProjectScriptSettings> {
-    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
-    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+fn validate_save_project_scripts_request(
+    request: &SaveProjectScriptsRequest,
+) -> Result<(), ApiError> {
     if request.scripts.len() > 100 {
         return Err(ApiError::bad_request("At most 100 project scripts are allowed"));
     }
@@ -2498,6 +2506,58 @@ pub(crate) async fn save_project_scripts(
             return Err(ApiError::bad_request("Invalid or duplicate project script"));
         }
     }
+    Ok(())
+}
+
+pub(crate) async fn get_project_scripts_by_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> ApiResult<ProjectScriptSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let pid = ProjectId::new(project_id);
+    let _ = get_project(&state, &pid)?;
+    let db = state.db();
+    let settings = SettingsStore::get_project_scripts(db.connection(), &pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(settings))
+}
+
+pub(crate) async fn save_project_scripts_by_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    payload: Result<Json<SaveProjectScriptsRequest>, JsonRejection>,
+) -> ApiResult<ProjectScriptSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    validate_save_project_scripts_request(&request)?;
+    let pid = ProjectId::new(project_id);
+    let mut db = state.db();
+    let tx = db.connection_mut().transaction().map_err(|err| ApiError::internal(err.to_string()))?;
+    if ProjectionStore::get_project_shell(&tx, &pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .is_none()
+    {
+        return Err(ApiError::not_found("Project not found.".to_owned()));
+    }
+    let next = SettingsStore::save_project_scripts(&tx, &pid, request)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "scripts_changed",
+            "Project scripts changed. Reload before saving.".to_owned(), false))?;
+    tx.commit().map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(next))
+}
+
+pub(crate) async fn save_project_scripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<SaveProjectScriptsRequest>, JsonRejection>,
+) -> ApiResult<ProjectScriptSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    validate_save_project_scripts_request(&request)?;
     let mut db = state.db();
     let tx = db.connection_mut().transaction().map_err(|err| ApiError::internal(err.to_string()))?;
     let thread = ProjectionStore::get_thread_shell(&tx, &ThreadId::new(thread_id))

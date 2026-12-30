@@ -85,6 +85,7 @@ import type {
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
+  ProjectGitRemoteInfo,
   RunProjectScriptRequest,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
@@ -2682,6 +2683,45 @@ export async function cloneProject(
     postJsonInit(token, request),
   );
   return expectRecord<CloneProjectResponse>(payload, "clone project");
+}
+
+export async function fetchProjectGitRemote(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+): Promise<ProjectGitRemoteInfo> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/git/remote"),
+    getInit(token, signal),
+  );
+  return expectRecord<ProjectGitRemoteInfo>(payload, "project git remote");
+}
+
+export async function fetchProjectScriptSettings(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+): Promise<ProjectScriptSettings> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/scripts"),
+    getInit(token, signal),
+  );
+  return expectRecord<ProjectScriptSettings>(payload, "project script settings");
+}
+
+export async function saveProjectScriptSettings(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  request: SaveProjectScriptsRequest,
+): Promise<ProjectScriptSettings> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/scripts"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ProjectScriptSettings>(payload, "project script settings");
 }
 
 export async function createProjectFromThread(
