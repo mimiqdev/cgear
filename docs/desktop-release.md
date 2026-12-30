@@ -110,9 +110,9 @@ Upload both the archive(s) and `dist/manifest/latest.json` to the matching GitHu
 See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (on pushes to `main` or `workflow_dispatch`):
 
 1. `prepare` — computes release metadata (`version`, `commit_sha`, `short_sha`, `published_at`) from a shallow checkout.
-2. `web-bundle` *(parallel)* — checks the repository (`check-repo.mjs`, `nsh check`) and packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI and build artifacts.
+2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI and build artifacts.
 3. `server-build` *(parallel matrix)* — builds `cgear` concurrently for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64` with per-target/channel `rust-cache`. Nightly builds set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster iteration; stable releases use `Cargo.toml`'s `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
-4. `macos-app-build` *(parallel)* — packages the universal macOS `.app` bundle (`nsh package . --target macos --arch universal`) with cached NSH CLI and build artifacts, skipping redundant `nsh check`.
+4. `macos-app-build` *(parallel)* — packages the universal macOS `.app` bundle (`nsh package . --target macos --arch universal`) with cached NSH CLI and build artifacts.
 5. `macos-package` — combines the two macOS server binaries with `lipo`, injects and signs the universal sidecar into the `.app`, builds `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh`, and optionally notarizes and generates signed `latest.json` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured).
 6. `publish` — assembles `cgear-<ver>-<target>.tar.gz` (`cgear` + `web/`), collects the Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `.tar.gz`, generates `SHA256SUMS` and `release-manifest.json`, and publishes the GitHub Release (`cancel-in-progress: false` so uploads are never interrupted).
 

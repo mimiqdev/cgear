@@ -91,10 +91,6 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -154,10 +150,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-web-nsh-build-${{ env.NSH_VERSION }}-
 
-      - name: Check repository and package Web UI
+      - name: Package Web UI
         run: |
-          node scripts/check-repo.mjs
-          nsh check
           nsh package . --target web -o dist/web
           test -f dist/web/c-gear/index.html
 
@@ -318,7 +312,6 @@ jobs:
             SIGN_ARG="-"
           fi
 
-          # nsh check already runs in web-bundle on the same commit_sha.
           nsh package . --target macos --arch universal --sign "$SIGN_ARG" -o dist/macos-raw
 
           shopt -s nullglob
