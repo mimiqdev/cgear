@@ -116,6 +116,16 @@ while True:
             },
         })
     elif method == "session/new":
+        if os.environ.get("FAKE_AGY_AUTH_REQUIRED") == "1":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Authentication required",
+                },
+            })
+            continue
         send({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -667,6 +677,72 @@ async fn list_models_reads_advertised_options_and_falls_back_when_missing() {
     assert_eq!(fallback.len(), 1);
     assert_eq!(fallback[0].id, ANTIGRAVITY_DEFAULT_MODEL);
     assert_eq!(fallback[0].is_default, Some(true));
+}
+
+#[test]
+fn spawn_options_only_isolate_app_data_dir_when_gemini_dir_is_set() {
+    let default_opts = cgear_provider_antigravity::build_antigravity_acp_spawn_options(
+        "agy",
+        None,
+        None,
+        &[],
+        None,
+        &BTreeMap::new(),
+    );
+    assert_eq!(default_opts.args, vec!["acp"]);
+
+    let custom_dir = PathBuf::from("/tmp/custom-gemini-dir");
+    let isolated_opts = cgear_provider_antigravity::build_antigravity_acp_spawn_options(
+        "agy",
+        Some(&custom_dir),
+        None,
+        &[],
+        None,
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        isolated_opts.args,
+        vec!["acp", "--gemini-dir", "/tmp/custom-gemini-dir", "--app-data-dir", "antigravity-acp"]
+    );
+}
+
+#[tokio::test]
+async fn list_models_surfaces_authentication_required_error() {
+    let (script, log) = write_fake_agy("auth-required");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_AUTH_REQUIRED".to_owned(), "1".to_owned());
+
+    let default_adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-unauth"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+    let err = default_adapter
+        .list_models()
+        .await
+        .expect_err("auth failure should not silently fall back to default catalog");
+    assert!(
+        err.to_string().contains("Antigravity authentication required")
+            && err.to_string().contains("agy login"),
+        "unexpected error: {err}"
+    );
+
+    let isolated_adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-unauth-isolated"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_gemini_dir(PathBuf::from("/tmp/isolated-agy"))
+            .with_env(env),
+    );
+    let isolated_err = isolated_adapter
+        .list_models()
+        .await
+        .expect_err("isolated auth failure should surface error");
+    assert!(
+        isolated_err.to_string().contains("Antigravity authentication required")
+            && isolated_err.to_string().contains("--gemini-dir /tmp/isolated-agy"),
+        "unexpected isolated error: {isolated_err}"
+    );
 }
 
 #[tokio::test]

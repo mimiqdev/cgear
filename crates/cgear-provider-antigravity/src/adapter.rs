@@ -1433,6 +1433,23 @@ fn initialize_params() -> Value {
     })
 }
 
+fn is_auth_required_error(err: &AcpRpcError) -> bool {
+    match err {
+        AcpRpcError::Remote { code, detail, .. } => {
+            if *code == Some(-32000) {
+                return true;
+            }
+            let lower = detail.to_ascii_lowercase();
+            lower.contains("authentication required")
+                || lower.contains("not authenticated")
+                || lower.contains("unauthenticated")
+                || lower.contains("sign in")
+                || lower.contains("login required")
+        }
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl ProviderAdapter for AntigravityProviderAdapter {
     fn instance_id(&self) -> &ProviderInstanceId {
@@ -1495,6 +1512,18 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                 }
             }
             Err(err) => {
+                if is_auth_required_error(&err) {
+                    let hint = match self.config.gemini_dir.as_ref() {
+                        Some(dir) => format!(
+                            "Antigravity authentication required for `--gemini-dir {} --app-data-dir antigravity-acp`: {err}",
+                            dir.display()
+                        ),
+                        None => format!(
+                            "Antigravity authentication required (run `agy login` on the server host): {err}"
+                        ),
+                    };
+                    return Err(ProviderAdapterError::SessionOpenFailed(hint));
+                }
                 debug!(error = %err, "falling back to default Antigravity model catalog");
                 Ok(default_model_catalog())
             }
