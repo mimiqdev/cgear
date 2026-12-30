@@ -24,7 +24,6 @@ import {
   EmptyTitle,
   Separator,
   Spinner,
-  toast,
 } from "nsh-shadcn";
 
 import type {
@@ -121,22 +120,16 @@ import {
   SidebarProjectHeaderRow,
   SidebarSnoozedShelfRow,
   ThreadRow,
-  TOPIC_CHILD_PADDING_LEFT_PX,
-  TOPIC_TREE_GUIDE_LEFT_PX,
   type SidebarSnoozeContext,
 } from "./sidebarRows";
 import {
-  archiveTopicCompletedThreads,
   buildSidebarListRows,
-  buildTopicSectionItems,
+  buildTopicTreeRows,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
-  isTopicCompletedHeaderItem,
-  topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
   type SidebarListRow,
   type SidebarTopicsSectionInput,
-  type TopicCompletedShelfMeta,
 } from "./sidebarListRows";
 import {
   getVisibleUnifiedEntries,
@@ -226,12 +219,6 @@ export interface SidebarProps {
 }
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
-const TOPIC_COMPLETED_BUTTON_PADDING_X_PX = 6;
-const TOPIC_COMPLETED_ICON_AND_GAP_PX = 14;
-const TOPIC_COMPLETED_ROW_PADDING_LEFT_PX =
-  TOPIC_CHILD_PADDING_LEFT_PX -
-  TOPIC_COMPLETED_BUTTON_PADDING_X_PX -
-  TOPIC_COMPLETED_ICON_AND_GAP_PX;
 
 export function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_CYCLE.indexOf(current);
@@ -420,57 +407,6 @@ export function Sidebar(props: SidebarProps) {
     collapsedThreads.set(next);
   };
   const newTopicDialogOpen = signal(false);
-  const expandedCompletedTopics = signal<Record<string, boolean>>({});
-  const expandedCompletedTopicKeys = computed<ReadonlySet<string>>(() => {
-    const record = expandedCompletedTopics();
-    const set = new Set<string>();
-    for (const [key, flag] of Object.entries(record)) {
-      if (flag) set.add(key);
-    }
-    return set;
-  });
-  const archivingCompletedTopics = signal<Record<string, boolean>>({});
-  const toggleTopicCompleted = (environmentId: EnvironmentId, topicId: string) => {
-    rowMoveGuard.recordUserInput();
-    const key = topicCompletedShelfKey(environmentId, topicId);
-    const current = expandedCompletedTopics();
-    const next = { ...current };
-    if (next[key] === true) delete next[key];
-    else next[key] = true;
-    expandedCompletedTopics.set(next);
-  };
-  const archiveCompletedTopicThreads = async (meta: TopicCompletedShelfMeta) => {
-    rowMoveGuard.recordUserInput();
-    const shelfKey = topicCompletedShelfKey(meta.environmentId, meta.topicId);
-    if (archivingCompletedTopics()[shelfKey] === true || meta.threadIds.length === 0) return;
-    archivingCompletedTopics.set({ ...archivingCompletedTopics(), [shelfKey]: true });
-    try {
-      const result = await archiveTopicCompletedThreads({
-        environmentId: meta.environmentId,
-        threadIds: meta.threadIds,
-        archiveThread: async (environmentId, threadId) => {
-          await dispatchChecked(props.registry, environmentId, {
-            type: "threadArchive",
-            threadId,
-          });
-        },
-        formatError: describeError,
-      });
-      if (result.failed === 0) {
-        toast.success(
-          `Archived ${result.archived} completed ${result.archived === 1 ? "thread" : "threads"}`,
-        );
-      } else {
-        toast.error(
-          `Archived ${result.archived}, failed ${result.failed}${result.firstError ? `: ${result.firstError}` : ""}`,
-        );
-      }
-    } finally {
-      const next = { ...archivingCompletedTopics() };
-      delete next[shelfKey];
-      archivingCompletedTopics.set(next);
-    }
-  };
 
   const entries = computed(() => props.registry.allEnvironmentEntries());
   const defaultEnvId = computed<EnvironmentId | null>(
@@ -528,8 +464,9 @@ export function Sidebar(props: SidebarProps) {
     const query = searchQuery();
     const searching = query.trim() !== "";
     const collapsedKeys = collapsedThreadKeys();
-    const expandedCompletedKeys = expandedCompletedTopicKeys();
-    const rows: ReturnType<typeof buildTopicSectionItems> = [];
+    const activeEnvId = props.registry.activeEnvironmentId();
+    const activeTid = props.registry.activeThreadId();
+    const rows: ReturnType<typeof buildTopicTreeRows> = [];
     let visibleTopicCount = 0;
     for (const entry of currentEntries) {
       const envTopics = sortSidebarTopics(
@@ -538,6 +475,7 @@ export function Sidebar(props: SidebarProps) {
       const envThreads = entry.store.threads();
       const envName = entry.saved.displayName;
       const connectionState = entry.store.connectionState();
+      const selectedThreadId = entry.environmentId === activeEnvId ? activeTid : null;
       for (const topic of envTopics) {
         const attentionItems = props.registry.getTopicPendingAttention(
           entry.environmentId,
@@ -551,7 +489,7 @@ export function Sidebar(props: SidebarProps) {
             actionableAttentionCount += 1;
           }
         }
-        const treeRows = buildTopicSectionItems({
+        const treeRows = buildTopicTreeRows({
           entry: {
             environmentId: entry.environmentId,
             environmentName: envName,
@@ -566,7 +504,7 @@ export function Sidebar(props: SidebarProps) {
           threadFilter: filter,
           collapsedThreadKeys: collapsedKeys,
           attentionThreadIds,
-          expandedCompletedTopicKeys: expandedCompletedKeys,
+          selectedThreadId,
         });
         if (treeRows.length > 0) {
           visibleTopicCount += 1;
@@ -586,51 +524,10 @@ export function Sidebar(props: SidebarProps) {
       showEmptyState: !searching && isAllOrArchived,
     };
   });
-  let lastAutoExpandedCompletedKey: string | null = null;
-  effect(() => {
-    const activeEnvId = props.registry.activeEnvironmentId();
-    const activeTid = props.registry.activeThreadId();
-    const activeKey =
-      activeEnvId !== null && activeTid !== null
-        ? threadIdentityKey(activeEnvId, activeTid)
-        : null;
-    if (activeKey === null) {
-      lastAutoExpandedCompletedKey = null;
-      return;
-    }
-    const section = topicsSection();
-    if (section.showArchived) return;
-    let matchedShelfKey: string | null = null;
-    let matchedExpanded = false;
-    for (const item of section.rows) {
-      if (!isTopicCompletedHeaderItem(item)) continue;
-      const meta = item.completedHeader;
-      if (
-        meta.environmentId === activeEnvId &&
-        meta.threadIds.includes(activeTid!)
-      ) {
-        matchedShelfKey = topicCompletedShelfKey(meta.environmentId, meta.topicId);
-        matchedExpanded = meta.expanded;
-        break;
-      }
-    }
-    if (matchedShelfKey === null) {
-      lastAutoExpandedCompletedKey = null;
-      return;
-    }
-    if (lastAutoExpandedCompletedKey === activeKey) return;
-    lastAutoExpandedCompletedKey = activeKey;
-    if (!matchedExpanded) {
-      const current = expandedCompletedTopics();
-      if (current[matchedShelfKey] !== true) {
-        expandedCompletedTopics.set({ ...current, [matchedShelfKey]: true });
-      }
-    }
-  });
   const topicLeadThreadKeys = computed<ReadonlySet<string>>(() => {
     const keys = new Set<string>();
     for (const item of topicsSection().rows) {
-      if (!isTopicCompletedHeaderItem(item) && item.topicLead !== undefined) {
+      if (item.topicLead !== undefined) {
         keys.add(threadIdentityKey(item.environmentId, item.row.thread.id));
       }
     }
@@ -641,7 +538,6 @@ export function Sidebar(props: SidebarProps) {
     if (!section.showHeader) return [];
     const out: SidebarVisibleThreadEntry[] = [];
     for (const item of section.rows) {
-      if (isTopicCompletedHeaderItem(item)) continue;
       const key = threadIdentityKey(item.environmentId, item.row.thread.id);
       out.push({
         key,
@@ -3102,79 +2998,6 @@ export function Sidebar(props: SidebarProps) {
                   <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
                     {empty().showArchived ? "No archived topics" : "No topics yet"}
                   </Text>
-                );
-              }}
-            </If>
-
-            <If when={row().kind === "topic_completed_header"}>
-              {() => {
-                const header = computed(
-                  () => row() as Extract<SidebarListRow, { kind: "topic_completed_header" }>,
-                );
-                const meta = computed(() => header().completed);
-                const shelfKey = computed(() =>
-                  topicCompletedShelfKey(meta().environmentId, meta().topicId),
-                );
-                const isArchiving = computed(
-                  () => archivingCompletedTopics()[shelfKey()] === true,
-                );
-                return (
-                  <View
-                    testID={`sidebar-topic-completed-row-${safeDomToken(shelfKey())}`}
-                    class="relative h-6 w-full flex-row items-center gap-0.5 pr-0.5"
-                    style={{ paddingLeft: TOPIC_COMPLETED_ROW_PADDING_LEFT_PX }}
-                  >
-                    <If when={!selectionMode()}>
-                      <View
-                        testID={`topic-completed-tree-guide-${safeDomToken(shelfKey())}`}
-                        importantForAccessibility="no"
-                        class="absolute inset-y-0 w-px bg-border/45"
-                        style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
-                      />
-                    </If>
-                    <UiButton
-                      variant="ghost"
-                      size="xs"
-                      onPress={() =>
-                        toggleTopicCompleted(meta().environmentId, meta().topicId)
-                      }
-                      accessibilityLabel={
-                        meta().expanded
-                          ? `Collapse completed threads in ${meta().topicTitle} (${meta().count})`
-                          : `Expand completed threads in ${meta().topicTitle} (${meta().count})`
-                      }
-                      expanded={meta().expanded}
-                      testID={`sidebar-topic-completed-header-${safeDomToken(shelfKey())}`}
-                      class="min-w-0 flex-1 justify-start px-1.5 font-normal"
-                      contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-1"
-                    >
-                      <UiIcon
-                        name="chevronRight"
-                        rotateDeg={() => resolveChevronRotateDeg(meta().expanded)}
-                        recycleKey={() => header().key}
-                        class="size-2.5 shrink-0 tint-muted-foreground"
-                      />
-                      <Text class="truncate text-[11px] font-medium text-muted-foreground">
-                        {`Completed (${meta().count})`}
-                      </Text>
-                    </UiButton>
-                    <UiTooltip
-                      text="Archive completed threads"
-                      side="right"
-                      trigger={
-                        <UiIconButton
-                          icon="archive"
-                          size="xs"
-                          disabled={isArchiving()}
-                          accessibilityLabel={`Archive completed threads in ${meta().topicTitle}`}
-                          testID={`sidebar-topic-archive-completed-${safeDomToken(shelfKey())}`}
-                          onPress={() => {
-                            void archiveCompletedTopicThreads(meta());
-                          }}
-                        />
-                      }
-                    />
-                  </View>
                 );
               }}
             </If>

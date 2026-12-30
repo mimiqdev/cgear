@@ -2,16 +2,12 @@ import { expect, test } from "nsh/test";
 import type { EnvironmentId, ProjectId, ProjectShell, ThreadId, ThreadShell, TopicShell } from "../contracts";
 import { buildTopicLeadMenuEntries } from "./sidebarContextMenu";
 import {
-  archiveTopicCompletedThreads,
   buildSidebarListRows,
-  buildTopicSectionItems,
   buildTopicTreeRows,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
   isTopicChildActiveOrRelevant,
-  isTopicCompletedHeaderItem,
   resolveTopicLeadStatus,
-  topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
 } from "./sidebarListRows";
 import {
@@ -188,7 +184,7 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
   });
 
   expect(expanded.map((r) => ({ id: r.row.thread.id, depth: r.row.depth, children: r.row.childCount }))).toEqual([
-    { id: "lead-1", depth: 0, children: 2 },
+    { id: "lead-1", depth: 0, children: 1 },
     { id: "worker-1", depth: 1, children: 1 },
     { id: "grand-1", depth: 2, children: 0 },
   ]);
@@ -204,8 +200,8 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
   expect(expanded[1]?.topicLead).toBeUndefined();
   expect(expanded[1]?.runningSubagentCount).toBe(1);
 
-  // Expanding Completed (N) reveals idle completed child threads.
-  const expandedWithCompleted = buildTopicTreeRows({
+  // Selecting an idle completed child temporarily reveals that single child under the Lead.
+  const withSelectedCompleted = buildTopicTreeRows({
     entry: {
       environmentId: envId,
       environmentName: "Local",
@@ -217,16 +213,17 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
     showArchived: false,
     searchQuery: "",
     threadFilter: "all",
-    expandedCompletedTopicKeys: new Set([topicCompletedShelfKey(envId, topic.id)]),
+    selectedThreadId: "attached-1" as ThreadId,
   });
-  expect(expandedWithCompleted.map((r) => ({ id: r.row.thread.id, depth: r.row.depth }))).toEqual([
+  expect(withSelectedCompleted.map((r) => ({ id: r.row.thread.id, depth: r.row.depth }))).toEqual([
     { id: "lead-1", depth: 0 },
+    { id: "attached-1", depth: 1 },
     { id: "worker-1", depth: 1 },
     { id: "grand-1", depth: 2 },
-    { id: "attached-1", depth: 2 },
   ]);
+  expect(withSelectedCompleted[0]?.row.childCount).toBe(2);
 
-  // Collapsing the Lead hides descendants but preserves aggregated running state.
+  // Collapsing the Lead hides descendants but preserves aggregated running state and visible childCount.
   const leadCollapsed = buildTopicTreeRows({
     entry: {
       environmentId: envId,
@@ -242,7 +239,7 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
     collapsedThreadKeys: new Set([threadIdentityKey(envId, "lead-1")]),
   });
   expect(leadCollapsed.map((r) => r.row.thread.id)).toEqual(["lead-1"]);
-  expect(leadCollapsed[0]?.row.childCount).toBe(2);
+  expect(leadCollapsed[0]?.row.childCount).toBe(1);
   expect(leadCollapsed[0]?.topicLead?.isRunning).toBe(true);
   expect(leadCollapsed[0]?.topicLead?.isStale).toBe(true);
 
@@ -260,10 +257,10 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
     searchQuery: "",
     threadFilter: "all",
     collapsedThreadKeys: new Set([threadIdentityKey(envId, "worker-1")]),
-    expandedCompletedTopicKeys: new Set([topicCompletedShelfKey(envId, topic.id)]),
+    selectedThreadId: "attached-1" as ThreadId,
   });
-  expect(workerCollapsed.map((r) => r.row.thread.id)).toEqual(["lead-1", "worker-1", "attached-1"]);
-  expect(workerCollapsed[1]?.row.childCount).toBe(1);
+  expect(workerCollapsed.map((r) => r.row.thread.id)).toEqual(["lead-1", "attached-1", "worker-1"]);
+  expect(workerCollapsed[2]?.row.childCount).toBe(1);
 
   // Searching a deeper descendant overrides collapse and keeps its ancestor chain.
   const searchRows = buildTopicTreeRows({
@@ -403,7 +400,7 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
     lineage: { parentThreadId: "lead-1", relationshipToParent: "subagent", rootThreadId: "lead-1" },
   });
   const regular = makeThread("reg-1", "p1");
-  const topicRows = buildTopicSectionItems({
+  const topicRows = buildTopicTreeRows({
     entry: {
       environmentId: env.environmentId,
       environmentName: env.displayName,
@@ -470,14 +467,12 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
   expect(rows.map((r) => r.kind)).toEqual([
     "topics_section_header",
     "tree_thread",
-    "topic_completed_header",
     "threads_section_header",
     "unified_thread",
   ]);
   expect(rows[1]?.kind === "tree_thread" && rows[1].topicLead !== undefined).toBe(true);
-  expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.count === 1).toBe(true);
-  expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.expanded === false).toBe(true);
-  expect(rows[3]?.kind === "threads_section_header" ? rows[3].count : null).toBe(1);
+  expect(rows[1]?.kind === "tree_thread" ? rows[1].row.childCount : null).toBe(0);
+  expect(rows[2]?.kind === "threads_section_header" ? rows[2].count : null).toBe(1);
 });
 
 test("buildSidebarListRows emits non-collapsible THREADS region header below Topics and omits it when not applicable", () => {
@@ -495,7 +490,7 @@ test("buildSidebarListRows emits non-collapsible THREADS region header below Top
   const pinned = makeThread("pin-1", "p1", { title: "Pinned Alpha", pinnedAt: "2026-01-03T00:00:00Z" });
   const regular = makeThread("reg-1", "p1", { title: "Regular Beta" });
   const settled = makeThread("set-1", "p1", { title: "Settled Gamma", settledOverride: "settled" });
-  const topicRows = buildTopicSectionItems({
+  const topicRows = buildTopicTreeRows({
     entry: {
       environmentId: env.environmentId,
       environmentName: env.displayName,
@@ -880,7 +875,7 @@ test("buildTopicLeadMenuEntries exposes Topic actions and omits Fork, Settle, Sn
   expect(archivedIds).not.toContain("thread-mark-unread");
 });
 
-test("buildTopicSectionItems partitions active vs completed children, collapses by default, and auto-expands on search", () => {
+test("buildTopicTreeRows hides completed children by default, shows selected completed child temporarily, and keeps search working", () => {
   const envId = "env1" as EnvironmentId;
   const topic = makeTopic();
   const lead = makeThread("lead-1", "scratch-1");
@@ -988,24 +983,32 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
   expect(isTopicChildActiveOrRelevant(doneMergedPr, attentionIds)).toBe(false);
   expect(isTopicChildActiveOrRelevant(openPr, attentionIds)).toBe(true);
   expect(isTopicChildActiveOrRelevant(attention, attentionIds)).toBe(true);
-  // Selection alone must not promote a completed child out of Completed (N).
   expect(isTopicChildActiveOrRelevant(selected, attentionIds)).toBe(false);
 
-  // Default state: completed children (including the selected idle child) fold into collapsed Completed (4) header.
-  const collapsed = buildTopicSectionItems({
+  // Idle Topic with only completed children shows no child rows and childCount === 0 (no chevron).
+  const idleOnly = buildTopicTreeRows({
+    entry: {
+      ...baseEntry,
+      threads: [lead, doneMergedPr, doneSettled, doneGrand],
+      attentionCount: 0,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+  });
+  expect(idleOnly.map((r) => ({ id: r.row.thread.id, childCount: r.row.childCount }))).toEqual([
+    { id: "lead-1", childCount: 0 },
+  ]);
+
+  // Default state: only active/relevant children appear; completed children stay hidden.
+  const defaultRows = buildTopicTreeRows({
     entry: baseEntry,
     showArchived: false,
     searchQuery: "",
     threadFilter: "all",
     attentionThreadIds: attentionIds,
   });
-  const isThreadItem = (
-    item: (typeof collapsed)[number],
-  ): item is Exclude<(typeof collapsed)[number], { readonly completedHeader: unknown }> =>
-    !isTopicCompletedHeaderItem(item);
-  const collapsedThreads = collapsed.filter(isThreadItem);
-  const collapsedHeader = collapsed.find(isTopicCompletedHeaderItem)?.completedHeader;
-  expect(collapsedThreads.map((r) => r.row.thread.id)).toEqual([
+  expect(defaultRows.map((r) => r.row.thread.id)).toEqual([
     "lead-1",
     "w-pinned",
     "w-running",
@@ -1015,70 +1018,75 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
     "w-parent",
     "w-grand-active",
   ]);
-  expect(collapsedHeader).toBeDefined();
-  expect(collapsedHeader?.expanded).toBe(false);
-  expect(collapsedHeader?.count).toBe(4);
-  expect(new Set(collapsedHeader?.threadIds)).toEqual(
-    new Set(["w-selected", "w-merged", "w-settled", "w-settled-grand"]),
-  );
+  expect(defaultRows[0]?.row.childCount).toBe(6);
 
-  // Expanded per Topic shows completed rows (including the selected child) below the header with count unchanged.
-  const expanded = buildTopicSectionItems({
+  // Selecting a single completed child temporarily shows just that row under the Topic.
+  const selectedRows = buildTopicTreeRows({
     entry: baseEntry,
     showArchived: false,
     searchQuery: "",
     threadFilter: "all",
     attentionThreadIds: attentionIds,
-    expandedCompletedTopicKeys: new Set([topicCompletedShelfKey(envId, topic.id)]),
+    selectedThreadId: "w-selected" as ThreadId,
   });
-  const headerIndex = expanded.findIndex(isTopicCompletedHeaderItem);
-  const expandedHeader = expanded.find(isTopicCompletedHeaderItem)?.completedHeader;
-  expect(expandedHeader?.expanded).toBe(true);
-  expect(expandedHeader?.count).toBe(4);
-  const aboveHeaderIds = expanded
-    .slice(0, headerIndex)
-    .filter(isThreadItem)
-    .map((r) => r.row.thread.id);
-  const belowHeaderIds = expanded
-    .slice(headerIndex + 1)
-    .filter(isThreadItem)
-    .map((r) => r.row.thread.id);
-  expect(aboveHeaderIds).not.toContain("w-selected");
-  expect(belowHeaderIds).toContain("w-selected");
-  expect(belowHeaderIds).toContain("w-merged");
-  expect(belowHeaderIds).toContain("w-settled");
+  expect(selectedRows.map((r) => r.row.thread.id)).toEqual([
+    "lead-1",
+    "w-pinned",
+    "w-running",
+    "w-waiting",
+    "w-attention",
+    "w-selected",
+    "w-open-pr",
+    "w-parent",
+    "w-grand-active",
+  ]);
+  expect(selectedRows[0]?.row.childCount).toBe(7);
 
-  // Non-empty search auto-expands matching completed children even when default-collapsed.
-  const searched = buildTopicSectionItems({
+  // Selecting a completed parent shows only that parent (not its completed un-selected grandchild).
+  const selectedParentRows = buildTopicTreeRows({
+    entry: {
+      ...baseEntry,
+      threads: [lead, doneMergedPr, doneSettled, doneGrand],
+      attentionCount: 0,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    selectedThreadId: "w-settled" as ThreadId,
+  });
+  expect(selectedParentRows.map((r) => ({ id: r.row.thread.id, depth: r.row.depth, childCount: r.row.childCount }))).toEqual([
+    { id: "lead-1", depth: 0, childCount: 1 },
+    { id: "w-settled", depth: 1, childCount: 0 },
+  ]);
+
+  // Navigating away hides the completed child again and restores childCount === 0.
+  const navigatedAway = buildTopicTreeRows({
+    entry: {
+      ...baseEntry,
+      threads: [lead, doneMergedPr, doneSettled, doneGrand],
+      attentionCount: 0,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    selectedThreadId: "other-thread" as ThreadId,
+  });
+  expect(navigatedAway.map((r) => ({ id: r.row.thread.id, childCount: r.row.childCount }))).toEqual([
+    { id: "lead-1", childCount: 0 },
+  ]);
+
+  // Non-empty search keeps matching completed children discoverable without any shelf.
+  const searched = buildTopicTreeRows({
     entry: baseEntry,
     showArchived: false,
     searchQuery: "Merged Feature",
     threadFilter: "all",
     attentionThreadIds: attentionIds,
   });
-  const searchHeader = searched.find(isTopicCompletedHeaderItem)?.completedHeader;
-  expect(searchHeader?.expanded).toBe(true);
-  expect(searchHeader?.count).toBe(1);
-  expect(searched.filter(isThreadItem).map((r) => r.row.thread.id)).toEqual([
-    "lead-1",
-    "w-merged",
+  expect(searched.map((r) => ({ id: r.row.thread.id, depth: r.row.depth }))).toEqual([
+    { id: "lead-1", depth: 0 },
+    { id: "w-merged", depth: 1 },
   ]);
-});
-
-test("archiveTopicCompletedThreads batch-archives completed child threads and reports partial failures", async () => {
-  const envId = "env1" as EnvironmentId;
-  const archivedCalls: string[] = [];
-  const result = await archiveTopicCompletedThreads({
-    environmentId: envId,
-    threadIds: ["w-1" as ThreadId, "w-2" as ThreadId, "w-3" as ThreadId],
-    archiveThread: async (environmentId, threadId) => {
-      if (threadId === "w-2") throw new Error("locked");
-      archivedCalls.push(`${environmentId}:${threadId}`);
-    },
-    formatError: (err) => (err instanceof Error ? err.message : String(err)),
-  });
-  expect(archivedCalls).toEqual(["env1:w-1", "env1:w-3"]);
-  expect(result).toEqual({ archived: 2, failed: 1, firstError: "locked" });
 });
 
 test("Topic child threads and project-mode sidebar threads do not reorder when updatedAt streams", () => {

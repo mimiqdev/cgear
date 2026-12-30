@@ -1,8 +1,7 @@
 // Sidebar rows: the project and group header rows, the snoozed shelf row and the thread row,
 // with the selection and snooze contexts the Sidebar hands each thread row.
 //
-// Sidebar renders these in its thread list from the rows sidebarListRows.ts builds. Sidebar
-// still renders the Topic Completed shelf itself, which lines up with TOPIC_CHILD_PADDING_LEFT_PX.
+// Sidebar renders these in its thread list from the rows sidebarListRows.ts builds.
 
 import type { Accessor, ViewRef, PressEvent } from "nsh";
 import {
