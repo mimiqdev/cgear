@@ -32,7 +32,7 @@ import {
   issueStateIconClass,
   issueStateLabel,
 } from "./threadIssues";
-import { isTopicLeadScratchThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 
 export interface RequestedIssueTarget {
   readonly number: number;
@@ -75,20 +75,12 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     if (!store || !tid) return null;
     return store.getTopicByLeadThreadId(tid);
   });
-  const isTopicLead = computed(() => {
-    const store = activeStore();
-    const tid = props.registry.activeThreadId();
-    const thread = activeThread();
-    const project =
-      thread !== null && store !== null
-        ? (store.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: props.registry.activeThreadId(),
       topicByLeadThread: activeTopic(),
-    });
-  });
+    }),
+  );
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: activeThread(),
@@ -98,7 +90,6 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     }),
   );
   const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
-  const canMutateIssue = computed(() => !isTopicLead());
   const linkedIssues = computed<ThreadIssueLink[]>(() => activeThread()?.issues ?? []);
 
   const currentTarget = computed(() => {
@@ -443,7 +434,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                         </HoverButton>
                       }
                     />
-                    <If when={canMutateIssue() && matchingLink() !== null}>
+                    <If when={matchingLink() !== null}>
                       <UiTooltip
                         text="Unlink issue from thread"
                         side="bottom"
@@ -580,7 +571,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                   )}
                 </Each>
 
-                <If when={canMutateIssue() && d().writable}>
+                <If when={d().writable}>
                   <View class="gap-1.5 pt-1">
                     <Input
                       value={commentDraft()}
@@ -614,11 +605,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                     </View>
                   </View>
                 </If>
-                <If when={!canMutateIssue() || !d().writable}>
+                <If when={!d().writable}>
                   <Text class="text-[11px] text-muted-foreground">
-                    {!canMutateIssue()
-                      ? "Read-only in Topic Lead. Open a Worker thread to comment or unlink."
-                      : "Read-only: this issue belongs to a repository outside this project."}
+                    Read-only: this issue belongs to a repository outside this project.
                   </Text>
                 </If>
               </View>

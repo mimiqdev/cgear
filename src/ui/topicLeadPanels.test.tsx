@@ -1,7 +1,7 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("Topic Lead PR and Issue panels", () => {
-  test("resolves bound primary project for PR and Issue panels and shows guidance when unbound", async () => {
+  test("resolves bound primary project for PR and Issue panels with full human actions and shows guidance when unbound", async () => {
     const app = await open("./topicLeadPanels.fixture.tsx", {
       platform: "linux",
       width: 720,
@@ -15,7 +15,6 @@ describe("Topic Lead PR and Issue panels", () => {
           t.includes("Topic scratch projects cannot be accessed directly via project endpoints."),
         ),
       ).toBe(false);
-      expect(app.shows("id:pr-merge-submit")).toBe(false);
       await app.waitUntil(() => {
         const calls = app.texts("id:recorded-calls")[0] ?? "";
         return (
@@ -25,56 +24,38 @@ describe("Topic Lead PR and Issue panels", () => {
         );
       });
       const prCalls = app.texts("id:recorded-calls")[0] ?? "";
-      expect(prCalls.includes("BAD:")).toBe(false);
       expect(prCalls.includes("proj-scratch-panels")).toBe(false);
 
-      // PR actions menu hides watch/unwatch on Topic Lead threads.
+      // PR actions menu exposes Watch PR on bound Topic Lead threads.
       await app.press("id:pr-actions-menu");
       await app.waitUntil(() => app.texts().includes("Copy PR link"));
-      expect(app.texts()).not.toContain("Watch PR until merged");
-      expect(app.texts()).not.toContain("Stop watching PR");
+      expect(app.texts()).toContain("Watch PR until merged");
       await app.keyboard.press("escape");
 
-      // Bound Topic Lead opening Pull Request tab directly (no target PR) shows clean empty state with zero scratch errors.
+      // Bound Topic Lead opening Pull Request tab directly fetches branch PR cleanly with zero scratch errors.
       await app.press("id:tab-pr-direct");
-      await app.waitFor("id:pr-topic-lead-empty");
-      expect(app.texts()).toContain("No pull request selected");
+      await app.waitUntil(() => app.texts().includes("No pull request linked"));
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
-      expect(app.texts("id:recorded-calls")[0]).toBe("NONE");
 
-      // Cold-load race: if topics hydrate after PullRequestPanel mounts, any stale scratch error and PR cache entry are cleared.
-      await app.press("id:tab-pr-delayed-topic");
-      await app.waitUntil(() => app.texts().some((t) => t.includes("topic_scratch_private")));
-      await app.press("id:set-bound");
-      await app.waitFor("id:pr-topic-lead-empty");
-      expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
-      await app.waitUntil(() =>
-        (app.texts("id:recorded-calls")[0] ?? "").includes("clearThreadPullRequest:th-lead-panels"),
-      );
-
-      // Bound Topic Lead Issue #196 loads read-only via primary project.
+      // Bound Topic Lead Issue #196 loads via primary project and allows human commenting.
       await app.press("id:tab-issue");
       await app.waitUntil(() => app.texts().includes("Topic Lead panel resolution"));
-      expect(app.shows("id:issue-comment-input")).toBe(false);
-      expect(app.shows("id:issue-unlink")).toBe(false);
+      expect(app.shows("id:issue-comment-input")).toBe(true);
       const issueCalls = app.texts("id:recorded-calls")[0] ?? "";
       expect(issueCalls.includes("readProjectIssue:proj-user-primary:196")).toBe(true);
-      expect(issueCalls.includes("BAD:")).toBe(false);
       expect(issueCalls.includes("proj-scratch-panels")).toBe(false);
 
-      // Bound Topic Lead Timeline hides proposed-plan Save button and routes Issue links to onOpenIssue.
+      // Bound Topic Lead Timeline routes Issue links to onOpenIssue.
       await app.press("id:tab-timeline");
       await app.waitFor("id:proposed-plan-msg-lead-plan-0-card");
-      expect(app.shows("id:proposed-plan-msg-lead-plan-0-save")).toBe(false);
       await app.press("text:Issue #196");
       await app.waitUntil(
         () => app.texts("id:opened-issues")[0] === "github.com/mimiqdev/cgear#196",
       );
 
-      // Bound Topic Lead quick preview loads via primary project and hides Open in panel.
+      // Bound Topic Lead quick preview loads via primary project.
       await app.press("id:tab-preview");
       await app.waitFor("id:file-quick-preview-editor");
-      expect(app.shows("id:file-quick-preview-open-panel")).toBe(false);
       expect(app.texts("id:recorded-calls")[0]).toBe("readProjectFile:proj-user-primary:README.md");
       await app.press("id:file-quick-preview-close");
 

@@ -26,7 +26,7 @@ export interface CreateFilesTreeControllerOptions {
   registry: FilesTreeRegistry;
   environmentId: Accessor<string | null>;
   threadId: Accessor<string | null>;
-  isTopicLead: Accessor<boolean>;
+  needsBoundProject: Accessor<boolean>;
   isCurrentContext: (env: string, tid: string, epoch: number) => boolean;
   getContextEpoch: () => number;
   onOpenFile: (path: string) => void;
@@ -143,7 +143,7 @@ export function createFilesTreeController(
     registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onOpenFile,
@@ -218,7 +218,7 @@ export function createFilesTreeController(
     dir: string | null,
     restored = false,
   ) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const key = dir ?? "";
     const epoch = getContextEpoch();
     const generation = treeGeneration;

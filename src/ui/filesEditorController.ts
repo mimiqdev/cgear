@@ -88,6 +88,7 @@ import {
   type HtmlPreviewRequest,
 } from "./markdownExtensionsLogic";
 import { describeError } from "./logic";
+import { resolveEffectiveProjectId } from "./topicUiLogic";
 
 export const MAX_FILES_TABLE_ROWS = 500;
 export const CHECKER_BG_SVG =
@@ -146,7 +147,7 @@ export interface CreateFilesEditorControllerOptions {
   registry: FilesEditorRegistry;
   environmentId: Accessor<string | null>;
   threadId: Accessor<string | null>;
-  isTopicLead: Accessor<boolean>;
+  needsBoundProject: Accessor<boolean>;
   isCurrentContext: (env: string, tid: string, epoch: number) => boolean;
   getContextEpoch: () => number;
   onSelectTreeId: (path: string) => void;
@@ -358,7 +359,7 @@ export function createFilesEditorController(
     registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onSelectTreeId,
@@ -466,8 +467,15 @@ export function createFilesEditorController(
     const thread = store.threads().find((entry) => entry.id === tid) ?? null;
     if (thread === null) return null;
     if (thread.workspace?.rootPath) return thread.workspace.rootPath;
+    const effectiveProjectId = resolveEffectiveProjectId({
+      thread,
+      topicByLeadThread: store.getTopicByLeadThreadId(thread.id),
+      projects: store.projects(),
+      fallbackProjectId: null,
+    });
+    if (effectiveProjectId === null) return null;
     return (
-      store.projects().find((project) => project.id === thread.projectId)?.workspaceRoot ??
+      store.projects().find((project) => project.id === effectiveProjectId)?.workspaceRoot ??
       null
     );
   });
@@ -930,7 +938,7 @@ export function createFilesEditorController(
     targetLine: number | null = null,
     openOptions: OpenFileOptions = {},
   ) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;

@@ -31,10 +31,10 @@ function ignored(path: string, byteLength = 128): IgnoredFileEntry {
   return { path, byteLength };
 }
 
-function setup(overrides: { isTopicLead?: boolean } = {}) {
+function setup(overrides: { needsBoundProject?: boolean } = {}) {
   const environmentId = signal<string | null>("env-1");
   const threadId = signal<string | null>("thread-1");
-  const isTopicLead = signal(overrides.isTopicLead ?? false);
+  const needsBoundProject = signal(overrides.needsBoundProject ?? false);
   let epoch = 1;
   const opened: Array<{ path: string; line: number | null | undefined }> = [];
   const revealedDirs: string[] = [];
@@ -81,7 +81,7 @@ function setup(overrides: { isTopicLead?: boolean } = {}) {
     },
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext: (env, tid, e) =>
       e === epoch && environmentId() === env && threadId() === tid,
     getContextEpoch: () => epoch,
@@ -93,7 +93,7 @@ function setup(overrides: { isTopicLead?: boolean } = {}) {
     search,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     bumpEpoch: () => {
       epoch += 1;
     },
@@ -247,8 +247,8 @@ test("content option toggles rerun active content search and snapshot reads raw 
   expect(search.snapshotViewState().searchQuery).toBe("");
 });
 
-test("isTopicLead suppresses search requests", async () => {
-  const { search, fileSearchCalls } = setup({ isTopicLead: true });
+test("needsBoundProject suppresses search requests", async () => {
+  const { search, fileSearchCalls } = setup({ needsBoundProject: true });
   search.searchQuery.set("readme");
   await search.runSearch();
   expect(fileSearchCalls).toHaveLength(0);

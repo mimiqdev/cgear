@@ -474,7 +474,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         "expected unrelated thread to be forbidden from reading scratch project, got {other_json}"
     );
 
-    // 7. POST /api/threads/{lead_thread_id}/create-project returns 409 (Lead has no project_id).
+    // 7. POST /api/threads/{lead_thread_id}/create-project on a bound Topic Lead resolves to the bound project (200 OK).
     let create_proj_resp = app
         .clone()
         .oneshot(
@@ -483,12 +483,22 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
                 .uri(format!("/api/threads/{lead_thread_id}/create-project"))
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
-                .body(Body::from("{\"cols\":80,\"rows\":24}"))
+                .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(create_proj_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(create_proj_resp.status(), StatusCode::OK);
+    let create_proj_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_proj_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        create_proj_json["project"]["id"],
+        json!(user_proj.as_str())
+    );
 
     // 8. MCP create_threads targeting scratch_project_id MUST be forbidden.
     let launch_body = json!({
@@ -620,6 +630,84 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(lead_pr_resp.status(), StatusCode::OK);
 
+    // Bound Topic Lead succeeds on project scripts, raw non-raster file read, create-project, and terminal creation.
+    let lead_scripts_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/scripts"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lead_scripts_resp.status(),
+        StatusCode::OK,
+        "bound lead /scripts must resolve via bound primary project"
+    );
+
+    let lead_raw_md_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/files/raw?path=README.md"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lead_raw_md_resp.status(),
+        StatusCode::OK,
+        "bound lead /files/raw?path=README.md must resolve to bound project workspace"
+    );
+
+    let lead_term_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{lead_thread_id}/terminals"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"cols\":80,\"rows\":24}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lead_term_resp.status(),
+        StatusCode::OK,
+        "bound lead POST /terminals must open a shell in the bound project"
+    );
+    let lead_term_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(lead_term_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    if let (Some(term_id), Some(session_gen)) = (
+        lead_term_json["id"].as_str(),
+        lead_term_json["sessionGeneration"].as_str(),
+    ) {
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/api/threads/{lead_thread_id}/terminals/{term_id}?sessionGeneration={session_gen}"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+    }
+
     // Other read-only PR/Issue/File/VCS endpoints on a bound Lead must resolve via primary project.
     for uri in [
         format!(
@@ -704,6 +792,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(unbound_receipt.status, CommandReceiptStatus::Accepted);
 
     for uri in [
+        format!("/api/threads/{unbound_lead_id}/scripts"),
         format!("/api/threads/{unbound_lead_id}/files"),
         format!("/api/threads/{unbound_lead_id}/files/read?path=README.md"),
         format!("/api/threads/{unbound_lead_id}/pull-request"),
@@ -854,6 +943,32 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         "unbound lead terminal rejection must emit topic_no_bound_project: {term_err}"
     );
 
+    let unbound_create_proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{unbound_lead_id}/create-project"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbound_create_proj_resp.status(), StatusCode::CONFLICT);
+    let unbound_create_proj_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(unbound_create_proj_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        unbound_create_proj_err["code"],
+        json!("topic_no_bound_project"),
+        "unbound lead create-project rejection must emit topic_no_bound_project: {unbound_create_proj_err}"
+    );
+
     // 12. MCP cgear_project_create with createWorkspaceRootIfMissing=true inside scratch MUST fail WITHOUT creating the directory.
     let sneaky_dir = std::path::Path::new(&scratch_root).join("sneaky-subdir");
     let create_body = json!({
@@ -916,7 +1031,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
     assert!(!clone_target.exists(), "rejected clone must not write into scratch");
 
-    // 14. Topic Lead threads may read safe absolute local raster images (e.g. provider
+    // 14. Unbound Topic Lead threads may read safe absolute local raster images (e.g. provider
     //     artifact directories like `.../brain/<id>/render.jpg`), while relative paths,
     //     non-images, sensitive paths, internal paths, and symlinks remain forbidden.
     let brain_dir = tmp
@@ -935,7 +1050,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .oneshot(
             Request::builder()
                 .uri(format!(
-                    "/api/threads/{lead_thread_id}/files/raw?path={}",
+                    "/api/threads/{unbound_lead_id}/files/raw?path={}",
                     brain_jpg.to_string_lossy()
                 ))
                 .header("authorization", format!("Bearer {token}"))
@@ -978,7 +1093,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     .unwrap();
     assert_eq!(rel_err["code"], json!("topic_no_bound_project"));
 
-    // Non-image files, secrets dirs, internal scratch images, and symlinks to sensitive files are 403.
+    // Non-image files, secrets dirs, internal scratch images, and symlinks to sensitive files are 403 on unbound Lead.
     let blocked_files = [
         tmp.path().join("cgear.db"),
         tmp.path().join("data.sqlite"),
@@ -997,7 +1112,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/threads/{lead_thread_id}/files/raw?path={}",
+                        "/api/threads/{unbound_lead_id}/files/raw?path={}",
                         path.to_string_lossy()
                     ))
                     .header("authorization", format!("Bearer {token}"))
@@ -1009,10 +1124,26 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         assert_eq!(
             resp.status(),
             StatusCode::FORBIDDEN,
-            "lead raw fetch must block {}",
+            "unbound lead raw fetch must block {}",
             path.display()
         );
     }
+    // Bound Topic Lead still cannot fetch internal topic-cwd images directly.
+    let bound_scratch_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{lead_thread_id}/files/raw?path={}",
+                    std::path::Path::new(&scratch_root).join("scratch.png").to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound_scratch_img_resp.status(), StatusCode::FORBIDDEN);
     #[cfg(unix)]
     {
         let symlink_png = brain_dir.join("evil.png");
@@ -1022,7 +1153,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/threads/{lead_thread_id}/files/raw?path={}",
+                        "/api/threads/{unbound_lead_id}/files/raw?path={}",
                         symlink_png.to_string_lossy()
                     ))
                     .header("authorization", format!("Bearer {token}"))
@@ -1068,7 +1199,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/threads/{lead_thread_id}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
+                        "/api/threads/{unbound_lead_id}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
                     ))
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
@@ -1114,7 +1245,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
                 .oneshot(
                     Request::builder()
                         .uri(format!(
-                            "/api/threads/{lead_thread_id}/files/raw?path={tilde_path}"
+                            "/api/threads/{unbound_lead_id}/files/raw?path={tilde_path}"
                         ))
                         .header("authorization", format!("Bearer {token}"))
                         .body(Body::empty())

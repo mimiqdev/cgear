@@ -128,7 +128,7 @@ import {
   buildPrDiffTree,
   formatDiffFileStatus,
 } from "./pullRequestDiff";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   COMPACT_INPUT_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
@@ -212,21 +212,6 @@ export function ChangesTab(props: ChangesTabProps) {
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
-  const isTopicLead = computed(() => {
-    const tid = threadId();
-    const currentStore = store();
-    if (tid === null || currentStore === null) return false;
-    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
-    const project =
-      thread !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
-      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
-    });
-  });
   const activeThread = computed(() => {
     const id = threadId();
     if (id === null) return null;
@@ -236,6 +221,27 @@ export function ChangesTab(props: ChangesTabProps) {
     if (detail !== null && detail.thread.id === id) return detail.thread;
     return currentStore.threads().find((thread) => thread.id === id) ?? null;
   });
+  const activeTopic = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: threadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
   const threadBusy = computed(() => {
     const thread = activeThread();
     if (thread === null) return false;
@@ -341,9 +347,17 @@ export function ChangesTab(props: ChangesTabProps) {
       return JSON.stringify([env, threadRoot]);
     }
     if (thread !== undefined) {
-      const project = currentStore?.projects().find((entry) => entry.id === thread.projectId);
-      if (project !== undefined && project.workspaceRoot !== "") {
-        return JSON.stringify([env, project.workspaceRoot]);
+      const pid = resolveEffectiveProjectId({
+        thread,
+        topicByLeadThread: currentStore?.getTopicByLeadThreadId(tid) ?? null,
+        projects: currentStore?.projects(),
+        fallbackProjectId: null,
+      });
+      if (pid !== null) {
+        const project = currentStore?.projects().find((entry) => entry.id === pid);
+        if (project !== undefined && project.workspaceRoot !== "") {
+          return JSON.stringify([env, project.workspaceRoot]);
+        }
       }
     }
     return null;
@@ -1206,7 +1220,7 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const loadBranchBaseRefs = async () => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -1244,7 +1258,7 @@ export function ChangesTab(props: ChangesTabProps) {
     },
     page?: { window: ReviewFileWindow; start: number; previous: number[] },
   ) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -1554,7 +1568,7 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const loadCommits = async (reloadDiff: boolean) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -1873,7 +1887,7 @@ export function ChangesTab(props: ChangesTabProps) {
   }
 
   function ensureAutoRefreshScheduled(delay = CHANGES_AUTO_REFRESH_INTERVAL_MS) {
-    if (!mounted || isTopicLead() || receivingVcs || autoRefreshTimer !== null || activeRefresh !== null) return;
+    if (!mounted || needsBoundProject() || receivingVcs || autoRefreshTimer !== null || activeRefresh !== null) return;
     if (!isChangesRefreshVisible(lifecycleState)) return;
     const env = environmentId();
     const tid = threadId();
@@ -1891,7 +1905,7 @@ export function ChangesTab(props: ChangesTabProps) {
   }
 
   async function refresh(mode: ChangesRefreshMode = "manual", pushed?: VcsStatusSnapshot): Promise<boolean> {
-    if (!mounted || isTopicLead()) return false;
+    if (!mounted || needsBoundProject()) return false;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return false;
@@ -2119,7 +2133,7 @@ export function ChangesTab(props: ChangesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const topicLead = isTopicLead();
+    const unbound = needsBoundProject();
     clearAutoRefreshTimer();
     abortActiveDiffRequest();
     abortSourceOpen();
@@ -2131,9 +2145,9 @@ export function ChangesTab(props: ChangesTabProps) {
       activeCommitsController.abort();
       activeCommitsController = null;
     }
-    const nextRepoScopeKey = topicLead ? null : repoScopeKeyForThread(env, tid);
+    const nextRepoScopeKey = unbound ? null : repoScopeKeyForThread(env, tid);
     const sameWorkingRepo =
-      !topicLead &&
+      !unbound &&
       nextRepoScopeKey !== null &&
       lastRepoScopeKey !== null &&
       nextRepoScopeKey === lastRepoScopeKey &&
@@ -2141,7 +2155,7 @@ export function ChangesTab(props: ChangesTabProps) {
       untracked(status) !== null;
     lastRepoScopeKey = nextRepoScopeKey;
     pendingSwitchSnapshot = null;
-    switchSettling = !topicLead && env !== null && tid !== null;
+    switchSettling = !unbound && env !== null && tid !== null;
     lastRefreshCompletedAt = 0;
     generation += 1;
     diffGeneration += 1;
@@ -2211,7 +2225,7 @@ export function ChangesTab(props: ChangesTabProps) {
     });
     gitActions.bumpGenerations();
     patchCache.clear();
-    if (env !== null && tid !== null && !topicLead) {
+    if (env !== null && tid !== null && !unbound) {
       const switchGen = generation;
       review.hydrateForThread(env, tid);
       // Defer the thread-switch VCS refresh slightly so Timeline and Sidebar
@@ -2272,7 +2286,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const current = store();
     const tid = threadId();
     const env = environmentId();
-    if (!current || !tid || !env || isTopicLead() || !isChangesRefreshVisible(lifecycle()) ||
+    if (!current || !tid || !env || needsBoundProject() || !isChangesRefreshVisible(lifecycle()) ||
         loading() || backgroundRefreshMutationBusy()) return;
     const release = untracked(() => current.vcsStatusStreams.watch(tid, snapshot => {
       if (!mounted || tid !== threadId() || env !== environmentId() || store() !== current) return;
@@ -2323,7 +2337,7 @@ export function ChangesTab(props: ChangesTabProps) {
       if (!mounted) return;
       const env = environmentId();
       const tid = threadId();
-      if (env === null || tid === null || isTopicLead()) return;
+      if (env === null || tid === null || needsBoundProject()) return;
       const delay = nextChangesAutoRefreshDelay({
         now: Date.now(),
         lastCompletedAt: lastRefreshCompletedAt,
@@ -2459,17 +2473,17 @@ export function ChangesTab(props: ChangesTabProps) {
 
   return (
     <View class="h-full min-h-0 flex-col bg-background">
-      <If when={isTopicLead()}>
+      <If when={needsBoundProject()}>
         <View
           class="flex-1 min-h-0 items-center justify-center px-6 py-8"
-          testID="vcs-topic-lead-empty"
+          testID="vcs-topic-unbound-empty"
         >
           <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="gitBranch" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
-              <EmptyTitle title="No workspace changes in Topic Lead" class="text-sm font-medium" />
+              <EmptyTitle title="Bind a project to this Topic" class="text-sm font-medium" />
               <EmptyDescription
-                description="Topic Lead runs in read-only coordination mode with no local Git repository. Open Overview or a Worker thread to inspect changes and diffs."
+                description="Bind a project to this Topic to inspect workspace changes and diffs."
                 class="text-xs"
               />
             </EmptyHeader>
@@ -2480,7 +2494,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   variant="secondary"
                   label="Open Overview"
                   onPress={() => props.onOpenTopicOverview?.()}
-                  testID="vcs-topic-lead-open-overview"
+                  testID="vcs-topic-unbound-open-overview"
                   class="h-7 px-3 text-xs"
                 />
               </EmptyContent>
@@ -2489,7 +2503,7 @@ export function ChangesTab(props: ChangesTabProps) {
         </View>
       </If>
 
-      <If when={!isTopicLead() && notAGitRepo()}>
+      <If when={!needsBoundProject() && notAGitRepo()}>
         <View
           class="flex-1 min-h-0 items-center justify-center px-6 py-8"
           testID="vcs-not-a-repo"
@@ -2530,7 +2544,7 @@ export function ChangesTab(props: ChangesTabProps) {
         </View>
       </If>
 
-      <If when={!isTopicLead() && !notAGitRepo()}>
+      <If when={!needsBoundProject() && !notAGitRepo()}>
         {/* T3 DiffPanel single-row top bar */}
         <View
           class="shrink-0 h-10 border-b border-border/60 px-3 flex-row items-center justify-between gap-2"

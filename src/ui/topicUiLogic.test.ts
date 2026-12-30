@@ -14,7 +14,7 @@ import {
   formatLeadModeLabel,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
-  isTopicLeadScratchThread,
+  isTopicLeadThread,
   listEligibleLeadModelOptions,
   loadLastUsedLeadModel,
   narrowRuntimeModeToCeiling,
@@ -286,21 +286,19 @@ describe("topicUiLogic", () => {
     expect(formatEnvironmentChoiceLabel(dupEnvs[1]!, dupEnvs)).toBe("Build (10.0.0.13:7320)");
   });
 
-  test("isTopicLeadScratchThread matches lead threads only", () => {
+  test("isTopicLeadThread matches lead threads only", () => {
     const topic = makeTopic({ leadThreadId: "th_lead_1" });
-    expect(isTopicLeadScratchThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
-    expect(isTopicLeadScratchThread({ threadId: "th_lead_1", topicByLeadThread: topic })).toBe(true);
+    expect(isTopicLeadThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
+    expect(isTopicLeadThread({ threadId: "th_lead_1", topicByLeadThread: topic })).toBe(true);
     expect(
-      isTopicLeadScratchThread({
+      isTopicLeadThread({
         threadId: "th_worker_1",
-        project: {},
         topicByLeadThread: null,
       }),
     ).toBe(false);
     expect(
-      isTopicLeadScratchThread({
+      isTopicLeadThread({
         threadId: "th_normal_1",
-        project: null,
         topicByLeadThread: null,
       }),
     ).toBe(false);

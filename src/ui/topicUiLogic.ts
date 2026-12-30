@@ -440,9 +440,8 @@ export function visibleUserProjects(projects: readonly ProjectShell[]): ProjectS
   return [...projects];
 }
 
-export function isTopicLeadScratchThread(input: {
+export function isTopicLeadThread(input: {
   threadId: string | null | undefined;
-  project?: object | null;
   topicByLeadThread?: TopicShell | null;
 }): boolean {
   if (!input.threadId) return false;
@@ -494,14 +493,9 @@ export function resolveEffectiveProjectId(input: {
     input.topicByLeadThread !== undefined
       ? input.topicByLeadThread
       : (input.topics?.find((entry) => entry.leadThreadId === thread.id) ?? null);
-  const threadProject =
-    thread.projectId !== null
-      ? (projects?.find((entry) => entry.id === thread.projectId) ?? null)
-      : null;
   if (
-    isTopicLeadScratchThread({
+    isTopicLeadThread({
       threadId: thread.id,
-      project: threadProject,
       topicByLeadThread: topic,
     })
   ) {

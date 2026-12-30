@@ -29,7 +29,7 @@ import {
   createTerminalContextChip,
   type TerminalContextChip,
 } from "./terminalContextChips";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { HoverButton, UiIcon } from "./icons";
 
 export interface TerminalTabProps {
@@ -52,21 +52,33 @@ export function TerminalTab(props: TerminalTabProps) {
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
-  const isTopicLead = computed(() => {
+  const activeThread = computed(() => {
     const tid = threadId();
     const currentStore = store();
-    if (tid === null || currentStore === null) return false;
-    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
-    const project =
-      thread !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
-      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
-    });
+    if (tid === null || currentStore === null) return null;
+    return currentStore.threads().find((entry) => entry.id === tid) ?? null;
   });
+  const activeTopic = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: threadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
   const canOperate = computed(() =>
     props.registry.hasSessionScope(environmentId(), "orchestration:operate"),
   );
@@ -186,7 +198,7 @@ export function TerminalTab(props: TerminalTabProps) {
   });
 
   const refresh = async () => {
-    if (isTopicLead()) {
+    if (needsBoundProject()) {
       terminals.set([]);
       activeId.set(null);
       error.set(null);
@@ -216,8 +228,8 @@ export function TerminalTab(props: TerminalTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const topicLead = isTopicLead();
-    const key = `${env ?? ""}:${tid ?? ""}:${topicLead ? "lead" : "work"}`;
+    const unbound = needsBoundProject();
+    const key = `${env ?? ""}:${tid ?? ""}:${unbound ? "unbound" : "work"}`;
     if (key !== lastScopeKey) {
       lastScopeKey = key;
       error.set(null);
@@ -225,7 +237,7 @@ export function TerminalTab(props: TerminalTabProps) {
       pendingResize = null;
       lastSentResizeKey = null;
       clearResizeTimer();
-      if (topicLead) {
+      if (unbound) {
         terminals.set([]);
         return;
       }
@@ -237,7 +249,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const req = props.requestedTerminalId ?? null;
     const env = environmentId();
     const tid = threadId();
-    if (req === null || env === null || tid === null || isTopicLead()) return;
+    if (req === null || env === null || tid === null || needsBoundProject()) return;
     activeId.set(req);
     void props.registry.attachTerminal(env, tid, req);
     props.onTerminalOpened?.(req);
@@ -262,7 +274,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const spawnTerminal = async () => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || busy()) return;
@@ -324,13 +336,13 @@ export function TerminalTab(props: TerminalTabProps) {
   return (
     <View testID="terminal-tab" class="flex-1 min-h-0 flex-col bg-background">
       <If
-        when={!isTopicLead()}
+        when={!needsBoundProject()}
         else={
-          <Empty testID="terminal-topic-lead-empty" class="flex-1 p-6">
+          <Empty testID="terminal-topic-unbound-empty" class="flex-1 p-6">
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
-              <EmptyTitle title="No workspace terminal in Topic Lead" />
-              <EmptyDescription description="Topic Lead runs in read-only coordination mode with no local shell. Open Overview or a Worker thread to run commands." />
+              <EmptyTitle title="Bind a project to this Topic" />
+              <EmptyDescription description="Bind a project to this Topic to open a workspace terminal." />
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>

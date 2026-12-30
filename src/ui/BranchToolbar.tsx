@@ -64,7 +64,7 @@ import {
   updatePendingWorktreeBaseRef,
 } from "./pendingWorktree";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 
 interface BranchWorktreeTarget extends WorktreeTarget {
@@ -179,21 +179,27 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }
     return threads().find((thread) => thread.id === tid) ?? null;
   });
-  const isTopicLead = computed(() => {
+  const activeTopic = computed(() => {
     const tid = threadId();
     const currentStore = store();
-    if (tid === null || currentStore === null) return false;
-    const thread = activeThread();
-    const project =
-      thread !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
-      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
-    });
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
   });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: threadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
 
   const machineLabel = computed(() => {
     const env = savedEnvironment();
@@ -206,6 +212,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
   const pendingWorktree = computed(() => getPendingWorktree(environmentId(), threadId()));
   const canSwitchWorkspaceMode = computed(() =>
+    !isTopicLead() &&
     canSwitchThreadWorkspaceMode({
       thread: activeThread(),
       detail: detail(),
@@ -434,7 +441,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       append?: boolean;
     },
   ) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const epoch = contextEpoch;
     if (!isCurrentContext(env, tid, epoch)) return;
     if (untracked(() => occupied()) !== null) {
@@ -488,20 +495,21 @@ export function BranchToolbar(props: BranchToolbarProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const topicLead = isTopicLead();
+    const unbound = needsBoundProject();
     contextEpoch += 1;
     actionGeneration += 1;
     generation += 1;
     keepOpenForPendingSelect = false;
     clearSearchTimer();
     const thread = activeThread();
-    const nextRoot = topicLead ? undefined : thread?.workspace?.rootPath;
+    const nextRoot = unbound ? undefined : thread?.workspace?.rootPath;
+    const effectivePid = unbound ? null : effectiveProjectId();
     const projectRoot =
-      !topicLead && thread !== null && (nextRoot === undefined || nextRoot === "")
-        ? untracked(() => store())?.projects().find((p) => p.id === thread.projectId)?.workspaceRoot
+      !unbound && effectivePid !== null && (nextRoot === undefined || nextRoot === "")
+        ? untracked(() => store())?.projects().find((p) => p.id === effectivePid)?.workspaceRoot
         : undefined;
     const resolvedRoot = typeof nextRoot === "string" && nextRoot !== "" ? nextRoot : (projectRoot ?? "");
-    const nextRepoKey = !topicLead && env !== null && resolvedRoot !== "" ? JSON.stringify([env, resolvedRoot]) : null;
+    const nextRepoKey = !unbound && env !== null && resolvedRoot !== "" ? JSON.stringify([env, resolvedRoot]) : null;
     const sameRepo =
       nextRepoKey !== null &&
       lastBranchRepoKey !== null &&
@@ -529,7 +537,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       }
       if (untracked(busy)) busy.set(false);
     });
-    if (env === null || tid === null || topicLead) {
+    if (env === null || tid === null || unbound) {
       return;
     }
     const epoch = contextEpoch;
@@ -548,7 +556,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || isTopicLead() || !open() || busy() || newBranchOpen()) return;
+    if (!env || !tid || !current || needsBoundProject() || !open() || busy() || newBranchOpen()) return;
     const epoch = contextEpoch;
     return current.vcsStatusStreams.observeRefs(tid, (revision) => {
       if (
@@ -574,7 +582,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || isTopicLead() || !initialized() || busy() || lifecycle() === "background") {
+    if (!env || !tid || !current || needsBoundProject() || !initialized() || busy() || lifecycle() === "background") {
       return;
     }
     const epoch = contextEpoch;
@@ -948,7 +956,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   return (
-    <If when={!isTopicLead() && (machineLabel() !== null || activeThread() !== null)}>
+    <If when={!needsBoundProject() && (machineLabel() !== null || activeThread() !== null)}>
       <View
         testID="branch-toolbar"
         class="w-full self-center flex-row items-center justify-between gap-2 px-2 pt-1.5"

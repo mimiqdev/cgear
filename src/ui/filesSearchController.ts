@@ -81,7 +81,7 @@ export interface CreateFilesSearchControllerOptions {
   registry: FilesSearchRegistry;
   environmentId: Accessor<string | null>;
   threadId: Accessor<string | null>;
-  isTopicLead: Accessor<boolean>;
+  needsBoundProject: Accessor<boolean>;
   isCurrentContext: (env: string, tid: string, epoch: number) => boolean;
   getContextEpoch: () => number;
   onOpenFile: (path: string, line?: number | null) => void;
@@ -181,7 +181,7 @@ export function createFilesSearchController(
     registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onOpenFile,
@@ -454,7 +454,7 @@ export function createFilesSearchController(
     request: FilesSearchRequest,
     restoreHighlight?: { readonly key: string | null; readonly index: number | null },
   ) => {
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;

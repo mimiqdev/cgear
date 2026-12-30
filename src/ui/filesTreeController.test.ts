@@ -18,10 +18,10 @@ function fileEntry(path: string, isDir: boolean, sizeBytes = 10): FileEntry {
   return { path, name, isDir, sizeBytes };
 }
 
-function setup(overrides: { isTopicLead?: boolean } = {}) {
+function setup(overrides: { needsBoundProject?: boolean } = {}) {
   const environmentId = signal<string | null>("env-1");
   const threadId = signal<string | null>("thread-1");
-  const isTopicLead = signal(overrides.isTopicLead ?? false);
+  const needsBoundProject = signal(overrides.needsBoundProject ?? false);
   let epoch = 1;
   const openedFiles: string[] = [];
   let clearSearchCount = 0;
@@ -43,7 +43,7 @@ function setup(overrides: { isTopicLead?: boolean } = {}) {
     },
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext: (env, tid, e) =>
       e === epoch && environmentId() === env && threadId() === tid,
     getContextEpoch: () => epoch,
@@ -57,7 +57,7 @@ function setup(overrides: { isTopicLead?: boolean } = {}) {
     tree,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     bumpEpoch: () => {
       epoch += 1;
     },
@@ -163,8 +163,8 @@ test("expandAncestors, handleActivate, revealDirectory and knownFileSizeBytes co
   });
 });
 
-test("isTopicLead suppresses directory listing", async () => {
-  const { tree, listCalls } = setup({ isTopicLead: true });
+test("needsBoundProject suppresses directory listing", async () => {
+  const { tree, listCalls } = setup({ needsBoundProject: true });
   await tree.loadDirectory("env-1", "thread-1", null);
   expect(listCalls).toHaveLength(0);
 });

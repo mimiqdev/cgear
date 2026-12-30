@@ -35,7 +35,7 @@ import { FilesTreePanel } from "./FilesTreePanel";
 import { recallFilesViewState, rememberFilesViewState } from "./filesViewState";
 import { HoverBaseButton, UiIcon, HoverButton } from "./icons";
 import { HtmlPreviewDialog } from "./MarkdownExtensions";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 
 export interface FilesTabProps {
   registry: ClientRegistry;
@@ -49,21 +49,33 @@ export function FilesTab(props: FilesTabProps) {
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
-  const isTopicLead = computed(() => {
+  const activeThread = computed(() => {
     const tid = threadId();
     const currentStore = store();
-    if (tid === null || currentStore === null) return false;
-    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
-    const project =
-      thread !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    return isTopicLeadScratchThread({
-      threadId: tid,
-      project,
-      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
-    });
+    if (tid === null || currentStore === null) return null;
+    return currentStore.threads().find((entry) => entry.id === tid) ?? null;
   });
+  const activeTopic = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() =>
+    isTopicLeadThread({
+      threadId: threadId(),
+      topicByLeadThread: activeTopic(),
+    }),
+  );
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
 
   let contextEpoch = 0;
   let mounted = true;
@@ -71,7 +83,7 @@ export function FilesTab(props: FilesTabProps) {
   let lastRequestedPath: string | null = null;
   let sessionEnv = "";
   let sessionTid = "";
-  let sessionTopicLead = false;
+  let sessionNeedsBoundProject = false;
 
   const isCurrentContext = (env: string, tid: string, epoch: number) =>
     mounted && epoch === contextEpoch && environmentId() === env && threadId() === tid;
@@ -81,7 +93,7 @@ export function FilesTab(props: FilesTabProps) {
     registry: props.registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onOpenFile: (path) => void editor.openFile(path),
@@ -92,7 +104,7 @@ export function FilesTab(props: FilesTabProps) {
     registry: props.registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onOpenFile: (path, line) => void editor.openFile(path, line ?? null),
@@ -103,7 +115,7 @@ export function FilesTab(props: FilesTabProps) {
     registry: props.registry,
     environmentId,
     threadId,
-    isTopicLead,
+    needsBoundProject,
     isCurrentContext,
     getContextEpoch,
     onSelectTreeId: (path) => tree.selectedTreeId.set(path),
@@ -117,7 +129,7 @@ export function FilesTab(props: FilesTabProps) {
   // the previous thread's value after the switch reset its signal, saving it under the new
   // thread (#178).
   const rememberCurrentView = () => {
-    if (sessionEnv === "" || sessionTid === "" || sessionTopicLead) return;
+    if (sessionEnv === "" || sessionTid === "" || sessionNeedsBoundProject) return;
     rememberFilesViewState(sessionEnv, sessionTid, {
       ...tree.snapshotViewState(),
       ...search.snapshotViewState(),
@@ -168,8 +180,8 @@ export function FilesTab(props: FilesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const topicLead = isTopicLead();
-    const contextKey = JSON.stringify([env, tid, topicLead]);
+    const unbound = needsBoundProject();
+    const contextKey = JSON.stringify([env, tid, unbound]);
     if (contextKey === lastContext) return;
     const focusWasEditor = editor.isEditorFocused();
     editor.captureCurrentFileState();
@@ -183,8 +195,8 @@ export function FilesTab(props: FilesTabProps) {
     editor.beginContext(env ?? "", tid ?? "");
     sessionEnv = env ?? "";
     sessionTid = tid ?? "";
-    sessionTopicLead = topicLead;
-    if (env !== null && tid !== null && !topicLead) {
+    sessionNeedsBoundProject = unbound;
+    if (env !== null && tid !== null && !unbound) {
       void tree.loadDirectory(env, tid, null);
       untracked(() => restoreView(env, tid));
       editor.restoreLastOpenedFile(env, tid, contextEpoch, {
@@ -200,7 +212,7 @@ export function FilesTab(props: FilesTabProps) {
       lastRequestedPath = null;
       return;
     }
-    if (isTopicLead()) return;
+    if (needsBoundProject()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -278,18 +290,18 @@ export function FilesTab(props: FilesTabProps) {
 
   return (
     <If
-      when={!isTopicLead()}
+      when={!needsBoundProject()}
       else={
         <View
           class="h-full min-h-0 flex-1 items-center justify-center bg-background px-6 py-8"
-          testID="files-topic-lead-empty"
+          testID="files-topic-unbound-empty"
         >
           <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="folder" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
-              <EmptyTitle title="No workspace files in Topic Lead" class="text-sm font-medium" />
+              <EmptyTitle title="Bind a project to this Topic" class="text-sm font-medium" />
               <EmptyDescription
-                description="Topic Lead runs in read-only coordination mode with no local code directory. Open Overview or a Worker thread to browse and edit files."
+                description="Bind a project to this Topic to browse and edit workspace files."
                 class="text-xs"
               />
             </EmptyHeader>
