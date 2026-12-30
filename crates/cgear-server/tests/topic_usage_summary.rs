@@ -171,7 +171,7 @@ fn seed_thread(
             tx,
             &ThreadShell {
                 id: tid,
-                project_id: ProjectId::new(project_id),
+                project_id: Some(ProjectId::new(project_id)),
                 title: format!("Thread {thread_id}"),
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
@@ -254,7 +254,7 @@ fn seed_topic(
                 brief_md: String::new(),
                 brief_revision: 1,
                 lead_thread_id: ThreadId::new(lead_thread_id),
-                scratch_project_id: ProjectId::new(scratch_project_id),
+                scratch_project_id: Some(ProjectId::new(scratch_project_id)),
                 lead_mode: TopicLeadMode::ReadOnly,
                 strict_enforcement: true,
                 worker_runtime_ceiling: RuntimeMode::FullAccess,

@@ -100,7 +100,7 @@ async fn create_topic(
             title: format!("Topic {topic_id}"),
             brief_md: "Test brief".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: scratch_pid.clone(),
+            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

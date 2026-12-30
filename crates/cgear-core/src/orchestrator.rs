@@ -271,6 +271,60 @@ impl Orchestrator {
             .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-scratch"))
     }
 
+    /// Root directory containing plain on-disk runtime working directories for Topic Leads.
+    /// Never registered in `projects`.
+    pub fn effective_topic_cwd_root(&self) -> std::path::PathBuf {
+        self.topic_scratch_root()
+            .and_then(|p| p.parent().map(|parent| parent.join("topic-cwd")))
+            .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-cwd"))
+    }
+
+    /// Plain on-disk runtime directory for a Topic Lead in read-only mode, with 0 bound
+    /// projects, or executing an incoming `TopicAsk` turn. Never registered in `projects`.
+    pub fn topic_runtime_cwd(&self, topic_id: &TopicId) -> std::path::PathBuf {
+        self.effective_topic_cwd_root().join(topic_id.as_str())
+    }
+
+    /// Returns true if `path` overlaps the server-internal Topic runtime cwd root.
+    pub fn overlaps_topic_cwd_root(&self, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let normalize = |p: &std::path::Path| -> std::path::PathBuf {
+            let mut cur = p.to_path_buf();
+            let mut suffix = Vec::new();
+            while !cur.exists() {
+                let Some(name) = cur.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                if !cur.pop() {
+                    break;
+                }
+            }
+            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            // Collapse lexical `.` and `..` without touching disk.
+            let mut out = std::path::PathBuf::new();
+            for comp in base.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            out
+        };
+        let root = normalize(&self.effective_topic_cwd_root());
+        let candidate = normalize(std::path::Path::new(trimmed));
+        candidate == root || candidate.starts_with(&root) || root.starts_with(&candidate)
+    }
+
     /// Freezes provider event ingestion during graceful shutdown so late callbacks
     /// (e.g. TurnSettled/TurnFailed from exiting child processes) cannot overwrite
     /// active runs before shutdown reconciliation commits.
@@ -1043,7 +1097,7 @@ impl Orchestrator {
             }
             if source.project_id != target.project_id {
                 anyhow::bail!(
-                    "cannot hand off worktree across projects ({} -> {})",
+                    "cannot hand off worktree across projects ({:?} -> {:?})",
                     source.project_id,
                     target.project_id
                 );
@@ -1746,8 +1800,9 @@ impl Orchestrator {
                             && let Some(ws) = &thread.workspace
                             && ws.mode == WorkspaceMode::Worktree
                             && setup_authorized(tx, thread, max_mode)?
+                            && let Some(ref project_id) = thread.project_id
                         {
-                            let settings = SettingsStore::get_project_scripts(tx, &thread.project_id)?;
+                            let settings = SettingsStore::get_project_scripts(tx, project_id)?;
                             if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_worktree_create) {
                                 tx.execute(
                                     "INSERT INTO worktree_setup(thread_id,attempt,settings_revision,worktree_path,status)
@@ -1957,7 +2012,10 @@ impl Orchestrator {
                     {
                         return Ok(None);
                     }
-                    Ok(ProjectionStore::get_project_shell(conn, &source.project_id)
+                    let Some(source_pid) = source.project_id.as_ref() else {
+                        return Ok(None);
+                    };
+                    Ok(ProjectionStore::get_project_shell(conn, source_pid)
                         .ok()
                         .flatten()
                         .filter(|project| project.project_kind == ProjectKind::User)
@@ -2059,9 +2117,13 @@ impl Orchestrator {
                                 Err(_) => return Ok(None),
                             }
                         } else {
-                            target_project_id
+                            let Some(pid) = target_project_id
                                 .clone()
-                                .unwrap_or_else(|| parent.project_id.clone())
+                                .or_else(|| parent.project_id.clone())
+                            else {
+                                return Ok(None);
+                            };
+                            pid
                         };
                     Ok(ProjectionStore::get_project_shell(conn, &effective_project_id)
                         .ok()
@@ -2212,7 +2274,10 @@ impl Orchestrator {
                     );
                 }
             }
-            let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+            let project = match thread.project_id.as_ref() {
+                Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
+                None => None,
+            };
             let root_path = thread
                 .workspace
                 .as_ref()
@@ -2378,8 +2443,12 @@ impl Orchestrator {
                 anyhow::bail!("thread {thread_id} not found");
             };
             if ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?.is_some()
-                || ProjectionStore::get_project_shell(tx, &thread.project_id)?
-                    .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                || thread.project_id.as_ref().is_some_and(|pid| {
+                    ProjectionStore::get_project_shell(tx, pid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                })
             {
                 anyhow::bail!(
                     "cannot hand off topic lead or private topic scratch thread {thread_id}"
@@ -2965,8 +3034,12 @@ impl Orchestrator {
             let mut events = Vec::new();
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
                 if ProjectionStore::get_topic_by_lead_thread_id(tx, &existing.id)?.is_some()
-                    || ProjectionStore::get_project_shell(tx, &existing.project_id)?
-                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                    || existing.project_id.as_ref().is_some_and(|pid| {
+                        ProjectionStore::get_project_shell(tx, pid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                    })
                 {
                     anyhow::bail!(
                         "cannot receive handoff into private topic scratch thread {}",
@@ -2987,7 +3060,7 @@ impl Orchestrator {
                     status: ThreadHandoffStatus::Adopted,
                     source_environment_id: source_env,
                     target_environment_id: local_env,
-                    target_project_id: Some(existing.project_id.clone()),
+                    target_project_id: existing.project_id.clone(),
                     summary,
                     error: None,
                     created_at: now.clone(),
@@ -3038,7 +3111,8 @@ impl Orchestrator {
                 let target_project_id = payload
                     .target_project_id
                     .clone()
-                    .unwrap_or_else(|| payload.thread.project_id.clone());
+                    .or_else(|| payload.thread.project_id.clone())
+                    .context("handoff payload is missing target project_id")?;
                 let Some(target_project) =
                     ProjectionStore::get_project_shell(tx, &target_project_id)?
                 else {
@@ -3067,7 +3141,7 @@ impl Orchestrator {
 
                 let mut thread = ThreadShell {
                     id: thread_id.clone(),
-                    project_id: target_project_id,
+                    project_id: Some(target_project_id),
                     title: payload.thread.title,
                     created_by: payload.thread.created_by,
                     creation_source: payload.thread.creation_source,
@@ -4992,8 +5066,13 @@ impl Orchestrator {
 
                     // Record a pending checkpoint and enqueue background capture without
                     // blocking the run from showing as completed.
-                    let is_topic_scratch = ProjectionStore::get_project_shell(tx, &thread.project_id)?
-                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch);
+                    let is_topic_scratch = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
+                        .is_some()
+                        || match thread.project_id.as_ref() {
+                            Some(pid) => ProjectionStore::get_project_shell(tx, pid)?
+                                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch),
+                            None => true,
+                        };
                     if !is_topic_scratch {
                         let pending_checkpoint = CheckpointRecord {
                             id: format!("cp_{run_id}"),
@@ -7535,7 +7614,45 @@ fn build_command(
                 });
             }
             let workspace_root = workspace_root.trim().to_owned();
-            if ProjectionStore::has_topic_scratch_project_overlapping_path(tx, &workspace_root)? {
+            if ProjectionStore::has_topic_scratch_project_overlapping_path(tx, &workspace_root)?
+                || topic_scratch_root
+                    .and_then(|p| p.parent().map(|parent| parent.join("topic-cwd")))
+                    .is_some_and(|cwd_root| {
+                        let normalize = |p: &std::path::Path| -> std::path::PathBuf {
+                            let mut cur = p.to_path_buf();
+                            let mut suffix = Vec::new();
+                            while !cur.exists() {
+                                let Some(name) = cur.file_name() else {
+                                    break;
+                                };
+                                suffix.push(name.to_os_string());
+                                if !cur.pop() {
+                                    break;
+                                }
+                            }
+                            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+                            for part in suffix.into_iter().rev() {
+                                base.push(part);
+                            }
+                            let mut out = std::path::PathBuf::new();
+                            for comp in base.components() {
+                                match comp {
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => {
+                                        out.pop();
+                                    }
+                                    other => out.push(other.as_os_str()),
+                                }
+                            }
+                            out
+                        };
+                        let norm_root = normalize(&cwd_root);
+                        let norm_cand = normalize(std::path::Path::new(&workspace_root));
+                        norm_cand == norm_root
+                            || norm_cand.starts_with(&norm_root)
+                            || norm_root.starts_with(&norm_cand)
+                    })
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
                     aggregate_id: project_id.to_string(),
@@ -7799,7 +7916,7 @@ fn build_command(
             }
             let thread = ThreadShell {
                 id: thread_id.clone(),
-                project_id,
+                project_id: Some(project_id),
                 title: effective_title,
                 created_by,
                 creation_source,
@@ -7991,8 +8108,13 @@ fn build_command(
                             &source_thread_id,
                         )?
                         .is_some());
-            if ProjectionStore::get_project_shell(tx, &source.project_id)?
-                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+            if ProjectionStore::get_topic_by_lead_thread_id(tx, &source_thread_id)?.is_some()
+                || source.project_id.as_ref().is_some_and(|pid| {
+                    ProjectionStore::get_project_shell(tx, pid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                })
             {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -8021,8 +8143,9 @@ fn build_command(
             let project_workspace_root = if !side_chat
                 && prepared_workspace.is_none()
                 && workspace_mode.is_some()
+                && let Some(ref source_pid) = source.project_id
             {
-                ProjectionStore::get_project_shell(tx, &source.project_id)?
+                ProjectionStore::get_project_shell(tx, source_pid)?
                     .map(|project| project.workspace_root)
             } else {
                 None
@@ -8531,8 +8654,9 @@ fn build_command(
                             && let Some(ws) = thread.workspace.as_ref()
                             && ws.mode == WorkspaceMode::Worktree
                             && !thread.link_origin.as_ref().is_some_and(|origin| origin.fenced)
+                            && let Some(ref project_id) = thread.project_id
                         {
-                            let settings = SettingsStore::get_project_scripts(tx, &thread.project_id)?;
+                            let settings = SettingsStore::get_project_scripts(tx, project_id)?;
                             if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_settle == Some(true)) {
                                 tx.execute(
                                     "INSERT OR REPLACE INTO pending_settle_scripts
@@ -11934,8 +12058,18 @@ fn build_command(
                         ),
                     });
                 }
+                let Some(existing_child_pid) = existing_child.project_id.clone() else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "target thread {existing_child_id} has no projectId and cannot receive delegated work"
+                        ),
+                    });
+                };
                 if let Some(ref req_pid) = target_project_id
-                    && req_pid != &existing_child.project_id
+                    && req_pid != &existing_child_pid
                 {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -11943,7 +12077,7 @@ fn build_command(
                         command_type,
                         error: format!(
                             "targetProjectId {req_pid} conflicts with target worker thread {existing_child_id} project {}",
-                            existing_child.project_id
+                            existing_child_pid
                         ),
                     });
                 }
@@ -11951,7 +12085,7 @@ fn build_command(
                     && !topic
                         .projects
                         .iter()
-                        .any(|binding| binding.project_id == existing_child.project_id)
+                        .any(|binding| binding.project_id == existing_child_pid)
                 {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -11959,7 +12093,7 @@ fn build_command(
                         command_type,
                         error: format!(
                             "target worker project {} is no longer bound to Topic {}",
-                            existing_child.project_id, topic.id
+                            existing_child_pid, topic.id
                         ),
                     });
                 }
@@ -12039,7 +12173,7 @@ fn build_command(
                         parent_thread_id: &parent_thread_id,
                         parent_run_id: &parent_run_id,
                         child_thread_id: &existing_child_id,
-                        project_id: &existing_child.project_id,
+                        project_id: &existing_child_pid,
                         context_policy: existing_child.context_policy,
                         run_id: Some(&child_run_id),
                     },
@@ -12147,8 +12281,17 @@ fn build_command(
                     }
                 }
             } else {
+                let Some(parent_pid) = parent_thread.project_id.clone() else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: "parent thread has no projectId; bind a project before delegating"
+                            .to_owned(),
+                    });
+                };
                 if let Some(ref requested_pid) = target_project_id
-                    && requested_pid != &parent_thread.project_id
+                    && requested_pid != &parent_pid
                 {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -12158,7 +12301,7 @@ fn build_command(
                             .to_owned(),
                     });
                 }
-                parent_thread.project_id.clone()
+                parent_pid
             };
 
             let target_project = ProjectionStore::get_project_shell(tx, &resolved_project_id)?;
@@ -12246,7 +12389,7 @@ fn build_command(
             }
             let child_thread = ThreadShell {
                 id: child_thread_id.clone(),
-                project_id: resolved_project_id,
+                project_id: Some(resolved_project_id),
                 title: title.clone(),
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Mcp,
@@ -13410,7 +13553,7 @@ fn resolve_topic_delegation_project(
     requested: Option<&ProjectId>,
 ) -> std::result::Result<ProjectId, String> {
     if let Some(pid) = requested {
-        if pid == &topic.scratch_project_id {
+        if topic.scratch_project_id.as_ref() == Some(pid) {
             return Err("cannot delegate Worker into a private topic scratch project".to_owned());
         }
         if topic.projects.iter().any(|b| &b.project_id == pid) {
@@ -13525,13 +13668,13 @@ fn validate_topic_queued_run_start_inner(
         )));
     }
     if thread.id != topic.lead_thread_id
-        && !topic
-            .projects
-            .iter()
-            .any(|b| b.project_id == thread.project_id)
+        && match thread.project_id.as_ref() {
+            Some(pid) => !topic.projects.iter().any(|b| &b.project_id == pid),
+            None => true,
+        }
     {
         return Ok(Some(format!(
-            "cannot start queued run: worker project {} is no longer bound to Topic {}",
+            "cannot start queued run: worker project {:?} is no longer bound to Topic {}",
             thread.project_id, topic.id
         )));
     }
@@ -14655,7 +14798,7 @@ fn validate_handoff_export<'a>(
 }
 
 fn check_receive_project(payload: &HandoffTransferPayload, existing: &ThreadShell) -> Result<()> {
-    if payload.target_project_id.as_ref().is_some_and(|id| id != &existing.project_id) {
+    if payload.target_project_id.is_some() && payload.target_project_id != existing.project_id {
         return Err(HandoffImportConflict("Handoff belongs to another project.").into());
     }
     Ok(())
@@ -14685,7 +14828,7 @@ fn received_handoff(
     if receipt.thread_id != payload.thread.id
         || &receipt.source_environment_id != source_env
         || &receipt.target_environment_id != local_env
-        || receipt.target_project_id.as_ref() != Some(&thread.project_id)
+        || receipt.target_project_id != thread.project_id
     {
         return Err(HandoffImportConflict("Handoff retry does not match the original transfer.").into());
     }

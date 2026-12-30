@@ -239,14 +239,17 @@ async fn ensure_target_thread(
         }
     }
 
+    let Some(task_project_id) = task.project_id.clone() else {
+        return Err(SchedulerError::ProjectNotFound(ProjectId::new("<unbound>")));
+    };
     let (project, settings) = {
         let db = orch
             .db()
             .lock()
             .map_err(|_| SchedulerError::Storage("database mutex poisoned".to_owned()))?;
         let conn = db.connection();
-        let project = ProjectionStore::get_project_shell(conn, &task.project_id)?
-            .ok_or_else(|| SchedulerError::ProjectNotFound(task.project_id.clone()))?;
+        let project = ProjectionStore::get_project_shell(conn, &task_project_id)?
+            .ok_or_else(|| SchedulerError::ProjectNotFound(task_project_id.clone()))?;
         let settings = SettingsStore::get_server_settings(conn)?;
         (project, settings)
     };
@@ -273,7 +276,7 @@ async fn ensure_target_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: task.project_id.clone(),
+            project_id: task_project_id,
             title: task.name.clone(),
             model_selection,
             runtime_mode,

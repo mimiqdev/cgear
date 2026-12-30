@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_updated_at
 
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
     created_by TEXT NOT NULL,
     creation_source TEXT NOT NULL,
@@ -408,7 +408,7 @@ CREATE TABLE IF NOT EXISTS topics (
     brief_md TEXT NOT NULL DEFAULT '',
     brief_revision INTEGER NOT NULL DEFAULT 1,
     lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
-    scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+    scratch_project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
     lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
     strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
@@ -711,7 +711,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 
 CREATE TABLE IF NOT EXISTS scheduled_tasks (
     id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
+    project_id TEXT,
     thread_id TEXT,
     name TEXT NOT NULL,
     cron_expression TEXT,

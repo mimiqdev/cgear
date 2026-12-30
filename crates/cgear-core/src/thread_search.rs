@@ -73,7 +73,7 @@ struct TextMatch {
 
 struct RankedHit {
     thread_id: String,
-    project_id: String,
+    project_id: Option<String>,
     thread_title: String,
     item_id: Option<String>,
     snippet: String,
@@ -104,7 +104,7 @@ impl RankedHit {
     fn into_wire(self) -> ThreadSearchHit {
         ThreadSearchHit {
             thread_id: ThreadId::new(self.thread_id),
-            project_id: ProjectId::new(self.project_id),
+            project_id: self.project_id.map(ProjectId::new),
             thread_title: self.thread_title,
             item_id: self.item_id.map(TurnItemId::new),
             snippet: self.snippet,
@@ -199,9 +199,9 @@ fn scan_messages(
                  THEN json_extract(ti.payload_json, '$.creationSource') END AS creation_source
          FROM turn_items ti
          INNER JOIN threads t ON t.id = ti.thread_id
-         INNER JOIN projects p ON p.id = t.project_id
+         LEFT JOIN projects p ON p.id = t.project_id
          WHERE t.archived_at IS NULL
-           AND p.archived_at IS NULL
+           AND (p.id IS NULL OR p.archived_at IS NULL)
            AND ti.item_type IN ('user_message', 'assistant_message')
            AND {text_expr} IS NOT NULL"
     );
@@ -249,7 +249,7 @@ fn scan_messages(
 
         match best_by_thread.get_mut(&thread_id) {
             None => {
-                let project_id: String = row.get(1)?;
+                let project_id: Option<String> = row.get(1)?;
                 let thread_title: String = row.get(2)?;
                 let updated_at: String = row.get(3)?;
                 let item_id: String = row.get(4)?;
@@ -341,9 +341,9 @@ fn scan_titles(
     let mut sql = String::from(
         "SELECT t.id, t.project_id, t.title, t.updated_at
          FROM threads t
-         INNER JOIN projects p ON p.id = t.project_id
+         LEFT JOIN projects p ON p.id = t.project_id
          WHERE t.archived_at IS NULL
-           AND p.archived_at IS NULL",
+           AND (p.id IS NULL OR p.archived_at IS NULL)",
     );
     if let Some(pid) = project_filter {
         params.push(Value::Text(pid.to_owned()));
@@ -384,7 +384,7 @@ fn scan_titles(
             continue;
         }
 
-        let project_id: String = row.get(1)?;
+        let project_id: Option<String> = row.get(1)?;
         let updated_at: String = row.get(3)?;
         let snippet = extract_match_snippet(
             &thread_title,
@@ -1595,7 +1595,7 @@ mod tests {
                     tx,
                     &ThreadShell {
                         id: ThreadId::new(&tid),
-                        project_id: ProjectId::new("p1"),
+                        project_id: Some(ProjectId::new("p1")),
                         title: format!("budgettitle {i}"),
                         created_by: Actor::User,
                         creation_source: CreationSource::Client,

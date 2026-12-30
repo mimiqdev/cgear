@@ -3025,7 +3025,7 @@ export function ChatComposer(props: ChatComposerProps) {
         threadId: thread.id,
         ...patch,
       });
-      if (patch.modelSelection && connection === props.registry.getConnection(environmentId)) {
+      if (patch.modelSelection && thread.projectId !== null && connection === props.registry.getConnection(environmentId)) {
         void props.registry.recordModelUsage(environmentId, thread.projectId, patch.modelSelection)
           .catch(() => undefined);
       }
@@ -3217,7 +3217,9 @@ export function ChatComposer(props: ChatComposerProps) {
         const nextThreadId = crypto.randomUUID();
         const modelSelection =
           thread.modelSelection ??
-          props.registry.getPreferredModelForProject(environmentId, thread.projectId) ??
+          (thread.projectId !== null
+            ? props.registry.getPreferredModelForProject(environmentId, thread.projectId)
+            : null) ??
           resolvePiModelSelection(store());
         await dispatchChecked(
           props.registry,

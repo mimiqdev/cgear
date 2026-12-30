@@ -124,7 +124,18 @@ pub(crate) async fn load_project_scripts(
         let thread = ProjectionStore::get_thread_shell(db.connection(), thread_id)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found("Thread not found"))?;
-        SettingsStore::get_project_scripts(db.connection(), &thread.project_id)
+        let effective_pid =
+            ProjectionStore::resolve_effective_project_id(db.connection(), &thread)
+                .map_err(|err| ApiError::internal(err.to_string()))?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "topic_no_bound_project",
+                        "Topic has no bound project. Bind a project first.",
+                        false,
+                    )
+                })?;
+        SettingsStore::get_project_scripts(db.connection(), &effective_pid)
             .map_err(|err| ApiError::internal(err.to_string()))?
     };
     let discovered =

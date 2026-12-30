@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use cgear_contracts::{
     Actor, AggregateKind, CreationSource, InteractionMode, IsoDateTime, LinkOrigin,
-    OrchestrationCommand, OrchestrationEvent, ProjectKind, ProjectShell, RuntimeMode,
+    OrchestrationCommand, OrchestrationEvent, ProjectKind, RuntimeMode,
     ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
     TopicMemoryAuthor,
     TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction, TopicMemoryHistoryId,
@@ -173,7 +173,7 @@ pub(crate) fn build_topic_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
     fencing_origin: Option<&LinkOrigin>,
-    topic_scratch_root: Option<&Path>,
+    _topic_scratch_root: Option<&Path>,
     now: IsoDateTime,
 ) -> Result<CommandDecision> {
     let command_type = command.command_type().to_owned();
@@ -185,7 +185,7 @@ pub(crate) fn build_topic_command(
             title,
             brief_md,
             lead_thread_id,
-            scratch_project_id,
+            scratch_project_id: _,
             provider_instance_id,
             model_selection,
             lead_mode,
@@ -236,13 +236,6 @@ pub(crate) fn build_topic_command(
                     &topic_id,
                     command_type,
                     format!("topic slug `{slug}` is already in use"),
-                ));
-            }
-            if ProjectionStore::get_project_shell(tx, &scratch_project_id)?.is_some() {
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    format!("scratch project {scratch_project_id} already exists"),
                 ));
             }
             if ProjectionStore::get_thread_shell(tx, &lead_thread_id)?.is_some() {
@@ -307,56 +300,9 @@ pub(crate) fn build_topic_command(
                 ));
             }
 
-            let scratch_base = topic_scratch_root
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-scratch"));
-            std::fs::create_dir_all(&scratch_base)?;
-            let canonical_base =
-                std::fs::canonicalize(&scratch_base).unwrap_or_else(|_| scratch_base.clone());
-            // Server-owned UUID directory name guarantees physical exclusivity regardless of caller-supplied TopicId.
-            let scratch_dir = canonical_base.join(format!("scratch-{}", uuid::Uuid::new_v4()));
-            if scratch_dir.exists() {
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    "allocated scratch directory already exists",
-                ));
-            }
-            std::fs::create_dir(&scratch_dir)?;
-            let canonical_scratch =
-                std::fs::canonicalize(&scratch_dir).unwrap_or_else(|_| scratch_dir.clone());
-            if !canonical_scratch.starts_with(&canonical_base) {
-                let _ = std::fs::remove_dir(&scratch_dir);
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    "allocated scratch directory escaped scratch root",
-                ));
-            }
-            let scratch_root_str = canonical_scratch.to_string_lossy().into_owned();
-            if ProjectionStore::has_user_project_overlapping_path(tx, &scratch_root_str)? {
-                let _ = std::fs::remove_dir(&scratch_dir);
-                return Ok(reject(
-                    &topic_id,
-                    command_type,
-                    "allocated scratch directory overlaps an existing user project workspace",
-                ));
-            }
-
-            let scratch_project = ProjectShell {
-                id: scratch_project_id.clone(),
-                title: format!("Topic Scratch: {title}"),
-                workspace_root: scratch_root_str,
-                project_kind: ProjectKind::TopicScratch,
-                default_model_selection: Some(model_selection.clone()),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                archived_at: None,
-            };
-
             let lead_thread = ThreadShell {
                 id: lead_thread_id.clone(),
-                project_id: scratch_project_id.clone(),
+                project_id: None,
                 title: format!("{title} — Lead"),
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
@@ -410,7 +356,7 @@ pub(crate) fn build_topic_command(
                 brief_md,
                 brief_revision: 1,
                 lead_thread_id,
-                scratch_project_id,
+                scratch_project_id: None,
                 lead_mode,
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
@@ -426,7 +372,6 @@ pub(crate) fn build_topic_command(
                 archived_at: None,
             };
 
-            let scratch_id = scratch_project.id.clone();
             let lead_id = lead_thread.id.clone();
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
@@ -434,13 +379,6 @@ pub(crate) fn build_topic_command(
                 aggregate_id: topic_id.to_string(),
                 command_type,
                 events: vec![
-                    PendingEvent {
-                        aggregate_kind: AggregateKind::Project,
-                        stream_id: scratch_id.to_string(),
-                        event: OrchestrationEvent::ProjectUpserted {
-                            project: scratch_project,
-                        },
-                    },
                     PendingEvent {
                         aggregate_kind: AggregateKind::Thread,
                         stream_id: lead_id.to_string(),
@@ -1267,9 +1205,12 @@ pub(crate) fn build_topic_command(
                     format!("lead thread {thread_id} cannot be attached to another topic"),
                 ));
             }
-            if ProjectionStore::get_project_shell(tx, &thread.project_id)?
-                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-            {
+            if thread.project_id.as_ref().is_some_and(|pid| {
+                ProjectionStore::get_project_shell(tx, pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+            }) {
                 return Ok(reject(
                     &topic_id,
                     command_type,

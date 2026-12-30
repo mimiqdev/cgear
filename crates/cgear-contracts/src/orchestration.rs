@@ -957,7 +957,8 @@ pub struct TopicShell {
     pub brief_md: String,
     pub brief_revision: u64,
     pub lead_thread_id: ThreadId,
-    pub scratch_project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_project_id: Option<ProjectId>,
     #[serde(default)]
     pub lead_mode: TopicLeadMode,
     #[serde(default)]
@@ -1166,7 +1167,8 @@ pub struct ThreadGroup {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
     pub id: ThreadId,
-    pub project_id: ProjectId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub title: String,
     pub created_by: Actor,
     pub creation_source: CreationSource,
@@ -2054,7 +2056,8 @@ pub enum OrchestrationCommand {
         #[serde(default)]
         brief_md: String,
         lead_thread_id: ThreadId,
-        scratch_project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch_project_id: Option<ProjectId>,
         provider_instance_id: ProviderInstanceId,
         model_selection: ModelSelection,
         #[serde(default)]
@@ -2654,7 +2657,8 @@ pub struct ForkThreadResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSearchHit {
     pub thread_id: ThreadId,
-    pub project_id: ProjectId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub thread_title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<TurnItemId>,

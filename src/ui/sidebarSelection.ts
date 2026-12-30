@@ -36,7 +36,7 @@ export interface SidebarVisibleThreadEntry {
   readonly domId: string;
   readonly environmentId: EnvironmentId;
   readonly environmentName: string;
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly scopeKey: string;
   readonly thread: ThreadShell;
 }

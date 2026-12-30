@@ -72,12 +72,15 @@ fn decide(conn: &Connection, key: &str) -> Result<Decision> {
     let Some(workspace) = thread.workspace.filter(|w| w.root_path == path) else {
         return Ok(Decision::Skip);
     };
-    let Some(project) = ProjectionStore::get_project_shell(conn, &thread.project_id)?
+    let Some(project_id) = thread.project_id.as_ref() else {
+        return Ok(Decision::Skip);
+    };
+    let Some(project) = ProjectionStore::get_project_shell(conn, project_id)?
         .filter(|project| project.archived_at.is_none())
     else {
         return Ok(Decision::Skip);
     };
-    let settings = SettingsStore::get_project_scripts(conn, &thread.project_id)?;
+    let settings = SettingsStore::get_project_scripts(conn, project_id)?;
     if settings.revision != revision {
         return Ok(Decision::Skip);
     }

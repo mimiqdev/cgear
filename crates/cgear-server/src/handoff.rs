@@ -272,13 +272,15 @@ pub(crate) async fn execute_handoff_transfer(
             {
                 Some(root.to_owned())
             } else {
-                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+                let project = ProjectionStore::resolve_effective_project(conn, &thread)
                     .map_err(|err| ApiError::internal(err.to_string()))?
                     .ok_or_else(|| {
-                        ApiError::not_found(format!(
-                            "Project {} for thread {tid} not found.",
-                            thread.project_id
-                        ))
+                        ApiError::new(
+                            StatusCode::CONFLICT,
+                            "topic_no_bound_project",
+                            "Topic has no bound project. Bind a project first.",
+                            false,
+                        )
                     })?;
                 let root = project.workspace_root.trim();
                 if root.is_empty() {
@@ -547,8 +549,9 @@ async fn receive_transfer(
     let target_project_id = transfer
         .target_project_id
         .clone()
-        .or_else(|| existing_thread.as_ref().map(|thread| thread.project_id.clone()))
-        .unwrap_or_else(|| transfer.thread.project_id.clone());
+        .or_else(|| existing_thread.as_ref().and_then(|thread| thread.project_id.clone()))
+        .or_else(|| transfer.thread.project_id.clone())
+        .ok_or_else(|| ApiError::bad_request("Handoff payload is missing target projectId."))?;
     let target_project = state
         .orchestrator
         .get_project_shell(&target_project_id)
@@ -567,11 +570,14 @@ async fn receive_transfer(
         ));
     }
     if let Some(ref existing) = existing_thread
-        && state
-            .orchestrator
-            .get_project_shell(&existing.project_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch)
+        && existing.project_id.as_ref().is_some_and(|pid| {
+            state
+                .orchestrator
+                .get_project_shell(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch)
+        })
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

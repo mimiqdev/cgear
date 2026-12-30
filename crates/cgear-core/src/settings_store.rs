@@ -222,7 +222,7 @@ impl SettingsStore {
                 updated_at = excluded.updated_at",
             params![
                 task.id,
-                task.project_id.as_str(),
+                task.project_id.as_ref().map(ProjectId::as_str),
                 task.thread_id.as_ref().map(|id| id.as_str()),
                 task.name,
                 task.cron_expression,
@@ -268,7 +268,7 @@ fn map_mcp_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerConf
 }
 
 fn map_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTaskRecord> {
-    let project_id: String = row.get(1)?;
+    let project_id: Option<String> = row.get(1)?;
     let thread_id: Option<String> = row.get(2)?;
     let run_at: Option<String> = row.get(5)?;
     let strategy_raw: Option<String> = row.get(8)?;
@@ -297,7 +297,7 @@ fn map_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scheduled
     let next_run_at: Option<String> = row.get(13)?;
     Ok(ScheduledTaskRecord {
         id: row.get(0)?,
-        project_id: project_id.into(),
+        project_id: project_id.map(Into::into),
         thread_id: thread_id.map(Into::into),
         name: row.get(3)?,
         cron_expression: row.get(4)?,

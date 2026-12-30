@@ -501,7 +501,10 @@ export function resolveEffectiveProjectId(input: {
     input.topicByLeadThread !== undefined
       ? input.topicByLeadThread
       : (input.topics?.find((entry) => entry.leadThreadId === thread.id) ?? null);
-  const threadProject = projects?.find((entry) => entry.id === thread.projectId) ?? null;
+  const threadProject =
+    thread.projectId !== null
+      ? (projects?.find((entry) => entry.id === thread.projectId) ?? null)
+      : null;
   if (
     isTopicLeadScratchThread({
       threadId: thread.id,

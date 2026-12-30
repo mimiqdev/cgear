@@ -319,14 +319,27 @@ fn resolve_thread_raw_file_access_inner(
     let thread = ProjectionStore::get_thread_shell(conn, thread_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-    let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!(
-                "Project {} for thread {thread_id} not found.",
-                thread.project_id
-            ))
-        })?;
+    let effective_project = if resolve_bound_topic_project {
+        ProjectionStore::resolve_effective_project(conn, &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    } else {
+        match thread.project_id.as_ref() {
+            Some(pid) => ProjectionStore::get_project_shell(conn, pid)
+                .map_err(|err| ApiError::internal(err.to_string()))?,
+            None => None,
+        }
+    };
+    let Some(project) = effective_project else {
+        if allow_topic_scratch_raster && !resolve_bound_topic_project {
+            return Ok(RawFileAccess::TopicScratchRasterOnly);
+        }
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "topic_no_bound_project",
+            "Topic has no bound project. Bind a project first.",
+            false,
+        ));
+    };
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
         if resolve_bound_topic_project {
             match resolve_topic_bound_read_root(conn, thread_id)? {
@@ -335,9 +348,9 @@ fn resolve_thread_raw_file_access_inner(
                 }
                 TopicScratchReadResolution::UnboundTopic => {
                     return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "topic_scratch_private",
-                        "Topic scratch workspace is private and this Topic has no bound project.",
+                        StatusCode::CONFLICT,
+                        "topic_no_bound_project",
+                        "Topic has no bound project. Bind a project first.",
                         false,
                     ));
                 }
@@ -1520,6 +1533,7 @@ struct ServerInternalPaths {
     state_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
     topic_scratch_root: Option<PathBuf>,
+    topic_cwd_root: Option<PathBuf>,
 }
 
 impl ServerInternalPaths {
@@ -1529,6 +1543,7 @@ impl ServerInternalPaths {
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
             topic_scratch_root: Some(state.orchestrator.effective_topic_scratch_root()),
+            topic_cwd_root: Some(state.orchestrator.effective_topic_cwd_root()),
         }
     }
 
@@ -1546,6 +1561,13 @@ impl ServerInternalPaths {
         if let Some(ref scratch_root) = self.topic_scratch_root {
             let canonical_scratch = canonical_or_lexical(scratch_root);
             if is_path_within(path, &canonical_scratch) {
+                return true;
+            }
+        }
+
+        if let Some(ref cwd_root) = self.topic_cwd_root {
+            let canonical_cwd = canonical_or_lexical(cwd_root);
+            if is_path_within(path, &canonical_cwd) {
                 return true;
             }
         }
@@ -2249,7 +2271,7 @@ pub(crate) async fn post_clone_project(
         )
         .map_err(|err| ApiError::internal(err.to_string()))?
     };
-    if overlaps_scratch {
+    if overlaps_scratch || state.orchestrator.overlaps_topic_cwd_root(&dest.to_string_lossy()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -2354,11 +2376,17 @@ pub(crate) async fn post_create_project_from_thread(
         .orchestrator
         .get_thread_shell(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
-        && let Some(proj) = state
-            .orchestrator
-            .get_project_shell(&thread.project_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-        && proj.project_kind == cgear_contracts::ProjectKind::TopicScratch
+        && (thread.project_id.is_none()
+            || thread.project_id.as_ref().is_some_and(|pid| {
+                state
+                    .orchestrator
+                    .get_project_shell(pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|proj| {
+                        proj.project_kind == cgear_contracts::ProjectKind::TopicScratch
+                    })
+            }))
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -2577,7 +2605,17 @@ pub(crate) async fn save_project_scripts(
     let thread = ProjectionStore::get_thread_shell(&tx, &ThreadId::new(thread_id))
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found("Thread not found"))?;
-    let next = SettingsStore::save_project_scripts(&tx, &thread.project_id, request)
+    let effective_pid = ProjectionStore::resolve_effective_project_id(&tx, &thread)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "topic_no_bound_project",
+                "Topic has no bound project. Bind a project first.",
+                false,
+            )
+        })?;
+    let next = SettingsStore::save_project_scripts(&tx, &effective_pid, request)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "scripts_changed",
             "Project scripts changed. Reload before saving.".to_owned(), false))?;
@@ -2590,9 +2628,19 @@ fn terminal_location(
     tid: &ThreadId,
 ) -> Result<(WorkspaceWrite, PtyLocation), ApiError> {
     let (write, thread) = writable_thread(state, tid)?;
-    let project = state.orchestrator.get_project_shell(&thread.project_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found"))?;
+    let project = {
+        let db = state.orchestrator.db().lock().expect("database mutex poisoned");
+        ProjectionStore::resolve_effective_project(db.connection(), &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "topic_no_bound_project",
+                    "Topic has no bound project. Bind a project first.",
+                    false,
+                )
+            })?
+    };
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -3280,10 +3328,13 @@ pub(crate) async fn post_review_fast_forward(
     if thread.active_run_id.is_some() || thread.archived_at.is_some() {
         return Err(ApiError::bad_request("Wait for an idle, unarchived thread before updating."));
     }
+    let project = {
+        let db = state.orchestrator.db().lock().expect("database mutex poisoned");
+        ProjectionStore::resolve_effective_project(db.connection(), &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Project not found."))?
+    };
     let binding = thread.workspace.ok_or_else(|| ApiError::bad_request("Missing review checkout."))?;
-    let project = state.orchestrator.get_project_shell(&thread.project_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found."))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         cgear_workspace::worktree::fast_forward_review(
@@ -3641,11 +3692,11 @@ fn inspect_task_folder(state: &AppState, tid: &ThreadId) -> ApiResult<cgear_cont
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found("Thread not found"))?;
         let fenced = cgear_core::orchestrator::check_handoff_mutation_lock(&thread).is_some();
-        let binding = thread.workspace.filter(|ws| !ws.repositories.is_empty())
-            .ok_or_else(|| ApiError::bad_request("Thread has no task folder"))?;
-        let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+        let project = ProjectionStore::resolve_effective_project(conn, &thread)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found("Project not found"))?;
+        let binding = thread.workspace.filter(|ws| !ws.repositories.is_empty())
+            .ok_or_else(|| ApiError::bad_request("Thread has no task folder"))?;
         let busy = thread.active_run_id.is_some() || thread.pending_request_count != 0 ||
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND status IN ('queued','running'))",

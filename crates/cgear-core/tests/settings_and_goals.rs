@@ -221,7 +221,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
     // Scheduled tasks CRUD.
     let task = ScheduledTaskRecord {
         id: "sched_1".to_owned(),
-        project_id: ProjectId::new("proj_test"),
+        project_id: Some(ProjectId::new("proj_test")),
         thread_id: Some(ThreadId::new("thread_test")),
         name: "Nightly".to_owned(),
         cron_expression: Some("0 3 * * *".to_owned()),

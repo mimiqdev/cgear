@@ -86,7 +86,7 @@ async fn fixture() -> Fixture {
             title: "History".to_owned(),
             brief_md: "Brief".to_owned(),
             lead_thread_id: lead.clone(),
-            scratch_project_id: ProjectId::new("proj_scratch_history"),
+            scratch_project_id: Some(ProjectId::new("proj_scratch_history")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: model.clone(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

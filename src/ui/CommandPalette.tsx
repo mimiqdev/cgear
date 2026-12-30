@@ -103,7 +103,7 @@ export interface CommandPaletteProps {
   onCreateScratchProject?: () => void;
   onSelectSearchHit?: (
     envId: EnvironmentId,
-    projectId: ProjectId,
+    projectId: ProjectId | null,
     threadId: ThreadId,
     itemId: TurnItemId | null,
   ) => void;
@@ -120,7 +120,7 @@ export interface CommandPaletteProps {
 interface PaletteThreadItem {
   readonly key: string;
   readonly environmentId: EnvironmentId;
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly threadId: ThreadId;
   readonly title: string;
   readonly projectTitle: string;
@@ -1340,7 +1340,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         if (q === "" && !isDefaultVisiblePaletteThread(thread, { isCurrent })) {
           continue;
         }
-        const projectTitle = projectTitles.get(thread.projectId) ?? "";
+        const projectTitle =
+          thread.projectId !== null ? (projectTitles.get(thread.projectId) ?? "") : "Topic";
         const branch = thread.workspace?.branch ?? null;
         const score = scoreSearchTerms(
           effectiveQuery(),

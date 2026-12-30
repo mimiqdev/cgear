@@ -1511,7 +1511,7 @@ fn resolve_thread_workspace_root(orchestrator: &Orchestrator, thread_id: &Thread
     {
         return Some(root.to_owned());
     }
-    let project = ProjectionStore::get_project_shell(conn, &thread.project_id).ok()??;
+    let project = ProjectionStore::resolve_effective_project(conn, &thread).ok()??;
     let root = project.workspace_root.trim();
     (!root.is_empty()).then(|| root.to_owned())
 }

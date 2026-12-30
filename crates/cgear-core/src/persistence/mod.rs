@@ -398,10 +398,340 @@ impl Database {
         Self::ensure_column(&conn, "peer_links", "last_checked_at", "TEXT")?;
         Self::ensure_column(&conn, "peer_links", "last_reachable_at", "TEXT")?;
         Self::ensure_column(&conn, "peer_links", "last_error", "TEXT")?;
+        Self::migrate_nullable_project_ids(&conn)?;
         Ok(Self {
             conn,
             read_pool: ReadPool::none(),
         })
+    }
+
+    fn column_is_not_null(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .iter()
+            .any(|(name, notnull)| name == column && *notnull != 0))
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(cols)
+    }
+
+    fn rebuild_table_preserving_common_columns(
+        conn: &Connection,
+        table: &str,
+        temp_table: &str,
+        create_temp_sql: &str,
+        post_rename_sql: &str,
+    ) -> Result<()> {
+        conn.execute(&format!("DROP TABLE IF EXISTS {temp_table}"), [])?;
+        conn.execute_batch(create_temp_sql)
+            .with_context(|| format!("failed to create {temp_table}"))?;
+        let old_cols = Self::table_columns(conn, table)?;
+        let new_cols = Self::table_columns(conn, temp_table)?;
+        let common: Vec<String> = new_cols
+            .into_iter()
+            .filter(|c| old_cols.iter().any(|o| o == c))
+            .collect();
+        let col_list = common.join(", ");
+        let copy_sql = format!(
+            "INSERT INTO {temp_table} ({col_list}) SELECT {col_list} FROM {table}"
+        );
+        conn.execute(&copy_sql, [])
+            .with_context(|| format!("failed to copy rows from {table} into {temp_table}"))?;
+        conn.execute(&format!("DROP TABLE {table}"), [])
+            .with_context(|| format!("failed to drop old {table}"))?;
+        conn.execute(&format!("ALTER TABLE {temp_table} RENAME TO {table}"), [])
+            .with_context(|| format!("failed to rename {temp_table} to {table}"))?;
+        if !post_rename_sql.trim().is_empty() {
+            conn.execute_batch(post_rename_sql)
+                .with_context(|| format!("failed to restore indexes/triggers for {table}"))?;
+        }
+        Ok(())
+    }
+
+    /// Idempotent startup migration making `threads.project_id`, `topics.scratch_project_id`,
+    /// and `scheduled_tasks.project_id` nullable and moving existing Topic Lead threads off
+    /// `topic_scratch` pseudo-projects (`project_id = NULL`).
+    fn migrate_nullable_project_ids(conn: &Connection) -> Result<()> {
+        let rebuild_threads = Self::column_is_not_null(conn, "threads", "project_id")?;
+        let rebuild_topics = Self::column_is_not_null(conn, "topics", "scratch_project_id")?;
+        let rebuild_scheduled = Self::column_is_not_null(conn, "scheduled_tasks", "project_id")?;
+        let has_scratch_lead_threads: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM threads
+                    WHERE id IN (SELECT lead_thread_id FROM topics)
+                      AND project_id IS NOT NULL
+                      AND project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+
+        if !rebuild_threads && !rebuild_topics && !rebuild_scheduled && !has_scratch_lead_threads {
+            return Ok(());
+        }
+
+        if rebuild_threads || rebuild_topics || rebuild_scheduled {
+            // SQLite requires foreign_keys=OFF outside a transaction when rebuilding referenced tables.
+            conn.pragma_update(None, "foreign_keys", "OFF")
+                .context("failed to disable foreign_keys for nullable project_id migration")?;
+        }
+
+        let migration_result = (|| -> Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .context("failed to begin nullable project_id migration transaction")?;
+
+            let inner = (|| -> Result<()> {
+                // Drop cross-table triggers referencing `threads`/`topics` before rebuilding either
+                // table; SQLite validates other tables' triggers during `ALTER TABLE ... RENAME TO`.
+                if rebuild_threads || rebuild_topics {
+                    conn.execute_batch(
+                        "DROP TRIGGER IF EXISTS trg_threads_no_attach_lead_update;
+                         DROP TRIGGER IF EXISTS trg_topics_scratch_kind_insert;
+                         DROP TRIGGER IF EXISTS trg_topics_scratch_kind_update;
+                         DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_insert;
+                         DROP TRIGGER IF EXISTS trg_topics_lead_not_attached_update;
+                         DROP TRIGGER IF EXISTS trg_topics_forbid_delete_active;
+                         DROP TRIGGER IF EXISTS trg_projects_scratch_kind_immutable_update;",
+                    )
+                    .context("failed to drop triggers before nullable project_id migration")?;
+                }
+
+                if rebuild_threads {
+                    Self::rebuild_table_preserving_common_columns(
+                        conn,
+                        "threads",
+                        "threads_new_nullable_project",
+                        "CREATE TABLE threads_new_nullable_project (
+                            id TEXT PRIMARY KEY,
+                            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                            title TEXT NOT NULL,
+                            created_by TEXT NOT NULL,
+                            creation_source TEXT NOT NULL,
+                            provider_instance_id TEXT NOT NULL,
+                            model_selection_json TEXT NOT NULL,
+                            runtime_mode TEXT NOT NULL CHECK (runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+                            interaction_mode TEXT NOT NULL CHECK (interaction_mode IN ('default', 'plan')),
+                            parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                            relationship_to_parent TEXT CHECK (relationship_to_parent IS NULL OR relationship_to_parent IN ('fork', 'subagent')),
+                            root_thread_id TEXT NOT NULL,
+                            forked_from_thread_id TEXT,
+                            forked_from_run_id TEXT,
+                            status TEXT NOT NULL CHECK (status IN ('idle', 'running', 'waiting_approval', 'error', 'interrupted')),
+                            active_run_id TEXT,
+                            latest_run_id TEXT,
+                            active_provider_thread_id TEXT,
+                            pending_request_count INTEGER NOT NULL DEFAULT 0,
+                            item_count INTEGER NOT NULL DEFAULT 0,
+                            last_error TEXT,
+                            latest_message_preview TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            archived_at TEXT,
+                            workspace_json TEXT,
+                            link_origin_json TEXT,
+                            handoff_json TEXT,
+                            pinned_at TEXT,
+                            goal_json TEXT,
+                            queue_held INTEGER NOT NULL DEFAULT 0,
+                            limit_recovery_json TEXT,
+                            snoozed_until TEXT,
+                            last_visited_at TEXT,
+                            last_activity_at TEXT,
+                            unread_override INTEGER NOT NULL DEFAULT 0,
+                            tags_json TEXT NOT NULL DEFAULT '[]',
+                            group_json TEXT,
+                            side_chat INTEGER NOT NULL DEFAULT 0,
+                            side_chat_context_thread_id TEXT,
+                            session_epoch INTEGER NOT NULL DEFAULT 1,
+                            attached_topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
+                            context_policy TEXT NOT NULL DEFAULT 'normal' CHECK (context_policy IN ('normal', 'blind')),
+                            lead_status_cascade_json TEXT
+                        );",
+                        "CREATE INDEX IF NOT EXISTS idx_threads_attached_topic
+                            ON threads(attached_topic_id) WHERE attached_topic_id IS NOT NULL;
+                        CREATE INDEX IF NOT EXISTS idx_threads_project_updated
+                            ON threads(project_id, archived_at, updated_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_threads_parent
+                            ON threads(parent_thread_id);
+                        CREATE INDEX IF NOT EXISTS idx_threads_limit_recovery
+                            ON threads(id)
+                            WHERE limit_recovery_json IS NOT NULL;",
+                    )?;
+                }
+
+                if rebuild_topics {
+                    Self::rebuild_table_preserving_common_columns(
+                        conn,
+                        "topics",
+                        "topics_new_nullable_scratch",
+                        "CREATE TABLE topics_new_nullable_scratch (
+                            id TEXT PRIMARY KEY NOT NULL,
+                            slug TEXT NOT NULL UNIQUE,
+                            title TEXT NOT NULL,
+                            brief_md TEXT NOT NULL DEFAULT '',
+                            brief_revision INTEGER NOT NULL DEFAULT 1,
+                            lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
+                            scratch_project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+                            lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
+                            strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
+                            worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
+                                CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+                            automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+                            automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
+                            max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
+                            default_model_selection_json TEXT,
+                            status TEXT NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'done', 'archived')),
+                            revision INTEGER NOT NULL DEFAULT 1,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            archived_at TEXT
+                        );",
+                        "",
+                    )?;
+                }
+
+                if rebuild_scheduled {
+                    Self::rebuild_table_preserving_common_columns(
+                        conn,
+                        "scheduled_tasks",
+                        "scheduled_tasks_new_nullable_project",
+                        "CREATE TABLE scheduled_tasks_new_nullable_project (
+                            id TEXT PRIMARY KEY,
+                            project_id TEXT,
+                            thread_id TEXT,
+                            name TEXT NOT NULL,
+                            cron_expression TEXT,
+                            run_at TEXT,
+                            prompt TEXT NOT NULL,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            thread_strategy TEXT NOT NULL DEFAULT 'reuse',
+                            model_selection_json TEXT,
+                            runtime_mode TEXT,
+                            workspace_mode TEXT,
+                            last_run_at TEXT,
+                            next_run_at TEXT,
+                            last_error TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        );",
+                        "",
+                    )?;
+                }
+
+                if rebuild_threads || rebuild_topics {
+                    conn.execute_batch(
+                        "CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
+                        BEFORE UPDATE OF attached_topic_id ON threads
+                        WHEN NEW.attached_topic_id IS NOT NULL
+                         AND EXISTS (SELECT 1 FROM topics WHERE lead_thread_id = NEW.id)
+                        BEGIN
+                            SELECT RAISE(ABORT, 'lead thread cannot be attached to another topic');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_insert
+                        BEFORE INSERT ON topics
+                        WHEN NEW.scratch_project_id IS NOT NULL
+                         AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
+                        BEGIN
+                            SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_update
+                        BEFORE UPDATE OF scratch_project_id ON topics
+                        WHEN NEW.scratch_project_id IS NOT NULL
+                         AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
+                        BEGIN
+                            SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_insert
+                        BEFORE INSERT ON topics
+                        WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+                        BEGIN
+                            SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_update
+                        BEFORE UPDATE OF lead_thread_id ON topics
+                        WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+                        BEGIN
+                            SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active
+                        BEFORE DELETE ON topics
+                        WHEN OLD.status != 'archived'
+                        BEGIN
+                            SELECT RAISE(ABORT, 'archive topic before deletion');
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS trg_projects_scratch_kind_immutable_update
+                        BEFORE UPDATE OF project_kind ON projects
+                        WHEN OLD.project_kind = 'topic_scratch'
+                         AND NEW.project_kind != 'topic_scratch'
+                         AND EXISTS (SELECT 1 FROM topics WHERE scratch_project_id = OLD.id)
+                        BEGIN
+                            SELECT RAISE(ABORT, 'cannot change project_kind of an active topic scratch project');
+                        END;",
+                    )
+                    .context("failed to restore triggers after nullable project_id migration")?;
+                }
+
+                if has_scratch_lead_threads {
+                    conn.execute(
+                        "UPDATE threads
+                         SET project_id = NULL
+                         WHERE id IN (SELECT lead_thread_id FROM topics)
+                           AND project_id IS NOT NULL
+                           AND project_id IN (SELECT id FROM projects WHERE project_kind = 'topic_scratch')",
+                        [],
+                    )
+                    .context("failed to detach Topic Lead threads from topic_scratch projects")?;
+                }
+
+                if rebuild_threads || rebuild_topics || rebuild_scheduled {
+                    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+                    let violations: Vec<(String, i64, String, i64)> = stmt
+                        .query_map([], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    if !violations.is_empty() {
+                        anyhow::bail!(
+                            "foreign key check failed during nullable project_id migration: {violations:?}"
+                        );
+                    }
+                }
+
+                Ok(())
+            })();
+
+            match inner {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT;")
+                        .context("failed to commit nullable project_id migration")?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    Err(err)
+                }
+            }
+        })();
+
+        if rebuild_threads || rebuild_topics || rebuild_scheduled {
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .context("failed to re-enable foreign_keys after nullable project_id migration")?;
+        }
+        migration_result?;
+        Ok(())
     }
 
     fn ensure_column(
@@ -616,6 +946,364 @@ mod tests {
         }
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_legacy_topic_scratch_db_is_lossless_and_idempotent() {
+        let root = std::env::temp_dir().join(format!("cgear-db-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("cgear.db");
+
+        // Build a legacy DB with NOT NULL project_id / scratch_project_id and altered column order.
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    project_kind TEXT NOT NULL DEFAULT 'user' CHECK (project_kind IN ('user', 'topic_scratch')),
+                    default_model_selection_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    creation_source TEXT NOT NULL,
+                    provider_instance_id TEXT NOT NULL,
+                    model_selection_json TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    relationship_to_parent TEXT,
+                    root_thread_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    active_run_id TEXT,
+                    latest_run_id TEXT,
+                    active_provider_thread_id TEXT,
+                    pending_request_count INTEGER NOT NULL DEFAULT 0,
+                    item_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    latest_message_preview TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    workspace_json TEXT,
+                    link_origin_json TEXT,
+                    handoff_json TEXT,
+                    pinned_at TEXT,
+                    goal_json TEXT,
+                    queue_held INTEGER NOT NULL DEFAULT 0,
+                    limit_recovery_json TEXT,
+                    snoozed_until TEXT,
+                    last_visited_at TEXT,
+                    unread_override INTEGER NOT NULL DEFAULT 0,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    group_json TEXT,
+                    side_chat INTEGER NOT NULL DEFAULT 0,
+                    side_chat_context_thread_id TEXT,
+                    forked_from_thread_id TEXT,
+                    forked_from_run_id TEXT,
+                    session_epoch INTEGER NOT NULL DEFAULT 1,
+                    attached_topic_id TEXT,
+                    context_policy TEXT NOT NULL DEFAULT 'normal',
+                    lead_status_cascade_json TEXT,
+                    last_activity_at TEXT
+                );
+                CREATE TABLE topics (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    slug TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    brief_md TEXT NOT NULL DEFAULT '',
+                    brief_revision INTEGER NOT NULL DEFAULT 1,
+                    lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
+                    scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+                    lead_mode TEXT NOT NULL DEFAULT 'read_only',
+                    strict_enforcement INTEGER NOT NULL DEFAULT 0,
+                    worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access',
+                    automation_paused INTEGER NOT NULL DEFAULT 0,
+                    automation_pause_reason TEXT,
+                    max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15,
+                    default_model_selection_json TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE TABLE topic_projects (
+                    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                    is_primary INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (topic_id, project_id)
+                );
+                CREATE TABLE topic_memory_entries (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                    slug TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    author TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    source_anchors_json TEXT NOT NULL DEFAULT '[]',
+                    event_date TEXT,
+                    review_after TEXT,
+                    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (topic_id, slug)
+                );
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    provider_instance_id TEXT NOT NULL,
+                    model_selection_json TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    creation_source TEXT NOT NULL,
+                    parent_run_id TEXT,
+                    delegated_task_id TEXT,
+                    requested_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    error TEXT,
+                    attachments_json TEXT,
+                    usage_json TEXT,
+                    queue_order INTEGER,
+                    follows_thread_selection INTEGER NOT NULL DEFAULT 0,
+                    output_schema_json TEXT,
+                    structured_output_json TEXT,
+                    fresh_context INTEGER NOT NULL DEFAULT 0,
+                    delegation_grant_json TEXT,
+                    UNIQUE (thread_id, ordinal)
+                );
+                CREATE TABLE turn_items (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+                    ordinal INTEGER NOT NULL,
+                    item_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (thread_id, ordinal)
+                );
+                CREATE TABLE delegated_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    parent_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    child_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    child_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+                    title TEXT NOT NULL,
+                    role TEXT,
+                    model_selection_json TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    work_state TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT,
+                    has_pending_question INTEGER NOT NULL DEFAULT 0,
+                    has_pending_approval INTEGER NOT NULL DEFAULT 0,
+                    client_request_id TEXT,
+                    wake_policy TEXT NOT NULL DEFAULT 'on_complete',
+                    observed_by_parent_run_id TEXT,
+                    notification_disposed_at TEXT,
+                    preset_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE TABLE scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT,
+                    name TEXT NOT NULL,
+                    cron_expression TEXT,
+                    run_at TEXT,
+                    prompt TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT,
+                    next_run_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO projects (id, title, workspace_root, project_kind, created_at, updated_at)
+                    VALUES ('p_user', 'User Repo', '/tmp/user-repo', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                           ('p_scratch', 'Topic Scratch', '/tmp/scratch-1', 'topic_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO threads (id, project_id, title, created_by, creation_source, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, root_thread_id, status, created_at, updated_at, last_activity_at)
+                    VALUES ('t_lead', 'p_scratch', 'Topic Lead', 'user', 'client', 'pi', '{}', 'approval-required', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                           ('t_worker', 'p_user', 'Worker', 'agent', 'mcp', 'pi', '{}', 'auto', 'default', 't_lead', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
+                INSERT INTO topics (id, slug, title, lead_thread_id, scratch_project_id, created_at, updated_at)
+                    VALUES ('topic_1', 'demo', 'Demo', 't_lead', 'p_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO topic_projects (topic_id, project_id, is_primary, added_at)
+                    VALUES ('topic_1', 'p_user', 1, '2026-01-01T00:00:00Z');
+                INSERT INTO topic_memory_entries (id, topic_id, slug, kind, content, author, created_at, updated_at)
+                    VALUES ('mem_1', 'topic_1', 'note', 'fact', 'kept', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO runs (id, thread_id, ordinal, status, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, requested_at)
+                    VALUES ('r_lead', 't_lead', 1, 'completed', 'pi', '{}', 'approval-required', 'default', 'user', 'client', '2026-01-01T00:00:00Z');
+                INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                    VALUES ('ti_1', 't_lead', 'r_lead', 1, 'user_message', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO delegated_tasks (task_id, parent_thread_id, parent_run_id, child_thread_id, title, model_selection_json, runtime_mode, interaction_mode, work_state, status, created_at, updated_at)
+                    VALUES ('task_1', 't_lead', 'r_lead', 't_worker', 'Task', '{}', 'auto', 'default', 'completed', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed legacy db");
+        }
+
+        // Open twice to prove idempotency.
+        for pass in 1..=2 {
+            let db = Database::open(&db_path).expect("open & migrate db");
+            let conn = db.connection();
+
+            assert!(!Database::column_is_not_null(conn, "threads", "project_id").unwrap(), "pass {pass}");
+            assert!(!Database::column_is_not_null(conn, "topics", "scratch_project_id").unwrap(), "pass {pass}");
+            assert!(!Database::column_is_not_null(conn, "scheduled_tasks", "project_id").unwrap(), "pass {pass}");
+
+            let lead_project: Option<String> = conn
+                .query_row("SELECT project_id FROM threads WHERE id = 't_lead'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(lead_project, None, "pass {pass}");
+
+            let lead_last_activity: Option<String> = conn
+                .query_row("SELECT last_activity_at FROM threads WHERE id = 't_lead'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(lead_last_activity.as_deref(), Some("2026-01-02T00:00:00Z"), "pass {pass}");
+
+            let worker_project: Option<String> = conn
+                .query_row("SELECT project_id FROM threads WHERE id = 't_worker'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(worker_project.as_deref(), Some("p_user"), "pass {pass}");
+
+            for (table, expected) in [
+                ("topics", 1i64),
+                ("topic_projects", 1),
+                ("threads", 2),
+                ("runs", 1),
+                ("turn_items", 1),
+                ("delegated_tasks", 1),
+                ("topic_memory_entries", 1),
+            ] {
+                let actual: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(actual, expected, "pass {pass} table {table}");
+            }
+
+            let fk_errors: i64 = conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(1i64))
+                .unwrap()
+                .count() as i64;
+            assert_eq!(fk_errors, 0, "pass {pass} foreign_key_check");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_rolls_back_on_foreign_key_violation() {
+        let root = std::env::temp_dir().join(format!("cgear-db-mig-rb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("cgear.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    project_kind TEXT NOT NULL DEFAULT 'user',
+                    default_model_selection_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    creation_source TEXT NOT NULL,
+                    provider_instance_id TEXT NOT NULL,
+                    model_selection_json TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    relationship_to_parent TEXT,
+                    root_thread_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    active_run_id TEXT,
+                    latest_run_id TEXT,
+                    active_provider_thread_id TEXT,
+                    pending_request_count INTEGER NOT NULL DEFAULT 0,
+                    item_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    latest_message_preview TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    workspace_json TEXT,
+                    link_origin_json TEXT,
+                    handoff_json TEXT,
+                    session_epoch INTEGER NOT NULL DEFAULT 1,
+                    attached_topic_id TEXT,
+                    context_policy TEXT NOT NULL DEFAULT 'normal'
+                );
+                CREATE TABLE scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT,
+                    name TEXT NOT NULL,
+                    cron_expression TEXT,
+                    run_at TEXT,
+                    prompt TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT,
+                    next_run_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO threads (id, project_id, title, created_by, creation_source, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, root_thread_id, status, created_at, updated_at)
+                    VALUES ('t_orphan', 'missing_proj', 'Orphan', 'user', 'client', 'pi', '{}', 'approval-required', 'default', 't_orphan', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed orphan legacy db");
+        }
+
+        let err = Database::open(&db_path)
+            .err()
+            .expect("migration must fail on FK violation");
+        assert!(
+            err.to_string().contains("foreign key check failed"),
+            "unexpected error: {err}"
+        );
+
+        let verify = Connection::open(&db_path).expect("reopen after rollback");
+        assert!(
+            Database::column_is_not_null(&verify, "threads", "project_id").unwrap(),
+            "threads.project_id must remain NOT NULL after rollback"
+        );
+        let orphan_pid: String = verify
+            .query_row("SELECT project_id FROM threads WHERE id = 't_orphan'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphan_pid, "missing_proj");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

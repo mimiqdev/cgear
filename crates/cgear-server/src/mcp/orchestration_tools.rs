@@ -501,14 +501,6 @@ impl OrchestratorMcpService {
             .map(|n| n as usize)
             .unwrap_or(20);
         let parent = self.parent_thread()?;
-        let project_id = parent.project_id.to_string();
-        if let Some(other) = requested_project
-            && other.trim() != project_id
-        {
-            return Err(McpToolError::forbidden(
-                "Thread search is restricted to the current project.",
-            ));
-        }
         let result = {
             let db = self
                 .orchestrator
@@ -516,10 +508,56 @@ impl OrchestratorMcpService {
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
-            let mut res = ProjectionStore::search_threads(conn, &query, Some(&project_id), limit)
-                .map_err(|e| McpToolError::internal(e.to_string()))?;
-            let mut visible_hits = Vec::with_capacity(res.hits.len());
+            let caller_topic =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let (project_filter, scan_limit): (Option<String>, usize) =
+                if let Some(ref topic) = caller_topic {
+                    if let Some(other) = requested_project {
+                        let pid = other.trim();
+                        if !topic.projects.iter().any(|b| b.project_id.as_str() == pid) {
+                            return Err(McpToolError::forbidden(
+                                "Project is not bound to this Topic.",
+                            ));
+                        }
+                        (Some(pid.to_owned()), limit)
+                    } else {
+                        // Search across projects so a Topic Lead's own `project_id IS NULL`
+                        // thread and its bound-project Workers remain discoverable; visibility
+                        // filtering below restricts results strictly to this Topic.
+                        (None, limit.saturating_mul(4).clamp(50, 200))
+                    }
+                } else {
+                    let project_id = parent
+                        .project_id
+                        .as_ref()
+                        .ok_or_else(|| {
+                            McpToolError::invalid(
+                                "Topic has no bound project. Bind a project first.",
+                            )
+                        })?
+                        .to_string();
+                    if let Some(other) = requested_project
+                        && other.trim() != project_id
+                    {
+                        return Err(McpToolError::forbidden(
+                            "Thread search is restricted to the current project.",
+                        ));
+                    }
+                    (Some(project_id), limit)
+                };
+            let mut res = ProjectionStore::search_threads(
+                conn,
+                &query,
+                project_filter.as_deref(),
+                scan_limit,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let mut visible_hits = Vec::with_capacity(res.hits.len().min(limit));
             for hit in res.hits {
+                if visible_hits.len() >= limit {
+                    break;
+                }
                 let Some(target) = ProjectionStore::get_thread_shell(conn, &hit.thread_id)
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                 else {
@@ -875,7 +913,7 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            let title = ProjectionStore::get_project_shell(db.connection(), &local_thread.project_id)
+            let title = ProjectionStore::resolve_effective_project(db.connection(), &local_thread)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .map(|p| p.title);
             let env_id = ProjectionStore::get_or_init_environment_meta(

@@ -303,7 +303,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             title: "Git PR MCP".to_owned(),
             brief_md: "Inspect git and PRs safely".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: scratch_pid.clone(),
+            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -618,10 +618,22 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
     .await;
     assert!(is_err, "Lead cgear_worktree_list on unbound project must fail: {wt_unbound}");
 
-    // 7. Reject topic_scratch, unbound project, mutually exclusive args, and injection refs.
+    let (is_err, lead_git_status) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_status",
+        json!({ "threadId": lead_tid }),
+    )
+    .await;
+    assert!(
+        !is_err,
+        "Bound Lead cgear_git_status via lead threadId should resolve to bound project: {lead_git_status}"
+    );
+    assert_eq!(lead_git_status["projectId"], bound_proj.as_str());
+
+    // 7. Reject nonexistent scratch id, unbound project, mutually exclusive args, and injection refs.
     for (tool, args) in [
         ("cgear_git_status", json!({ "projectId": scratch_pid })),
-        ("cgear_git_status", json!({ "threadId": lead_tid })),
         ("cgear_git_status", json!({ "projectId": unbound_proj })),
         ("cgear_git_status", json!({ "projectId": bound_proj, "threadId": worker_tid })),
         ("cgear_git_diff", json!({ "projectId": scratch_pid })),
@@ -785,7 +797,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             title: "Other Topic".to_owned(),
             brief_md: "Other brief".to_owned(),
             lead_thread_id: other_lead_tid.clone(),
-            scratch_project_id: ProjectId::new("proj_scratch_other"),
+            scratch_project_id: Some(ProjectId::new("proj_scratch_other")),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1121,7 +1133,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             title: "Merge Scope".to_owned(),
             brief_md: "Coordinate bound PRs".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: scratch_pid.clone(),
+            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1218,7 +1230,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             title: "Other Topic".to_owned(),
             brief_md: "Other brief".to_owned(),
             lead_thread_id: other_lead_tid.clone(),
-            scratch_project_id: other_scratch_pid.clone(),
+            scratch_project_id: Some(other_scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: TopicLeadMode::ReadOnly,
@@ -1342,7 +1354,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
 
     let (is_err, list_default) = mcp_call(&app, &lead_token, "cgear_thread_list", json!({})).await;
     assert!(!is_err, "Lead default cgear_thread_list failed: {list_default}");
-    assert_eq!(list_default["projectId"], scratch_pid.as_str());
+    assert_eq!(list_default["projectId"], bound_proj.as_str());
 
     for bad_pid in [&unbound_proj, &other_scratch_pid] {
         let (is_err, res) = mcp_call(
@@ -1354,6 +1366,31 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         .await;
         assert!(is_err, "Lead cgear_thread_list must reject `{bad_pid}`: {res}");
     }
+
+    // 1b. Topic Lead cgear_thread_search includes its own project_id=NULL Lead thread
+    //     while still hiding other Topics' threads.
+    let (is_err, lead_search) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_search",
+        json!({ "query": "Lead" }),
+    )
+    .await;
+    assert!(!is_err, "Lead cgear_thread_search failed: {lead_search}");
+    let search_ids: Vec<&str> = lead_search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["threadId"].as_str())
+        .collect();
+    assert!(
+        search_ids.contains(&lead_tid.as_str()),
+        "Lead cgear_thread_search must include its own project_id=NULL Lead thread: {lead_search}"
+    );
+    assert!(
+        !search_ids.contains(&other_worker_tid.as_str()),
+        "Lead cgear_thread_search must hide other topic workers: {lead_search}"
+    );
 
     // 2. pull_request_merge succeeds for Read-only Lead targeting:
     //    (a) its own full-access child Worker (with expectedHeadSha to exercise pre-merge gh pr view),
@@ -1398,8 +1435,22 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         );
     }
 
-    // 3. Reject mutually exclusive args, unbound/scratch projects, other Topic workers,
-    //    Lead scratch threadId, and mismatched remote repository.
+    // 3. Bound Lead threadId resolves seamlessly to its bound primary project.
+    let (is_err, lead_merge) = mcp_call(
+        &app,
+        &lead_token,
+        "pull_request_merge",
+        json!({ "threadId": lead_tid, "number": 77 }),
+    )
+    .await;
+    assert!(
+        !is_err,
+        "Bound Lead pull_request_merge via lead threadId should resolve to bound project: {lead_merge}"
+    );
+    assert_eq!(lead_merge["repository"], "acme/bound");
+
+    // Reject mutually exclusive args, unbound/nonexistent scratch projects, other Topic workers,
+    // and mismatched remote repository.
     for (label, args) in [
         (
             "both projectId and threadId",
@@ -1412,10 +1463,6 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         (
             "scratch projectId",
             json!({ "projectId": scratch_pid, "number": 77 }),
-        ),
-        (
-            "lead threadId",
-            json!({ "threadId": lead_tid, "number": 77 }),
         ),
         (
             "other topic worker",

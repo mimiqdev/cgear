@@ -372,7 +372,7 @@ async fn http_fork_supports_full_partial_auth_and_session_isolation() {
         .get_thread_detail(&full_fork_id)
         .expect("detail")
         .expect("exists");
-    assert_eq!(full_detail.thread.project_id, project_id);
+    assert_eq!(full_detail.thread.project_id.as_ref(), Some(&project_id));
     assert_eq!(full_detail.thread.title, "Full Fork");
     assert_eq!(
         full_detail.thread.lineage.relationship_to_parent,

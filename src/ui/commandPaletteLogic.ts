@@ -395,7 +395,7 @@ export interface AttributedSearchHit {
   readonly key: string;
   readonly environmentId: EnvironmentId;
   readonly environmentName: string;
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly threadId: ThreadId;
   readonly itemId: TurnItemId | null;
   readonly threadTitle: string;

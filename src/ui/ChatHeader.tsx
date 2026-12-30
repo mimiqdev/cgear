@@ -55,7 +55,7 @@ import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
 import type { TopicViewMode } from "../runtime/navigationHistory";
-import { isTopicLeadScratchThread } from "./topicUiLogic";
+import { isTopicLeadScratchThread, resolveTopicBoundProjectId } from "./topicUiLogic";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -1801,7 +1801,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                 onPress={() => {
                   props.registry.selectEnvironmentProjectThread(
                     info().environmentId,
-                    info().topic.scratchProjectId,
+                    resolveTopicBoundProjectId(info().topic),
                     info().topic.leadThreadId,
                   );
                   props.onChangeTopicViewMode?.("chat");

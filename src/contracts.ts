@@ -1442,7 +1442,7 @@ export interface TopicShell {
   briefMd: string;
   briefRevision: number;
   leadThreadId: ThreadId;
-  scratchProjectId: ProjectId;
+  scratchProjectId?: ProjectId | null;
   leadMode: TopicLeadMode;
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
@@ -1587,7 +1587,7 @@ export interface CreateProjectFromThreadResponse {
 
 export interface ThreadSearchHit {
   threadId: ThreadId;
-  projectId: ProjectId;
+  projectId: ProjectId | null;
   threadTitle: string;
   itemId?: TurnItemId;
   snippet: string;
@@ -1629,7 +1629,7 @@ export type ThreadActivityKind =
 
 export interface ThreadShell {
   id: ThreadId;
-  projectId: ProjectId;
+  projectId: ProjectId | null;
   title: string;
   createdBy: Actor;
   creationSource: CreationSource;
@@ -2270,7 +2270,7 @@ export type OrchestrationCommand =
       title: string;
       briefMd?: string;
       leadThreadId: ThreadId;
-      scratchProjectId: ProjectId;
+      scratchProjectId?: ProjectId | null;
       providerInstanceId: ProviderInstanceId;
       modelSelection: ModelSelection;
       leadMode?: TopicLeadMode;
@@ -2778,7 +2778,7 @@ export type ScheduledThreadStrategy = "reuse" | "new_thread";
 
 export interface ScheduledTaskRecord {
   id: string;
-  projectId: ProjectId;
+  projectId: ProjectId | null;
   threadId: ThreadId | null;
   name: string;
   cronExpression: string | null;

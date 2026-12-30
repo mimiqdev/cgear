@@ -1017,7 +1017,7 @@ impl ProjectionStore {
                 last_activity_at = excluded.last_activity_at",
             params![
                 thread.id.as_str(),
-                thread.project_id.as_str(),
+                thread.project_id.as_ref().map(ProjectId::as_str),
                 thread.title,
                 created_by,
                 creation_source,
@@ -3121,7 +3121,7 @@ impl ProjectionStore {
                 topic.brief_md,
                 topic.brief_revision as i64,
                 topic.lead_thread_id.as_str(),
-                topic.scratch_project_id.as_str(),
+                topic.scratch_project_id.as_ref().map(ProjectId::as_str),
                 topic.lead_mode.as_str(),
                 if topic.strict_enforcement { 1i64 } else { 0i64 },
                 worker_ceiling,
@@ -3243,6 +3243,38 @@ impl ProjectionStore {
         };
         topic.projects = Self::list_topic_projects(conn, &topic.id)?;
         Ok(Some(topic))
+    }
+
+    /// Resolves the effective user `ProjectId` for a thread:
+    /// - Regular / Worker / attached threads return `thread.project_id`.
+    /// - Topic Lead threads return the Topic's bound primary project (or first bound project
+    ///   when no primary is set), or `None` when the Topic has 0 bound projects.
+    pub fn resolve_effective_project_id(
+        conn: &Connection,
+        thread: &ThreadShell,
+    ) -> Result<Option<ProjectId>> {
+        if let Some(topic) = Self::get_topic_by_lead_thread_id(conn, &thread.id)? {
+            if let Some(primary) = topic.projects.iter().find(|b| b.is_primary) {
+                return Ok(Some(primary.project_id.clone()));
+            }
+            if let Some(first) = topic.projects.first() {
+                return Ok(Some(first.project_id.clone()));
+            }
+            return Ok(None);
+        }
+        Ok(thread.project_id.clone())
+    }
+
+    /// Resolves the effective user `ProjectShell` for a thread via
+    /// [`Self::resolve_effective_project_id`].
+    pub fn resolve_effective_project(
+        conn: &Connection,
+        thread: &ThreadShell,
+    ) -> Result<Option<ProjectShell>> {
+        let Some(pid) = Self::resolve_effective_project_id(conn, thread)? else {
+            return Ok(None);
+        };
+        Self::get_project_shell(conn, &pid)
     }
 
     pub fn get_topic_by_lead_thread_id(
@@ -4497,7 +4529,7 @@ impl ProjectionStore {
                     COALESCE(NULLIF(r.completed_at, ''), NULLIF(r.started_at, ''), r.requested_at)
              FROM runs r
              INNER JOIN threads t ON t.id = r.thread_id
-             INNER JOIN projects p ON p.id = t.project_id
+             LEFT JOIN projects p ON p.id = t.project_id
              WHERE r.usage_json IS NOT NULL
                AND trim(r.usage_json) != ''",
         );
@@ -4515,9 +4547,9 @@ impl ProjectionStore {
         let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
@@ -4551,10 +4583,12 @@ impl ProjectionStore {
                 .entry((inst_id, model_id))
                 .or_insert_with(UsageBucketAcc::new)
                 .record(&thread_id, &usage, effective_total);
-            if proj_kind == ProjectKind::User.as_str() {
+            if let (Some(pid), Some(name), Some(kind)) = (proj_id, proj_name, proj_kind)
+                && kind == ProjectKind::User.as_str()
+            {
                 project_map
-                    .entry(proj_id)
-                    .or_insert_with(|| (proj_name, UsageBucketAcc::new()))
+                    .entry(pid)
+                    .or_insert_with(|| (name, UsageBucketAcc::new()))
                     .1
                     .record(&thread_id, &usage, effective_total);
             }
@@ -5078,7 +5112,7 @@ fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
         brief_md: row.get(3)?,
         brief_revision: row.get::<_, i64>(4)?.max(1) as u64,
         lead_thread_id: ThreadId::new(row.get::<_, String>(5)?),
-        scratch_project_id: ProjectId::new(row.get::<_, String>(6)?),
+        scratch_project_id: row.get::<_, Option<String>>(6)?.map(ProjectId::new),
         lead_mode,
         strict_enforcement: row.get::<_, i64>(8)? != 0,
         worker_runtime_ceiling,
@@ -5227,7 +5261,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
-        project_id: ProjectId::new(row.get::<_, String>(1)?),
+        project_id: row.get::<_, Option<String>>(1)?.map(ProjectId::new),
         title: row.get(2)?,
         created_by,
         creation_source,
@@ -6391,7 +6425,7 @@ mod tests {
                 tx,
                 &ThreadShell {
                     id: thread_id.clone(),
-                    project_id: project_id.clone(),
+                    project_id: Some(project_id.clone()),
                     title: "Compact thread".to_owned(),
                     created_by: Actor::User,
                     creation_source: CreationSource::Client,

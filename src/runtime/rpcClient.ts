@@ -3114,7 +3114,7 @@ export async function adoptThreadHandoff(
     postJsonInit(token, { linkId }),
   );
   const thread = expectRecord<ThreadShell>(payload, "handoff adopt");
-  if (thread.id !== threadId || typeof thread.projectId !== "string" ||
+  if (thread.id !== threadId || (typeof thread.projectId !== "string" && thread.projectId !== null) ||
       thread.linkOrigin?.linkId !== linkId || thread.linkOrigin.fenced !== false) {
     throw new Error("Invalid handoff adopt response.");
   }

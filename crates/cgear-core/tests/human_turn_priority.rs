@@ -100,7 +100,7 @@ impl Lead {
                 title: "Priority".to_owned(),
                 brief_md: "Replay".to_owned(),
                 lead_thread_id: thread.clone(),
-                scratch_project_id: ProjectId::new("proj_scratch_priority"),
+                scratch_project_id: Some(ProjectId::new("proj_scratch_priority")),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
