@@ -1,0 +1,27 @@
+name: Nightly
+
+# Rolling pre-release workflow triggered on every push to `main` (job-level
+# concurrency in `build-release.yml` cancels superseded builds without
+# aborting an in-flight `publish` upload) and manual `workflow_dispatch`.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  nightly:
+    uses: ./.github/workflows/build-release.yml
+    secrets: inherit
+    with:
+      channel: nightly
+      release_tag: nightly
+      git_ref: ${{ github.sha }}
+      prerelease: true

@@ -22,6 +22,7 @@ import type {
   EnvironmentId,
   RuntimeMode,
   ServerUpdateStatus,
+  UpdateChannel,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { DEFAULT_APP_VERSION } from "../runtime/desktopUpdater";
@@ -36,7 +37,9 @@ import { UiButton, UiTooltip } from "./primitives";
 import {
   compareSemver,
   deriveServerUpdatePresentation,
+  formatShortSha,
   formatVersionTag,
+  formatVersionWithSha,
   type ServerUpdatePhase,
 } from "./serverUpdateLogic";
 import {
@@ -147,6 +150,10 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
   const serverUpdatePhase = signal<ServerUpdatePhase>("idle");
   const serverUpdateStatus = signal<ServerUpdateStatus | null>(null);
+  const selectedUpdateChannel = signal<UpdateChannel | null>(null);
+  const persistedServerVersion = signal<string | null>(null);
+  const persistedCommitSha = signal<string | null>(null);
+  const channelSaving = signal(false);
   const serverUpdateError = signal<string | null>(null);
   const serverUpdateNotice = signal<string | null>(null);
   const serverUpdateNoticeTone = signal<"info" | "success" | "warning">("info");
@@ -154,7 +161,10 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   let updateCmdCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let updateRestartTimer: ReturnType<typeof setTimeout> | null = null;
   let sawRestartDisconnect = false;
+  let pendingRestartChannel: UpdateChannel | null = null;
   let pendingRestartTargetVersion: string | null = null;
+  let pendingRestartTargetCommitSha: string | null = null;
+  let updateCheckSeq = 0;
 
   const clearUpdateCmdCopyTimer = () => {
     if (updateCmdCopyTimer !== null) {
@@ -170,7 +180,9 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       updateRestartTimer = null;
     }
     sawRestartDisconnect = false;
+    pendingRestartChannel = null;
     pendingRestartTargetVersion = null;
+    pendingRestartTargetCommitSha = null;
   };
 
   const activeServerStore = computed(() => {
@@ -188,38 +200,111 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     return desc?.version ?? null;
   });
 
+  const activeUpdateChannel = computed<UpdateChannel>(
+    () => selectedUpdateChannel() ?? serverUpdateStatus()?.channel ?? "stable",
+  );
+
   const serverUpdatePresentation = computed(() =>
     deriveServerUpdatePresentation({
-      serverVersion: activeServerVersion(),
+      serverVersion: persistedServerVersion() ?? activeServerVersion(),
+      currentCommitSha: persistedCommitSha(),
       clientVersion: DEFAULT_APP_VERSION,
       status: serverUpdateStatus(),
+      selectedChannel: selectedUpdateChannel() ?? undefined,
       maxRuntimeMode: activeServer()?.maxRuntimeMode ?? null,
       phase: serverUpdatePhase(),
     }),
   );
 
-  const checkServerUpdate = async () => {
+  const loadPersistedUpdateChannel = async (envId: EnvironmentId) => {
+    const fetchChannel = props.registry.fetchServerUpdateChannel?.bind(props.registry);
+    if (!fetchChannel) return;
+    if (
+      serverUpdatePhase() === "checking" ||
+      serverUpdatePhase() === "updating" ||
+      serverUpdatePhase() === "restarting" ||
+      channelSaving()
+    ) {
+      return;
+    }
+    const seq = ++updateCheckSeq;
+    try {
+      const info = await fetchChannel(envId);
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
+      selectedUpdateChannel.set(info.channel);
+      persistedServerVersion.set(info.currentVersion);
+      persistedCommitSha.set(info.currentCommitSha ?? null);
+    } catch {
+      // Ignore silent preload failures (e.g. offline server or transient error).
+    }
+  };
+
+  const checkServerUpdate = async (explicitChannel?: UpdateChannel) => {
     const envId = props.activeEnvironmentId;
     if (
       envId === null ||
-      serverUpdatePhase() === "checking" ||
       serverUpdatePhase() === "updating" ||
       serverUpdatePhase() === "restarting"
     ) {
       return;
     }
+    if (explicitChannel === undefined && serverUpdatePhase() === "checking") {
+      return;
+    }
+    const seq = ++updateCheckSeq;
     serverUpdatePhase.set("checking");
     serverUpdateError.set(null);
     serverUpdateNotice.set(null);
     try {
-      const status = await props.registry.fetchServerUpdateStatus(envId);
-      if (props.activeEnvironmentId !== envId) return;
+      const status = await props.registry.fetchServerUpdateStatus(envId, explicitChannel);
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
       serverUpdateStatus.set(status);
+      selectedUpdateChannel.set(status.channel);
       serverUpdatePhase.set("idle");
     } catch (error) {
-      if (props.activeEnvironmentId !== envId) return;
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
       serverUpdatePhase.set("error");
       serverUpdateError.set(describeError(error));
+    }
+  };
+
+  const switchUpdateChannel = async (nextChannel: UpdateChannel) => {
+    const envId = props.activeEnvironmentId;
+    if (
+      envId === null ||
+      channelSaving() ||
+      activeServer()?.maxRuntimeMode !== "full-access" ||
+      serverUpdatePhase() === "updating" ||
+      serverUpdatePhase() === "restarting"
+    ) {
+      return;
+    }
+    if (nextChannel === activeUpdateChannel() && serverUpdateStatus()?.channel === nextChannel) {
+      return;
+    }
+    const seq = ++updateCheckSeq;
+    const prevChannel = selectedUpdateChannel();
+    channelSaving.set(true);
+    selectedUpdateChannel.set(nextChannel);
+    serverUpdateError.set(null);
+    serverUpdateNotice.set(null);
+    try {
+      const saved = await props.registry.setServerUpdateChannel(envId, nextChannel);
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
+      selectedUpdateChannel.set(saved.channel);
+      persistedServerVersion.set(saved.currentVersion);
+      persistedCommitSha.set(saved.currentCommitSha ?? null);
+      serverUpdateStatus.set(null);
+      await checkServerUpdate(saved.channel);
+    } catch (error) {
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
+      selectedUpdateChannel.set(prevChannel);
+      serverUpdatePhase.set("error");
+      serverUpdateError.set(describeError(error));
+    } finally {
+      if (props.activeEnvironmentId === envId) {
+        channelSaving.set(false);
+      }
     }
   };
 
@@ -232,35 +317,51 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     ) {
       return;
     }
+    const targetChannel = serverUpdatePresentation().channel;
+    const seq = ++updateCheckSeq;
     clearUpdateRestartTimer();
     serverUpdatePhase.set("updating");
     serverUpdateError.set(null);
     serverUpdateNotice.set(null);
     try {
-      const res = await props.registry.triggerServerUpdate(envId);
-      if (props.activeEnvironmentId !== envId) return;
+      const res = await props.registry.triggerServerUpdate(envId, { channel: targetChannel });
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
+      const targetLabel = formatVersionWithSha(
+        res.targetVersion,
+        res.targetCommitSha,
+        res.channel,
+      );
+      const prevLabel = formatVersionWithSha(
+        res.previousVersion,
+        res.previousCommitSha,
+        res.channel,
+      );
       if (!res.updated) {
         serverUpdatePhase.set("idle");
         serverUpdateNoticeTone.set("success");
-        serverUpdateNotice.set(`Server is already up to date (v${res.targetVersion}).`);
+        serverUpdateNotice.set(`Server is already up to date (${targetLabel}).`);
         return;
       }
       if (res.restarting) {
         sawRestartDisconnect = false;
+        pendingRestartChannel = res.channel;
         pendingRestartTargetVersion = res.targetVersion;
+        pendingRestartTargetCommitSha = formatShortSha(res.targetCommitSha);
         serverUpdatePhase.set("restarting");
         serverUpdateNoticeTone.set("info");
         serverUpdateNotice.set(
-          `Updated v${res.previousVersion} → v${res.targetVersion}. Restarting server…`,
+          `Updated ${prevLabel} → ${targetLabel}. Restarting server…`,
         );
         updateRestartTimer = setTimeout(() => {
           updateRestartTimer = null;
           if (serverUpdatePhase() === "restarting") {
+            pendingRestartChannel = null;
             pendingRestartTargetVersion = null;
+            pendingRestartTargetCommitSha = null;
             serverUpdatePhase.set("idle");
             serverUpdateNoticeTone.set("warning");
             serverUpdateNotice.set(
-              `Update installed (v${res.targetVersion}). Reconnect or run \`systemctl --user restart cgear.service\` if it has not come back yet.`,
+              `Update installed (${targetLabel}). Reconnect or run \`systemctl --user restart cgear.service\` if it has not come back yet.`,
             );
           }
         }, 60_000);
@@ -270,11 +371,11 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
       serverUpdateStatus.set(null);
       serverUpdateNoticeTone.set("success");
       serverUpdateNotice.set(
-        `Updated v${res.previousVersion} → v${res.targetVersion}. Restart the server to run the new version.`,
+        `Updated ${prevLabel} → ${targetLabel}. Restart the server to run the new build.`,
       );
-      toast.success(`Server updated to v${res.targetVersion}.`);
+      toast.success(`Server updated to ${targetLabel}.`);
     } catch (error) {
-      if (props.activeEnvironmentId !== envId) return;
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
       serverUpdatePhase.set("error");
       serverUpdateError.set(describeError(error));
     }
@@ -302,24 +403,53 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
 
   const verifyServerVersionAfterRestart = async (
     envId: EnvironmentId,
-    expectedTarget: string | null,
+    expectedChannel: UpdateChannel | null,
+    expectedVersion: string | null,
+    expectedCommitSha: string | null,
   ) => {
+    const seq = ++updateCheckSeq;
     serverUpdatePhase.set("checking");
     serverUpdateError.set(null);
     serverUpdateNoticeTone.set("info");
     serverUpdateNotice.set("Reconnected — verifying server version…");
     try {
-      const status = await props.registry.fetchServerUpdateStatus(envId);
-      if (props.activeEnvironmentId !== envId) return;
+      const status = await props.registry.fetchServerUpdateStatus(
+        envId,
+        expectedChannel ?? undefined,
+      );
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
       serverUpdateStatus.set(status);
+      selectedUpdateChannel.set(status.channel);
+      persistedServerVersion.set(status.currentVersion);
+      persistedCommitSha.set(status.currentCommitSha ?? null);
       serverUpdatePhase.set("idle");
-      const currentLabel = formatVersionTag(status.currentVersion);
-      if (expectedTarget !== null && compareSemver(status.currentVersion, expectedTarget) === 0) {
+      const channel = expectedChannel ?? status.channel;
+      const currentLabel = formatVersionWithSha(
+        status.currentVersion,
+        status.currentCommitSha,
+        channel,
+      );
+      if (channel === "nightly" && expectedCommitSha !== null) {
+        const currentSha = formatShortSha(status.currentCommitSha);
+        if (currentSha === expectedCommitSha) {
+          serverUpdateNoticeTone.set("success");
+          serverUpdateNotice.set(`Server restarted and is now running ${currentLabel}.`);
+          toast.success(`Server restarted (${currentLabel}).`);
+        } else {
+          serverUpdateNoticeTone.set("warning");
+          serverUpdateNotice.set(
+            `Reconnected to ${currentLabel} (expected commit ${expectedCommitSha}).`,
+          );
+          toast.warning(
+            `Reconnected to ${currentLabel} (expected commit ${expectedCommitSha}).`,
+          );
+        }
+      } else if (expectedVersion !== null && compareSemver(status.currentVersion, expectedVersion) === 0) {
         serverUpdateNoticeTone.set("success");
         serverUpdateNotice.set(`Server restarted and is now running ${currentLabel}.`);
         toast.success(`Server restarted (${currentLabel}).`);
-      } else if (expectedTarget !== null) {
-        const expectedLabel = formatVersionTag(expectedTarget);
+      } else if (expectedVersion !== null) {
+        const expectedLabel = formatVersionTag(expectedVersion);
         serverUpdateNoticeTone.set("warning");
         serverUpdateNotice.set(`Reconnected to ${currentLabel} (expected ${expectedLabel}).`);
         toast.warning(`Reconnected to ${currentLabel} (expected ${expectedLabel}).`);
@@ -328,7 +458,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
         serverUpdateNotice.set(`Reconnected to ${currentLabel}.`);
       }
     } catch (error) {
-      if (props.activeEnvironmentId !== envId) return;
+      if (props.activeEnvironmentId !== envId || seq !== updateCheckSeq) return;
       serverUpdatePhase.set("error");
       serverUpdateNotice.set(null);
       serverUpdateError.set(
@@ -348,14 +478,21 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     }
     if (sawRestartDisconnect) {
       const envId = props.activeEnvironmentId;
-      const expectedTarget = pendingRestartTargetVersion;
+      const expectedChannel = pendingRestartChannel;
+      const expectedVersion = pendingRestartTargetVersion;
+      const expectedCommitSha = pendingRestartTargetCommitSha;
       clearUpdateRestartTimer();
       serverUpdateStatus.set(null);
       if (envId === null) {
         serverUpdatePhase.set("idle");
         return;
       }
-      void verifyServerVersionAfterRestart(envId, expectedTarget);
+      void verifyServerVersionAfterRestart(
+        envId,
+        expectedChannel,
+        expectedVersion,
+        expectedCommitSha,
+      );
     }
   });
 
@@ -433,13 +570,31 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     sessionsActionError.set(null);
     historyOpen.set(false);
     historyLoadedEnvId.set(null);
+    ++updateCheckSeq;
     serverUpdatePhase.set("idle");
     serverUpdateStatus.set(null);
+    selectedUpdateChannel.set(null);
+    persistedServerVersion.set(null);
+    persistedCommitSha.set(null);
+    channelSaving.set(false);
     serverUpdateError.set(null);
     serverUpdateNotice.set(null);
     serverUpdateNoticeTone.set("info");
     clearUpdateCmdCopyTimer();
     clearUpdateRestartTimer();
+  });
+
+  // Load persisted update channel locally (no GitHub API call) when opening Settings or switching servers.
+  let loadedChannelEnvId: EnvironmentId | null = null;
+  effect(() => {
+    const envId = props.activeEnvironmentId;
+    if (!props.open || envId === null) {
+      loadedChannelEnvId = null;
+      return;
+    }
+    if (loadedChannelEnvId === envId) return;
+    loadedChannelEnvId = envId;
+    void loadPersistedUpdateChannel(envId);
   });
 
   const partitioned = computed(() =>
@@ -848,6 +1003,39 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                         >
                           {serverUpdatePresentation().currentVersionLabel}
                         </Text>
+                        <View
+                          class="flex-row items-center gap-1"
+                          accessibilityLabel="Update channel"
+                        >
+                          <UiButton
+                            size="xs"
+                            variant={activeUpdateChannel() === "stable" ? "primary" : "ghost"}
+                            selected={activeUpdateChannel() === "stable"}
+                            label="Stable"
+                            disabled={
+                              channelSaving() ||
+                              server().maxRuntimeMode !== "full-access" ||
+                              serverUpdatePhase() === "updating" ||
+                              serverUpdatePhase() === "restarting"
+                            }
+                            onPress={() => void switchUpdateChannel("stable")}
+                            testID="settings-server-channel-stable"
+                          />
+                          <UiButton
+                            size="xs"
+                            variant={activeUpdateChannel() === "nightly" ? "primary" : "ghost"}
+                            selected={activeUpdateChannel() === "nightly"}
+                            label="Nightly"
+                            disabled={
+                              channelSaving() ||
+                              server().maxRuntimeMode !== "full-access" ||
+                              serverUpdatePhase() === "updating" ||
+                              serverUpdatePhase() === "restarting"
+                            }
+                            onPress={() => void switchUpdateChannel("nightly")}
+                            testID="settings-server-channel-nightly"
+                          />
+                        </View>
                         <If when={serverUpdatePresentation().isOutdatedVsClient && serverUpdateStatus() === null}>
                           <Badge
                             label={`Client v${DEFAULT_APP_VERSION}`}

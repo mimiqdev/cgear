@@ -74,13 +74,39 @@ pub struct AdvertisedEndpointsResponse {
     pub endpoints: Vec<AdvertisedEndpoint>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerUpdateStatus {
+    pub channel: UpdateChannel,
     pub current_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_commit_sha: Option<String>,
     pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
     pub can_self_restart: bool,
     pub target: String,
 }
@@ -90,13 +116,38 @@ pub struct ServerUpdateStatus {
 pub struct ServerUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<UpdateChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerUpdateChannelRequest {
+    pub channel: UpdateChannel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerUpdateChannelResponse {
+    pub channel: UpdateChannel,
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit_sha: Option<String>,
+    pub can_self_restart: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerUpdateResponse {
+    pub channel: UpdateChannel,
     pub previous_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_commit_sha: Option<String>,
     pub target_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commit_sha: Option<String>,
     pub updated: bool,
     pub restarting: bool,
 }
