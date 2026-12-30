@@ -47,17 +47,11 @@ fn emit_git_rerun_hints(git_dir: &Path) {
     }
     println!("cargo:rerun-if-changed={}", head_path.display());
 
-    let Ok(head) = fs::read_to_string(&head_path) else {
-        return;
-    };
-    let Some(ref_name) = head.trim().strip_prefix("ref: ") else {
-        return;
-    };
-    let ref_path = git_dir.join(ref_name);
-    if ref_path.exists() {
-        println!("cargo:rerun-if-changed={}", ref_path.display());
-        return;
+    let packed_refs = git_dir.join("packed-refs");
+    if packed_refs.exists() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
+
     let common_dir = fs::read_to_string(git_dir.join("commondir"))
         .ok()
         .map(|raw| {
@@ -69,14 +63,27 @@ fn emit_git_rerun_hints(git_dir: &Path) {
                 git_dir.join(path)
             }
         });
+    if let Some(ref common) = common_dir {
+        let common_packed = common.join("packed-refs");
+        if common_packed.exists() && common_packed != packed_refs {
+            println!("cargo:rerun-if-changed={}", common_packed.display());
+        }
+    }
+
+    let Ok(head) = fs::read_to_string(&head_path) else {
+        return;
+    };
+    let Some(ref_name) = head.trim().strip_prefix("ref: ") else {
+        return;
+    };
+    let ref_path = git_dir.join(ref_name);
+    if ref_path.exists() {
+        println!("cargo:rerun-if-changed={}", ref_path.display());
+    }
     if let Some(common) = common_dir {
         let common_ref = common.join(ref_name);
-        if common_ref.exists() {
+        if common_ref.exists() && common_ref != ref_path {
             println!("cargo:rerun-if-changed={}", common_ref.display());
-        }
-        let packed = common.join("packed-refs");
-        if packed.exists() {
-            println!("cargo:rerun-if-changed={}", packed.display());
         }
     }
 }

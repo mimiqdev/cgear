@@ -515,14 +515,20 @@ async fn updater_nightly_channel_compares_commit_sha_and_persists_channel() {
         "fullCommitSha": "58798a70123456789abcdef0123456789abcdef0",
         "publishedAt": "2026-12-30T13:00:00Z"
     });
+    let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+    let manifest_sha = {
+        let tmp_manifest = temp.path().join("release-manifest.json");
+        std::fs::write(&tmp_manifest, &manifest_bytes).unwrap();
+        compute_file_sha256(&tmp_manifest).expect("manifest sha256")
+    };
     let mut files = HashMap::new();
     files.insert(
         "download/nightly/SHA256SUMS".to_owned(),
-        format!("{sha}  {archive_name}\n").into_bytes(),
+        format!("{sha}  {archive_name}\n{manifest_sha}  release-manifest.json\n").into_bytes(),
     );
     files.insert(
         "download/nightly/release-manifest.json".to_owned(),
-        serde_json::to_vec(&manifest_json).unwrap(),
+        manifest_bytes,
     );
     files.insert(
         format!("download/nightly/{archive_name}"),
@@ -557,6 +563,24 @@ async fn updater_nightly_channel_compares_commit_sha_and_persists_channel() {
         RuntimeMode::ApprovalRequired,
     );
 
+    // GET /api/server/update/channel requires auth and returns local metadata without hitting releases.
+    let (status, _) = http_request(addr, "GET", "/api/server/update/channel", None, None).await;
+    assert_eq!(status, 401);
+
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/server/update/channel",
+        Some(&read_only_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["channel"], "stable");
+    assert_eq!(body["currentVersion"], "0.1.0");
+    assert_eq!(body["currentCommitSha"], "cd85dc8");
+    assert_eq!(body["canSelfRestart"], true);
+
     // Read-only session cannot switch server update channel.
     let (status, _) = http_request(
         addr,
@@ -575,6 +599,21 @@ async fn updater_nightly_channel_compares_commit_sha_and_persists_channel() {
         "/api/server/update/channel",
         Some(&full_token),
         Some(&json!({ "channel": "nightly" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["channel"], "nightly");
+    assert_eq!(body["currentVersion"], "0.1.0");
+    assert_eq!(body["currentCommitSha"], "cd85dc8");
+    assert_eq!(body["canSelfRestart"], true);
+
+    // GET /api/server/update/channel immediately reflects persisted nightly channel.
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        "/api/server/update/channel",
+        Some(&read_only_token),
+        None,
     )
     .await;
     assert_eq!(status, 200);
@@ -616,4 +655,102 @@ async fn updater_nightly_channel_compares_commit_sha_and_persists_channel() {
 
     server_handle.abort();
     mock_handle.abort();
+}
+
+#[tokio::test]
+async fn updater_nightly_rejects_tampered_manifest_sha256_and_mismatched_version() {
+    let temp = TempDir::new("cgear-updater-nightly-badmanifest");
+    let archive_name = "cgear-0.1.0-linux-x86_64.tar.gz";
+    let (archive_path, sha) = build_release_tarball(
+        temp.path(),
+        archive_name,
+        "should-not-install",
+        "<!doctype html><title>bad</title>",
+    );
+    let manifest_bytes = serde_json::to_vec(&json!({
+        "channel": "nightly",
+        "tag": "nightly",
+        "version": "0.1.0",
+        "commitSha": "58798a7"
+    }))
+    .unwrap();
+    let mut files = HashMap::new();
+    files.insert(
+        "download/nightly/SHA256SUMS".to_owned(),
+        format!("{sha}  {archive_name}\n{}  release-manifest.json\n", "0".repeat(64)).into_bytes(),
+    );
+    files.insert("download/nightly/release-manifest.json".to_owned(), manifest_bytes);
+    files.insert(
+        format!("download/nightly/{archive_name}"),
+        std::fs::read(&archive_path).expect("read archive"),
+    );
+    let (base_url, mock_handle) = start_mock_release_server(files).await;
+
+    let bin_dest = temp.path().join("bin/cgear");
+    std::fs::create_dir_all(bin_dest.parent().unwrap()).unwrap();
+    std::fs::write(&bin_dest, "original-bin").unwrap();
+
+    let cfg = UpdaterConfig {
+        channel: UpdateChannel::Nightly,
+        base_url,
+        target: "linux-x86_64".to_owned(),
+        current_version: "0.1.0".to_owned(),
+        current_commit_sha: Some("cd85dc8".to_owned()),
+        bin_dest: bin_dest.clone(),
+        web_dest: None,
+    };
+
+    let err = check_for_update(cfg.clone(), None)
+        .await
+        .expect_err("must reject tampered manifest SHA256");
+    assert!(err.to_string().contains("SHA256 mismatch"), "got: {err}");
+
+    let err = perform_update(cfg, None)
+        .await
+        .expect_err("must refuse update on tampered manifest SHA256");
+    assert!(err.to_string().contains("SHA256 mismatch"), "got: {err}");
+    assert_eq!(std::fs::read_to_string(&bin_dest).unwrap(), "original-bin");
+    mock_handle.abort();
+
+    // Version mismatch between manifest and tarball must fail closed even with valid SHA256.
+    let mismatch_manifest = serde_json::to_vec(&json!({
+        "channel": "nightly",
+        "tag": "nightly",
+        "version": "0.2.0",
+        "commitSha": "58798a7"
+    }))
+    .unwrap();
+    let mismatch_sha = {
+        let path = temp.path().join("mismatch-manifest.json");
+        std::fs::write(&path, &mismatch_manifest).unwrap();
+        compute_file_sha256(&path).unwrap()
+    };
+    let mut mismatch_files = HashMap::new();
+    mismatch_files.insert(
+        "download/nightly/SHA256SUMS".to_owned(),
+        format!("{sha}  {archive_name}\n{mismatch_sha}  release-manifest.json\n").into_bytes(),
+    );
+    mismatch_files.insert(
+        "download/nightly/release-manifest.json".to_owned(),
+        mismatch_manifest,
+    );
+    mismatch_files.insert(
+        format!("download/nightly/{archive_name}"),
+        std::fs::read(&archive_path).expect("read archive"),
+    );
+    let (mismatch_url, mismatch_handle) = start_mock_release_server(mismatch_files).await;
+    let mismatch_cfg = UpdaterConfig {
+        channel: UpdateChannel::Nightly,
+        base_url: mismatch_url,
+        target: "linux-x86_64".to_owned(),
+        current_version: "0.1.0".to_owned(),
+        current_commit_sha: Some("cd85dc8".to_owned()),
+        bin_dest,
+        web_dest: None,
+    };
+    let err = check_for_update(mismatch_cfg, None)
+        .await
+        .expect_err("must reject manifest version mismatch");
+    assert!(err.to_string().contains("version mismatch"), "got: {err}");
+    mismatch_handle.abort();
 }

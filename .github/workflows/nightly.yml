@@ -1,7 +1,8 @@
 name: Nightly
 
-# Rolling pre-release workflow triggered on every push to `main` (cancelling
-# superseded runs) and manual `workflow_dispatch`.
+# Rolling pre-release workflow triggered on every push to `main` (job-level
+# concurrency in `build-release.yml` cancels superseded builds without
+# aborting an in-flight `publish` upload) and manual `workflow_dispatch`.
 
 on:
   push:
@@ -14,10 +15,6 @@ on:
 
 permissions:
   contents: write
-
-concurrency:
-  group: nightly-release
-  cancel-in-progress: true
 
 jobs:
   nightly:

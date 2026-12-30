@@ -132,6 +132,10 @@ pub struct ServerUpdateChannelRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ServerUpdateChannelResponse {
     pub channel: UpdateChannel,
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit_sha: Option<String>,
+    pub can_self_restart: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

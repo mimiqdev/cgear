@@ -3250,8 +3250,19 @@ export async function fetchAdvertisedEndpoints(
   return expectRecord<AdvertisedEndpointsResponse>(payload, "advertised endpoints");
 }
 
-const SERVER_UPDATE_CHECK_TIMEOUT_MS = 30_000;
+const SERVER_UPDATE_CHECK_TIMEOUT_MS = 65_000;
 const SERVER_UPDATE_INSTALL_TIMEOUT_MS = 240_000;
+
+export async function fetchServerUpdateChannel(
+  baseUrl: string,
+  token: string,
+): Promise<ServerUpdateChannelResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/server/update/channel"),
+    getInit(token),
+  );
+  return expectRecord<ServerUpdateChannelResponse>(payload, "server update channel");
+}
 
 export async function fetchServerUpdateStatus(
   baseUrl: string,

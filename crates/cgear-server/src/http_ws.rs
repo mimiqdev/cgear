@@ -2482,6 +2482,32 @@ async fn get_server_update(
     }))
 }
 
+fn build_server_update_channel_response(
+    state: &AppState,
+    channel: cgear_contracts::UpdateChannel,
+) -> cgear_contracts::ServerUpdateChannelResponse {
+    let current_commit_sha = state
+        .self_update_policy
+        .current_commit_sha
+        .clone()
+        .or_else(crate::updater::current_commit_sha);
+    cgear_contracts::ServerUpdateChannelResponse {
+        channel,
+        current_version: state.version.clone(),
+        current_commit_sha,
+        can_self_restart: state.self_update_policy.can_self_restart(),
+    }
+}
+
+async fn get_server_update_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<cgear_contracts::ServerUpdateChannelResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let channel = crate::updater::load_update_channel(state.state_dir.as_deref());
+    Ok(Json(build_server_update_channel_response(&state, channel)))
+}
+
 async fn put_server_update_channel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2502,9 +2528,7 @@ async fn put_server_update_channel(
     };
     crate::updater::save_update_channel(data_dir, req.channel)
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
-    Ok(Json(cgear_contracts::ServerUpdateChannelResponse {
-        channel: req.channel,
-    }))
+    Ok(Json(build_server_update_channel_response(&state, req.channel)))
 }
 
 async fn post_server_update(
@@ -2616,7 +2640,9 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route(
             "/api/server/update/channel",
-            axum::routing::put(put_server_update_channel).patch(put_server_update_channel),
+            get(get_server_update_channel)
+                .put(put_server_update_channel)
+                .patch(put_server_update_channel),
         )
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route(

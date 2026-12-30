@@ -551,6 +551,49 @@ pub fn parse_sha256sums_for_target(
     }
 }
 
+/// Parses a `SHA256SUMS` file and returns the lowercase hex SHA256 digest for
+/// an exact filename (ignoring optional `*` or `./` prefixes).
+pub fn parse_sha256sums_for_filename(content: &str, filename: &str) -> Result<String> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        bail!("refusing suspicious filename lookup in SHA256SUMS: {filename}");
+    }
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let Some(raw_sha) = fields.next() else {
+            continue;
+        };
+        let Some(raw_file) = fields.next() else {
+            continue;
+        };
+        let without_star = raw_file.strip_prefix('*').unwrap_or(raw_file);
+        let file = without_star.strip_prefix("./").unwrap_or(without_star);
+        if file != filename {
+            continue;
+        }
+        let sha256 = raw_sha.to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid SHA256 value in SHA256SUMS for {file}");
+        }
+        return Ok(sha256);
+    }
+    bail!("no entry for '{filename}' found in SHA256SUMS")
+}
+
+/// Computes the lowercase hex SHA256 digest of a byte slice.
+fn compute_bytes_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
 /// Computes the lowercase hex SHA256 digest of a file using streaming reads.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
     let mut file = File::open(path)
@@ -600,9 +643,50 @@ fn release_download_dir_url(
     }
 }
 
+fn verify_and_validate_release_manifest(
+    bytes: &[u8],
+    checksums_text: &str,
+    channel: UpdateChannel,
+    expected_tag: &str,
+    expected_asset_version: &str,
+) -> Result<ReleaseManifest> {
+    let expected_sha = parse_sha256sums_for_filename(checksums_text, RELEASE_MANIFEST_FILENAME)
+        .context("missing or invalid release-manifest.json entry in SHA256SUMS")?;
+    let actual_sha = compute_bytes_sha256(bytes);
+    if actual_sha != expected_sha {
+        bail!(
+            "SHA256 mismatch for {RELEASE_MANIFEST_FILENAME}: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+    let manifest = parse_release_manifest(bytes)?;
+    if manifest.channel != channel {
+        bail!(
+            "release-manifest.json channel mismatch: expected `{}`, got `{}`",
+            channel.as_str(),
+            manifest.channel.as_str()
+        );
+    }
+    if manifest.tag != expected_tag {
+        bail!(
+            "release-manifest.json tag mismatch: expected `{expected_tag}`, got `{}`",
+            manifest.tag
+        );
+    }
+    if compare_semver(&manifest.version, expected_asset_version) != Some(std::cmp::Ordering::Equal) {
+        bail!(
+            "release-manifest.json version mismatch: expected `{expected_asset_version}`, got `{}`",
+            manifest.version
+        );
+    }
+    Ok(manifest)
+}
+
 fn fetch_release_manifest(
     dir_url: &str,
+    checksums_text: &str,
     channel: UpdateChannel,
+    expected_tag: &str,
+    expected_asset_version: &str,
     required: bool,
 ) -> Result<Option<ReleaseManifest>> {
     let manifest_url = format!("{dir_url}/{RELEASE_MANIFEST_FILENAME}");
@@ -613,19 +697,24 @@ fn fetch_release_manifest(
         }
         Err(_) => return Ok(None),
     };
-    let manifest = match parse_release_manifest(&bytes) {
-        Ok(m) => m,
-        Err(err) if required => return Err(err),
-        Err(_) => return Ok(None),
-    };
-    if required && manifest.channel != channel {
-        bail!(
-            "release-manifest.json channel mismatch: expected `{}`, got `{}`",
-            channel.as_str(),
-            manifest.channel.as_str()
-        );
+    if required {
+        return verify_and_validate_release_manifest(
+            &bytes,
+            checksums_text,
+            channel,
+            expected_tag,
+            expected_asset_version,
+        )
+        .map(Some);
     }
-    Ok(Some(manifest))
+    Ok(verify_and_validate_release_manifest(
+        &bytes,
+        checksums_text,
+        channel,
+        expected_tag,
+        expected_asset_version,
+    )
+    .ok())
 }
 
 fn is_update_available_for_channel(
@@ -1158,7 +1247,19 @@ pub fn check_for_update_blocking(
     )?;
     let manifest_required =
         requested_version.is_none() && effective_channel == UpdateChannel::Nightly;
-    let manifest = fetch_release_manifest(&dir_url, effective_channel, manifest_required)?;
+    let expected_tag = match &plain_version {
+        Some(v) => format!("v{v}"),
+        None if effective_channel == UpdateChannel::Nightly => "nightly".to_owned(),
+        None => format!("v{}", asset.version),
+    };
+    let manifest = fetch_release_manifest(
+        &dir_url,
+        &checksums_text,
+        effective_channel,
+        &expected_tag,
+        &asset.version,
+        manifest_required,
+    )?;
     let latest_commit_sha = manifest.as_ref().map(|m| m.commit_sha.clone());
     let published_at = manifest.as_ref().and_then(|m| m.published_at.clone());
     let update_available = is_update_available_for_channel(
@@ -1246,7 +1347,19 @@ pub fn perform_update_blocking(
     )?;
     let manifest_required =
         requested_version.is_none() && effective_channel == UpdateChannel::Nightly;
-    let manifest = fetch_release_manifest(&dir_url, effective_channel, manifest_required)?;
+    let expected_tag = match &plain_version {
+        Some(v) => format!("v{v}"),
+        None if effective_channel == UpdateChannel::Nightly => "nightly".to_owned(),
+        None => format!("v{}", asset.version),
+    };
+    let manifest = fetch_release_manifest(
+        &dir_url,
+        &checksums_text,
+        effective_channel,
+        &expected_tag,
+        &asset.version,
+        manifest_required,
+    )?;
     let target_commit_sha = manifest.as_ref().map(|m| m.commit_sha.clone());
 
     // When checking latest/nightly (no explicit version pin), skip download if already up to date.
@@ -1641,6 +1754,116 @@ mod tests {
 
         let bad_tag = br#"{"channel":"nightly","tag":"../evil","version":"0.1.0","commitSha":"cd85dc8"}"#;
         assert!(parse_release_manifest(bad_tag).is_err());
+    }
+
+    #[test]
+    fn verify_and_validate_release_manifest_enforces_sha256_and_fields() {
+        let valid_bytes = br#"{
+            "channel": "nightly",
+            "tag": "nightly",
+            "version": "0.1.0",
+            "commitSha": "58798a7"
+        }"#;
+        let valid_sha = compute_bytes_sha256(valid_bytes);
+        let sums = format!(
+            "{valid_sha}  cgear-0.1.0-linux-x86_64.tar.gz\n\
+             {valid_sha}  release-manifest.json\n"
+        );
+
+        let manifest = verify_and_validate_release_manifest(
+            valid_bytes,
+            &sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.1.0",
+        )
+        .expect("valid verified manifest");
+        assert_eq!(manifest.channel, UpdateChannel::Nightly);
+        assert_eq!(manifest.tag, "nightly");
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.commit_sha, "58798a7");
+
+        // Missing entry in SHA256SUMS fails closed.
+        let missing_sums = format!("{valid_sha}  cgear-0.1.0-linux-x86_64.tar.gz\n");
+        let err = verify_and_validate_release_manifest(
+            valid_bytes,
+            &missing_sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.1.0",
+        )
+        .expect_err("missing manifest checksum must fail");
+        assert!(err.to_string().contains("SHA256SUMS"), "got: {err}");
+
+        // Tampered manifest content fails closed on SHA256 mismatch.
+        let tampered_bytes = br#"{
+            "channel": "nightly",
+            "tag": "nightly",
+            "version": "0.1.0",
+            "commitSha": "deadbee"
+        }"#;
+        let err = verify_and_validate_release_manifest(
+            tampered_bytes,
+            &sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.1.0",
+        )
+        .expect_err("tampered manifest must fail SHA256 verification");
+        assert!(err.to_string().contains("SHA256 mismatch"), "got: {err}");
+
+        // Channel mismatch fails closed even when SHA256 matches.
+        let wrong_channel = br#"{
+            "channel": "stable",
+            "tag": "nightly",
+            "version": "0.1.0",
+            "commitSha": "58798a7"
+        }"#;
+        let wrong_channel_sums = format!(
+            "{}  release-manifest.json\n",
+            compute_bytes_sha256(wrong_channel)
+        );
+        let err = verify_and_validate_release_manifest(
+            wrong_channel,
+            &wrong_channel_sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.1.0",
+        )
+        .expect_err("channel mismatch must fail");
+        assert!(err.to_string().contains("channel mismatch"), "got: {err}");
+
+        // Tag mismatch fails closed even when SHA256 matches.
+        let wrong_tag = br#"{
+            "channel": "nightly",
+            "tag": "v0.1.0",
+            "version": "0.1.0",
+            "commitSha": "58798a7"
+        }"#;
+        let wrong_tag_sums = format!(
+            "{}  release-manifest.json\n",
+            compute_bytes_sha256(wrong_tag)
+        );
+        let err = verify_and_validate_release_manifest(
+            wrong_tag,
+            &wrong_tag_sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.1.0",
+        )
+        .expect_err("tag mismatch must fail");
+        assert!(err.to_string().contains("tag mismatch"), "got: {err}");
+
+        // Version mismatch vs selected tarball fails closed even when SHA256 matches.
+        let err = verify_and_validate_release_manifest(
+            valid_bytes,
+            &sums,
+            UpdateChannel::Nightly,
+            "nightly",
+            "0.2.0",
+        )
+        .expect_err("version mismatch must fail");
+        assert!(err.to_string().contains("version mismatch"), "got: {err}");
     }
 
     #[test]

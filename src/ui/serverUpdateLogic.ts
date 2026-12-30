@@ -133,6 +133,7 @@ export type ServerUpdatePhase =
 
 export interface ServerUpdateUiSnapshot {
   readonly serverVersion: string | null;
+  readonly currentCommitSha?: string | null;
   readonly clientVersion: string;
   readonly status: ServerUpdateStatus | null;
   readonly selectedChannel?: UpdateChannel;
@@ -160,7 +161,9 @@ export function deriveServerUpdatePresentation(
   const channel: UpdateChannel =
     input.selectedChannel ?? input.status?.channel ?? "stable";
   const currentVersion = input.status?.currentVersion ?? input.serverVersion;
-  const currentCommitSha = formatShortSha(input.status?.currentCommitSha);
+  const currentCommitSha = formatShortSha(
+    input.status?.currentCommitSha ?? input.currentCommitSha,
+  );
   const latestCommitSha = formatShortSha(input.status?.latestCommitSha);
   const currentVersionLabel = formatVersionWithSha(
     currentVersion,

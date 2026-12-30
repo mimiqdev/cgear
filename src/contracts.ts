@@ -2718,6 +2718,9 @@ export interface ServerUpdateChannelRequest {
 
 export interface ServerUpdateChannelResponse {
   channel: UpdateChannel;
+  currentVersion: string;
+  currentCommitSha?: string | null;
+  canSelfRestart: boolean;
 }
 
 export interface ServerUpdateResponse {

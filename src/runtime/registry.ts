@@ -217,6 +217,7 @@ import {
   EnvironmentIdentityMismatchError,
   exchangePairingCode,
   fetchAdvertisedEndpoints as fetchAdvertisedEndpointsHttp,
+  fetchServerUpdateChannel as fetchServerUpdateChannelHttp,
   fetchServerUpdateStatus as fetchServerUpdateStatusHttp,
   setServerUpdateChannel as setServerUpdateChannelHttp,
   triggerServerUpdate as triggerServerUpdateHttp,
@@ -4027,6 +4028,16 @@ export class ClientRegistry {
   ): Promise<AdvertisedEndpointsResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchAdvertisedEndpointsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async fetchServerUpdateChannel(
+    environmentId: EnvironmentId,
+  ): Promise<ServerUpdateChannelResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchServerUpdateChannelHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
     );

@@ -259,4 +259,21 @@ describe("deriveServerUpdatePresentation", () => {
     expect(switching.noticeText).toBeNull();
     expect(switching.cliCommand).toBe(NIGHTLY_SERVER_UPDATE_COMMAND);
   });
+
+  test("displays preloaded commit SHA on nightly before running a remote check", () => {
+    const preloaded = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      currentCommitSha: "cd85dc8",
+      clientVersion: "0.1.0",
+      selectedChannel: "nightly",
+      status: null,
+      maxRuntimeMode: "full-access",
+      phase: "idle",
+    });
+    expect(preloaded.channel).toBe("nightly");
+    expect(preloaded.currentCommitSha).toBe("cd85dc8");
+    expect(preloaded.currentVersionLabel).toBe("v0.1.0 (cd85dc8)");
+    expect(preloaded.updateAvailable).toBe(false);
+    expect(preloaded.noticeText).toBeNull();
+  });
 });

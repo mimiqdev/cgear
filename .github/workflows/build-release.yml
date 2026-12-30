@@ -36,6 +36,9 @@ env:
 jobs:
   web-bundle:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && 'nightly-build-web' || format('release-build-web-{0}', inputs.release_tag) }}
+      cancel-in-progress: ${{ inputs.channel == 'nightly' }}
     outputs:
       version: ${{ steps.meta.outputs.version }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
@@ -119,6 +122,9 @@ jobs:
 
   server-release:
     needs: web-bundle
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && format('nightly-build-server-{0}', matrix.target) || format('release-build-server-{0}-{1}', inputs.release_tag, matrix.target) }}
+      cancel-in-progress: ${{ inputs.channel == 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
@@ -202,6 +208,9 @@ jobs:
   macos-app:
     needs: [web-bundle, server-release]
     runs-on: macos-latest
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && 'nightly-build-macos-app' || format('release-build-macos-app-{0}', inputs.release_tag) }}
+      cancel-in-progress: ${{ inputs.channel == 'nightly' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -421,6 +430,9 @@ jobs:
   publish:
     needs: [web-bundle, server-release, macos-app]
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ inputs.channel == 'nightly' && 'nightly-publish' || format('release-publish-{0}', inputs.release_tag) }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -507,9 +519,6 @@ jobs:
 
           Download \`C-Gear-${RELEASE_VERSION}-universal.dmg\`, open it, and drag **c-gear** into **Applications**.
           EOF
-            # Move the rolling `nightly` git tag to the exact built commit.
-            git tag -f nightly "${COMMIT_SHA}"
-            git push -f origin nightly
           else
             TITLE="C-Gear ${RELEASE_TAG}"
             cat > "$RELEASE_NOTES" <<EOF
@@ -531,18 +540,28 @@ jobs:
 
           shopt -s nullglob
           ASSETS=(dist/publish/*)
+          PAYLOAD_ASSETS=()
+          for asset in "${ASSETS[@]}"; do
+            base="$(basename "$asset")"
+            if [ "$base" != "release-manifest.json" ] && [ "$base" != "SHA256SUMS" ]; then
+              PAYLOAD_ASSETS+=("$asset")
+            fi
+          done
           PRERELEASE_FLAG=()
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG=(--prerelease)
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
-            gh release edit "$RELEASE_TAG" \
-              --target "$COMMIT_SHA" \
-              --title "$TITLE" \
-              --notes-file "$RELEASE_NOTES" \
-              "${PRERELEASE_FLAG[@]}"
+            # Upload payloads first and metadata last so readers never observe
+            # SHA256SUMS / release-manifest.json pointing at old binaries.
+            if [ ${#PAYLOAD_ASSETS[@]} -gt 0 ]; then
+              gh release upload "$RELEASE_TAG" "${PAYLOAD_ASSETS[@]}" --clobber
+            fi
+            gh release upload "$RELEASE_TAG" \
+              dist/publish/release-manifest.json \
+              dist/publish/SHA256SUMS \
+              --clobber
             if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
               # Prune stale versioned tarballs/DMGs from earlier Cargo versions.
               EXISTING_ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
@@ -552,7 +571,15 @@ jobs:
                   gh release delete-asset "$RELEASE_TAG" "$name" --yes
                 fi
               done
+              # Move the rolling `nightly` git tag only after all uploads succeed.
+              git tag -f nightly "${COMMIT_SHA}"
+              git push -f origin nightly
             fi
+            gh release edit "$RELEASE_TAG" \
+              --target "$COMMIT_SHA" \
+              --title "$TITLE" \
+              --notes-file "$RELEASE_NOTES" \
+              "${PRERELEASE_FLAG[@]}"
           else
             gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
               --target "$COMMIT_SHA" \
