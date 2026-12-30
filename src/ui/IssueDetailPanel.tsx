@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   CardHeader,
@@ -26,8 +25,8 @@ import type {
   ThreadIssueLink,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
-import { UiTooltip } from "./primitives";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton, UiTooltip } from "./primitives";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { openExternalUrl } from "./PullRequestPanel";
@@ -365,12 +364,13 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                 );
               });
               return (
-                <HoverButton
+                <UiButton
                   variant={active() ? "secondary" : "ghost"}
+                  selected={active()}
                   size="xs"
                   onPress={() => props.onSelectIssue?.(item())}
                   testID={`issue-switcher-${item().number}`}
-                  class="h-6 shrink-0 gap-1 rounded-full px-2 text-xs"
+                  class="shrink-0 gap-1 px-2 text-xs"
                 >
                   <UiIcon
                     name={item().state === "closed" ? "checkCircle" : "circleDot"}
@@ -379,7 +379,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                   <Text class="font-mono text-xs text-foreground">
                     {formatIssueChipLabel(item())}
                   </Text>
-                </HoverButton>
+                </UiButton>
               );
             }}
           </Each>
@@ -403,12 +403,11 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
           </EmptyHeader>
           <If when={props.onOpenTopicOverview !== undefined}>
             <EmptyContent>
-              <Button
+              <UiButton
                 size="sm"
                 variant="secondary"
                 label="Open Overview"
                 testID="issue-topic-unbound-open-overview"
-                class="h-7 px-3 text-xs"
                 onPress={() => props.onOpenTopicOverview?.()}
               />
             </EmptyContent>
@@ -427,16 +426,16 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
 
       <If when={isTopicLead() && !needsBoundProject() && currentTarget() !== null}>
         <View class="shrink-0 flex-row items-center justify-between border-b border-border/60 bg-muted/25 px-2.5 py-1.5">
-          <HoverButton
+          <UiButton
             variant="ghost"
             size="xs"
             onPress={handleBackToIssues}
             testID="issue-back-to-list"
-            class="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            class="gap-1 px-2"
           >
             <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
             <Text class="text-xs font-medium text-foreground">Issues</Text>
-          </HoverButton>
+          </UiButton>
         </View>
       </If>
 
@@ -472,25 +471,23 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
             />
           </Alert>
           <View class="flex-row items-center gap-2">
-            <HoverButton
-              variant="outline"
-              size="xs"
+            <UiButton
+              variant="secondary"
+              size="sm"
               onPress={() => void loadIssue(currentTarget())}
-              class="h-7 gap-1 px-2.5 text-xs"
             >
               <UiIcon name="refresh" class="size-3 tint-foreground" />
               <Text class="text-xs text-foreground">Retry</Text>
-            </HoverButton>
+            </UiButton>
             <If when={Boolean(currentTarget()?.url)}>
-              <HoverButton
-                variant="outline"
-                size="xs"
+              <UiButton
+                variant="secondary"
+                size="sm"
                 onPress={() => openExternalUrl(currentTarget()?.url ?? "")}
-                class="h-7 gap-1 px-2.5 text-xs"
               >
                 <UiIcon name="externalLink" class="size-3 tint-foreground" />
                 <Text class="text-xs text-foreground">Open in browser</Text>
-              </HoverButton>
+              </UiButton>
             </If>
           </View>
         </View>
@@ -534,14 +531,14 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                       text="Refresh issue"
                       side="bottom"
                       trigger={
-                        <HoverButton
+                        <UiButton
                           variant="ghost"
-                          size="icon-xs"
+                          size="xs"
                           onPress={() => void loadIssue(currentTarget())}
                           disabled={loading()}
                           accessibilityLabel="Refresh issue"
                           testID="issue-refresh"
-                          class="size-6 rounded-md"
+                          class="w-6 px-0"
                         >
                           <If
                             when={loading()}
@@ -549,23 +546,20 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                           >
                             <Spinner class="size-3" accessibilityLabel="Refreshing" />
                           </If>
-                        </HoverButton>
+                        </UiButton>
                       }
                     />
                     <UiTooltip
                       text="Open in browser"
                       side="bottom"
                       trigger={
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <UiIconButton
+                          icon="externalLink"
+                          size="xs"
                           onPress={() => openExternalUrl(d().url)}
                           accessibilityLabel="Open issue in browser"
                           testID="issue-open-external"
-                          class="size-6 rounded-md"
-                        >
-                          <UiIcon name="externalLink" class="size-3.5 tint-muted-foreground" />
-                        </HoverButton>
+                        />
                       }
                     />
                     <If when={!needsBoundProject() && matchingLink() !== null}>
@@ -573,17 +567,14 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                         text="Unlink issue from thread"
                         side="bottom"
                         trigger={
-                          <HoverButton
-                            variant="ghost"
-                            size="icon-xs"
+                          <UiIconButton
+                            icon="unlink"
+                            size="xs"
                             onPress={() => void handleUnlink()}
                             disabled={unlinking()}
                             accessibilityLabel="Unlink issue"
                             testID="issue-unlink"
-                            class="size-6 rounded-md"
-                          >
-                            <UiIcon name="unlink" class="size-3.5 tint-muted-foreground" />
-                          </HoverButton>
+                          />
                         }
                       />
                     </If>
@@ -722,9 +713,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                       </Text>
                     </If>
                     <View class="flex-row justify-end">
-                      <Button
-                        variant="default"
-                        size="xs"
+                      <UiButton
+                        variant="primary"
+                        size="sm"
                         label={commenting() ? "Posting…" : "Comment"}
                         leading={
                           commenting() ? (
@@ -732,9 +723,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                           ) : undefined
                         }
                         disabled={commenting() || commentDraft().trim() === ""}
+                        busy={commenting()}
                         onPress={() => void handleCommentSubmit()}
                         testID="issue-comment-submit"
-                        class="h-7 px-3 text-xs"
                       />
                     </View>
                   </View>

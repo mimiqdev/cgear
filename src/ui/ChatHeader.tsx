@@ -8,7 +8,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -50,7 +49,7 @@ import {
   issueStateDotClass,
 } from "./threadIssues";
 import { HUD_MEDIUM_FONT_FAMILY } from "./fonts";
-import { type IconName, UiIcon, UiIconButton, HoverButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
+import { type IconName, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
@@ -1377,14 +1376,14 @@ export function ChatHeader(props: ChatHeaderProps) {
 
           <If when={parentId() !== null}>
             <View class="shrink-0 flex-row items-center gap-1.5">
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label={`← ${parentThread()?.title ?? "Parent"}`}
                 onPress={goToParent}
                 accessibilityLabel="Go to parent thread"
                 testID="back-to-parent"
-                class="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                class="px-1.5"
               />
               <Text class="shrink-0 text-xs text-muted-foreground/50">/</Text>
             </View>
@@ -1495,13 +1494,13 @@ export function ChatHeader(props: ChatHeaderProps) {
             {(pr) => {
               const ciText = computed(() => prCiSummary(pr()));
               return (
-                <HoverButton
+                <UiButton
                   variant="ghost"
                   size="xs"
                   onPress={() => props.onOpenPullRequest?.()}
                   accessibilityLabel={`Inspect pull request #${pr().number}: ${pr().title}`}
                   testID="header-pr-link"
-                  class="h-6 shrink-0 gap-1 rounded-md px-1.5 hover:bg-accent/70"
+                  class="px-1.5"
                 >
                   <View class="flex-row items-center gap-1">
                     <UiIcon
@@ -1529,7 +1528,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                       </Text>
                     </If>
                   </View>
-                </HoverButton>
+                </UiButton>
               );
             }}
           </If>
@@ -1541,13 +1540,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                   text={formatIssueTooltip(issue())}
                   side="bottom"
                   trigger={
-                    <Button
+                    <UiButton
                       variant="ghost"
                       size="xs"
                       onPress={() => props.onOpenIssue?.(issue())}
                       accessibilityLabel={`Inspect issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
                       testID={`header-issue-chip-${issue().number}`}
-                      class="h-6 shrink-0 gap-1 rounded-md px-1.5 hover:bg-accent/70"
+                      class="px-1.5"
                     >
                       <View class="flex-row items-center gap-1">
                         <View class={`size-1.5 shrink-0 rounded-full ${issueStateDotClass(issue().state)}`} />
@@ -1555,7 +1554,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                           {formatIssueChipLabel(issue())}
                         </Text>
                       </View>
-                    </Button>
+                    </UiButton>
                   }
                 />
               )}
@@ -1563,21 +1562,23 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={activeTopicInfo()}>
-            <View class="mr-1 shrink-0 flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
-              <Button
+            <View class="mr-1 shrink-0 flex-row items-center rounded-md bg-muted/60 p-0.5">
+              <UiButton
                 variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
+                selected={(props.topicViewMode?.() ?? "chat") === "chat"}
                 size="xs"
                 label="Chat"
                 testID="topic-view-toggle-chat"
-                class="h-5 shrink-0 px-2 text-[11px]"
+                class="h-5 px-2 text-[11px]"
                 onPress={() => props.onChangeTopicViewMode?.("chat")}
               />
-              <Button
+              <UiButton
                 variant={(props.topicViewMode?.() ?? "chat") === "overview" ? "secondary" : "ghost"}
+                selected={(props.topicViewMode?.() ?? "chat") === "overview"}
                 size="xs"
                 label="Overview"
                 testID="topic-view-toggle-overview"
-                class="h-5 shrink-0 px-2 text-[11px]"
+                class="h-5 px-2 text-[11px]"
                 onPress={() => props.onChangeTopicViewMode?.("overview")}
               />
             </View>
@@ -1814,12 +1815,12 @@ export function ChatHeader(props: ChatHeaderProps) {
             class="flex-row flex-wrap items-center gap-1.5 border-t border-border/50 bg-muted/20 px-3 py-1"
           >
             <If when={activeTopicCtx()?.isViewingWorker === true}>
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label={`← ${info().topic.title}`}
                 testID="topic-worker-breadcrumb"
-                class="h-6 max-w-[200px] min-w-0 shrink truncate px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                class="max-w-[200px] min-w-0 shrink truncate px-2 text-[11px] font-medium"
                 onPress={() => {
                   props.registry.selectEnvironmentProjectThread(
                     info().environmentId,

@@ -31,7 +31,7 @@ import {
   CGEAR_POPOVER_DROP_SHADOW,
   cgearChamferFrameStyles,
 } from "./cgearTheme";
-import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
 import { formatKeybindingLabel } from "./keybindings";
 import { UiBadge, UiButton } from "./primitives";
 
@@ -584,7 +584,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
       style={{ maxWidth: 320 }}
       testID={props.testID ?? "assistant-citation-chip"}
     >
-      <HoverButton
+      <UiButton
         variant="ghost"
         size="xs"
         onPress={() => props.onJumpToSource(props.citation)}
@@ -593,9 +593,10 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
         class={
           isCGear()
-            ? "h-6 min-w-0 flex-1 justify-start gap-1 rounded-[2px] px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-            : "h-6 min-w-0 flex-1 justify-start gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+            ? "min-w-0 flex-1 justify-start rounded-[2px] px-1 py-0.5"
+            : "min-w-0 flex-1 justify-start rounded-sm px-1 py-0.5"
         }
+        contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-1"
       >
         <Text
           class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
@@ -603,7 +604,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         >
           {label()}
         </Text>
-      </HoverButton>
+      </UiButton>
 
       <If when={hasComment()}>
         <UiBadge label="Comment" tone="accent" testID="citation-chip-comment-badge" />

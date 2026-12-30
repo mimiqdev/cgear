@@ -27,7 +27,7 @@ import type { NotificationSettings, ThreadNotificationCoordinator } from "./thre
 import { ThreadNotificationsControl } from "./ThreadNotificationsControl";
 import { resolveContextWindowUsage } from "./tokenUsageFormat";
 
-const FRAME_INSET = 16;
+const FRAME_INSET = 28;
 const ROW_MIN_HEIGHT = 36;
 const METER_SEGMENTS = 12;
 const LCD_FONT = HUD_FONT_FAMILY;

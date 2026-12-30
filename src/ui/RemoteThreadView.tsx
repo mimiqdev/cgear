@@ -1,5 +1,5 @@
 import { computed, effect, platform, signal, Text, View } from "nsh";
-import { Alert, AlertDescription, Button, Spinner } from "nsh-shadcn";
+import { Alert, AlertDescription, Spinner } from "nsh-shadcn";
 
 import type { EnvironmentId, RuntimeRequest } from "../contracts";
 import type { ScopedAttentionItem } from "./needsYouLogic";
@@ -7,7 +7,7 @@ import type { ClientRegistry, RemoteThreadTarget } from "../runtime";
 import { peerThreadKey } from "../runtime/environmentStore";
 import type { LinkedConnectOutcome, LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiBadge } from "./primitives";
+import { UiBadge, UiButton } from "./primitives";
 import { Timeline } from "./Timeline";
 
 /** A thread on a linked host, opened read-only through the environment that links there. */
@@ -150,7 +150,7 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
             <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
             <AlertDescription description={message()} class="flex-1 min-w-0 text-xs" />
             <If when={!linkRevoked()}>
-              <Button size="xs" variant="outline" label="Retry" onPress={retryStream} testID="remote-thread-relay-retry" />
+              <UiButton size="xs" variant="secondary" label="Retry" onPress={retryStream} testID="remote-thread-relay-retry" />
             </If>
           </Alert>
         )}
@@ -209,7 +209,7 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
               <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
                 {`To answer, connect this device to ${props.state.executionName}. Answers go only to ${props.state.executionName}.`}
               </Text>
-              <Button size="sm" label="Connect to act" onPress={() => void connectToAct()} testID="remote-thread-connect" />
+              <UiButton size="sm" variant="primary" label="Connect to act" onPress={() => void connectToAct()} testID="remote-thread-connect" />
             </View>
           </If>
           <If when={connect().phase === "connecting"}>
@@ -262,9 +262,9 @@ function ConnectOutcomeNotice(props: {
           <View class="flex-row justify-end gap-2">
             <If when={prefill()}>
               {(target) => (
-                <Button
+                <UiButton
                   size="sm"
-                  variant={current().type === "manual" ? "default" : "outline"}
+                  variant={current().type === "manual" ? "primary" : "secondary"}
                   label="Pair with code"
                   onPress={() => props.onPairWithCode(target())}
                   testID="remote-thread-pair-with-code"
@@ -272,9 +272,9 @@ function ConnectOutcomeNotice(props: {
               )}
             </If>
             <If when={current().type !== "revoked"}>
-              <Button
+              <UiButton
                 size="sm"
-                variant={current().type === "manual" ? "outline" : "default"}
+                variant={current().type === "manual" ? "secondary" : "primary"}
                 label="Try again"
                 onPress={props.onRetry}
                 testID="remote-thread-connect-retry"

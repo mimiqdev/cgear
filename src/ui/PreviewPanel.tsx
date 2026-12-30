@@ -29,7 +29,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -42,7 +41,8 @@ import {
   TooltipContent,
 } from "nsh-shadcn";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { CompactSelect } from "./primitives";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
@@ -416,39 +416,36 @@ function PreviewViewportToolbar(props: {
     />
   );
   const lockButton = (
-    <Button
+    <UiButton
       size="xs"
       variant={props.locked() ? "secondary" : "ghost"}
+      selected={props.locked()}
       label={props.locked() ? "Unlock" : "Lock"}
       accessibilityLabel={
         props.locked() ? "Unlock viewport aspect ratio" : "Lock viewport aspect ratio"
       }
-      accessibilityState={{ selected: props.locked() }}
       testID="preview-viewport-lock"
-      class="h-6 px-2 text-xs"
       onPress={() => props.onToggleAspectRatio()}
     />
   );
   const rotateButton = (
-    <Button
+    <UiButton
       size="xs"
       variant="ghost"
       label="Rotate"
       accessibilityLabel="Rotate viewport"
       testID="preview-viewport-rotate"
-      class="h-6 px-2 text-xs"
       onPress={() => props.onRotate()}
     />
   );
   const fitButton = (
-    <Button
+    <UiButton
       size="xs"
       variant={props.fillsPanel() ? "secondary" : "ghost"}
+      selected={props.fillsPanel()}
       label="Fit"
       accessibilityLabel="Fit viewport to panel"
-      accessibilityState={{ selected: props.fillsPanel() }}
       testID="preview-viewport-fit"
-      class="h-6 px-2 text-xs"
       onPress={() => props.onFit()}
     />
   );
@@ -1101,12 +1098,11 @@ export function PreviewPanel(props: {
                   onChange={({ value }) => address.set(value)}
                   onSubmit={() => open(address())}
                 />
-                <Button
+                <UiButton
                   size="sm"
-                  variant="default"
+                  variant="primary"
                   testID="preview-go"
                   label="Go"
-                  class="h-7 px-2.5 text-xs"
                   onPress={() => open(address())}
                 />
               </View>
@@ -1114,42 +1110,39 @@ export function PreviewPanel(props: {
                 <View class="flex-row flex-wrap items-center gap-1">
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        size="icon-xs"
-                        variant="ghost"
+                      <UiIconButton
+                        icon="arrowLeft"
+                        size="xs"
                         accessibilityLabel="Previous address"
                         disabled={index() <= 0}
-                        class="size-6"
                         onPress={() => navigate(index() - 1)}
-                      ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Back" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <HoverButton
-                        size="icon-xs"
-                        variant="ghost"
+                      <UiIconButton
+                        icon="arrowRight"
+                        size="xs"
                         accessibilityLabel="Next address"
                         disabled={index() + 1 >= history().length}
-                        class="size-6"
                         onPress={() => navigate(index() + 1)}
-                      ><UiIcon name="arrowRight" class="size-3 shrink-0 text-current" /></HoverButton>
+                      />
                     }
                   >
                     <TooltipContent text="Forward" />
                   </Tooltip>
                   <Tooltip
                     trigger={
-                      <HoverButton
+                      <UiButton
                         size="xs"
                         variant="ghost"
                         label="Reload"
-                        class="h-6 px-2 text-xs"
                         onPress={() => navigate(index())}
                         leading={<UiIcon name="refresh" class="size-3 shrink-0 text-current" />}
-                       />
+                      />
                     }
                   >
                     <TooltipContent text="Reload page" />
@@ -1163,15 +1156,14 @@ export function PreviewPanel(props: {
                       class="h-5 px-1.5 text-[10px] font-medium"
                     />
                   </If>
-                  <HoverButton
+                  <UiButton
                     size="xs"
                     variant="ghost"
                     testID="preview-close"
                     label="Close"
-                    class="h-6 px-2 text-xs"
                     onPress={close}
                     leading={<UiIcon name="x" class="size-3 shrink-0 text-current" />}
-                   />
+                  />
                 </View>
                 <PreviewViewportToolbar
                   stacked={stackedToolbar}
@@ -1231,11 +1223,11 @@ export function PreviewPanel(props: {
                     <EmptyContent class="flex-row flex-wrap justify-center gap-1.5">
                       <Each of={choices()} key={url => url}>
                         {url => (
-                          <Button
-                            variant="outline"
+                          <UiButton
+                            variant="secondary"
                             size="xs"
                             label={url()}
-                            class="h-6 px-2 font-mono text-xs"
+                            mono
                             onPress={() => open(url())}
                           />
                         )}

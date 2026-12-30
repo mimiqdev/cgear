@@ -1,5 +1,5 @@
 import { Scroll, Text, View, computed, signal } from "nsh";
-import { Alert, AlertDescription, Badge, Button } from "nsh-shadcn";
+import { Alert, AlertDescription, Badge } from "nsh-shadcn";
 
 import type { EnvironmentId, TopicAskApprovalDecision, TopicId } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
@@ -15,6 +15,7 @@ import {
   resummarizeAction,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
+import { UiButton } from "./primitives";
 
 export interface NeedsYouPageProps {
   registry: ClientRegistry;
@@ -131,7 +132,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
               <Text class="text-[11px] text-muted-foreground">
                 {`Topic: ${props.topicFilter?.title ?? props.topicFilter?.topicId ?? ""}`}
               </Text>
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label="Clear"
@@ -142,7 +143,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
             </View>
           </If>
         </View>
-        <Button
+        <UiButton
           variant="ghost"
           size="xs"
           label="Back to Chat"
@@ -246,8 +247,8 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     !entry().stale
                   }
                 >
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label="Resume"
                     disabled={resumingKey() === entry().key}
@@ -256,8 +257,8 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                   />
                 </If>
                 <If when={resummarizeAction(entry()) !== null}>
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label={resummarizeAction(entry())?.label ?? ""}
                     disabled={
@@ -275,24 +276,24 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                   }
                 >
                   <View class="shrink-0 flex-row items-center gap-1">
-                    <Button
-                      variant="default"
+                    <UiButton
+                      variant="primary"
                       size="xs"
                       label="Allow once"
                       disabled={answeringAskKey() === entry().key}
                       testID={`needs-you-ask-allow-once-${entry().item.requestId}`}
                       onPress={() => void handleTopicAskDecision(entry(), "allow_once")}
                     />
-                    <Button
-                      variant="outline"
+                    <UiButton
+                      variant="secondary"
                       size="xs"
                       label="Always allow"
                       disabled={answeringAskKey() === entry().key}
                       testID={`needs-you-ask-allow-always-${entry().item.requestId}`}
                       onPress={() => void handleTopicAskDecision(entry(), "allow_always")}
                     />
-                    <Button
-                      variant="ghost"
+                    <UiButton
+                      variant="danger"
                       size="xs"
                       label="Deny"
                       disabled={answeringAskKey() === entry().key}

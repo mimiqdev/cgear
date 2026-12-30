@@ -6,7 +6,6 @@ import { Button as BaseButton } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   DropdownMenu,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -35,7 +34,7 @@ import type {
 import type { ClientRegistry, PullRequestMergeMethod } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
-import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverDropdownMenuTrigger } from "./icons";
 import { prCiBadge, prReviewBadge, prStateBadge } from "./inboxLogic";
 import { describeError } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
@@ -991,18 +990,18 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 {targetBannerLabel()}
               </Text>
             </View>
-            <HoverButton
+            <UiButton
               size="xs"
               variant="ghost"
               testID={isTopicLead() ? "pr-back-to-list" : "pr-linked-back"}
-              class="h-6 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+              class="shrink-0 gap-1 px-2"
               onPress={clearTargetPullRequest}
             >
               <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
               <Text class="text-xs font-medium text-foreground">
                 {isTopicLead() ? "Pull Requests" : "Back to thread PR"}
               </Text>
-            </HoverButton>
+            </UiButton>
           </View>
           <If when={targetError() !== null}>
             <Alert
@@ -1014,12 +1013,12 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 class="min-w-0 flex-1 text-xs leading-relaxed select-text"
               />
               <If when={isHttpUrl(activeTarget()?.url)}>
-                <Button
+                <UiButton
                   size="xs"
-                  variant="outline"
+                  variant="secondary"
                   label="Open in browser"
                   testID="pr-linked-open-browser"
-                  class="h-6 shrink-0 px-2 text-xs"
+                  class="shrink-0"
                   onPress={() => openExternalUrl(activeTarget()?.url ?? "")}
                 />
               </If>
@@ -1074,17 +1073,17 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           />
                         }
                       >
-                        <HoverButton
+                        <UiButton
                           variant="ghost"
                           size="xs"
                           onPress={clearTargetPullRequest}
                           testID="pr-back-to-list"
                           accessibilityLabel="Back to Pull Requests"
-                          class="h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                          class="shrink-0 gap-1 px-1.5"
                         >
                           <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
                           <Text class="text-xs font-medium text-foreground">Pull Requests</Text>
-                        </HoverButton>
+                        </UiButton>
                       </If>
                     </If>
 
@@ -1438,7 +1437,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           : `Worktree ${review().localSha.slice(0, 10)} → ${review().target.headSha.slice(0, 10)}`}
                       </Text>
                       <If when={review().localSha !== review().target.headSha}>
-                        <Button
+                        <UiButton
                           size="xs"
                           variant="secondary"
                           label="Fast-forward worktree"
@@ -1449,13 +1448,13 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                             !!activeThread()?.activeRunId ||
                             isArchived()
                           }
-                          class="h-6 px-2 text-xs"
+                          busy={updatingReview()}
                           onPress={() => void updateReview()}
                         >
                           <If when={updatingReview()}>
                             <Spinner class="size-3" accessibilityLabel="Fast-forwarding worktree" />
                           </If>
-                        </Button>
+                        </UiButton>
                       </If>
                     </View>
                   )}
@@ -1469,13 +1468,12 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     <Text role="status" class="flex-1 min-w-0 text-xs text-amber-800 dark:text-amber-200">
                       New commits were pushed.
                     </Text>
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="outline"
+                      variant="secondary"
                       label="Load new commits"
                       testID="pr-load-head"
                       disabled={prRefreshing()}
-                      class="h-6 px-2 text-xs"
                       onPress={() => void refreshPullRequest(true)}
                     />
                   </View>
@@ -1502,70 +1500,74 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     accessibilityLabel="Pull request sections"
                     class="flex-row items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
                   >
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="ghost"
+                      variant={effectiveMainTab() === "summary" ? "secondary" : "ghost"}
+                      selected={effectiveMainTab() === "summary"}
                       label="Summary"
                       testID="pr-tab-summary"
-                      accessibilityState={{ selected: effectiveMainTab() === "summary" }}
                       onPress={() => {
                         mainTab.set("summary");
                         condensed.set(false);
                       }}
-                      class={`h-6 rounded-md px-2.5 text-xs ${
-                        effectiveMainTab() === "summary"
-                          ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
-                          : "text-muted-foreground hover:bg-transparent hover:text-foreground"
-                      }`}
+                      class="px-2.5 text-xs"
+                      classList={{
+                        "bg-background font-medium shadow-xs hover:bg-background":
+                          effectiveMainTab() === "summary",
+                        "hover:bg-transparent": effectiveMainTab() !== "summary",
+                      }}
                     />
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="ghost"
+                      variant={effectiveMainTab() === "timeline" ? "secondary" : "ghost"}
+                      selected={effectiveMainTab() === "timeline"}
                       label="Timeline"
                       testID="pr-tab-timeline"
-                      accessibilityState={{ selected: effectiveMainTab() === "timeline" }}
                       onPress={() => {
                         mainTab.set("timeline");
                         condensed.set(false);
                       }}
-                      class={`h-6 rounded-md px-2.5 text-xs ${
-                        effectiveMainTab() === "timeline"
-                          ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
-                          : "text-muted-foreground hover:bg-transparent hover:text-foreground"
-                      }`}
+                      class="px-2.5 text-xs"
+                      classList={{
+                        "bg-background font-medium shadow-xs hover:bg-background":
+                          effectiveMainTab() === "timeline",
+                        "hover:bg-transparent": effectiveMainTab() !== "timeline",
+                      }}
                     />
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="ghost"
+                      variant={effectiveMainTab() === "code" ? "secondary" : "ghost"}
+                      selected={effectiveMainTab() === "code"}
                       label={codeTabLabel()}
                       testID="pr-tab-code"
-                      accessibilityState={{ selected: effectiveMainTab() === "code" }}
                       onPress={() => {
                         mainTab.set("code");
                         condensed.set(false);
                       }}
-                      class={`h-6 rounded-md px-2.5 text-xs tabular-nums ${
-                        effectiveMainTab() === "code"
-                          ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
-                          : "text-muted-foreground hover:bg-transparent hover:text-foreground"
-                      }`}
+                      class="px-2.5 text-xs tabular-nums"
+                      classList={{
+                        "bg-background font-medium shadow-xs hover:bg-background":
+                          effectiveMainTab() === "code",
+                        "hover:bg-transparent": effectiveMainTab() !== "code",
+                      }}
                     />
                     <If when={artifactsAvailable()}>
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="ghost"
+                        variant={effectiveMainTab() === "artifacts" ? "secondary" : "ghost"}
+                        selected={effectiveMainTab() === "artifacts"}
                         label="Artifacts"
                         testID="pr-tab-artifacts"
-                        accessibilityState={{ selected: effectiveMainTab() === "artifacts" }}
                         onPress={() => {
                           mainTab.set("artifacts");
                           condensed.set(false);
                         }}
-                        class={`h-6 rounded-md px-2.5 text-xs ${
-                          effectiveMainTab() === "artifacts"
-                            ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
-                            : "text-muted-foreground hover:bg-transparent hover:text-foreground"
-                        }`}
+                        class="px-2.5 text-xs"
+                        classList={{
+                          "bg-background font-medium shadow-xs hover:bg-background":
+                            effectiveMainTab() === "artifacts",
+                          "hover:bg-transparent": effectiveMainTab() !== "artifacts",
+                        }}
                       />
                     </If>
                   </View>
@@ -1609,7 +1611,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           </Text>
                         </View>
                       </View>
-                      <HoverButton
+                      <UiButton
                         size="xs"
                         variant="ghost"
                         testID="pr-timeline-sort"
@@ -1623,7 +1625,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                             prev === "newest" ? "oldest" : "newest",
                           )
                         }
-                        class="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        class="gap-1 px-2"
                       >
                         <UiIcon
                           name="arrowUpDown"
@@ -1632,7 +1634,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         <Text class="text-xs text-muted-foreground">
                           {timelineOrder() === "newest" ? "Newest first" : "Oldest first"}
                         </Text>
-                      </HoverButton>
+                      </UiButton>
                     </View>
                   </If>
                 </View>
@@ -1759,12 +1761,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               </EmptyHeader>
               <If when={props.onCreatePullRequest !== undefined}>
                 <EmptyContent>
-                  <Button
+                  <UiButton
                     size="sm"
-                    variant="default"
+                    variant="primary"
                     label="Create pull request…"
                     testID="pr-empty-create"
-                    class="h-7 px-3 text-xs"
                     onPress={() => props.onCreatePullRequest?.()}
                   />
                 </EmptyContent>
@@ -1785,12 +1786,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>
-                <Button
+                <UiButton
                   size="sm"
                   variant="secondary"
                   label="Open Overview"
                   testID="pr-topic-unbound-open-overview"
-                  class="h-7 px-3 text-xs"
                   onPress={() => props.onOpenTopicOverview?.()}
                 />
               </EmptyContent>

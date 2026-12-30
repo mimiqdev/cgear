@@ -3,7 +3,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -29,6 +28,7 @@ import {
   savedSecretPlaceholderForName,
   type DetectedPastedSecret,
 } from "./pastedSecretDetection";
+import { UiButton } from "./primitives";
 import type { SecretRequestItem } from "./secretRequest";
 
 // Upstream reference: /tmp/t3code@739704f1
@@ -185,9 +185,9 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
           </Text>
         </View>
         <If when={props.secrets.length > 1}>
-          <Button
+          <UiButton
             size="xs"
-            variant="outline"
+            variant="secondary"
             label="Redact all"
             onPress={() =>
               props.onRedact(props.secrets, (s) => redactedPlaceholderForKind(s.kind))
@@ -212,7 +212,7 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
               <Text class="font-mono text-[11px] text-muted-foreground">
                 {item().preview}
               </Text>
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label="Redact"
@@ -223,9 +223,9 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
                 testID={`pasted-secret-redact-${item().kind}`}
               />
               <If when={props.environmentId !== null && (props.pendingSecretRequest ?? null) !== null}>
-                <Button
+                <UiButton
                   size="xs"
-                  variant="default"
+                  variant="primary"
                   label={workingId() === item().id ? "Sending…" : `Fill ${props.pendingSecretRequest?.label ?? "request"}`}
                   disabled={workingId() !== null}
                   onPress={() => void handleFillPendingRequest(item())}
@@ -234,9 +234,9 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
                 />
               </If>
               <If when={props.environmentId !== null}>
-                <Button
+                <UiButton
                   size="xs"
-                  variant="outline"
+                  variant="secondary"
                   label={workingId() === item().id ? "Saving…" : "Save to Temp File"}
                   disabled={workingId() !== null}
                   onPress={() => void handleSaveToEphemeralFile(item())}
@@ -245,7 +245,7 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
                 />
               </If>
               <If when={props.environmentId !== null}>
-                <Button
+                <UiButton
                   size="xs"
                   variant="secondary"
                   label="Save to Secrets & Redact"
@@ -339,17 +339,19 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
           </If>
 
           <DialogFooter class="flex-row justify-end gap-2">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               label="Cancel"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID="pasted-secret-dialog-cancel"
             />
-            <Button
+            <UiButton
+              variant="primary"
               label={saving() ? "Saving…" : "Save & Redact"}
               leading={saving() ? <Spinner class="size-3.5" /> : undefined}
               disabled={saving()}
+              busy={saving()}
               onPress={() => void handleSaveAndRedact()}
               testID="pasted-secret-dialog-confirm"
             />

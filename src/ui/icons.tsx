@@ -1,4 +1,4 @@
-import type { Accessor, JSX, MotionSpec, StyleProp, ViewProps, ViewStyle } from "nsh";
+import type { Accessor, JSX, MotionSpec, StyleProp, ViewProps, ViewRef, ViewStyle } from "nsh";
 import { cleanup, context, createMotion, effect, Image, reduceMotion, signal, View } from "nsh";
 import {
   Activity,
@@ -667,6 +667,7 @@ export function UiIcon(props: UiIconProps) {
 }
 
 export interface UiIconButtonProps {
+  ref?: (el: ViewRef | null) => void;
   icon: IconName;
   iconMotion?: IconMotionPreset;
   accessibilityLabel: string;
@@ -677,6 +678,7 @@ export interface UiIconButtonProps {
   segment?: boolean;
   size?: "xs" | "sm" | "md";
   tone?: "default" | "primary" | "danger";
+  class?: string;
   style?: StyleProp<ViewStyle>;
   testID?: string;
 }
@@ -692,6 +694,7 @@ export function UiIconButton(props: UiIconButtonProps) {
 
   return (
     <Button
+      ref={props.ref}
       variant={props.tone === "primary" ? "default" : "ghost"}
       size={props.size === "xs" ? "icon-xs" : "icon-sm"}
       disabled={props.disabled}
@@ -705,7 +708,12 @@ export function UiIconButton(props: UiIconButtonProps) {
       onMouseLeave={iconHover.onMouseLeave}
       style={props.style}
       testID={props.testID}
-      class="items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35"
+      class={[
+        "items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35",
+        props.class ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
       classList={{
         "size-6": props.size === "xs" && props.segment !== true,
         "h-5 w-6 rounded-[5px]": props.size === "xs" && props.segment === true,

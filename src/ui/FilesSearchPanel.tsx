@@ -6,7 +6,6 @@ import { Button as BaseButton, Input as BaseInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -24,11 +23,12 @@ import { buildSearchLineHighlight, syntaxTokenClass } from "./filesHighlight";
 import { previewCategoryIconName } from "./filesPreviewMode";
 import { formatByteLength } from "./filesSearch";
 import { ENTRY_MODE_ITEMS, type FilesSearchController } from "./filesSearchController";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
   CompactSelect,
+  UiButton,
   UiTooltip,
 } from "./primitives";
 
@@ -69,20 +69,20 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
         <If when={search.searchActive() || search.searchQuery() !== ""}>
           <Tooltip
             trigger={
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="x"
+                size="xs"
                 accessibilityLabel="Clear search"
                 onPress={search.clearSearch}
                 testID="files-search-clear"
-              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             }
           >
             <TooltipContent text="Clear search" />
           </Tooltip>
         </If>
         <If when={search.searchQuery().trim() !== "" || search.searchMode() === "ignored"}>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label={search.searching() ? "…" : search.searchMode() === "ignored" ? "List" : "Search"}
@@ -107,16 +107,16 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
           side="bottom"
           align="end"
           trigger={
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="refresh"
+              size="xs"
               accessibilityLabel={
                 props.treeLoading() || search.searching() ? "Refreshing files" : "Refresh files"
               }
               disabled={props.treeLoading() || search.searching()}
               onPress={props.onRefresh}
               testID="files-refresh"
-            ><UiIcon name="refresh" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           }
         />
       </View>
@@ -166,14 +166,16 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
           <View class="flex-row items-center gap-0.5">
             <Tooltip
               trigger={
-                <Button
+                <UiButton
                   variant={search.searchCaseSensitive() ? "secondary" : "ghost"}
+                  selected={search.searchCaseSensitive()}
                   size="xs"
                   label="Aa"
+                  mono
                   accessibilityLabel="Case sensitive"
                   onPress={search.toggleCaseSensitive}
                   testID="files-search-case"
-                  class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  class="h-5 min-w-6 px-1 text-[11px]"
                 />
               }
             >
@@ -181,14 +183,16 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
             </Tooltip>
             <Tooltip
               trigger={
-                <Button
+                <UiButton
                   variant={search.searchWholeWord() ? "secondary" : "ghost"}
+                  selected={search.searchWholeWord()}
                   size="xs"
                   label="W"
+                  mono
                   accessibilityLabel="Whole word"
                   onPress={search.toggleWholeWord}
                   testID="files-search-word"
-                  class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  class="h-5 min-w-6 px-1 text-[11px]"
                 />
               }
             >
@@ -196,14 +200,16 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
             </Tooltip>
             <Tooltip
               trigger={
-                <Button
+                <UiButton
                   variant={search.searchRegex() ? "secondary" : "ghost"}
+                  selected={search.searchRegex()}
                   size="xs"
                   label=".*"
+                  mono
                   accessibilityLabel="Use regular expression"
                   onPress={search.toggleRegex}
                   testID="files-search-regex"
-                  class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  class="h-5 min-w-6 px-1 text-[11px]"
                 />
               }
             >
@@ -267,9 +273,9 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
             <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
             <AlertDescription description={search.searchError() ?? ""} />
             <View class="pt-1">
-              <Button
+              <UiButton
                 size="xs"
-                variant="outline"
+                variant="secondary"
                 label="Retry"
                 disabled={search.searching()}
                 onPress={() => void search.runSearch()}
@@ -572,8 +578,8 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
                 }}
               </Each>
               <If when={outcome().matches.length > search.visibleMatchCount()}>
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="xs"
                   label={`Show more matches (${Math.min(
                     search.visibleMatchCount(),

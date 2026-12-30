@@ -2,7 +2,6 @@
 // (apps/web/src/components/pullRequest/PullRequestChecksPopover.tsx & PullRequestSummaryTab.tsx)
 import { computed, Scroll, signal, Text, View } from "nsh";
 import {
-  Button,
   Popover,
   PopoverContent,
   Separator,
@@ -11,7 +10,7 @@ import {
 
 import type { CiCheckStatus, PullRequestCheck, PullRequestInfo } from "../contracts";
 import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverView } from "./icons";
-import { UiErrorBanner, UiTooltip } from "./primitives";
+import { UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { groupPullRequestChecks } from "./pullRequestTimeline";
 
 export function prCheckStatusVisual(status: CiCheckStatus): {
@@ -174,7 +173,7 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
           <Separator class="bg-border/60" />
           <View class="flex-row items-center justify-between gap-2">
             <If when={canCollapseCompleted()}>
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label={
@@ -182,16 +181,15 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
                     ? "Hide passing checks"
                     : `Show ${grouped().completed.length} passing`
                 }
-                class="h-6 px-2 text-xs text-muted-foreground"
                 onPress={() => showAll.update((v) => !v)}
               />
             </If>
             <If when={props.onViewChecksSection !== undefined}>
-              <Button
+              <UiButton
                 size="xs"
                 variant="ghost"
                 label="View details & logs"
-                class="ml-auto h-6 px-2 text-xs"
+                class="ml-auto"
                 onPress={() => {
                   open.set(false);
                   props.onViewChecksSection?.();
@@ -286,9 +284,9 @@ export function PullRequestChecksSectionBody(props: PullRequestChecksSectionBody
 
       <If when={!props.isForeignLinkedPr && props.pr.checks.length > 0}>
         <View class="flex-row flex-wrap items-center gap-1.5 pt-1">
-          <Button
+          <UiButton
             size="xs"
-            variant="outline"
+            variant="secondary"
             label={
               props.ciLogsLoading()
                 ? "Loading…"
@@ -297,28 +295,28 @@ export function PullRequestChecksSectionBody(props: PullRequestChecksSectionBody
                   : "View CI logs"
             }
             disabled={props.ciLogsLoading()}
+            busy={props.ciLogsLoading()}
             testID="pr-view-ci-logs"
-            class="h-6 px-2 text-xs"
             onPress={props.onLoadCiLogs}
           >
             <If when={props.ciLogsLoading()}>
               <Spinner class="size-3" accessibilityLabel="Loading CI logs" />
             </If>
-          </Button>
+          </UiButton>
           <If when={props.pr.checksFailed > 0 && !props.isArchived}>
-            <Button
+            <UiButton
               size="xs"
               variant="secondary"
               label={props.ciRerunBusy() ? "Rerunning…" : "Rerun failed"}
               disabled={props.ciRerunBusy()}
+              busy={props.ciRerunBusy()}
               testID="pr-rerun-ci"
-              class="h-6 px-2 text-xs"
               onPress={props.onRerunCi}
             >
               <If when={props.ciRerunBusy()}>
                 <Spinner class="size-3" accessibilityLabel="Rerunning CI" />
               </If>
-            </Button>
+            </UiButton>
           </If>
         </View>
       </If>

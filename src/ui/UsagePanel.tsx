@@ -22,7 +22,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardAction,
   CardContent,
@@ -43,6 +42,7 @@ import type { EnvironmentId, UsageSummaryResponse } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
 import { HoverBaseButton, UiIcon } from "./icons";
+import { UiButton } from "./primitives";
 import {
   USAGE_RANGE_OPTIONS,
   computeUsageSummary,
@@ -698,8 +698,8 @@ export function UsagePanel(props: UsagePanelProps) {
                   Click column headers to sort. Models marked with * use custom local rates.
                 </CardDescription>
                 <CardAction>
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="sm"
                     label={editorOpen() ? "Hide rate editor" : "Edit rates"}
                     testID="usage-edit-rates-btn"
@@ -753,7 +753,7 @@ export function UsagePanel(props: UsagePanelProps) {
                       <Text class="text-xs font-semibold text-foreground">
                         Custom Model Rates (USD per 1M tokens)
                       </Text>
-                      <Button
+                      <UiButton
                         variant="ghost"
                         size="sm"
                         label="Close"
@@ -877,16 +877,16 @@ export function UsagePanel(props: UsagePanelProps) {
                       </Text>
                       <View class="shrink-0 flex-row items-center gap-2">
                         <If when={hasCustomOverrideForEditor()}>
-                          <Button
-                            variant="outline"
+                          <UiButton
+                            variant="secondary"
                             size="sm"
                             label="Reset"
                             testID="usage-rate-reset-btn"
                             onPress={() => void resetEditorRate()}
                           />
                         </If>
-                        <Button
-                          variant="default"
+                        <UiButton
+                          variant="primary"
                           size="sm"
                           label="Save rate"
                           testID="usage-rate-save-btn"

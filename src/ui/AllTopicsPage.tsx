@@ -1,6 +1,6 @@
 import { Scroll, Text, View, computed, signal } from "nsh";
 import { Input } from "nsh/base";
-import { Badge, Button, toast } from "nsh-shadcn";
+import { Badge, toast } from "nsh-shadcn";
 
 import type { EnvironmentId, TopicId } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
@@ -12,6 +12,7 @@ import {
 } from "./allTopicsLogic";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
+import { UiButton } from "./primitives";
 
 export interface AllTopicsPageProps {
   registry: ClientRegistry;
@@ -89,7 +90,7 @@ export function AllTopicsPage(props: AllTopicsPageProps) {
           <Text class="text-sm font-semibold text-foreground">All Topics</Text>
           <Badge variant="secondary" label={`${visibleRows().length}`} />
         </View>
-        <Button
+        <UiButton
           variant="ghost"
           size="xs"
           label="Back to Chat"
@@ -101,27 +102,30 @@ export function AllTopicsPage(props: AllTopicsPageProps) {
       {/* Filter bar */}
       <View class="shrink-0 flex-row items-center justify-between gap-3 border-b border-border/50 px-4 py-2">
         <View class="flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/40 p-0.5">
-          <Button
+          <UiButton
             variant={filter() === "active" ? "secondary" : "ghost"}
+            selected={filter() === "active"}
             size="xs"
             label={`Active (${activeCount()})`}
-            class="h-6 px-2 text-[11px]"
+            class="text-[11px]"
             testID="all-topics-filter-active"
             onPress={() => filter.set("active")}
           />
-          <Button
+          <UiButton
             variant={filter() === "archived" ? "secondary" : "ghost"}
+            selected={filter() === "archived"}
             size="xs"
             label={`Archived (${archivedCount()})`}
-            class="h-6 px-2 text-[11px]"
+            class="text-[11px]"
             testID="all-topics-filter-archived"
             onPress={() => filter.set("archived")}
           />
-          <Button
+          <UiButton
             variant={filter() === "all" ? "secondary" : "ghost"}
+            selected={filter() === "all"}
             size="xs"
             label={`All (${allRows().length})`}
-            class="h-6 px-2 text-[11px]"
+            class="text-[11px]"
             testID="all-topics-filter-all"
             onPress={() => filter.set("all")}
           />
@@ -193,8 +197,8 @@ export function AllTopicsPage(props: AllTopicsPageProps) {
 
                 <View class="flex-row items-center gap-2 shrink-0">
                   <If when={row().needsYouCount > 0}>
-                    <Button
-                      variant={row().hasHighAttention ? "destructive" : "secondary"}
+                    <UiButton
+                      variant={row().hasHighAttention ? "danger" : "secondary"}
                       size="xs"
                       label={`${row().needsYouCount} Needs You`}
                       testID={`all-topics-needs-you-${row().topic.id}`}
@@ -208,8 +212,8 @@ export function AllTopicsPage(props: AllTopicsPageProps) {
                     />
                   </If>
                   <If when={isArchived()}>
-                    <Button
-                      variant="outline"
+                    <UiButton
+                      variant="secondary"
                       size="xs"
                       label={restoringKey() === row().key ? "Restoring..." : "Restore"}
                       disabled={restoringKey() !== null}
@@ -217,7 +221,7 @@ export function AllTopicsPage(props: AllTopicsPageProps) {
                       onPress={() => void handleRestoreTopic(row())}
                     />
                   </If>
-                  <Button
+                  <UiButton
                     variant="ghost"
                     size="xs"
                     label="Overview"

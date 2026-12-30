@@ -15,17 +15,17 @@ const WINDOWS_TITLE_BAR = { height: 36, left: 0, right: 120 };
 describe("windowChamferClipPath", () => {
   test("returns 6-point top-left + bottom-right 45-degree chamfer for web/frameless windows", () => {
     expect(hasNativeWindowControls(WEB_TITLE_BAR)).toBe(false);
-    expect(windowChamferClipPath(16, WEB_TITLE_BAR)).toBe(chamferClipPath(16));
-    expect(windowChamferClipPath(16, WEB_TITLE_BAR)).toBe(
-      "polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px)",
+    expect(windowChamferClipPath(28, WEB_TITLE_BAR)).toBe(chamferClipPath(28));
+    expect(windowChamferClipPath(28, WEB_TITLE_BAR)).toBe(
+      "polygon(28px 0, 100% 0, 100% calc(100% - 28px), calc(100% - 28px) 100%, 0 100%, 0 28px)",
     );
   });
 
   test("returns none when native desktop window controls occupy either side of the title bar", () => {
     expect(hasNativeWindowControls(MACOS_TITLE_BAR)).toBe(true);
     expect(hasNativeWindowControls(WINDOWS_TITLE_BAR)).toBe(true);
-    expect(windowChamferClipPath(16, MACOS_TITLE_BAR)).toBe("none");
-    expect(windowChamferClipPath(16, WINDOWS_TITLE_BAR)).toBe("none");
+    expect(windowChamferClipPath(28, MACOS_TITLE_BAR)).toBe("none");
+    expect(windowChamferClipPath(28, WINDOWS_TITLE_BAR)).toBe("none");
   });
 });
 
@@ -42,7 +42,7 @@ describe("resolveCGearFrameStyles", () => {
     expect(styles.border).toEqual({
       padding: 1,
       backgroundImage: `linear-gradient(160deg, ${palette.edgeLight}, ${palette.edgeBlue} 40%, ${palette.edgeLight} 75%, ${palette.edgeBlue})`,
-      clipPath: chamferClipPath(16),
+      clipPath: chamferClipPath(28),
     });
     expect("paddingTop" in styles.border).toBe(false);
   });
@@ -79,7 +79,7 @@ describe("resolveCGearFrameStyles", () => {
 describe("resolveCGearTopRowPadding", () => {
   test("clears top-left chamfer on web/frameless with crisp 90-degree top-right", () => {
     expect(resolveCGearTopRowPadding(WEB_TITLE_BAR)).toEqual({
-      paddingLeft: 24,
+      paddingLeft: 36,
       paddingRight: 16,
     });
   });
@@ -90,7 +90,7 @@ describe("resolveCGearTopRowPadding", () => {
       paddingRight: 16,
     });
     expect(resolveCGearTopRowPadding(WINDOWS_TITLE_BAR)).toEqual({
-      paddingLeft: 24,
+      paddingLeft: 36,
       paddingRight: 128,
     });
   });

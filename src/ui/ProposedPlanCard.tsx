@@ -5,7 +5,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Card,
   CardContent,
   Collapsible,
@@ -19,11 +18,11 @@ import {
 } from "nsh-shadcn";
 
 import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
-import { UiIconButton, UiIcon, HoverButton, HoverCollapsibleTrigger } from "./icons";
+import { UiIconButton, UiIcon, HoverCollapsibleTrigger } from "./icons";
 import { describeError, formatBytes } from "./logic";
 import type { HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { TimelineMarkdown, type CopyTextFn } from "./MarkdownExtensions";
-import { UiBadge } from "./primitives";
+import { UiBadge, UiButton } from "./primitives";
 import {
   buildCollapsedProposedPlanPreviewMarkdown,
   buildProposedPlanMarkdownFilename,
@@ -328,14 +327,13 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           </Text>
         </View>
         <View class="shrink-0 flex-row items-center gap-1">
-          <HoverButton
-            variant="ghost"
-            size="icon-xs"
+          <UiIconButton
+            icon={copied() ? "check" : "copy"}
+            size="xs"
             accessibilityLabel={copied() ? "Plan copied" : "Copy plan"}
             onPress={copyPlan}
             testID={`${prefix()}-copy`}
-            class="size-6"
-          ><UiIcon name={copied() ? "check" : "copy"} class="size-3 shrink-0 text-current" /></HoverButton>
+          />
           <If when={props.onQuotePlan !== undefined && props.planMarkdown.trim().length > 0}>
             <UiIconButton
               icon="quote"
@@ -346,15 +344,14 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
             />
           </If>
           <If when={props.onReadFile !== undefined && props.onWriteFile !== undefined}>
-            <Button
+            <UiButton
               size="xs"
-              variant="outline"
+              variant="secondary"
               label="Save"
               accessibilityLabel={saveDisabledReason() ?? "Save plan to workspace"}
               disabled={!canSaveToWorkspace()}
               onPress={openSaveDialog}
               testID={`${prefix()}-save`}
-              class="h-6 px-2 text-xs"
             />
           </If>
         </View>
@@ -474,15 +471,14 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
                   : "Enter a path relative to the thread workspace root"}
               </Text>
             </View>
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon="x"
+              size="sm"
               accessibilityLabel="Close save plan dialog"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID={`${prefix()}-save-close`}
-              class="size-7"
-            ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           </View>
 
           <Separator />
@@ -583,36 +579,35 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           <Separator />
 
           <View class="flex-row items-center justify-end gap-2">
-            <Button
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="sm"
               label="Cancel"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID={`${prefix()}-save-cancel`}
-              class="h-7 px-2.5 text-xs"
             />
             <If when={saveConflict() !== null}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="destructive"
+                variant="danger"
                 label={saving() ? "Overwriting…" : "Overwrite file"}
                 disabled={saving() || saveConflict()?.diskContent == null}
+                busy={saving()}
                 onPress={() => void confirmOverwrite()}
                 testID={`${prefix()}-save-overwrite`}
-                class="h-7 gap-1.5 px-2.5 text-xs"
                 leading={saving() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
             <If when={saveConflict() === null}>
-              <Button
+              <UiButton
                 size="sm"
-                variant="default"
+                variant="primary"
                 label={saving() ? "Saving…" : "Save"}
                 disabled={saving() || !canSaveToWorkspace()}
+                busy={saving()}
                 onPress={() => void handleSave()}
                 testID={`${prefix()}-save-submit`}
-                class="h-7 gap-1.5 px-2.5 text-xs"
                 leading={saving() ? <Spinner class="size-3" /> : undefined}
               />
             </If>

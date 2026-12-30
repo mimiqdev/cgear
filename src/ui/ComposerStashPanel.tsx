@@ -6,7 +6,6 @@ import {
   AlertDescription,
   AlertTitle,
   Badge,
-  Button,
   Card,
   Empty,
   EmptyDescription,
@@ -179,14 +178,15 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
                       props.stash.activeStashIndex() !== index(),
                   }}
                 >
-                  <Button
+                  <UiButton
                     variant="ghost"
                     size="xs"
+                    selected={props.stash.activeStashIndex() === index()}
                     onPress={() => void props.stash.restoreStashedDraft(entry().id)}
                     accessibilityLabel={`Restore stashed draft: ${stashEntrySnippet(entry())}`}
-                    accessibilityState={{ selected: props.stash.activeStashIndex() === index() }}
                     testID={`composer-stashed-draft-${index()}`}
-                    class="h-6 min-w-0 flex-1 justify-start gap-1.5 rounded-sm px-1 py-0.5 hover:bg-transparent hover:opacity-85"
+                    class="min-w-0 flex-1 justify-start rounded-sm px-1 py-0.5 hover:bg-transparent hover:opacity-85"
+                    contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-1.5"
                   >
                     <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                       {stashEntrySnippet(entry())}
@@ -262,7 +262,7 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
                         <Text>{`${stashEntryFileCount(entry())}`}</Text>
                       </Badge>
                     </If>
-                  </Button>
+                  </UiButton>
                   <Tooltip
                     side="top"
                     delayDuration={400}

@@ -11,7 +11,6 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS } from "./cgearTheme";
 import {
   deserializeDraftToComposerDoc,
   hasComposerDocContent,
@@ -20,7 +19,7 @@ import type { ComposerAttachmentsController } from "./composerAttachmentsControl
 import type { ComposerQueueController } from "./composerQueueController";
 import type { ComposerSendController } from "./composerSendController";
 import type { ComposerStashController } from "./composerStashController";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import { UiButton } from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
@@ -88,9 +87,10 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
+            <UiButton
               variant={props.stash.stashPanelOpen() ? "secondary" : "ghost"}
-              size="xs"
+              selected={props.stash.stashPanelOpen()}
+              size="sm"
               leading={
                 <UiIcon
                   name="bookmark"
@@ -104,10 +104,9 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
               accessibilityLabel={
                 props.stash.stashPanelOpen() ? "Hide stashed drafts" : "Show stashed drafts"
               }
-              accessibilityState={{ selected: props.stash.stashPanelOpen() }}
               onPress={props.stash.toggleStashPanel}
               testID="composer-stash-draft"
-              class={props.isCGear ? "h-7 gap-1 rounded-[2px] px-1.5" : "h-7 gap-1 rounded-md px-1.5"}
+              class={props.isCGear ? "gap-1 rounded-[2px] px-1.5" : "gap-1 px-1.5"}
             >
               <If when={props.stash.stashedDrafts().length > 0}>
                 <Text
@@ -121,7 +120,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   {`${props.stash.stashedDrafts().length}`}
                 </Text>
               </If>
-            </HoverButton>
+            </UiButton>
           }
         >
           <TooltipContent
@@ -178,17 +177,13 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               leading={
                 <UiIcon
                   name={props.queue.effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                  class={
-                    props.isCGear
-                      ? "size-3 shrink-0 tint-foreground"
-                      : "size-3 shrink-0 tint-muted-foreground"
-                  }
+                  class="size-3 shrink-0 tint-muted-foreground"
                 />
               }
               label={props.queue.effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
@@ -201,11 +196,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                 props.queue.runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
               }
               testID="composer-run-mode-toggle"
-              class={
-                props.isCGear
-                  ? "h-6 shrink-0 gap-1 rounded-[2px] border-border/85 bg-muted/45 px-2 text-xs font-medium text-foreground/85 shadow-none hover:bg-accent/75 hover:text-foreground"
-                  : "h-6 shrink-0 gap-1 rounded-full border-border/70 bg-muted/50 px-2 text-xs font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
-              }
             />
           }
         >
@@ -261,9 +251,9 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="default"
-              size="icon-sm"
+            <UiButton
+              variant="primary"
+              size="sm"
               disabled={steerSubmitDisabled()}
               accessibilityLabel={props.send.sendHint().primaryLabel}
               onPress={() => {
@@ -283,24 +273,17 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   ? "composer-steer"
                   : "composer-queue"
               }
-              class={
-                props.isCGear
-                  ? `size-7 shrink-0 rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
-                  : "size-7 shrink-0 rounded-full shadow-sm"
-              }
-              style={props.composerKeycapChamfer}
+              class="w-7 px-0"
             >
               <UiIcon
                 name={props.queue.effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
                 class={
-                  props.isCGear
-                    ? steerSubmitDisabled()
-                      ? "size-3.5 shrink-0 tint-muted-foreground"
-                      : "size-3.5 shrink-0 tint-background"
-                    : "size-3.5 shrink-0 tint-primary-foreground"
+                  steerSubmitDisabled()
+                    ? "size-3.5 shrink-0 tint-muted-foreground"
+                    : "size-3.5 shrink-0 text-current"
                 }
               />
-            </HoverButton>
+            </UiButton>
           }
         >
           <TooltipContent text={props.send.sendHint().primaryLabel} />
@@ -330,22 +313,17 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="destructive"
-              size="icon-sm"
+            <UiButton
+              variant="danger"
+              size="sm"
               disabled={props.send.busyAction() !== null}
               accessibilityLabel="Stop generation"
               onPress={() => void props.queue.stopRun()}
               testID="composer-stop"
-              class={
-                props.isCGear
-                  ? "size-7 shrink-0 rounded-none bg-red-600/90 shadow-none hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
-                  : "size-7 shrink-0 rounded-full bg-red-600/90 shadow-sm hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
-              }
-              style={props.composerKeycapChamfer}
+              class="w-7 px-0"
             >
-              <UiIcon name="square" motion="pulse" class="size-3 shrink-0 tint-white" />
-            </HoverButton>
+              <UiIcon name="square" motion="pulse" class="size-3 shrink-0 text-current" />
+            </UiButton>
           }
         >
           <TooltipContent text="Stop generation" />
@@ -357,46 +335,30 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           side="top"
           delayDuration={400}
           trigger={
-            <HoverButton
-              variant="default"
-              size="icon-sm"
+            <UiButton
+              variant="primary"
+              size="sm"
               disabled={!props.send.canSend()}
+              busy={props.send.busyAction() === "send"}
               accessibilityLabel={props.send.sendHint().primaryLabel}
-              accessibilityState={{
-                busy: props.send.busyAction() === "send",
-                disabled: !props.send.canSend(),
-              }}
               onPress={() => void props.send.runAction("send")}
               testID="composer-send"
-              class={
-                props.isCGear
-                  ? `size-7 shrink-0 rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
-                  : "size-7 shrink-0 rounded-full shadow-sm"
-              }
-              style={props.composerKeycapChamfer}
+              class="w-7 px-0"
             >
               <If when={props.send.busyAction() === "send"}>
-                <Spinner
-                  class={
-                    props.isCGear
-                      ? "size-3.5 text-background"
-                      : "size-3.5 text-primary-foreground"
-                  }
-                />
+                <Spinner class="size-3.5 text-current" />
               </If>
               <If when={props.send.busyAction() !== "send"}>
                 <UiIcon
                   name="arrowUp"
                   class={
-                    props.isCGear
-                      ? props.send.canSend()
-                        ? "size-3.5 shrink-0 tint-background"
-                        : "size-3.5 shrink-0 tint-muted-foreground"
-                      : "size-3.5 shrink-0 tint-primary-foreground"
+                    props.send.canSend()
+                      ? "size-3.5 shrink-0 text-current"
+                      : "size-3.5 shrink-0 tint-muted-foreground"
                   }
                 />
               </If>
-            </HoverButton>
+            </UiButton>
           }
         >
           <TooltipContent text={props.send.sendHint().primaryLabel} />
