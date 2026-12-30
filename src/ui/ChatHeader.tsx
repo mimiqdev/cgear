@@ -301,7 +301,23 @@ export function ChatHeader(props: ChatHeaderProps) {
         ?.maxRuntimeMode === "full-access"
     );
   });
+  const isTopicLead = computed(() => {
+    const threadId = props.registry.activeThreadId();
+    if (threadId === null) return false;
+    const currentStore = store();
+    const thread = activeThread();
+    const project =
+      thread !== null && currentStore !== null
+        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId,
+      project,
+      topicByLeadThread: currentStore?.getTopicByLeadThreadId(threadId) ?? null,
+    });
+  });
   const prSnapshot = computed(() => {
+    if (isTopicLead()) return null;
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
@@ -312,22 +328,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null) return;
-    const currentStore = store();
-    const thread = activeThread();
-    const project =
-      thread !== null && currentStore !== null
-        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
-        : null;
-    if (
-      isTopicLeadScratchThread({
-        threadId,
-        project,
-        topicByLeadThread: currentStore?.getTopicByLeadThreadId(threadId) ?? null,
-      })
-    ) {
-      return;
-    }
+    if (envId === null || threadId === null || isTopicLead()) return;
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch {

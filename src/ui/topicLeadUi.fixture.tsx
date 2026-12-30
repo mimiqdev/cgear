@@ -301,6 +301,32 @@ export default function TopicLeadUiFixture() {
   registry.fetchThreadPullRequest = async () => {
     return { fetchedAt: "" };
   };
+  const baseGetThreadPullRequest = registry.getThreadPullRequest.bind(registry);
+  registry.getThreadPullRequest = (envId, threadId) => {
+    if (threadId === LEAD_THREAD_ID) {
+      return {
+        branch: "main",
+        fetchedAt: "2026-12-30T00:00:00Z",
+        pullRequest: {
+          forge: "github",
+          repo: "mimiqdev/cgear",
+          number: 255,
+          title: "Cached PR from cold load",
+          state: "open",
+          url: "https://github.com/mimiqdev/cgear/pull/255",
+          headBranch: "fix/topic-lead-pr-tab-scratch-guard",
+          baseBranch: "main",
+          reviewState: "none",
+          ciStatus: "none",
+          checksPassed: 0,
+          checksFailed: 0,
+          checksPending: 0,
+          checks: [],
+        },
+      };
+    }
+    return baseGetThreadPullRequest(envId, threadId);
+  };
   registry.listProjectScripts = async () => {
     return { revision: "r1", scripts: [], warnings: [] };
   };

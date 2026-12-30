@@ -593,7 +593,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     prRefreshing.set(true);
     try {
       const snapshot = await props.registry.fetchThreadPullRequest(envId, threadId, force);
-      if (generation !== prGeneration) return;
+      if (generation !== prGeneration || isTopicLead()) return;
       seenHead.set(snapshot?.pullRequest?.headSha);
       if (force) activityRevision.update((value) => value + 1);
       void loadLinkedPullRequests();
@@ -604,6 +604,24 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       if (generation === prGeneration) prRefreshing.set(false);
     }
   };
+
+  effect(() => {
+    if (!isTopicLead()) return;
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    untracked(() => {
+      if (
+        envId !== null &&
+        threadId !== null &&
+        props.registry.getThreadPullRequest(envId, threadId) !== null
+      ) {
+        props.registry.clearThreadPullRequest(envId, threadId);
+      }
+      linkedPullRequests.set([]);
+      prActionError.set(null);
+      prRefreshing.set(false);
+    });
+  });
 
   effect(() => {
     const envId = props.registry.activeEnvironmentId();
@@ -810,7 +828,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const loadCiLogs = async () => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null) return;
+    if (isTopicLead() || envId === null || threadId === null) return;
     const generation = ++ciLogsGeneration;
     const failing = firstFailingCheck();
     ciLogsLoading.set(true);
@@ -837,7 +855,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const rerunFailedCi = async () => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || ciRerunBusy()) return;
+    if (isTopicLead() || envId === null || threadId === null || ciRerunBusy()) return;
     const generation = ++prGeneration;
     const failing = firstFailingCheck();
     ciRerunBusy.set(true);
