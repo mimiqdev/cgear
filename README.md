@@ -148,6 +148,21 @@ When unlinking a peer, check the remote sign-out result. If the peer did not con
 
 ## Quick Start
 
+### Install from GitHub Releases (v0.1)
+
+- **Server (Linux `x86_64` / `aarch64`, macOS universal)**:
+  ```sh
+  curl -fsSL https://github.com/mimiqdev/cgear/releases/latest/download/install.sh | sh
+  # Optional on Linux: also configure and enable ~/.config/systemd/user/cgear.service
+  curl -fsSL https://github.com/mimiqdev/cgear/releases/latest/download/install.sh | sh -s -- --systemd
+  ```
+  The installer verifies `SHA256SUMS`, installs `cgear` to `~/.local/bin/cgear`, and installs the bundled Web UI to `~/.local/share/cgear/web` (`cgear serve` auto-detects it when `--web-dir` is omitted).
+- **Mac App (direct download)**: Download `C-Gear-<ver>-universal.dmg` from [GitHub Releases](https://github.com/mimiqdev/cgear/releases) and drag **c-gear** into **Applications** (bundles the universal `cgear` server sidecar at `asset:/bin/cgear`).
+
+See [docs/desktop-release.md](docs/desktop-release.md) for release signing, notarization, and the unified GitHub Actions workflow.
+
+### Build from Source
+
 ### 1. Build `cgear` & Package the Web UI
 
 ```sh
