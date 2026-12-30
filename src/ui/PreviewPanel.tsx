@@ -550,25 +550,32 @@ export function PreviewPanel(props: {
       <Each of={context().rows} key={row => row.key}>
         {row => {
           const { env, thread, host, port } = row();
-          const projectScope = computed(() => {
+          const effectiveProjectId = computed(() => {
             const store = props.registry.getStore(env);
             const activeThread =
               store?.activeThreadDetail()?.thread.id === thread
                 ? store.activeThreadDetail()!.thread
                 : (store?.threads().find((entry) => entry.id === thread) ?? null);
             const topic = store?.getTopicByLeadThreadId(thread) ?? null;
-            const isTopicLead = isTopicLeadThread({ threadId: thread, topicByLeadThread: topic });
-            const effectiveProjectId = resolveEffectiveProjectId({
+            return resolveEffectiveProjectId({
               thread: activeThread,
               topicByLeadThread: topic,
               projects: store?.projects(),
               fallbackProjectId: null,
             });
-            return {
-              effectiveProjectId,
-              needsBoundProject: isTopicLead && effectiveProjectId === null,
-            };
           });
+          const needsBoundProject = computed(() => {
+            const store = props.registry.getStore(env);
+            const topic = store?.getTopicByLeadThreadId(thread) ?? null;
+            return (
+              isTopicLeadThread({ threadId: thread, topicByLeadThread: topic }) &&
+              effectiveProjectId() === null
+            );
+          });
+          // Track a primitive key so streamed thread-detail updates never abort script fetches.
+          const scriptsScopeKey = computed(() =>
+            needsBoundProject() ? "unbound" : `bound:${effectiveProjectId() ?? ""}`,
+          );
           const controller = new AbortController();
           const address = signal("");
           const error = signal("");
@@ -705,10 +712,10 @@ export function PreviewPanel(props: {
           });
 
           effect(() => {
-            const { effectiveProjectId: _pid, needsBoundProject } = projectScope();
+            const scopeKey = scriptsScopeKey();
             choices.set([]);
             scriptsError.set(false);
-            if (needsBoundProject) return;
+            if (scopeKey === "unbound") return;
             const scriptsController = new AbortController();
             void props.registry.listProjectScripts(env, thread, scriptsController.signal).then(result => {
               if (controller.signal.aborted || scriptsController.signal.aborted) return;
@@ -1212,12 +1219,12 @@ export function PreviewPanel(props: {
                       class="text-xs"
                     />
                   </EmptyHeader>
-                  <If when={projectScope().needsBoundProject}>
+                  <If when={needsBoundProject()}>
                     <Text class="text-[11px] text-muted-foreground" testID="preview-topic-unbound-hint">
                       Bind a project to this Topic to load project preview addresses.
                     </Text>
                   </If>
-                  <If when={!projectScope().needsBoundProject && scriptsError()}>
+                  <If when={!needsBoundProject() && scriptsError()}>
                     <Text class="text-[11px] text-muted-foreground">Project addresses unavailable.</Text>
                   </If>
                   <If when={choices().length > 0}>

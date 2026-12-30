@@ -207,12 +207,18 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   });
 
+  const createdInScope = new Set<string>();
+  let refreshedForRequest: string | null = null;
+
   const filterSessionsForScope = (list: TerminalSessionInfo[]): TerminalSessionInfo[] => {
     if (!isTopicLead()) return list;
     const expectedRoot = effectiveProjectRoot();
     if (expectedRoot === null || expectedRoot === "") return [];
     const normalizedExpected = normalizeRoot(expectedRoot);
-    return list.filter((session) => normalizeRoot(session.cwd) === normalizedExpected);
+    return list.filter(
+      (session) =>
+        createdInScope.has(session.id) || normalizeRoot(session.cwd) === normalizedExpected,
+    );
   };
 
   const refresh = async () => {
@@ -265,6 +271,8 @@ export function TerminalTab(props: TerminalTabProps) {
     if (key !== lastScopeKey) {
       lastScopeKey = key;
       refreshGeneration += 1;
+      createdInScope.clear();
+      refreshedForRequest = null;
       loadedScopeKey.set(null);
       error.set(null);
       activeId.set(null);
@@ -285,11 +293,13 @@ export function TerminalTab(props: TerminalTabProps) {
     const tid = threadId();
     const loaded = loadedScopeKey();
     if (req === null || env === null || tid === null || needsBoundProject()) return;
-    if (loaded !== lastScopeKey) {
+    const reqKey = `${lastScopeKey}:${req}`;
+    const matching = terminals().some((t) => t.id === req);
+    if (loaded !== lastScopeKey || (!matching && refreshedForRequest !== reqKey)) {
+      refreshedForRequest = reqKey;
       void refresh();
       return;
     }
-    const matching = terminals().some((t) => t.id === req);
     if (!isTopicLead() || matching) {
       activeId.set(req);
       void props.registry.attachTerminal(env, tid, req);
@@ -331,11 +341,11 @@ export function TerminalTab(props: TerminalTabProps) {
         expectedScope !== lastScopeKey ||
         expectedGen !== refreshGeneration ||
         environmentId() !== env ||
-        threadId() !== tid ||
-        filterSessionsForScope([created]).length === 0
+        threadId() !== tid
       ) {
         return;
       }
+      createdInScope.add(created.id);
       terminals.update((prev) => [...prev.filter((t) => t.id !== created.id), created]);
       clearResizeTimer();
       pendingResize = null;

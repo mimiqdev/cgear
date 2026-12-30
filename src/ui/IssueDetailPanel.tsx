@@ -210,7 +210,20 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     const tid = threadId();
     const d = detail();
     const body = commentDraft().trim();
-    if (!env || !tid || !d || body === "" || commenting() || !d.writable || needsBoundProject()) return;
+    const target = currentTarget();
+    if (
+      !env ||
+      !tid ||
+      !d ||
+      !target ||
+      d.number !== target.number ||
+      body === "" ||
+      commenting() ||
+      !d.writable ||
+      needsBoundProject()
+    ) {
+      return;
+    }
     const expectedSeq = fetchSeq;
     const expectedProjectId = effectiveProjectId();
     const isStillCurrent = () =>
