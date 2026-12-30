@@ -1088,6 +1088,9 @@ fn normalize_issue_labels(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+const FORGEJO_LABELS_PAGE_LIMIT: usize = 50;
+const FORGEJO_LABELS_MAX_PAGES: usize = 20;
+
 fn resolve_forgejo_label_ids(
     base: &str,
     remote: &ForgeRemote,
@@ -1097,27 +1100,79 @@ fn resolve_forgejo_label_ids(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let labels_url = format!("{base}/repos/{}/{}/labels", remote.owner, remote.repo);
-    let repo_labels = run_curl_json("GET", &labels_url, token, None)
-        .context("failed to list Forgejo repository labels")?;
+    let mut found: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let remaining_lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+
+    for page in 1..=FORGEJO_LABELS_MAX_PAGES {
+        let labels_url = format!(
+            "{base}/repos/{}/{}/labels?limit={FORGEJO_LABELS_PAGE_LIMIT}&page={page}",
+            remote.owner, remote.repo
+        );
+        let repo_labels = run_curl_json("GET", &labels_url, token, None)
+            .context("failed to list Forgejo repository labels")?;
+        let Some(arr) = repo_labels.as_array() else {
+            bail!("expected JSON array from Forgejo labels endpoint");
+        };
+        for item in arr {
+            if let (Some(label_name), Some(id)) = (
+                item.get("name").and_then(Value::as_str),
+                item.get("id").and_then(Value::as_u64),
+            ) {
+                found
+                    .entry(label_name.to_ascii_lowercase())
+                    .or_insert(id);
+            }
+        }
+        if remaining_lower.iter().all(|key| found.contains_key(key)) {
+            break;
+        }
+        if arr.len() < FORGEJO_LABELS_PAGE_LIMIT {
+            break;
+        }
+    }
+
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
-        let id = repo_labels
-            .as_array()
-            .and_then(|arr| {
-                arr.iter().find_map(|item| {
-                    let label_name = item.get("name").and_then(Value::as_str)?;
-                    if label_name.eq_ignore_ascii_case(name) {
-                        item.get("id").and_then(Value::as_u64)
-                    } else {
-                        None
-                    }
-                })
-            })
+        let id = found
+            .get(&name.to_ascii_lowercase())
+            .copied()
             .ok_or_else(|| anyhow!("Label `{name}` not found in repository `{}`.", remote.slug()))?;
         ids.push(id);
     }
     Ok(ids)
+}
+
+fn ensure_is_issue_not_pr(root: &Path, remote: &ForgeRemote, number: u64) -> Result<()> {
+    let val: Value = match remote.forge {
+        ForgeKind::Github => {
+            let endpoint = format!("repos/{}/{}/issues/{number}", remote.owner, remote.repo);
+            let mut args = vec!["api".to_owned()];
+            args.extend(gh_hostname_args(remote));
+            args.push(endpoint.clone());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok, stdout, stderr) = run_gh(root, &arg_refs)
+                .with_context(|| format!("failed to inspect GitHub issue #{number}"))?;
+            if !ok {
+                let detail = stderr.trim();
+                bail!(
+                    "gh api {endpoint} failed: {}",
+                    if detail.is_empty() { "unknown error" } else { detail }
+                );
+            }
+            serde_json::from_str(&stdout).context("invalid JSON from gh api issue read")?
+        }
+        ForgeKind::Forgejo => {
+            let base = issue_api_base(remote);
+            let token = forgejo_token();
+            let issue_url = format!("{base}/repos/{}/{}/issues/{number}", remote.owner, remote.repo);
+            run_curl_json("GET", &issue_url, token.as_deref(), None)
+                .with_context(|| format!("failed to inspect Forgejo issue #{number}"))?
+        }
+    };
+    if val.get("pull_request").is_some_and(|v| !v.is_null()) {
+        bail!("Item #{number} is a pull request, not an issue.");
+    }
+    Ok(())
 }
 
 fn issue_state_api_str(state: IssueState) -> &'static str {
@@ -1220,6 +1275,7 @@ pub fn update_issue(
 
     let root = cwd.as_ref();
     let remote = ensure_writable_remote(root, remote_override)?;
+    ensure_is_issue_not_pr(root, &remote, number)?;
 
     match remote.forge {
         ForgeKind::Github => {
@@ -1257,6 +1313,11 @@ pub fn update_issue(
             let base = issue_api_base(&remote);
             let token = forgejo_token();
             let issue_url = format!("{base}/repos/{}/{}/issues/{number}", remote.owner, remote.repo);
+            // Resolve and validate label names before sending any PATCH mutation.
+            let label_ids = labels
+                .as_deref()
+                .map(|ls| resolve_forgejo_label_ids(&base, &remote, token.as_deref(), ls))
+                .transpose()?;
             let mut patch = serde_json::Map::new();
             if let Some(ref t) = title {
                 patch.insert("title".to_owned(), json!(t));
@@ -1278,8 +1339,7 @@ pub fn update_issue(
                 .with_context(|| format!("failed to update Forgejo issue #{number}"))?;
                 updated_json = Some(val);
             }
-            if let Some(ref ls) = labels {
-                let ids = resolve_forgejo_label_ids(&base, &remote, token.as_deref(), ls)?;
+            if let Some(ids) = label_ids {
                 let labels_url = format!("{issue_url}/labels");
                 run_curl_json("PUT", &labels_url, token.as_deref(), Some(&json!({ "labels": ids })))
                     .with_context(|| format!("failed to update labels on Forgejo issue #{number}"))?;

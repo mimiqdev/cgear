@@ -508,6 +508,109 @@ async fn topic_lead_relaxed_tools_issue_preview_scheduler_file_inspection_and_is
         is_err && empty_a_new.to_string().contains("no bound project"),
         "0-project Lead new_thread must be rejected cleanly: {empty_a_new}"
     );
+    // Updating an existing 0-project reuse task to new_thread must also be rejected.
+    let (is_err, empty_a_upd_new) = mcp_call(
+        &app,
+        &empty_a_token,
+        "schedule_task",
+        json!({
+            "scheduledTaskId": task_a_id,
+            "threadStrategy": "new_thread"
+        }),
+    )
+    .await;
+    assert!(
+        is_err && empty_a_upd_new.to_string().contains("no bound project"),
+        "0-project Lead update reuse -> new_thread must be rejected cleanly: {empty_a_upd_new}"
+    );
+
+    // Runtime ceiling: a Topic Lead with narrower worker_runtime_ceiling creates a new_thread
+    // scheduled task capped at that ceiling (not server default FullAccess).
+    let capped_topic = TopicId::new("topic_capped");
+    let capped_lead = ThreadId::new("thread_lead_capped");
+    let capped_run = RunId::new("run_lead_capped");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: capped_topic.clone(),
+            slug: "capped".to_owned(),
+            title: "Capped".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: capped_lead.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: true,
+            worker_runtime_ceiling: Some(RuntimeMode::ApprovalRequired),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: bound_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert_eq!(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: capped_lead.clone(),
+                run_id: capped_run.clone(),
+                text: "Start".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let capped_token = prepare_token(&state, &capped_lead, &capped_run).await;
+    let (is_err, capped_task) = mcp_call(
+        &app,
+        &capped_token,
+        "schedule_task",
+        json!({
+            "prompt": "Capped worker",
+            "cronExpression": "0 11 * * *",
+            "threadStrategy": "new_thread"
+        }),
+    )
+    .await;
+    assert!(!is_err, "Capped Lead schedule_task(new_thread) failed: {capped_task}");
+    assert_eq!(
+        capped_task["runtimeMode"], "approval-required",
+        "scheduled new_thread task must be capped by topic worker_runtime_ceiling: {capped_task}"
+    );
+    let (is_err, capped_fire) = mcp_call(
+        &app,
+        &capped_token,
+        "run_scheduled_task_now",
+        json!({ "scheduledTaskId": capped_task["id"] }),
+    )
+    .await;
+    assert!(!is_err, "Capped Lead run_scheduled_task_now failed: {capped_fire}");
+    let spawned_tid = ThreadId::new(capped_fire["threadId"].as_str().unwrap());
+    let spawned_shell = orch.get_thread_shell(&spawned_tid).unwrap().unwrap();
+    assert_eq!(
+        spawned_shell.runtime_mode,
+        RuntimeMode::ApprovalRequired,
+        "spawned scheduled thread must not exceed ceiling"
+    );
 
     let (is_err, empty_b_list) = mcp_call(&app, &empty_b_token, "list_scheduled_tasks", json!({})).await;
     assert!(!is_err);

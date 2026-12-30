@@ -242,7 +242,7 @@ async fn ensure_target_thread(
     let Some(task_project_id) = task.project_id.clone() else {
         return Err(SchedulerError::ProjectNotFound(ProjectId::new("<unbound>")));
     };
-    let (project, settings) = {
+    let (project, settings, topic_ceiling) = {
         let db = orch
             .db()
             .lock()
@@ -251,7 +251,22 @@ async fn ensure_target_thread(
         let project = ProjectionStore::get_project_shell(conn, &task_project_id)?
             .ok_or_else(|| SchedulerError::ProjectNotFound(task_project_id.clone()))?;
         let settings = SettingsStore::get_server_settings(conn)?;
-        (project, settings)
+        let topic_ceiling = match task.thread_id {
+            Some(ref tid) => {
+                if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(conn, tid)? {
+                    Some(topic.worker_runtime_ceiling)
+                } else if let Some(shell) = ProjectionStore::get_thread_shell(conn, tid)?
+                    && let Some(ref parent_id) = shell.lineage.parent_thread_id
+                {
+                    ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)?
+                        .map(|topic| topic.worker_runtime_ceiling)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        (project, settings, topic_ceiling)
     };
 
     let model_selection = task
@@ -263,7 +278,11 @@ async fn ensure_target_thread(
             model: "inherit".to_owned(),
             options: Vec::new(),
         });
-    let runtime_mode = task.runtime_mode.unwrap_or(settings.default_runtime_mode);
+    let base_runtime_mode = task.runtime_mode.unwrap_or(settings.default_runtime_mode);
+    let runtime_mode = match topic_ceiling {
+        Some(ceiling) => cgear_contracts::narrow_runtime_mode(base_runtime_mode, ceiling),
+        None => base_runtime_mode,
+    };
     let effective_workspace_mode = task
         .workspace_mode
         .unwrap_or(settings.default_workspace_mode);
