@@ -153,12 +153,20 @@ export const CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS =
 export const CGEAR_POPOVER_DROP_SHADOW = "drop-shadow(0 8px 20px rgb(0 0 0 / 26%))";
 export const CGEAR_DIALOG_DROP_SHADOW = "drop-shadow(0 14px 32px rgb(0 0 0 / 34%))";
 
-/** 45-degree chamfered octagon `clipPath` matching C-Gear's cut-corner chrome language. */
-export function chamferClipPath(insetPx: number): string {
+export type ChamferCorner = "bottom-right" | "top-left";
+
+/** Single-corner 45-degree chamfer `clipPath` matching C-Gear's cut-corner chrome language. */
+export function chamferClipPath(
+  insetPx: number,
+  corner: ChamferCorner = "bottom-right",
+): string {
   const inset = round1(Math.max(0, insetPx));
   const c = `${inset}px`;
   const far = `calc(100% - ${c})`;
-  return `polygon(0 ${c}, ${c} 0, ${far} 0, 100% ${c}, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
+  if (corner === "top-left") {
+    return `polygon(${c} 0, 100% 0, 100% 100%, 0 100%, 0 ${c})`;
+  }
+  return `polygon(0 0, 100% 0, 100% ${far}, ${far} 100%, 0 100%)`;
 }
 
 /**
@@ -171,6 +179,7 @@ export function cgearChamferFrameStyles(
   style: ThemeStyle,
   insetPx: number,
   borderPx = 1,
+  corner: ChamferCorner = "bottom-right",
 ): {
   readonly outer: { padding?: number; borderRadius?: number; clipPath?: string };
   readonly inner: { borderRadius?: number; clipPath?: string };
@@ -178,8 +187,8 @@ export function cgearChamferFrameStyles(
   if (style !== "cgear") return { outer: {}, inner: {} };
   const innerInset = Math.max(0, round1(insetPx - (2 - Math.SQRT2) * borderPx));
   return {
-    outer: { padding: borderPx, borderRadius: 0, clipPath: chamferClipPath(insetPx) },
-    inner: { borderRadius: 0, clipPath: chamferClipPath(innerInset) },
+    outer: { padding: borderPx, borderRadius: 0, clipPath: chamferClipPath(insetPx, corner) },
+    inner: { borderRadius: 0, clipPath: chamferClipPath(innerInset, corner) },
   };
 }
 
@@ -187,9 +196,10 @@ export function cgearChamferFrameStyles(
 export function cgearChamferStyle(
   style: ThemeStyle,
   insetPx: number,
+  corner: ChamferCorner = "bottom-right",
 ): { borderRadius?: number; clipPath?: string } {
   if (style !== "cgear") return {};
-  return { borderRadius: 0, clipPath: chamferClipPath(insetPx) };
+  return { borderRadius: 0, clipPath: chamferClipPath(insetPx, corner) };
 }
 
 /** Turns a round status dot into a hexagon `height` points tall under C-Gear; Clean keeps the dot. */

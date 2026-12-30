@@ -1,14 +1,15 @@
 import type { AuthorizedSessionInfo } from "../contracts";
+import { chamferClipPath } from "./cgearTheme";
 import type { IconName } from "./icons";
 import { parsePairingPayload, type ParsedPairingPayload } from "./logic";
 
 /**
- * Style A (45° diagonal mecha chamfer, top-left + bottom-right) for core action buttons.
+ * Style A (single-corner 45° chamfer, bottom-right cut) for core action buttons.
  * Matches C-Gear's `ui-button-standard` constraint without pill rounding or left accent bars.
  */
 export const MECHA_CHAMFER_STYLE = {
   borderRadius: 0,
-  clipPath: "polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px)",
+  clipPath: chamferClipPath(6),
 } as const;
 
 export const SOFT_PRIMARY_BUTTON_CLASS =
