@@ -272,7 +272,10 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let db_path = data_dir.join("cgear.db");
     let db = Database::open(&db_path)?;
 
-    let display_name = args.name.clone().unwrap_or_else(|| "c-gear".to_owned());
+    let display_name = args
+        .name
+        .clone()
+        .unwrap_or_else(cgear_core::default_server_display_name);
     let orchestrator = Orchestrator::new(
         db,
         OrchestratorConfig {
@@ -284,13 +287,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     orchestrator.set_topic_cwd_root(data_dir.join("topic-cwd"));
     let meta = orchestrator.get_or_init_environment_meta()?;
     if let Some(ref name) = args.name {
-        let now = cgear_contracts::IsoDateTime::now();
-        let db = orchestrator.db().lock().expect("database mutex poisoned");
-        db.connection().execute(
-            "INSERT INTO environment_meta (key, value, updated_at) VALUES ('environment_name', ?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            rusqlite::params![name, now.as_str()],
-        )?;
+        orchestrator.set_environment_display_name(name)?;
     }
     let recovery = ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator).await?;
     tracing::info!(
@@ -501,7 +498,8 @@ struct CliInviteOutput {
 fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
     let db_path = data_dir.join("cgear.db");
     let mut db = Database::open(&db_path)?;
-    let meta = ProjectionStore::get_or_init_environment_meta(db.connection(), "c-gear")?;
+    let default_name = cgear_core::default_server_display_name();
+    let meta = ProjectionStore::get_or_init_environment_meta(db.connection(), &default_name)?;
     let (scopes, mode) = if args.read_only_with_terminals {
         use cgear_contracts::AuthScope;
         (
@@ -561,7 +559,8 @@ async fn run_peer_pair(data_dir: PathBuf, args: PeerPairArgs) -> anyhow::Result<
     };
     let db_path = data_dir.join("cgear.db");
     let db = Database::open(&db_path)?;
-    let local_label = ProjectionStore::get_or_init_environment_meta(db.connection(), "c-gear")?
+    let default_name = cgear_core::default_server_display_name();
+    let local_label = ProjectionStore::get_or_init_environment_meta(db.connection(), &default_name)?
         .display_name;
     let db_mutex = std::sync::Mutex::new(db);
     let client = cgear_server::peer::build_http_client();

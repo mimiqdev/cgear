@@ -6,6 +6,7 @@ import {
   CardContent,
   Collapsible,
   CollapsibleContent,
+  Input,
   Popover,
   PopoverContent,
   Select,
@@ -28,7 +29,7 @@ import {
   HoverView,
   UiIcon,
 } from "./icons";
-import { RUNTIME_MODES, describeError, runtimeModeLabel } from "./logic";
+import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
 import { UiButton, UiTooltip } from "./primitives";
 import {
   deviceIconForSession,
@@ -124,6 +125,58 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   const historyLoadedEnvId = signal<EnvironmentId | null>(null);
   const purgingHistory = signal(false);
   const confirmingPurge = signal(false);
+
+  const activeServer = computed(() => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null) return null;
+    const envs = props.registry.environments?.() ?? [];
+    return envs.find((entry) => entry.environmentId === envId) ?? null;
+  });
+  const serverNameDraft = signal("");
+  const serverRenameBusy = signal(false);
+  const serverRenameError = signal<string | null>(null);
+  const serverRenameNote = signal<string | null>(null);
+
+  effect(() => {
+    const current = activeServer();
+    serverNameDraft.set(current?.displayName ?? "");
+    serverRenameError.set(null);
+    serverRenameNote.set(null);
+  });
+
+  const submitServerRename = async () => {
+    const envId = props.activeEnvironmentId;
+    const current = activeServer();
+    if (envId === null || current === null || serverRenameBusy()) return;
+    const trimmed = serverNameDraft().trim();
+    if (trimmed === "") {
+      serverRenameError.set("Server name must not be empty.");
+      return;
+    }
+    if (trimmed === current.displayName) {
+      serverRenameError.set(null);
+      return;
+    }
+    serverRenameBusy.set(true);
+    serverRenameError.set(null);
+    serverRenameNote.set(null);
+    try {
+      const result = await props.registry.renameEnvironment(envId, trimmed);
+      serverNameDraft.set(result.saved.displayName);
+      if (result.warning !== undefined) {
+        serverRenameNote.set(result.warning);
+        toast.warning(`Renamed to ${result.saved.displayName}.`, {
+          description: result.warning,
+        });
+      } else {
+        toast.success(`Renamed server to ${result.saved.displayName}.`);
+      }
+    } catch (error) {
+      serverRenameError.set(describeError(error));
+    } finally {
+      serverRenameBusy.set(false);
+    }
+  };
 
   cleanup(() => {
     resetEndpointCopyStatus();
@@ -503,8 +556,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
     <View class="gap-5">
       <SettingsSectionHeading
         title="Environments & Sessions"
-        description="Generate one-time pairing invites, review authorized sessions, and manage paired machines."
-        actionLabel={props.onOpenPairing ? "Pair another machine" : undefined}
+        description="Generate one-time pairing invites, review authorized sessions, and manage paired servers."
+        actionLabel={props.onOpenPairing ? "Pair another server" : undefined}
         onAction={props.onOpenPairing}
         actionTestID="settings-open-pairing"
       />
@@ -514,6 +567,47 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
         else={<NoServerNotice onOpenPairing={props.onOpenPairing} />}
       >
         <View class="gap-5">
+          <If when={activeServer()}>
+            {(server) => (
+              <SettingsGroup
+                label="This Server"
+                description={`Address: ${formatHostPort(server())}`}
+              >
+                <View class="gap-3 px-6 py-4">
+                  <View class="flex-row items-center gap-2.5">
+                    <Input
+                      value={serverNameDraft()}
+                      onChange={({ value }) => {
+                        serverNameDraft.set(value);
+                        serverRenameError.set(null);
+                        serverRenameNote.set(null);
+                      }}
+                      onSubmit={() => void submitServerRename()}
+                      placeholder="Server display name"
+                      accessibilityLabel="Server display name"
+                      testID="settings-server-name-input"
+                      class="h-9 flex-1 min-w-0 text-sm"
+                    />
+                    <UiButton
+                      size="md"
+                      variant="primary"
+                      label={serverRenameBusy() ? "Saving…" : "Rename"}
+                      disabled={
+                        serverRenameBusy() ||
+                        serverNameDraft().trim() === "" ||
+                        serverNameDraft().trim() === server().displayName
+                      }
+                      leading={serverRenameBusy() ? <Spinner class="size-3.5" /> : undefined}
+                      onPress={() => void submitServerRename()}
+                      testID="settings-server-name-save"
+                    />
+                  </View>
+                  <ToneAlert message={serverRenameError()} />
+                  <ToneAlert message={serverRenameNote()} tone="warning" />
+                </View>
+              </SettingsGroup>
+            )}
+          </If>
           <TargetAnchor
             id="advertised-endpoints"
             highlighted={props.highlightedTargetId === "advertised-endpoints"}

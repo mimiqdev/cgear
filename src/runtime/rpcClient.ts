@@ -633,10 +633,11 @@ function headersInitToRecord(headers: HeadersInit | undefined): Record<string, s
   return out;
 }
 
-function shouldTunnelHttp(pathname: string): boolean {
+function shouldTunnelHttp(pathname: string, method = "GET"): boolean {
+  const isUnauthEnvGet = pathname === "/api/environment" && method.toUpperCase() === "GET";
   return (
     pathname.startsWith("/api/") &&
-    pathname !== "/api/environment" &&
+    !isUnauthEnvGet &&
     pathname !== "/api/pairing/exchange" &&
     pathname !== "/api/e2e"
   );
@@ -759,7 +760,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
   if (
     parsedUrl !== null &&
     serverPublicKey !== undefined &&
-    shouldTunnelHttp(parsedUrl.pathname)
+    shouldTunnelHttp(parsedUrl.pathname, init.method ?? "GET")
   ) {
     const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, init);
     const bodyText =
@@ -1463,6 +1464,14 @@ function postJsonInit(token: string, body: unknown): RequestInit {
 function putJsonInit(token: string, body: unknown): RequestInit {
   return {
     method: "PUT",
+    headers: authJsonHeaders(token),
+    body: JSON.stringify(body),
+  };
+}
+
+function patchJsonInit(token: string, body: unknown): RequestInit {
+  return {
+    method: "PATCH",
     headers: authJsonHeaders(token),
     body: JSON.stringify(body),
   };
@@ -3186,6 +3195,18 @@ export async function fetchAdvertisedEndpoints(
     getInit(token),
   );
   return expectRecord<AdvertisedEndpointsResponse>(payload, "advertised endpoints");
+}
+
+export async function updateEnvironmentName(
+  baseUrl: string,
+  token: string,
+  displayName: string,
+): Promise<EnvironmentDescriptor> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/environment"),
+    patchJsonInit(token, { displayName }),
+  );
+  return expectRecord<EnvironmentDescriptor>(payload, "environment descriptor");
 }
 
 export async function fetchServerSettings(

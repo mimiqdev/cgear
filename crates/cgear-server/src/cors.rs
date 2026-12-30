@@ -22,7 +22,7 @@ use crate::auth::{PEER_SERVER_DEVICE_TYPE, is_expired};
 use crate::http_ws::AppState;
 
 /// The methods and request headers the C-Gear web client sends to a host's `/api/*` routes.
-const ALLOWED_METHODS: &str = "GET, POST, PUT, DELETE";
+const ALLOWED_METHODS: &str = "GET, POST, PUT, PATCH, DELETE";
 const ALLOWED_HEADERS: &str = "authorization, content-type, accept";
 const PREFLIGHT_MAX_AGE_SECS: &str = "600";
 const REQUEST_PRIVATE_NETWORK: &str = "access-control-request-private-network";

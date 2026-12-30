@@ -493,7 +493,7 @@ fn check_environment_meta(conn: &Connection) -> DoctorCheck {
             details: Some(serde_json::json!({
                 "initialized": true,
                 "environmentId": meta.environment_id,
-                "name": meta.display_name.unwrap_or_else(|| "c-gear".to_owned()),
+                "name": meta.display_name.unwrap_or_else(cgear_core::default_server_display_name),
             })),
         },
         Ok(_) => DoctorCheck {

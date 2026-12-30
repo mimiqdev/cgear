@@ -53,7 +53,7 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "c-gear".to_owned(),
+            display_name: crate::projection::default_server_display_name(),
             event_retention: crate::projection::DEFAULT_EVENT_RETENTION,
         }
     }
@@ -467,6 +467,11 @@ impl Orchestrator {
     pub fn get_or_init_environment_meta(&self) -> Result<EnvironmentMeta> {
         let db = self.db.lock().expect("database mutex poisoned");
         ProjectionStore::get_or_init_environment_meta(db.connection(), &self.config.display_name)
+    }
+
+    pub fn set_environment_display_name(&self, display_name: &str) -> Result<EnvironmentMeta> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        ProjectionStore::set_environment_display_name(db.connection(), display_name)
     }
 
     pub fn get_shell_snapshot(&self) -> Result<ShellSnapshotData> {

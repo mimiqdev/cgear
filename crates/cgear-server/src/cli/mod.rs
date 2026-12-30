@@ -215,7 +215,7 @@ pub fn run_status(data_dir: &Path, json: bool) -> CliOutcome {
     let initialized = env_meta.environment_id.is_some();
     let display_name = env_meta
         .display_name
-        .unwrap_or_else(|| "c-gear".to_owned());
+        .unwrap_or_else(cgear_core::default_server_display_name);
 
     if json {
         let payload = StatusPayload {

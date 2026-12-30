@@ -43,6 +43,7 @@ import {
   fetchAttachmentBytes,
   fetchWorkspaceRawFileBytes,
   fetchEnvironmentDescriptor,
+  updateEnvironmentName,
   fetchProviders,
   fetchVcsStatus,
   getRegisteredServerPublicKey,
@@ -463,10 +464,15 @@ test("HTTP tunnel round-trips automatically via requestJson and handles errors a
     const decrypted = await direct.decryptResponse(handled.responseEnvelope);
     expect(decrypted.body).toBe(JSON.stringify({ type: "ping" }));
 
-    // /api/environment must never be tunneled.
+    // GET /api/environment must never be tunneled.
     const desc = await fetchEnvironmentDescriptor(baseUrl);
     expect(desc.environmentId).toBe("env-e2e");
     expect(calls[calls.length - 1]?.url).toBe(`${baseUrl}/api/environment`);
+
+    // PATCH /api/environment carries a bearer token and MUST be tunneled.
+    const patched = await updateEnvironmentName(baseUrl, "tok-abc", "Renamed E2E Host");
+    expect(calls[calls.length - 1]?.url).toBe(`${baseUrl}/api/e2e`);
+    expect(patched).toBeDefined();
 
     // Inner HTTP error is surfaced as RpcHttpError.
     let innerError: unknown = null;

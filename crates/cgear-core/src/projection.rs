@@ -98,6 +98,54 @@ pub struct EnvironmentMeta {
     pub updated_at: IsoDateTime,
 }
 
+/// Normalizes a raw hostname string into a server display name, stripping
+/// surrounding whitespace, trailing dots, and an optional `.local` mDNS suffix.
+/// Falls back to `"c-gear"` if the sanitized value is empty.
+pub fn sanitize_server_display_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    let without_local = trimmed
+        .len()
+        .checked_sub(".local".len())
+        .filter(|&i| trimmed.is_char_boundary(i) && trimmed[i..].eq_ignore_ascii_case(".local"))
+        .map(|i| trimmed[..i].trim_end_matches('.'))
+        .unwrap_or(trimmed);
+    let cleaned = without_local.trim();
+    if cleaned.is_empty() {
+        "c-gear".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Derives the default server display name from the machine's OS hostname
+/// (with `.local` stripped), falling back to `"c-gear"` when unavailable or empty.
+pub fn default_server_display_name() -> String {
+    if let Ok(contents) = std::fs::read_to_string("/etc/hostname") {
+        let name = sanitize_server_display_name(&contents);
+        if name != "c-gear" {
+            return name;
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").output()
+        && output.status.success()
+        && let Ok(text) = String::from_utf8(output.stdout)
+    {
+        let name = sanitize_server_display_name(&text);
+        if name != "c-gear" {
+            return name;
+        }
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(var) {
+            let name = sanitize_server_display_name(&value);
+            if name != "c-gear" {
+                return name;
+            }
+        }
+    }
+    "c-gear".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationMailboxEntry {
     pub id: String,
@@ -243,6 +291,28 @@ impl ProjectionStore {
             environment_id: EnvironmentId::new(stored_id),
             display_name: stored_name,
             updated_at: IsoDateTime::new(stored_updated),
+        })
+    }
+
+    pub fn set_environment_display_name(
+        conn: &Connection,
+        display_name: &str,
+    ) -> Result<EnvironmentMeta> {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Environment display name must not be empty.");
+        }
+        let current = Self::get_or_init_environment_meta(conn, trimmed)?;
+        let now = IsoDateTime::now();
+        conn.execute(
+            "INSERT INTO environment_meta (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![META_ENVIRONMENT_NAME, trimmed, now.as_str()],
+        )?;
+        Ok(EnvironmentMeta {
+            environment_id: current.environment_id,
+            display_name: trimmed.to_owned(),
+            updated_at: now,
         })
     }
 
@@ -6554,5 +6624,50 @@ mod tests {
         assert!(!date_in_usage_range(None, Some(&range)));
         assert!(date_in_usage_range(Some("2026-12-30"), None));
         assert!(date_in_usage_range(None, None));
+    }
+
+    #[test]
+    fn sanitize_server_display_name_strips_whitespace_dots_and_local_suffix() {
+        assert_eq!(sanitize_server_display_name("studio-box\n"), "studio-box");
+        assert_eq!(sanitize_server_display_name("  Tonis-MacBook.local  "), "Tonis-MacBook");
+        assert_eq!(sanitize_server_display_name("host.LOCAL."), "host");
+        assert_eq!(sanitize_server_display_name("build.corp.example.com"), "build.corp.example.com");
+        assert_eq!(sanitize_server_display_name(""), "c-gear");
+        assert_eq!(sanitize_server_display_name("   .local.  "), "c-gear");
+        assert_eq!(sanitize_server_display_name("服务器.local"), "服务器");
+        assert_eq!(sanitize_server_display_name("测试主机"), "测试主机");
+    }
+
+    #[test]
+    fn default_server_display_name_is_non_empty_and_sanitized() {
+        let name = default_server_display_name();
+        assert!(!name.is_empty());
+        assert_eq!(name, name.trim());
+        assert!(!name.to_ascii_lowercase().ends_with(".local"));
+    }
+
+    #[test]
+    fn set_environment_display_name_updates_name_and_preserves_id() {
+        let db = crate::persistence::Database::open_in_memory().expect("open db");
+        let initial =
+            ProjectionStore::get_or_init_environment_meta(db.connection(), "initial-host")
+                .expect("init meta");
+        assert_eq!(initial.display_name, "initial-host");
+
+        let renamed =
+            ProjectionStore::set_environment_display_name(db.connection(), "  renamed-host  ")
+                .expect("rename meta");
+        assert_eq!(renamed.environment_id, initial.environment_id);
+        assert_eq!(renamed.display_name, "renamed-host");
+
+        let reloaded =
+            ProjectionStore::get_or_init_environment_meta(db.connection(), "ignored-default")
+                .expect("reload meta");
+        assert_eq!(reloaded.environment_id, initial.environment_id);
+        assert_eq!(reloaded.display_name, "renamed-host");
+
+        let err = ProjectionStore::set_environment_display_name(db.connection(), "   ")
+            .expect_err("blank name rejected");
+        assert!(err.to_string().contains("empty"));
     }
 }
