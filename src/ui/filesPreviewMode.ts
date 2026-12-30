@@ -345,8 +345,9 @@ export function previewCategoryIconName(path: string, binary?: boolean): IconNam
 
 /**
  * Resolves a relative link or image target written inside a Markdown file at
- * `markdownPath` into a normalized workspace-relative path. Returns `null` if
- * the target escapes the workspace root or is empty.
+ * `markdownPath` into a normalized path, preserving the leading `/` or Windows
+ * drive-letter prefix when `markdownPath` is absolute. Returns `null` if the
+ * target escapes the root or resolves to no path segments.
  */
 export function resolveMarkdownRelativePath(
   markdownPath: string,
@@ -366,13 +367,18 @@ export function resolveMarkdownRelativePath(
 
   const normalizedSource = markdownPath.replace(/\\/g, "/");
   const lastSlash = normalizedSource.lastIndexOf("/");
+  const sourceDir = lastSlash === -1 ? "" : normalizedSource.slice(0, lastSlash + 1);
+  const driveMatch = /^([A-Za-z]:)\//.exec(sourceDir);
+  const rootPrefix = driveMatch
+    ? `${driveMatch[1]}/`
+    : sourceDir.startsWith("/")
+      ? "/"
+      : "";
+  const dirWithoutRoot = sourceDir.slice(rootPrefix.length);
   const baseSegments =
-    lastSlash === -1
+    dirWithoutRoot === ""
       ? []
-      : normalizedSource
-          .slice(0, lastSlash)
-          .split("/")
-          .filter((seg) => seg !== "" && seg !== ".");
+      : dirWithoutRoot.split("/").filter((seg) => seg !== "" && seg !== ".");
 
   const combined = [...baseSegments, ...stripped.replace(/\\/g, "/").split("/")];
   const resolved: string[] = [];
@@ -385,7 +391,7 @@ export function resolveMarkdownRelativePath(
     }
     resolved.push(seg);
   }
-  return resolved.length > 0 ? resolved.join("/") : null;
+  return resolved.length > 0 ? `${rootPrefix}${resolved.join("/")}` : null;
 }
 
 /** Returns the parent directory prefix of a slash-delimited file path, or `""`. */

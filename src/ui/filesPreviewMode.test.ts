@@ -194,3 +194,42 @@ test("resolveMarkdownRelativePath resolves sibling and parent paths and blocks e
   expect(resolveMarkdownRelativePath("docs/guide.md", "mailto:hi@example.com")).toBeNull();
   expect(resolveMarkdownRelativePath("docs/guide.md", "/abs/path.png")).toBe("/abs/path.png");
 });
+
+test("resolveMarkdownRelativePath preserves leading slash for POSIX absolute markdown paths", () => {
+  const readme = "/home/user/.local/share/cgear/worktrees/foo/README.md";
+  expect(
+    resolveMarkdownRelativePath(readme, "assets/c-gear-icon-kit/brand/c-gear-logo.svg"),
+  ).toBe("/home/user/.local/share/cgear/worktrees/foo/assets/c-gear-icon-kit/brand/c-gear-logo.svg");
+  expect(resolveMarkdownRelativePath(readme, "./docs/guide.md#intro")).toBe(
+    "/home/user/.local/share/cgear/worktrees/foo/docs/guide.md",
+  );
+  expect(resolveMarkdownRelativePath(readme, "../bar/assets/logo.svg")).toBe(
+    "/home/user/.local/share/cgear/worktrees/bar/assets/logo.svg",
+  );
+  expect(resolveMarkdownRelativePath("/README.md", "assets/logo.svg")).toBe("/assets/logo.svg");
+  expect(resolveMarkdownRelativePath("/README.md", ".")).toBeNull();
+  expect(resolveMarkdownRelativePath("/README.md", "../etc/passwd")).toBeNull();
+  expect(resolveMarkdownRelativePath("/a/guide.md", "..")).toBeNull();
+  expect(resolveMarkdownRelativePath("/a/guide.md", "../")).toBeNull();
+  expect(resolveMarkdownRelativePath("/a/guide.md", "../../secret.txt")).toBeNull();
+});
+
+test("resolveMarkdownRelativePath preserves Windows drive prefix and blocks drive-root escape", () => {
+  expect(resolveMarkdownRelativePath("C:/repo/README.md", "assets/logo.svg")).toBe(
+    "C:/repo/assets/logo.svg",
+  );
+  expect(resolveMarkdownRelativePath("C:\\repo\\README.md", "assets\\logo.svg")).toBe(
+    "C:/repo/assets/logo.svg",
+  );
+  expect(resolveMarkdownRelativePath("C:/repo/docs/guide.md", "./img/diagram.png")).toBe(
+    "C:/repo/docs/img/diagram.png",
+  );
+  expect(resolveMarkdownRelativePath("C:/repo/docs/guide.md", "../assets/logo.svg")).toBe(
+    "C:/repo/assets/logo.svg",
+  );
+  expect(resolveMarkdownRelativePath("C:/README.md", "assets/logo.svg")).toBe("C:/assets/logo.svg");
+  expect(resolveMarkdownRelativePath("C:/README.md", ".")).toBeNull();
+  expect(resolveMarkdownRelativePath("C:/repo/README.md", "..")).toBeNull();
+  expect(resolveMarkdownRelativePath("C:/repo/README.md", "../../secret.txt")).toBeNull();
+  expect(resolveMarkdownRelativePath("C:/README.md", "../secret.txt")).toBeNull();
+});
