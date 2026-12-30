@@ -534,6 +534,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     selectedSourceKey.set(candidate.key);
     selectedSourceUrl.set(null);
     sourceLoadingKey.set(candidate.key);
+    cloneUrl.set("");
+    cloneName.set("");
+    cloneBranch.set("");
     sourceNotice.set(null);
     cloneError.set(null);
     sourceScripts.set([]);
@@ -637,7 +640,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
   const submitClone = async () => {
     const envId = effectiveEnvId();
-    if (anyBusy() || envId === null) return;
+    if (anyBusy() || sourceLoadingKey() !== null || envId === null) return;
     const urlCheck = validateGitCloneUrl(cloneUrl());
     if (!urlCheck.ok) {
       cloneError.set(urlCheck.error);
@@ -655,6 +658,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
       return;
     }
 
+    const scriptsToCopy = copyScriptsEnabled() ? [...sourceScripts()] : [];
     const mySession = sessionGeneration;
     cloneBusy.set(true);
     cloneError.set(null);
@@ -669,8 +673,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
         ...(destValue !== "" ? { destinationDir: destValue } : {}),
       });
       if (mySession !== sessionGeneration || !isOpen()) return;
-      const scriptsToCopy = sourceScripts();
-      if (copyScriptsEnabled() && scriptsToCopy.length > 0) {
+      if (scriptsToCopy.length > 0) {
         const copyResult = await copyProjectScriptsToTarget(
           props.registry,
           envId,
@@ -1577,6 +1580,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   label={cloneBusy() ? "Cloning…" : "Clone & add project"}
                   disabled={
                     cloneBusy() ||
+                    sourceLoadingKey() !== null ||
                     effectiveEnvId() === null ||
                     cloneUrl().trim() === ""
                   }

@@ -1767,10 +1767,10 @@ pub fn git_remote_info(root_path: impl AsRef<Path>) -> ProjectGitRemoteInfo {
                 .map(|raw| raw.trim().to_owned())
                 .filter(|raw| !raw.is_empty())
                 .map(|raw| crate::clone::redact_clone_url(&raw));
-            let branch = resolve_remote_default_branch(root, name).or_else(|| current_branch(root));
+            let branch = resolve_remote_default_branch(root, name);
             (url, branch)
         }
-        None => (None, current_branch(root)),
+        None => (None, None),
     };
     ProjectGitRemoteInfo {
         is_git_repo: true,
@@ -3056,14 +3056,14 @@ mod askpass_env_tests {
         assert!(info.is_git_repo);
         assert_eq!(info.remote_name, None);
         assert_eq!(info.remote_url, None);
-        assert_eq!(info.default_branch.as_deref(), Some("main"));
+        assert_eq!(info.default_branch, None);
 
         let with_origin = LocalTempDir::new("cgear-remote-origin");
         assert!(run_git_output(with_origin.path(), &["init", "-b", "trunk"]).expect("init").status.success());
         assert!(
             run_git_output(
                 with_origin.path(),
-                &["remote", "add", "origin", "https://alice:secret@github.com/org/repo.git"],
+                &["remote", "add", "origin", "https://alice:secret@github.com/org/repo.git?private_token=s3cr3t"],
             )
             .expect("add origin")
             .status
@@ -3076,7 +3076,43 @@ mod askpass_env_tests {
             info.remote_url.as_deref(),
             Some("https://github.com/org/repo.git")
         );
-        assert_eq!(info.default_branch.as_deref(), Some("trunk"));
+        assert_eq!(info.default_branch, None);
+
+        // Once refs/remotes/origin/HEAD points to a real remote-tracking ref,
+        // default_branch reflects the remote default.
+        assert!(
+            run_git_output(
+                with_origin.path(),
+                &["-c", "user.email=t@t", "-c", "user.name=T", "commit", "--allow-empty", "-m", "init"],
+            )
+            .expect("commit")
+            .status
+            .success()
+        );
+        let head_oid = run_git_stdout(with_origin.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD")
+            .trim()
+            .to_owned();
+        assert!(
+            run_git_output(
+                with_origin.path(),
+                &["update-ref", "refs/remotes/origin/main", &head_oid],
+            )
+            .expect("create remote ref")
+            .status
+            .success()
+        );
+        assert!(
+            run_git_output(
+                with_origin.path(),
+                &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+            )
+            .expect("set origin HEAD")
+            .status
+            .success()
+        );
+        let info_with_head = git_remote_info(with_origin.path());
+        assert_eq!(info_with_head.default_branch.as_deref(), Some("main"));
 
         let with_upstream = LocalTempDir::new("cgear-remote-upstream");
         assert!(run_git_output(with_upstream.path(), &["init", "-b", "develop"]).expect("init").status.success());
@@ -3096,6 +3132,6 @@ mod askpass_env_tests {
             info.remote_url.as_deref(),
             Some("git@github.com:org/upstream.git")
         );
-        assert_eq!(info.default_branch.as_deref(), Some("develop"));
+        assert_eq!(info.default_branch, None);
     }
 }
