@@ -48,7 +48,7 @@ describe("ChatComposer C-Gear and Clean theme geometry", () => {
           expectInViewport(surfaceBox, width, `composer-surface (${width}px ${themeBtn})`);
           if (frameBox && surfaceBox) {
             if (themeBtn.startsWith("theme-cgear")) {
-              // C-Gear outer chamfer border wrapper adds 1px padding on each side.
+              // C-Gear outer open-notch chamfer frame applies a direct 1px border on each side.
               expect(frameBox.width - surfaceBox.width).toBeGreaterThanOrEqual(1);
             } else {
               // Clean theme uses direct CSS border on composer-frame (2px total border inset or equal).

@@ -188,11 +188,11 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   const renderEditorBody = (compact: boolean) => (
     <View
       testID="citation-comment-frame"
-      class={isCGear() ? "w-full bg-input" : "w-full"}
+      class={isCGear() ? "w-full border border-input bg-popover text-popover-foreground" : "w-full"}
       style={chamferFrame().outer}
     >
       <View
-        class={isCGear() ? "w-full gap-0 bg-popover text-popover-foreground" : "w-full gap-0"}
+        class="w-full gap-0"
         style={chamferFrame().inner}
         testID="citation-comment-editor"
       >
@@ -930,13 +930,13 @@ export function AssistantSelectionToolbar(props: AssistantSelectionToolbarProps)
         style={isCGear() ? { filter: CGEAR_POPOVER_DROP_SHADOW } : undefined}
       >
         <View
-          class={isCGear() ? "bg-input" : ""}
+          class={isCGear() ? "border border-input bg-popover text-popover-foreground" : ""}
           style={toolbarChamfer().outer}
         >
           <View
             class={
               isCGear()
-                ? "flex-row items-center gap-0.5 bg-popover p-1 text-popover-foreground"
+                ? "flex-row items-center gap-0.5 p-1"
                 : "flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
             }
             style={toolbarChamfer().inner}

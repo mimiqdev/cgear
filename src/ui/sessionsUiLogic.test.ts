@@ -27,7 +27,7 @@ function makeSession(overrides: Partial<AuthorizedSessionInfo> & { sessionId: st
 }
 
 describe("MECHA_CHAMFER_STYLE", () => {
-  test("reuses the unified single-corner 45-degree chamfer clipPath", () => {
+  test("reuses the unified top-left + bottom-right 45-degree chamfer clipPath", () => {
     expect(MECHA_CHAMFER_STYLE).toEqual({
       borderRadius: 0,
       clipPath: chamferClipPath(6),

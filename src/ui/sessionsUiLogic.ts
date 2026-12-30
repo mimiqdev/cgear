@@ -4,7 +4,7 @@ import type { IconName } from "./icons";
 import { parsePairingPayload, type ParsedPairingPayload } from "./logic";
 
 /**
- * Style A (single-corner 45° chamfer, bottom-right cut) for core action buttons.
+ * Style A (top-left + bottom-right 45° chamfer) for core action buttons.
  * Matches C-Gear's `ui-button-standard` constraint without pill rounding or left accent bars.
  */
 export const MECHA_CHAMFER_STYLE = {

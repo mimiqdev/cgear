@@ -832,16 +832,16 @@ export function ChatComposer(props: ChatComposerProps) {
           testID="composer-frame"
           class={
             isCGear()
-              ? "flex-col text-card-foreground transition-colors"
+              ? "flex-col border bg-card text-card-foreground transition-colors"
               : props.embedded === true
                 ? "flex-col rounded-xl border border-border/80 bg-card text-card-foreground shadow-sm"
                 : "flex-col rounded-2xl border border-border/80 bg-card text-card-foreground shadow-sm"
           }
           classList={{
-            "bg-input": isCGear() && !composerFocusWithin() && !attachmentsCtrl.fileDragOver(),
-            "bg-foreground/35":
+            "border-input": isCGear() && !composerFocusWithin() && !attachmentsCtrl.fileDragOver(),
+            "border-foreground/35":
               isCGear() && composerFocusWithin() && !attachmentsCtrl.fileDragOver(),
-            "bg-foreground/65": isCGear() && attachmentsCtrl.fileDragOver(),
+            "border-foreground/65": isCGear() && attachmentsCtrl.fileDragOver(),
             "ring-2 ring-primary/60 bg-primary/5": !isCGear() && attachmentsCtrl.fileDragOver(),
           }}
           style={composerFrameChamfer().outer}
@@ -849,13 +849,9 @@ export function ChatComposer(props: ChatComposerProps) {
           <View
             testID="composer-surface"
             class={
-              isCGear()
-                ? props.embedded === true
-                  ? "bg-card px-2.5 pb-2 pt-2.5"
-                  : "bg-card px-3.5 pb-2.5 pt-3"
-                : props.embedded === true
-                  ? "px-2.5 pb-2 pt-2.5"
-                  : "px-3.5 pb-2.5 pt-3"
+              props.embedded === true
+                ? "px-2.5 pb-2 pt-2.5"
+                : "px-3.5 pb-2.5 pt-3"
             }
             classList={{
               "bg-accent/30": isCGear() && attachmentsCtrl.fileDragOver(),

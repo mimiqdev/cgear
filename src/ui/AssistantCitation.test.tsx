@@ -123,7 +123,7 @@ describe("AssistantCitationCommentEditor", () => {
             // Strictly within viewport width with zero horizontal clipping.
             expect(overlayBox.x).toBeGreaterThanOrEqual(-1);
             expect(overlayBox.x + overlayBox.width).toBeLessThanOrEqual(width + 1);
-            // Under C-Gear the 1px chamfer border frame insets the inner editor by ~2px total.
+            // Under C-Gear the clipped 1px open-notch border insets the inner editor by ~2px total.
             if (themeBtn.startsWith("theme-cgear")) {
               expect(frameBox.width - editorBox.width).toBeGreaterThanOrEqual(1);
             } else {

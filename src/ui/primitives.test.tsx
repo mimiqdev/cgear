@@ -10,21 +10,21 @@ import {
   isChamferedButtonVariant,
   resolveChamferFillPalette,
   resolveUiButtonTextColorClass,
-  singleCornerChamferPoints,
-  singleCornerChamferSvgUri,
+  diagonalChamferPoints,
+  diagonalChamferSvgUri,
 } from "./primitives";
 
 describe("chamfered soft-fill button primitives", () => {
-  test("computes exact single-corner bottom-right 45-degree chamfer polygon points", () => {
-    expect(singleCornerChamferPoints(100, 28, 6)).toBe("0,0 100,0 100,22 94,28 0,28");
-    expect(singleCornerChamferPoints(80, 24, 5)).toBe("0,0 80,0 80,19 75,24 0,24");
+  test("computes exact top-left + bottom-right 45-degree chamfer polygon points", () => {
+    expect(diagonalChamferPoints(100, 28, 6)).toBe("6,0 100,0 100,22 94,28 0,28 0,6");
+    expect(diagonalChamferPoints(80, 24, 5)).toBe("5,0 80,0 80,19 75,24 0,24 0,5");
     // Clamps chamfer inset so tiny boxes never self-intersect.
-    expect(singleCornerChamferPoints(10, 8, 12)).toBe("0,0 10,0 10,4 6,8 0,8");
-    expect(singleCornerChamferPoints(0, 0, 6)).toBe("0,0 1,0 1,0.5 0.5,1 0,1");
+    expect(diagonalChamferPoints(10, 8, 12)).toBe("4,0 10,0 10,4 6,8 0,8 0,4");
+    expect(diagonalChamferPoints(0, 0, 6)).toBe("0.5,0 1,0 1,0.5 0.5,1 0,1 0,0.5");
   });
 
   test("generates SVG data URIs using measured dimensions or size fallbacks", () => {
-    const measured = singleCornerChamferSvgUri({
+    const measured = diagonalChamferSvgUri({
       fill: "rgba(16, 185, 129, 0.16)",
       width: 120,
       height: 24,
@@ -34,10 +34,10 @@ describe("chamfered soft-fill button primitives", () => {
     const decoded = decodeURIComponent(measured.slice("data:image/svg+xml,".length));
     expect(decoded).toContain("viewBox='0 0 120 24'");
     expect(decoded).toContain("preserveAspectRatio='none'");
-    expect(decoded).toContain("points='0,0 120,0 120,19 115,24 0,24'");
+    expect(decoded).toContain("points='5,0 120,0 120,19 115,24 0,24 0,5'");
     expect(decoded).toContain("fill='rgba(16, 185, 129, 0.16)'");
 
-    const fallback = singleCornerChamferSvgUri({
+    const fallback = diagonalChamferSvgUri({
       fill: "rgba(56, 189, 248, 0.16)",
       width: null,
       height: null,
@@ -46,7 +46,7 @@ describe("chamfered soft-fill button primitives", () => {
     });
     const decodedFallback = decodeURIComponent(fallback.slice("data:image/svg+xml,".length));
     expect(decodedFallback).toContain("viewBox='0 0 96 32'");
-    expect(decodedFallback).toContain("points='0,0 96,0 96,25 89,32 0,32'");
+    expect(decodedFallback).toContain("points='7,0 96,0 96,25 89,32 0,32 0,7'");
   });
 
   test("defines chamfered variants and balanced light/dark soft-fill palettes", () => {
