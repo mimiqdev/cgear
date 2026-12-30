@@ -377,23 +377,43 @@ function rel(file) {
   const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".tsx"]).filter(
     (file) => !file.endsWith(".test.tsx"),
   );
+  // Every component in nsh-shadcn 0.1.5 with `pub icon: Prop<Option<IconName>>`, plus our Hover* wrappers.
   const shadcnIconComponents = new Set([
-    "Button",
     "Alert",
-    "DropdownMenuItem",
-    "DropdownMenuTrigger",
-    "ContextMenuItem",
-    "EmptyMedia",
-    "TabsTrigger",
-    "CollapsibleTrigger",
-    "Badge",
+    "AlertDialogMedia",
     "AttachmentAction",
     "AttachmentMedia",
+    "AvatarBadge",
+    "AvatarGroupCount",
+    "Badge",
+    "BreadcrumbSeparator",
+    "Button",
+    "ButtonGroupText",
+    "CollapsibleTrigger",
+    "ContextMenuItem",
+    "DropdownMenuItem",
+    "DropdownMenuTrigger",
+    "EmptyMedia",
+    "InputGroupAddon",
+    "InputGroupButton",
+    "InputGroupText",
+    "ItemMedia",
+    "Kbd",
+    "MarkerIcon",
+    "MenubarItem",
+    "SidebarGroupAction",
+    "SidebarMenuAction",
+    "SidebarMenuButton",
+    "SidebarMenuSubButton",
+    "TabsTrigger",
+    "Toggle",
+    "ToggleGroupItem",
     "HoverButton",
-    "HoverDropdownMenuTrigger",
     "HoverCollapsibleTrigger",
+    "HoverDropdownMenuTrigger",
+    "HoverTabsTrigger",
   ]);
-  const shadcnIconImportRe = /import\s+(?:type\s+)?\{[^}]*\bIconName\b[^}]*\}\s+from\s+"nsh-shadcn"/;
+  const shadcnIconImportRe = /import\s+(?:type\s+)?\{[^}]*\bIconName\b[^}]*\}\s+from\s+["']nsh-shadcn["']/;
   const openTagRe = /<([A-Z][A-Za-z0-9_]*)\b/g;
 
   for (const file of uiFiles) {
@@ -439,25 +459,36 @@ function rel(file) {
       }
       if (tagEnd === -1) continue;
       const openTag = content.slice(match.index, tagEnd + 1);
-      const iconMatch = openTag.match(/\bicon\s*=\s*(?:"([a-z0-9-]+)"|\{([^}]*)\})/);
-      if (!iconMatch) continue;
-      const line = content.slice(0, match.index + iconMatch.index).split("\n").length;
-      const isKebabString = iconMatch[1] !== undefined && iconMatch[1].includes("-");
-      if (shadcnIconComponents.has(tag)) {
+      const iconMatch = openTag.match(/\bicon\s*=\s*(?:["']([a-z0-9-]+)["']|\{([^}]*)\})/);
+      if (iconMatch) {
+        const line = content.slice(0, match.index + iconMatch.index).split("\n").length;
+        const isKebabString = iconMatch[1] !== undefined && iconMatch[1].includes("-");
+        if (shadcnIconComponents.has(tag)) {
+          fail(
+            "no-shadcn-icon-prop",
+            rel(file),
+            line,
+            `Found \`icon=\` prop on \`<${tag}>\`, which renders a Lucide icon instead of Kubai \`<UiIcon>\`.`,
+            "Use `<UiIcon name={...} />` as a child (or `leading={<UiIcon ... />}` on `<HoverButton>`).",
+          );
+        } else if (isKebabString) {
+          fail(
+            "no-shadcn-icon-prop",
+            rel(file),
+            line,
+            `Found kebab-case Lucide icon \`icon="${iconMatch[1]}"\` on \`<${tag}>\`.`,
+            "Use a camelCase Kubai `IconName` key from `src/ui/icons.tsx` (e.g., `gitBranch`, `alertCircle`).",
+          );
+        }
+      }
+      if (tag === "Alert" && /\bflex-row\b/.test(openTag) && !/(?:^|[\s"'])flex(?:[\s"']|$)/.test(openTag)) {
+        const line = content.slice(0, match.index).split("\n").length;
         fail(
-          "no-shadcn-icon-prop",
+          "alert-flex-row-requires-flex",
           rel(file),
           line,
-          `Found \`icon=\` prop on \`<${tag}>\`, which renders a Lucide icon instead of Kubai \`<UiIcon>\`.`,
-          "Use `<UiIcon name={...} />` as a child (or `leading={<UiIcon ... />}` on `<HoverButton>`).",
-        );
-      } else if (isKebabString) {
-        fail(
-          "no-shadcn-icon-prop",
-          rel(file),
-          line,
-          `Found kebab-case Lucide icon \`icon="${iconMatch[1]}"\` on \`<${tag}>\`.`,
-          "Use a camelCase Kubai `IconName` key from `src/ui/icons.tsx` (e.g., `gitBranch`, `alertCircle`).",
+          "`<Alert>` defaults to `grid` (`grid-cols-[0_1fr]`); `flex-row` without `flex` leaves a 0-width first column and overlaps the icon.",
+          "Add `flex` alongside `flex-row` (e.g., `class=\"flex flex-row ...\"`).",
         );
       }
     }
@@ -474,4 +505,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (10 structural checks, 0 violations)");
+console.log("✓ check-repo passed (11 structural checks, 0 violations)");

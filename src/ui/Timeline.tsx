@@ -5073,7 +5073,9 @@ function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
     <>
       <If when={props.item().level === "info"}>
         <Marker variant="default" class="rounded-md bg-muted/25 px-2.5 py-1.5 text-xs">
-          <MarkerIcon icon="info" class="size-3.5" />
+          <MarkerIcon class="size-3.5">
+            <UiIcon name="info" class="size-3.5 shrink-0 text-current" />
+          </MarkerIcon>
           <MarkerContent class="flex-1 gap-0.5">
             <Text class="text-xs leading-relaxed text-foreground select-text">
               {props.item().message}

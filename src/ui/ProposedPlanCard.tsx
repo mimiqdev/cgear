@@ -437,7 +437,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           <Alert
             variant="default"
             testID={`${prefix()}-saved-banner`}
-            class="flex-row items-center gap-1.5 border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
+            class="flex flex-row items-center gap-1.5 border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
           >
             <UiIcon name="checkCircle" class="size-4 shrink-0 text-current" />
             <AlertDescription

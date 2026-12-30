@@ -1939,7 +1939,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={updater.bannerVisible()}>
               <Alert
                 testID="workspace-update-banner"
-                class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
+                class="flex shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
               >
                 <UiIcon name="download" class="size-4 shrink-0 text-current" />
                 <View class="flex-1 min-w-0 flex-row items-center gap-2">
@@ -1993,7 +1993,7 @@ export function Workspace(props: WorkspaceProps) {
               {(message) => (
                 <Alert
                   testID="workspace-nav-skipped-banner"
-                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/60 px-3 py-1"
+                  class="flex shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/60 px-3 py-1"
                 >
                   <AlertDescription
                     description={message()}
@@ -2071,7 +2071,7 @@ export function Workspace(props: WorkspaceProps) {
                     <Alert
                       variant="destructive"
                       testID="workspace-side-chat-error"
-                      class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
+                      class="flex shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
                     >
                       <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
                       <AlertDescription

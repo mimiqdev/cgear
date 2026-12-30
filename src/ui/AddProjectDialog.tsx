@@ -26,7 +26,6 @@ import {
   Spinner,
   Tabs,
   TabsList,
-  TabsTrigger,
   toast,
 } from "nsh-shadcn";
 
@@ -50,7 +49,7 @@ import {
   validateCloneDestinationPath,
   validateGitCloneUrl,
 } from "./addProjectClone";
-import { UiIcon, HoverButton } from "./icons";
+import { HoverButton, HoverTabsTrigger, UiIcon } from "./icons";
 import { connectionMeta, describeError, formatHostPort } from "./logic";
 
 export {
@@ -848,38 +847,38 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
             class="shrink-0"
           >
             <TabsList class="w-full" accessibilityLabel="Project entry mode">
-              <TabsTrigger
+              <HoverTabsTrigger
                 value="path"
                 testID="add-project-tab-path"
                 class="flex-1"
               >
                 <UiIcon name="folder" class="size-3.5 shrink-0 text-current" />
                 <Text>Folder path</Text>
-              </TabsTrigger>
-              <TabsTrigger
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="existing"
                 testID="add-project-tab-existing"
                 class="flex-1"
               >
                 <UiIcon name="search" class="size-3.5 shrink-0 text-current" />
                 <Text>{`Existing (${existingItems().length})`}</Text>
-              </TabsTrigger>
-              <TabsTrigger
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="clone"
                 testID="add-project-tab-clone"
                 class="flex-1"
               >
                 <UiIcon name="gitBranch" class="size-3.5 shrink-0 text-current" />
                 <Text>Clone URL</Text>
-              </TabsTrigger>
-              <TabsTrigger
+              </HoverTabsTrigger>
+              <HoverTabsTrigger
                 value="scratch"
                 testID="add-project-tab-scratch"
                 class="flex-1"
               >
                 <UiIcon name="sparkles" class="size-3.5 shrink-0 text-current" />
                 <Text>Scratch</Text>
-              </TabsTrigger>
+              </HoverTabsTrigger>
             </TabsList>
           </Tabs>
 

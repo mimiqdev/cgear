@@ -973,7 +973,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           <If when={targetError() !== null}>
             <Alert
               variant="destructive"
-              class="flex-row items-center justify-between gap-2 px-2.5 py-2"
+              class="flex flex-row items-center justify-between gap-2 px-2.5 py-2"
             >
               <AlertDescription
                 description={targetError()}

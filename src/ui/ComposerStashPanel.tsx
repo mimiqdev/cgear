@@ -47,7 +47,7 @@ export function ComposerStashNoticeBanner(props: ComposerStashNoticeBannerProps)
         <Alert
           variant={notice().tone === "error" ? "destructive" : "default"}
           testID="composer-stash-notice"
-          class="flex-row items-start gap-2 rounded-lg px-2.5 py-1.5"
+          class="flex flex-row items-start gap-2 rounded-lg px-2.5 py-1.5"
           classList={{
             "border-red-500/35 bg-red-500/10": notice().tone === "error",
             "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",

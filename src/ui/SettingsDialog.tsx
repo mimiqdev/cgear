@@ -14,7 +14,6 @@ import {
   Switch,
   Tabs,
   TabsList,
-  TabsTrigger,
   toast,
 } from "nsh-shadcn";
 
@@ -88,7 +87,7 @@ import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
 import { WorkerPresetsPanel } from "./WorkerPresetsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
-import { UiIcon, HoverButton } from "./icons";
+import { HoverButton, HoverTabsTrigger, UiIcon } from "./icons";
 import type { IconName } from "./icons";
 import {
   ALL_MACHINES_SCOPE_VALUE,
@@ -1842,7 +1841,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           >
                             <Each of={group().entries} key={(item) => item.id}>
                               {(item) => (
-                                <TabsTrigger
+                                <HoverTabsTrigger
                                   value={item().id}
                                   accessibilityLabel={item().label}
                                   testID={
@@ -1864,7 +1863,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       </Text>
                                     )}
                                   </If>
-                                </TabsTrigger>
+                                </HoverTabsTrigger>
                               )}
                             </Each>
                           </TabsList>

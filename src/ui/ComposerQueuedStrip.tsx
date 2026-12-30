@@ -71,7 +71,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
             <Alert
               variant="destructive"
               testID="composer-queue-error"
-              class="flex-row items-center gap-2 rounded-lg border-red-500/35 bg-red-500/10 px-2 py-1"
+              class="flex flex-row items-center gap-2 rounded-lg border-red-500/35 bg-red-500/10 px-2 py-1"
             >
               <UiIcon name="alertCircle" class="size-4 shrink-0 text-current" />
               <AlertDescription
@@ -96,7 +96,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
           <Alert
             role="status"
             testID="queued-edit-undo-banner"
-            class="flex-row items-center gap-2 rounded-lg border-border/70 bg-background/80 px-2 py-1"
+            class="flex flex-row items-center gap-2 rounded-lg border-border/70 bg-background/80 px-2 py-1"
           >
             <UiIcon name="check" class="size-4 shrink-0 text-current" />
             <AlertDescription
@@ -129,7 +129,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
             <Alert
               role="status"
               testID="queued-recovery-notice"
-              class="flex-row items-start gap-2 rounded-lg px-2 py-1.5"
+              class="flex flex-row items-start gap-2 rounded-lg px-2 py-1.5"
               classList={{
                 "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
                 "border-border/70 bg-background/80": notice().tone === "info",
@@ -176,7 +176,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
         <If when={props.queue.queueHeld()}>
           <Alert
             testID="composer-queue-paused-banner"
-            class="flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
+            class="flex flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
           >
             <View class="flex-row items-center gap-1.5">
               <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
@@ -205,7 +205,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               {(item) => (
                 <Alert
                   testID={`queued-saved-draft-${item().runId}`}
-                  class="flex-row items-center gap-1.5 rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                  class="flex flex-row items-center gap-1.5 rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1"
                 >
                   <AlertDescription
                     description={`Unsaved edit: ${item().preview}`}

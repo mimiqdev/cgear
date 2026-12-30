@@ -115,7 +115,7 @@ import {
   X,
 } from "kubai-icons-nsh/line";
 import { Button as BaseButton } from "nsh/base";
-import { Button, CollapsibleTrigger, DropdownMenuTrigger } from "nsh-shadcn";
+import { Button, CollapsibleTrigger, DropdownMenuTrigger, TabsTrigger } from "nsh-shadcn";
 import {
   buildRotateSpringSpec,
   firstNumericKeyframeValue,
@@ -474,6 +474,28 @@ export function HoverCollapsibleTrigger(props: HoverCollapsibleTriggerProps) {
     >
       <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
     </CollapsibleTrigger>
+  );
+}
+
+export type HoverTabsTriggerProps = Parameters<typeof TabsTrigger>[0];
+
+/** `nsh-shadcn` `TabsTrigger` that propagates hover state to descendant `UiIcon`s. */
+export function HoverTabsTrigger(props: HoverTabsTriggerProps) {
+  const iconHover = createIconHover(() => Boolean(props.disabled));
+  return (
+    <TabsTrigger
+      {...props}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </TabsTrigger>
   );
 }
 
