@@ -450,7 +450,9 @@ export function effectiveRuntimeModeCeiling(
   return ceiling;
 }
 
-export function formatHostPort(saved: SavedEnvironment): string {
+export function formatHostPort(
+  saved: Pick<SavedEnvironment, "host" | "port" | "useTls">,
+): string {
   const scheme = saved.useTls ? "https" : "http";
   return `${scheme}://${formatHost(saved.host)}:${saved.port}`;
 }

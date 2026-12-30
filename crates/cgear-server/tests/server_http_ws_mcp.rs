@@ -2025,3 +2025,147 @@ async fn healthz_returns_identity_without_provider_discovery() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn patch_environment_renames_server_with_access_write_scope() {
+    let db = Database::open_in_memory().expect("open memory db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            display_name: "Initial Host".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(orchestrator.clone(), registry, addr);
+
+    let (read_only_token, admin_token) = {
+        let environment_id = state
+            .orchestrator
+            .get_or_init_environment_meta()
+            .expect("meta")
+            .environment_id;
+        let mut db = orchestrator.db().lock().expect("db lock");
+        let env = cgear_contracts::EnvironmentDescriptor {
+            environment_id,
+            name: "Initial Host".to_owned(),
+            version: "0.1.0".to_owned(),
+            protocol_version: cgear_contracts::PROTOCOL_VERSION,
+            listen_addr: addr.to_string(),
+            requires_pairing: true,
+            server_public_key: None,
+            providers: Vec::new(),
+        };
+        let ro_invite = create_invite(
+            &mut db,
+            Some("ro-client".to_owned()),
+            vec![cgear_contracts::AuthScope::OrchestrationRead],
+            RuntimeMode::ApprovalRequired,
+            300,
+        )
+        .expect("ro invite");
+        let ro_session = cgear_server::auth::exchange_invite(
+            &mut db,
+            &cgear_contracts::PairingExchangeRequest {
+                code: ro_invite.code,
+                device_label: "ro-client".to_owned(),
+                device_os: Some("linux".to_owned()),
+                device_type: Some("desktop".to_owned()),
+            },
+            env.clone(),
+        )
+        .expect("ro exchange");
+
+        let admin_invite = create_invite(
+            &mut db,
+            Some("admin-client".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("admin invite");
+        let admin_session = cgear_server::auth::exchange_invite(
+            &mut db,
+            &cgear_contracts::PairingExchangeRequest {
+                code: admin_invite.code,
+                device_label: "admin-client".to_owned(),
+                device_os: Some("linux".to_owned()),
+                device_type: Some("desktop".to_owned()),
+            },
+            env,
+        )
+        .expect("admin exchange");
+        (ro_session.access_token, admin_session.access_token)
+    };
+
+    let server = tokio::spawn(start_server(listener, state));
+
+    // Unauthenticated PATCH fails with 401.
+    let (status, _) = http_request(
+        addr,
+        "PATCH",
+        "/api/environment",
+        None,
+        Some(&json!({ "displayName": "No Auth" })),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Read-only scope fails with 403.
+    let (status, _) = http_request(
+        addr,
+        "PATCH",
+        "/api/environment",
+        Some(&read_only_token),
+        Some(&json!({ "displayName": "Forbidden" })),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Blank and overly long names fail with 400.
+    let (status, _) = http_request(
+        addr,
+        "PATCH",
+        "/api/environment",
+        Some(&admin_token),
+        Some(&json!({ "displayName": "   " })),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, _) = http_request(
+        addr,
+        "PATCH",
+        "/api/environment",
+        Some(&admin_token),
+        Some(&json!({ "displayName": "x".repeat(121) })),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Valid PATCH updates persisted name and returns updated EnvironmentDescriptor.
+    let (status, body) = http_request(
+        addr,
+        "PATCH",
+        "/api/environment",
+        Some(&admin_token),
+        Some(&json!({ "displayName": "  Studio Mac Mini  " })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let updated: Value = serde_json::from_str(&body).expect("parse updated descriptor");
+    assert_eq!(updated["name"].as_str(), Some("Studio Mac Mini"));
+
+    let (status, body) = http_request(addr, "GET", "/api/environment", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let reloaded: Value = serde_json::from_str(&body).expect("parse reloaded descriptor");
+    assert_eq!(reloaded["name"].as_str(), Some("Studio Mac Mini"));
+    assert_eq!(reloaded["environmentId"], updated["environmentId"]);
+
+    server.abort();
+    let _ = server.await;
+}

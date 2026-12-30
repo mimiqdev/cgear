@@ -136,7 +136,7 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
     expect(app.texts()).toContain("Waiting for server…");
 
     await app.press("id:open-pairing");
-    await app.waitFor("text:Paired environments");
+    await app.waitFor("text:Paired servers");
     expect(app.texts()).toContain("1 saved");
     expect(app.texts()).toContain("Reconnect");
     expect(app.texts()).toContain("Forget");

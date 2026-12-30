@@ -1332,3 +1332,129 @@ test("registry dispatches snooze, unread, tags, group, force stop, dismiss input
     globalThis.fetch = originalFetch;
   }
 });
+
+test("registry renameEnvironment syncs with server when connected and falls back locally", async () => {
+  await Storage.clear();
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ method: string; url: string; body: unknown }> = [];
+  let patchMode: "ok" | "not_found" | "fail" = "ok";
+  let currentServerName = "Initial Host";
+
+  const makeDescriptor = (name: string): EnvironmentDescriptor => ({
+    environmentId: "env-rename",
+    name,
+    version: "0.1.0",
+    protocolVersion: 1,
+    listenAddr: "127.0.0.1:7319",
+    requiresPairing: true,
+    providers: [],
+  });
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url, body });
+
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-r",
+        accessToken: "tok-r",
+        scopes: ["orchestration:read", "orchestration:operate", "access:read", "access:write"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+        environment: makeDescriptor(currentServerName),
+      });
+    }
+    if (url.endsWith("/api/environment") && method === "PATCH") {
+      if (patchMode === "not_found") {
+        return json({ error: "not_found" }, 404);
+      }
+      if (patchMode === "fail") {
+        return json({ error: "boom" }, 500);
+      }
+      currentServerName = String((body as { displayName?: string }).displayName ?? "").trim();
+      return json(makeDescriptor(currentServerName));
+    }
+    if (url.endsWith("/api/environment")) {
+      return json(makeDescriptor(currentServerName));
+    }
+    if (url.endsWith("/api/providers")) {
+      return json([]);
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return json({ code: "unauthorized", message: "nope", retryable: false }, 401);
+    }
+    return json({});
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.init();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7319,
+      useTls: false,
+      code: "PAIR-1",
+      deviceLabel: "Test",
+    });
+    const store = registry.getStore("env-rename")!;
+    await registry.getConnection("env-rename")!.supervisor.stop({ preserveStoreState: true });
+    store.connectionState.set("connected");
+
+    // 1. Connected + AccessWrite syncs with server and updates local state.
+    const synced = await registry.renameEnvironment("env-rename", "  Studio Box  ");
+    expect(synced.syncedToServer).toBe(true);
+    expect(synced.warning).toBeUndefined();
+    expect(synced.saved.displayName).toBe("Studio Box");
+    expect(registry.environments()[0]?.displayName).toBe("Studio Box");
+    expect(registry.getConnection("env-rename")?.saved.displayName).toBe("Studio Box");
+    expect(store.descriptor()?.name).toBe("Studio Box");
+    expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/api/environment"))).toBe(true);
+
+    // 2. Older server returning 404 falls back to local alias with warning.
+    patchMode = "not_found";
+    const fallback404 = await registry.renameEnvironment("env-rename", "Alias 404");
+    expect(fallback404.syncedToServer).toBe(false);
+    expect(fallback404.warning).toContain("does not support renaming");
+    expect(fallback404.saved.displayName).toBe("Alias 404");
+    expect(registry.environments()[0]?.displayName).toBe("Alias 404");
+
+    // 3. Offline server saves locally without hitting PATCH.
+    const patchCountBefore = calls.filter((c) => c.method === "PATCH").length;
+    store.connectionState.set("reconnecting");
+    const offline = await registry.renameEnvironment("env-rename", "Offline Alias");
+    expect(offline.syncedToServer).toBe(false);
+    expect(offline.warning).toContain("offline");
+    expect(offline.saved.displayName).toBe("Offline Alias");
+    expect(calls.filter((c) => c.method === "PATCH").length).toBe(patchCountBefore);
+
+    // 4. Read-only session (no access:write) saves locally without hitting PATCH.
+    store.connectionState.set("connected");
+    store.sessionScopes.set(["orchestration:read"]);
+    const readOnly = await registry.renameEnvironment("env-rename", "RO Alias");
+    expect(readOnly.syncedToServer).toBe(false);
+    expect(readOnly.warning).toContain("permission");
+    expect(readOnly.saved.displayName).toBe("RO Alias");
+    expect(calls.filter((c) => c.method === "PATCH").length).toBe(patchCountBefore);
+
+    // 5. Empty name is rejected.
+    let emptyErr: unknown = null;
+    try {
+      await registry.renameEnvironment("env-rename", "   ");
+    } catch (err) {
+      emptyErr = err;
+    }
+    expect(emptyErr instanceof Error && emptyErr.message.includes("empty")).toBe(true);
+
+    await registry.forgetEnvironment("env-rename");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

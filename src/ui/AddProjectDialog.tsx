@@ -77,6 +77,8 @@ export interface AddProjectDialogProps {
 export interface ExistingProjectEntry {
   readonly environmentId: EnvironmentId;
   readonly environmentName: string;
+  readonly environmentEndpoint: string;
+  readonly sameEnvironmentNameCount: number;
   readonly connectionState: ConnectionState;
   readonly project: ProjectShell;
   readonly pathHint: string | null;
@@ -258,18 +260,24 @@ export function findExistingProjectEntries(
   const flat: Array<{
     environmentId: EnvironmentId;
     environmentName: string;
+    environmentEndpoint: string;
     connectionState: ConnectionState;
     project: ProjectShell;
   }> = [];
   const titleCounts = new Map<string, number>();
+  const envNameCounts = new Map<string, number>();
 
   for (const entry of entries) {
+    const envNameKey = entry.saved.displayName.trim().toLowerCase();
+    envNameCounts.set(envNameKey, (envNameCounts.get(envNameKey) ?? 0) + 1);
     const connectionState = entry.store.connectionState();
+    const environmentEndpoint = formatHostPort(entry.saved);
     for (const project of entry.store.projects()) {
       if (project.archivedAt !== null) continue;
       flat.push({
         environmentId: entry.environmentId,
         environmentName: entry.saved.displayName,
+        environmentEndpoint,
         connectionState,
         project,
       });
@@ -289,7 +297,8 @@ export function findExistingProjectEntries(
     return (
       item.project.title.toLowerCase().includes(q) ||
       item.project.workspaceRoot.toLowerCase().includes(q) ||
-      item.environmentName.toLowerCase().includes(q)
+      item.environmentName.toLowerCase().includes(q) ||
+      item.environmentEndpoint.toLowerCase().includes(q)
     );
   });
 
@@ -313,6 +322,7 @@ export function findExistingProjectEntries(
       sameTitleMapByEnv.get(item.environmentId)?.get(item.project.id) ?? null;
     return {
       ...item,
+      sameEnvironmentNameCount: envNameCounts.get(item.environmentName.trim().toLowerCase()) ?? 1,
       pathHint,
       sameTitleCount,
     };
@@ -397,14 +407,14 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
       const state = connectionMeta(entry.store.connectionState()).label;
       return {
         value: entry.environmentId,
-        title: `${entry.saved.displayName} · ${state}`,
+        title: `${entry.saved.displayName} (${formatHostPort(entry.saved)}) · ${state}`,
       };
     }),
   );
   const targetEnvLabel = computed(() => {
     const current = targetEntry();
     if (current === null) return "No server";
-    return `${current.saved.displayName} · ${connectionMeta(targetConnectionState()).label}`;
+    return `${current.saved.displayName} (${formatHostPort(current.saved)}) · ${connectionMeta(targetConnectionState()).label}`;
   });
 
   const duplicatePathProject = computed(() =>
@@ -797,7 +807,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                       switchTargetEnvironment(value);
                     }
                   }}
-                  accessibilityLabel="Target environment"
+                  accessibilityLabel="Target server"
                   placeholder={targetEnvLabel()}
                 />
               </View>
@@ -1210,7 +1220,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                               classList={connectionDotClass(item().connectionState)}
                             />
                             <Text class="text-[11px] font-medium text-muted-foreground">
-                              {item().environmentName}
+                              {item().sameEnvironmentNameCount > 1
+                                ? `${item().environmentName} (${item().environmentEndpoint})`
+                                : item().environmentName}
                             </Text>
                           </View>
                           <If when={isActive()}>

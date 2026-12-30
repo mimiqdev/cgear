@@ -77,6 +77,7 @@ pub use projection::{
     OLDER_THREAD_HISTORY_POLICY, ProjectionStore, ProviderSessionRecord, RestartRecoveryState,
     ShellSnapshotData, StoredEvent, StoredOutboxEffect, THREAD_HISTORY_MAX_RAW_TURNS,
     TOOL_CALL_COMPACT_THRESHOLD_BYTES, ThreadHistoryPagePolicy, compact_tool_call_for_page,
+    default_server_display_name, sanitize_server_display_name,
 };
 pub use result_reports::is_result_recovery_run;
 pub use topic_asks::is_topic_ask_run;

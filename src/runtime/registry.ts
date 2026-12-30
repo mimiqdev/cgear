@@ -303,6 +303,7 @@ import {
   revokeAuthorizedSession as revokeAuthorizedSessionHttp,
   revokePeerLink as revokePeerLinkHttp,
   rollbackCheckpoint as rollbackCheckpointHttp,
+  RpcHttpError,
   runScheduledTaskNow as runScheduledTaskNowHttp,
   searchFileEntries as searchFileEntriesHttp,
   searchRemoteFiles as searchRemoteFilesHttp,
@@ -312,6 +313,7 @@ import {
   scanAgentSessions as scanAgentSessionsHttp,
   importAgentSessions as importAgentSessionsHttp,
   unstageVcsFile as unstageVcsFileHttp,
+  updateEnvironmentName as updateEnvironmentNameHttp,
   updateMcpServer as updateMcpServerHttp,
   updateScheduledTask as updateScheduledTaskHttp,
   updateServerSettings as updateServerSettingsHttp,
@@ -395,6 +397,7 @@ import {
   saveTheme,
   saveThemeStyle,
   setDraft as persistDraft,
+  updateEnvironmentProfile,
   type CredentialStorageCapability,
   type CredentialStore,
   type LastSelection,
@@ -1136,6 +1139,79 @@ export class ClientRegistry {
       }
       connection.supervisor.start();
       return saved;
+    });
+  }
+
+  async renameEnvironment(
+    environmentId: EnvironmentId,
+    nextName: string,
+  ): Promise<{ saved: SavedEnvironment; syncedToServer: boolean; warning?: string }> {
+    await this.init();
+    const trimmed = nextName.trim();
+    if (trimmed === "") {
+      throw new Error("Server name must not be empty.");
+    }
+    if (trimmed.length > 120) {
+      throw new Error("Server name must be 120 characters or fewer.");
+    }
+    return this.withEnvironmentLock(environmentId, async () => {
+      const connection = this.connections.get(environmentId);
+      const currentSaved =
+        connection?.saved ??
+        this.environments().find((entry) => entry.environmentId === environmentId);
+      if (currentSaved === undefined) {
+        throw new Error(`Server ${environmentId} is not saved.`);
+      }
+
+      let resolvedName = trimmed;
+      let syncedToServer = false;
+      let warning: string | undefined;
+
+      if (connection !== undefined && connection.store.connectionState() === "connected") {
+        if (!this.hasSessionScope(environmentId, "access:write")) {
+          warning = "Saved locally (this session does not have permission to rename the server).";
+        } else {
+          try {
+            const descriptor = await updateEnvironmentNameHttp(
+              buildHttpBaseUrl(targetOf(connection.saved)),
+              connection.saved.token,
+              trimmed,
+            );
+            resolvedName = descriptor.name.trim() || trimmed;
+            connection.store.setDescriptor(descriptor);
+            syncedToServer = true;
+          } catch (err) {
+            const isUnsupported =
+              err instanceof RpcHttpError && (err.status === 404 || err.status === 405);
+            warning = isUnsupported
+              ? "Saved locally (this server version does not support renaming yet)."
+              : "Saved locally (failed to update the server name remotely).";
+          }
+        }
+      } else if (connection !== undefined) {
+        warning = "Saved locally (server is offline).";
+      }
+
+      await updateEnvironmentProfile(environmentId, { displayName: resolvedName });
+      const updatedSaved: SavedEnvironment = { ...currentSaved, displayName: resolvedName };
+
+      if (connection !== undefined) {
+        this.connections.set(environmentId, {
+          ...connection,
+          saved: updatedSaved,
+        });
+        this.refreshConnectionSignals();
+      }
+      this.environments.update((environments) =>
+        environments.map((entry) =>
+          entry.environmentId === environmentId ? updatedSaved : entry,
+        ),
+      );
+      return {
+        saved: updatedSaved,
+        syncedToServer,
+        ...(warning !== undefined ? { warning } : {}),
+      };
     });
   }
 

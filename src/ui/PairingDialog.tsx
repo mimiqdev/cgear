@@ -383,7 +383,7 @@ export function PairingDialog(props: PairingDialogProps) {
     if (peerBusy()) return;
     const source = activeEnvironment();
     if (source === null) {
-      peerError.set("Select an active environment first.");
+      peerError.set("Select an active server first.");
       return;
     }
 
@@ -807,7 +807,7 @@ export function PairingDialog(props: PairingDialogProps) {
             <View class="gap-2">
               <View class="flex-row items-center justify-between gap-2 px-0.5">
                 <Text class="text-xs font-medium text-muted-foreground">
-                  Paired environments
+                  Paired servers
                 </Text>
                 <Text class="text-xs text-muted-foreground tabular-nums">
                   {`${environments().length} saved`}
@@ -854,7 +854,7 @@ export function PairingDialog(props: PairingDialogProps) {
                   <Text class="text-xs text-muted-foreground">
                     {activeEnvironment() !== null
                       ? `Connected from ${activeEnvironment()?.displayName ?? ""}`
-                      : "Select or pair an environment first."}
+                      : "Select or pair a server first."}
                   </Text>
                 </View>
                 <UiButton
@@ -1272,6 +1272,9 @@ interface EnvironmentRowProps {
 function EnvironmentRow(props: EnvironmentRowProps) {
   const busy = signal(false);
   const confirmingForget = signal(false);
+  const editing = signal(false);
+  const draftName = signal("");
+  const renaming = signal(false);
   const rowError = signal<string | null>(null);
 
   const connection = computed(() => props.registry.getConnection(props.saved().environmentId));
@@ -1292,6 +1295,52 @@ function EnvironmentRow(props: EnvironmentRowProps) {
   const reconnect = () => {
     rowError.set(null);
     props.registry.retryEnvironment(props.saved().environmentId);
+  };
+
+  const startRename = () => {
+    confirmingForget.set(false);
+    rowError.set(null);
+    draftName.set(props.saved().displayName);
+    editing.set(true);
+  };
+
+  const cancelRename = () => {
+    editing.set(false);
+    rowError.set(null);
+  };
+
+  const submitRename = async () => {
+    if (renaming()) return;
+    const trimmed = draftName().trim();
+    if (trimmed === "") {
+      rowError.set("Server name must not be empty.");
+      return;
+    }
+    if (trimmed === props.saved().displayName) {
+      editing.set(false);
+      rowError.set(null);
+      return;
+    }
+    renaming.set(true);
+    rowError.set(null);
+    try {
+      const result = await props.registry.renameEnvironment(
+        props.saved().environmentId,
+        trimmed,
+      );
+      editing.set(false);
+      if (result.warning !== undefined) {
+        toast.warning(`Renamed to ${result.saved.displayName}.`, {
+          description: result.warning,
+        });
+      } else {
+        toast.success(`Renamed server to ${result.saved.displayName}.`);
+      }
+    } catch (renameError) {
+      rowError.set(describeError(renameError));
+    } finally {
+      renaming.set(false);
+    }
   };
 
   const forget = async () => {
@@ -1317,71 +1366,135 @@ function EnvironmentRow(props: EnvironmentRowProps) {
       <View class="flex-row items-center gap-2.5">
         <View class={`size-2 shrink-0 rounded-full ${statusDotClass(meta().tone)}`} />
         <View class="flex-1 min-w-0 gap-0.5">
-          <View class="flex-row items-center gap-2">
-            <Text class="text-sm font-medium text-foreground truncate">
-              {props.saved().displayName}
-            </Text>
-            <If when={isActive()}>
-              <Badge label="Active" variant="secondary" />
-            </If>
-          </View>
-          <Text class="text-xs text-muted-foreground truncate">
-            {`${formatHostPort(props.saved())} · ${meta().label}`}
-          </Text>
-        </View>
-        <View class="flex-row items-center gap-1 shrink-0">
-          <If when={!confirmingForget()}>
-            <If when={!isActive()}>
-              <UiButton
-                size="xs"
-                variant="ghost"
-                label="Switch"
-                onPress={useEnvironment}
+          <If
+            when={editing()}
+            else={
+              <View class="flex-row items-center gap-2 min-w-0">
+                <Text class="text-sm font-medium text-foreground truncate">
+                  {props.saved().displayName}
+                </Text>
+                <If when={isActive()}>
+                  <Badge label="Active" variant="secondary" />
+                </If>
+              </View>
+            }
+          >
+            <View class="flex-row items-center gap-1.5 min-w-0">
+              <Input
+                value={draftName()}
+                onChange={({ value }) => {
+                  draftName.set(value);
+                  rowError.set(null);
+                }}
+                onSubmit={() => void submitRename()}
+                placeholder="Server name"
+                accessibilityLabel={`New name for ${props.saved().displayName}`}
+                testID={`pairing-env-rename-input-${props.saved().environmentId}`}
+                class="h-7 flex-1 min-w-0 text-xs"
               />
-            </If>
-            <If
-              when={connectionState() === "auth_error"}
-              else={
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Reconnect"
-                  onPress={reconnect}
-                />
-              }
-            >
               <UiButton
                 size="xs"
                 variant="primary"
-                label="Re-pair"
-                onPress={props.onRePair}
+                label={renaming() ? "Saving…" : "Save"}
+                disabled={renaming()}
+                onPress={() => void submitRename()}
+                testID={`pairing-env-rename-save-${props.saved().environmentId}`}
+              />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Cancel"
+                disabled={renaming()}
+                onPress={cancelRename}
+                testID={`pairing-env-rename-cancel-${props.saved().environmentId}`}
+              />
+            </View>
+          </If>
+          <View class="flex-row items-center gap-1.5 min-w-0">
+            <Text class="font-mono text-xs text-muted-foreground truncate select-text">
+              {formatHostPort(props.saved())}
+            </Text>
+            <Text class="shrink-0 text-xs text-muted-foreground">·</Text>
+            <Text
+              class="shrink-0 text-xs"
+              classList={{
+                "text-emerald-700 dark:text-emerald-400": meta().tone === "success",
+                "text-amber-700 dark:text-amber-300": meta().tone === "warning",
+                "text-destructive": meta().tone === "danger",
+                "text-muted-foreground":
+                  meta().tone !== "success" &&
+                  meta().tone !== "warning" &&
+                  meta().tone !== "danger",
+              }}
+            >
+              {meta().label}
+            </Text>
+          </View>
+        </View>
+        <If when={!editing()}>
+          <View class="flex-row items-center gap-1 shrink-0">
+            <If when={!confirmingForget()}>
+              <If when={!isActive()}>
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Switch"
+                  onPress={useEnvironment}
+                />
+              </If>
+              <UiIconButton
+                icon="pencil"
+                size="xs"
+                accessibilityLabel={`Rename ${props.saved().displayName}`}
+                disabled={busy()}
+                onPress={startRename}
+                testID={`pairing-env-rename-${props.saved().environmentId}`}
+              />
+              <If
+                when={connectionState() === "auth_error"}
+                else={
+                  <UiButton
+                    size="xs"
+                    variant="ghost"
+                    label="Reconnect"
+                    onPress={reconnect}
+                  />
+                }
+              >
+                <UiButton
+                  size="xs"
+                  variant="primary"
+                  label="Re-pair"
+                  onPress={props.onRePair}
+                />
+              </If>
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label={busy() ? "Forgetting…" : "Forget"}
+                disabled={busy()}
+                onPress={() => confirmingForget.set(true)}
+                testID={`pairing-env-forget-${props.saved().environmentId}`}
+                class="hover:text-red-600 dark:hover:text-red-400"
               />
             </If>
-            <UiButton
-              size="xs"
-              variant="ghost"
-              label={busy() ? "Forgetting…" : "Forget"}
-              disabled={busy()}
-              onPress={() => confirmingForget.set(true)}
-              class="hover:text-red-600 dark:hover:text-red-400"
-            />
-          </If>
-          <If when={confirmingForget()}>
-            <UiButton
-              size="xs"
-              variant="danger"
-              label="Confirm forget"
-              disabled={busy()}
-              onPress={() => void forget()}
-            />
-            <UiButton
-              size="xs"
-              variant="ghost"
-              label="Cancel"
-              onPress={() => confirmingForget.set(false)}
-            />
-          </If>
-        </View>
+            <If when={confirmingForget()}>
+              <UiButton
+                size="xs"
+                variant="danger"
+                label="Confirm forget"
+                disabled={busy()}
+                onPress={() => void forget()}
+              />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Cancel"
+                onPress={() => confirmingForget.set(false)}
+              />
+            </If>
+          </View>
+        </If>
       </View>
 
       <If when={lastError()}>

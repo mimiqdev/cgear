@@ -637,6 +637,35 @@ async fn get_environment(State(state): State<AppState>) -> ApiResult<Environment
     Ok(Json(environment_descriptor(&state).await?))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateEnvironmentRequest {
+    display_name: String,
+}
+
+async fn patch_environment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateEnvironmentRequest>, JsonRejection>,
+) -> ApiResult<EnvironmentDescriptor> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let trimmed = req.display_name.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("`displayName` must not be empty."));
+    }
+    if trimmed.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "`displayName` must be 120 characters or fewer.",
+        ));
+    }
+    state
+        .orchestrator
+        .set_environment_display_name(trimmed)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(environment_descriptor(&state).await?))
+}
+
 async fn post_pairing_exchange(
     State(state): State<AppState>,
     payload: Result<Json<serde_json::Value>, JsonRejection>,
@@ -2397,7 +2426,7 @@ async fn get_environment_endpoints(
 
 fn build_inner_router(state: AppState) -> Router {
     Router::new()
-        .route("/api/environment", get(get_environment))
+        .route("/api/environment", get(get_environment).patch(patch_environment))
         .route("/api/environment/endpoints", get(get_environment_endpoints))
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route(
