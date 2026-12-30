@@ -33,6 +33,28 @@ export interface MultiMachineSaveResult {
   readonly total: number;
 }
 
+export function createSettingsWriteQueue() {
+  let queue: Promise<void> = Promise.resolve();
+  return (task: () => Promise<void>): Promise<void> => {
+    const next = queue.then(task, task);
+    queue = next;
+    return next;
+  };
+}
+
+export async function resolveEnvironmentSettingsBaseline(params: {
+  registry: Pick<ClientRegistry, "getServerSettings">;
+  environmentId: EnvironmentId;
+  settingsByEnv: Readonly<Record<string, ServerSettings | null>>;
+  activeBaseline: ServerSettings;
+  isActiveEnvironment: boolean;
+}): Promise<ServerSettings> {
+  const cached = params.settingsByEnv[params.environmentId];
+  if (cached) return cached;
+  if (params.isActiveEnvironment) return params.activeBaseline;
+  return params.registry.getServerSettings(params.environmentId);
+}
+
 export async function saveSettingsPatchAcrossMachines(params: {
   registry: Pick<ClientRegistry, "getServerSettings" | "saveServerSettings">;
   targets: readonly EnvironmentId[];

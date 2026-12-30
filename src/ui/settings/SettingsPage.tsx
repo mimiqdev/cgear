@@ -115,7 +115,9 @@ import { ProvidersSection } from "./ProvidersSection";
 import { ServersAccessSection } from "./ServersAccessSection";
 import {
   DEFAULT_SERVER_SETTINGS,
+  createSettingsWriteQueue,
   normalizeOptionalString,
+  resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
   saveSettingsPatchOnEnvironment,
   shouldApplySettingsSaveToForm,
@@ -392,11 +394,19 @@ export function SettingsPage(props: SettingsPageProps) {
   let allSettingsGeneration = 0;
   let lastLoadKey = "";
   let lastAllSettingsKey = "";
-  let settingsWriteQueue: Promise<void> = Promise.resolve();
+  const enqueueSettingsWrite = createSettingsWriteQueue();
   let generalSaveSeq = 0;
   let instructionsSaveSeq = 0;
   let pathsSaveSeq = 0;
   let themeSeq = 0;
+
+  const resetPendingSettingsSaves = () => {
+    generalSaveSeq += 1;
+    instructionsSaveSeq += 1;
+    pathsSaveSeq += 1;
+    instructionsSaving.set(false);
+    pathsSaving.set(false);
+  };
 
   const applySettingsToForm = (loaded: ServerSettings) => {
     settingsBase.set(loaded);
@@ -537,11 +547,7 @@ export function SettingsPage(props: SettingsPageProps) {
     if (key === lastLoadKey) return;
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
-    generalSaveSeq += 1;
-    instructionsSaveSeq += 1;
-    pathsSaveSeq += 1;
-    instructionsSaving.set(false);
-    pathsSaving.set(false);
+    resetPendingSettingsSaves();
     scheduledTasks.editingId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -930,10 +936,6 @@ export function SettingsPage(props: SettingsPageProps) {
     }, 1600);
   };
 
-  const enqueueSettingsWrite = (task: () => Promise<void>): void => {
-    settingsWriteQueue = settingsWriteQueue.then(task, task);
-  };
-
   const focusThemeTileIfAppearance = () => {
     if (section() !== "appearance") return;
     setTimeout(() => {
@@ -1006,38 +1008,24 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   };
 
-  const saveGeneralDefaults = (patch?: Partial<ServerSettings>) => {
+  const saveGeneralDefaults = (patch: Partial<ServerSettings>) => {
     const allMode = isAllMachinesEffective();
     const envId = activeEnvironmentId();
     if (!allMode && envId === null) return;
     const gen = loadGeneration;
     const seq = ++generalSaveSeq;
     const sameEnvironment = () => isSameEnvironment(gen, envId);
-    const defaultsSnapshot: Partial<ServerSettings> = {
-      defaultRuntimeMode: defaultRuntimeMode(),
-      defaultWorkspaceMode: defaultWorkspaceMode(),
-      autoTitleEnabled: autoTitleEnabled(),
-      keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
-      continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
-      allowPeerClientPairing: allowPeerClientPairing(),
-      automaticGitFetchInterval: fetchMs(),
-      autoCompactThresholdTokens: autoCompactThresholdTokens(),
-      autoCompactIdleMinutes: autoCompactIdleMinutes(),
-    };
-    const baseSnapshot = settingsBase();
     const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
-    const allMap = allMode ? settingsByEnv() : {};
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
-      if (seq !== generalSaveSeq) return;
-      if (allMode && patch !== undefined) {
+      if (allMode) {
         if (allTargets.length === 0) return;
         const result = await saveSettingsPatchAcrossMachines({
           registry: props.registry,
           targets: allTargets,
-          baselineByEnv: allMap,
+          baselineByEnv: settingsByEnv(),
           patch,
         });
         recordMultiMachineSettings(gen, result.savedByEnv);
@@ -1052,13 +1040,20 @@ export function SettingsPage(props: SettingsPageProps) {
         }
         return;
       }
-      if (envId === null || !sameEnvironment()) return;
+      if (envId === null) return;
       try {
+        const baseline = await resolveEnvironmentSettingsBaseline({
+          registry: props.registry,
+          environmentId: envId,
+          settingsByEnv: settingsByEnv(),
+          activeBaseline: settingsBase(),
+          isActiveEnvironment: sameEnvironment(),
+        });
         const saved = await saveSettingsPatchOnEnvironment({
           registry: props.registry,
           environmentId: envId,
-          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
-          patch: defaultsSnapshot,
+          baseline,
+          patch,
         });
         settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (!sameEnvironment()) return;
@@ -1097,10 +1092,10 @@ export function SettingsPage(props: SettingsPageProps) {
     const gen = loadGeneration;
     const seq = ++instructionsSaveSeq;
     const sameEnvironment = () => isSameEnvironment(gen, envId);
-    const normalized = normalizeOptionalString(customInstructions());
-    const baseSnapshot = settingsBase();
+    const patch: Partial<ServerSettings> = {
+      customInstructions: normalizeOptionalString(customInstructions()),
+    };
     const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
-    const allMap = allMode ? settingsByEnv() : {};
     instructionsSaving.set(true);
     generalError.set(null);
     generalSuccess.set(null);
@@ -1111,8 +1106,8 @@ export function SettingsPage(props: SettingsPageProps) {
           const result = await saveSettingsPatchAcrossMachines({
             registry: props.registry,
             targets: allTargets,
-            baselineByEnv: allMap,
-            patch: { customInstructions: normalized },
+            baselineByEnv: settingsByEnv(),
+            patch,
           });
           recordMultiMachineSettings(gen, result.savedByEnv, (saved) => {
             if (seq === instructionsSaveSeq) {
@@ -1132,11 +1127,18 @@ export function SettingsPage(props: SettingsPageProps) {
           return;
         }
         if (envId === null) return;
+        const baseline = await resolveEnvironmentSettingsBaseline({
+          registry: props.registry,
+          environmentId: envId,
+          settingsByEnv: settingsByEnv(),
+          activeBaseline: settingsBase(),
+          isActiveEnvironment: sameEnvironment(),
+        });
         const saved = await saveSettingsPatchOnEnvironment({
           registry: props.registry,
           environmentId: envId,
-          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
-          patch: { customInstructions: normalized },
+          baseline,
+          patch,
         });
         settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (!sameEnvironment()) return;
@@ -1202,8 +1204,7 @@ export function SettingsPage(props: SettingsPageProps) {
     const gen = loadGeneration;
     const seq = ++pathsSaveSeq;
     const sameEnvironment = () => isSameEnvironment(gen, envId);
-    const baseSnapshot = settingsBase();
-    const pathsSnapshot: Partial<ServerSettings> = {
+    const patch: Partial<ServerSettings> = {
       piBin: normalizeOptionalString(piBin()),
       codexBin: normalizeOptionalString(codexBin()),
       agyBin: normalizeOptionalString(agyBin()),
@@ -1215,11 +1216,18 @@ export function SettingsPage(props: SettingsPageProps) {
     clearSavedPill();
     enqueueSettingsWrite(async () => {
       try {
+        const baseline = await resolveEnvironmentSettingsBaseline({
+          registry: props.registry,
+          environmentId: envId,
+          settingsByEnv: settingsByEnv(),
+          activeBaseline: settingsBase(),
+          isActiveEnvironment: sameEnvironment(),
+        });
         const saved = await saveSettingsPatchOnEnvironment({
           registry: props.registry,
           environmentId: envId,
-          baseline: sameEnvironment() ? settingsBase() : (settingsByEnv()[envId] ?? baseSnapshot),
-          patch: pathsSnapshot,
+          baseline,
+          patch,
         });
         settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (!sameEnvironment()) return;
@@ -1456,7 +1464,10 @@ export function SettingsPage(props: SettingsPageProps) {
             onControlRef={registerControlRef}
             onRetryLoadSettings={() => {
               const envId = activeEnvironmentId();
-              if (envId !== null) void loadSettings(envId, ++loadGeneration);
+              if (envId !== null) {
+                resetPendingSettingsSaves();
+                void loadSettings(envId, ++loadGeneration);
+              }
             }}
             onChangeRuntimeMode={(mode) => {
               defaultRuntimeMode.set(mode);

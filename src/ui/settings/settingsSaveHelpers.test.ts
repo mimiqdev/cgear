@@ -3,6 +3,8 @@ import { describe, expect, test } from "nsh/test";
 import type { EnvironmentId, ServerSettings } from "../../contracts";
 import {
   DEFAULT_SERVER_SETTINGS,
+  createSettingsWriteQueue,
+  resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
   saveSettingsPatchOnEnvironment,
   shouldApplySettingsSaveToForm,
@@ -91,5 +93,145 @@ describe("settingsSaveHelpers", () => {
     expect(result.savedByEnv[0]!.saved.codexBin).toBe("/usr/local/bin/codex");
     expect(result.savedByEnv[0]!.saved.customInstructions).toBe("shared");
     expect(result.failures).toHaveLength(1);
+  });
+
+  test("preserves both fields across back-to-back queued single-env saves", async () => {
+    const enqueue = createSettingsWriteQueue();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true, customInstructions: null },
+    };
+    let settingsBase: ServerSettings = settingsByEnv[ENV_A]!;
+    const remoteState = new Map<EnvironmentId, ServerSettings>([[ENV_A, settingsBase]]);
+    const registry = {
+      getServerSettings: async (envId: EnvironmentId) => remoteState.get(envId)!,
+      saveServerSettings: async (envId: EnvironmentId, settings: ServerSettings) => {
+        await Promise.resolve();
+        remoteState.set(envId, settings);
+        return settings;
+      },
+    };
+
+    const first = enqueue(async () => {
+      const baseline = await resolveEnvironmentSettingsBaseline({
+        registry,
+        environmentId: ENV_A,
+        settingsByEnv,
+        activeBaseline: settingsBase,
+        isActiveEnvironment: true,
+      });
+      const saved = await saveSettingsPatchOnEnvironment({
+        registry,
+        environmentId: ENV_A,
+        baseline,
+        patch: { autoTitleEnabled: false },
+      });
+      settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      settingsBase = saved;
+    });
+
+    const second = enqueue(async () => {
+      const baseline = await resolveEnvironmentSettingsBaseline({
+        registry,
+        environmentId: ENV_A,
+        settingsByEnv,
+        activeBaseline: settingsBase,
+        isActiveEnvironment: true,
+      });
+      const saved = await saveSettingsPatchOnEnvironment({
+        registry,
+        environmentId: ENV_A,
+        baseline,
+        patch: { customInstructions: "Keep replies concise." },
+      });
+      settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      settingsBase = saved;
+    });
+
+    await Promise.all([first, second]);
+
+    expect(remoteState.get(ENV_A)!.autoTitleEnabled).toBe(false);
+    expect(remoteState.get(ENV_A)!.customInstructions).toBe("Keep replies concise.");
+  });
+
+  test("preserves both fields across back-to-back queued multi-machine saves", async () => {
+    const enqueue = createSettingsWriteQueue();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true, customInstructions: "old-a" },
+      [ENV_B]: { ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true, customInstructions: "old-b" },
+    };
+    const remoteState = new Map<EnvironmentId, ServerSettings>([
+      [ENV_A, settingsByEnv[ENV_A]!],
+      [ENV_B, settingsByEnv[ENV_B]!],
+    ]);
+    const registry = {
+      getServerSettings: async (envId: EnvironmentId) => remoteState.get(envId)!,
+      saveServerSettings: async (envId: EnvironmentId, settings: ServerSettings) => {
+        await Promise.resolve();
+        remoteState.set(envId, settings);
+        return settings;
+      },
+    };
+
+    const queuePatch = (patch: Partial<ServerSettings>) =>
+      enqueue(async () => {
+        const result = await saveSettingsPatchAcrossMachines({
+          registry,
+          targets: [ENV_A, ENV_B],
+          baselineByEnv: settingsByEnv,
+          patch,
+        });
+        const next = { ...settingsByEnv };
+        for (const entry of result.savedByEnv) next[entry.targetId] = entry.saved;
+        settingsByEnv = next;
+      });
+
+    await Promise.all([
+      queuePatch({ autoTitleEnabled: false }),
+      queuePatch({ customInstructions: "shared-instructions" }),
+    ]);
+
+    expect(remoteState.get(ENV_A)!.autoTitleEnabled).toBe(false);
+    expect(remoteState.get(ENV_A)!.customInstructions).toBe("shared-instructions");
+    expect(remoteState.get(ENV_B)!.autoTitleEnabled).toBe(false);
+    expect(remoteState.get(ENV_B)!.customInstructions).toBe("shared-instructions");
+  });
+
+  test("reads target environment cache rather than active baseline after switching servers", async () => {
+    const savedA: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoTitleEnabled: false,
+      piBin: "/opt/pi-a",
+    };
+    const activeB: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      autoTitleEnabled: true,
+      piBin: "/opt/pi-b",
+    };
+
+    const resolved = await resolveEnvironmentSettingsBaseline({
+      registry: {
+        getServerSettings: async () => {
+          throw new Error("should not fetch when cached");
+        },
+      },
+      environmentId: ENV_A,
+      settingsByEnv: { [ENV_A]: savedA, [ENV_B]: activeB },
+      activeBaseline: activeB,
+      isActiveEnvironment: false,
+    });
+
+    expect(resolved).toEqual(savedA);
+
+    const fetched = await resolveEnvironmentSettingsBaseline({
+      registry: {
+        getServerSettings: async () => savedA,
+      },
+      environmentId: ENV_A,
+      settingsByEnv: { [ENV_B]: activeB },
+      activeBaseline: activeB,
+      isActiveEnvironment: false,
+    });
+
+    expect(fetched).toEqual(savedA);
   });
 });
