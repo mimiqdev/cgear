@@ -2691,21 +2691,41 @@ export interface AdvertisedEndpointsResponse {
   endpoints: AdvertisedEndpoint[];
 }
 
+export type UpdateChannel = "stable" | "nightly";
+
 export interface ServerUpdateStatus {
+  channel: UpdateChannel;
   currentVersion: string;
+  currentCommitSha?: string | null;
   latestVersion?: string | null;
+  latestCommitSha?: string | null;
   updateAvailable: boolean;
+  releaseUrl?: string | null;
+  publishedAt?: string | null;
   canSelfRestart: boolean;
   target: string;
 }
 
 export interface ServerUpdateRequest {
   version?: string;
+  channel?: UpdateChannel;
+  restart?: boolean;
+}
+
+export interface ServerUpdateChannelRequest {
+  channel: UpdateChannel;
+}
+
+export interface ServerUpdateChannelResponse {
+  channel: UpdateChannel;
 }
 
 export interface ServerUpdateResponse {
+  channel: UpdateChannel;
   previousVersion: string;
+  previousCommitSha?: string | null;
   targetVersion: string;
+  targetCommitSha?: string | null;
   updated: boolean;
   restarting: boolean;
 }

@@ -2,14 +2,17 @@ import { describe, expect, test } from "nsh/test";
 
 import {
   DEFAULT_SERVER_UPDATE_COMMAND,
+  NIGHTLY_SERVER_UPDATE_COMMAND,
   compareSemver,
   deriveServerUpdatePresentation,
+  formatShortSha,
   formatVersionTag,
+  formatVersionWithSha,
   isVersionOutdated,
   parseSemver,
 } from "./serverUpdateLogic";
 
-describe("serverUpdateLogic semver helpers", () => {
+describe("serverUpdateLogic semver and sha helpers", () => {
   test("parses valid semver strings and rejects malformed inputs", () => {
     expect(parseSemver("0.1.0")).toEqual({ major: 0, minor: 1, patch: 0, pre: [] });
     expect(parseSemver("v1.2.3-rc.1+build.4")).toEqual({
@@ -38,11 +41,20 @@ describe("serverUpdateLogic semver helpers", () => {
     expect(isVersionOutdated("0.2.1", "0.2.0")).toBe(false);
   });
 
-  test("formats version tags cleanly", () => {
+  test("formats version tags and short commit SHAs cleanly", () => {
     expect(formatVersionTag("0.1.0")).toBe("v0.1.0");
     expect(formatVersionTag("v0.2.0")).toBe("v0.2.0");
     expect(formatVersionTag(null)).toBe("unknown");
     expect(formatVersionTag("")).toBe("unknown");
+
+    expect(formatShortSha("CD85DC8AABBCC")).toBe("cd85dc8");
+    expect(formatShortSha("unknown")).toBeNull();
+    expect(formatShortSha("abc")).toBeNull();
+    expect(formatShortSha(null)).toBeNull();
+
+    expect(formatVersionWithSha("0.1.0", "cd85dc8", "stable")).toBe("v0.1.0");
+    expect(formatVersionWithSha("0.1.0", "cd85dc8", "nightly")).toBe("v0.1.0 (cd85dc8)");
+    expect(formatVersionWithSha("0.1.0", null, "nightly")).toBe("v0.1.0");
   });
 });
 
@@ -55,6 +67,7 @@ describe("deriveServerUpdatePresentation", () => {
       maxRuntimeMode: "full-access",
       phase: "idle",
     });
+    expect(view.channel).toBe("stable");
     expect(view.isOutdatedVsClient).toBe(true);
     expect(view.updateAvailable).toBe(true);
     expect(view.targetVersion).toBe("0.2.0");
@@ -67,6 +80,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.1.0",
       clientVersion: "0.1.0",
       status: {
+        channel: "stable",
         currentVersion: "0.1.0",
         latestVersion: "0.2.0",
         updateAvailable: true,
@@ -86,6 +100,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.1.0",
       clientVersion: "0.1.0",
       status: {
+        channel: "stable",
         currentVersion: "0.1.0",
         latestVersion: "0.2.0",
         updateAvailable: true,
@@ -103,6 +118,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.1.0",
       clientVersion: "0.1.0",
       status: {
+        channel: "stable",
         currentVersion: "0.1.0",
         latestVersion: "0.2.0",
         updateAvailable: true,
@@ -121,6 +137,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.2.0",
       clientVersion: "0.2.0",
       status: {
+        channel: "stable",
         currentVersion: "0.2.0",
         latestVersion: "0.2.0",
         updateAvailable: false,
@@ -141,6 +158,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.1.0",
       clientVersion: "0.2.0",
       status: {
+        channel: "stable",
         currentVersion: "0.1.0",
         latestVersion: "0.1.0",
         updateAvailable: false,
@@ -161,6 +179,7 @@ describe("deriveServerUpdatePresentation", () => {
       serverVersion: "0.1.0",
       clientVersion: "0.1.0",
       status: {
+        channel: "stable",
         currentVersion: "0.1.0",
         latestVersion: "v0.1.0",
         updateAvailable: true,
@@ -172,5 +191,72 @@ describe("deriveServerUpdatePresentation", () => {
     });
     expect(view.updateAvailable).toBe(true);
     expect(view.noticeText).toBe("Server update available (v0.1.0)");
+  });
+
+  test("formats nightly update availability by commit SHA", () => {
+    const available = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      clientVersion: "0.1.0",
+      status: {
+        channel: "nightly",
+        currentVersion: "0.1.0",
+        currentCommitSha: "cd85dc8",
+        latestVersion: "0.1.0",
+        latestCommitSha: "58798a7",
+        updateAvailable: true,
+        canSelfRestart: true,
+        target: "linux-x86_64",
+      },
+      maxRuntimeMode: "full-access",
+      phase: "idle",
+    });
+    expect(available.channel).toBe("nightly");
+    expect(available.currentVersionLabel).toBe("v0.1.0 (cd85dc8)");
+    expect(available.updateAvailable).toBe(true);
+    expect(available.canRemoteUpdate).toBe(true);
+    expect(available.noticeText).toBe("Update available: cd85dc8 → 58798a7");
+    expect(available.cliCommand).toBe(NIGHTLY_SERVER_UPDATE_COMMAND);
+
+    const upToDate = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      clientVersion: "0.1.0",
+      status: {
+        channel: "nightly",
+        currentVersion: "0.1.0",
+        currentCommitSha: "58798a7",
+        latestVersion: "0.1.0",
+        latestCommitSha: "58798a7",
+        updateAvailable: false,
+        canSelfRestart: true,
+        target: "linux-x86_64",
+      },
+      maxRuntimeMode: "full-access",
+      phase: "idle",
+    });
+    expect(upToDate.updateAvailable).toBe(false);
+    expect(upToDate.noticeText).toBe("Up to date (v0.1.0 (58798a7))");
+  });
+
+  test("ignores stale status from previous channel while switching", () => {
+    const switching = deriveServerUpdatePresentation({
+      serverVersion: "0.1.0",
+      clientVersion: "0.1.0",
+      selectedChannel: "nightly",
+      status: {
+        channel: "stable",
+        currentVersion: "0.1.0",
+        latestVersion: "0.2.0",
+        updateAvailable: true,
+        canSelfRestart: true,
+        target: "linux-x86_64",
+      },
+      maxRuntimeMode: "full-access",
+      phase: "checking",
+    });
+    expect(switching.channel).toBe("nightly");
+    expect(switching.updateAvailable).toBe(false);
+    expect(switching.canRemoteUpdate).toBe(false);
+    expect(switching.noticeText).toBeNull();
+    expect(switching.cliCommand).toBe(NIGHTLY_SERVER_UPDATE_COMMAND);
   });
 });

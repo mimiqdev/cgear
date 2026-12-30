@@ -98,9 +98,11 @@ import type {
   ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   SecretRequestRespondRequest,
+  ServerUpdateChannelResponse,
   ServerUpdateRequest,
   ServerUpdateResponse,
   ServerUpdateStatus,
+  UpdateChannel,
   SecretRequestRespondResponse,
   ServerSettings,
   SessionId,
@@ -216,6 +218,7 @@ import {
   exchangePairingCode,
   fetchAdvertisedEndpoints as fetchAdvertisedEndpointsHttp,
   fetchServerUpdateStatus as fetchServerUpdateStatusHttp,
+  setServerUpdateChannel as setServerUpdateChannelHttp,
   triggerServerUpdate as triggerServerUpdateHttp,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
@@ -4031,11 +4034,25 @@ export class ClientRegistry {
 
   async fetchServerUpdateStatus(
     environmentId: EnvironmentId,
+    channel?: UpdateChannel,
   ): Promise<ServerUpdateStatus> {
     const connection = this.requireConnection(environmentId);
     return fetchServerUpdateStatusHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
+      channel,
+    );
+  }
+
+  async setServerUpdateChannel(
+    environmentId: EnvironmentId,
+    channel: UpdateChannel,
+  ): Promise<ServerUpdateChannelResponse> {
+    const connection = this.requireConnection(environmentId);
+    return setServerUpdateChannelHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      channel,
     );
   }
 

@@ -118,9 +118,11 @@ import type {
   SecretRequestRespondRequest,
   SecretRequestRespondResponse,
   ServerSettings,
+  ServerUpdateChannelResponse,
   ServerUpdateRequest,
   ServerUpdateResponse,
   ServerUpdateStatus,
+  UpdateChannel,
   SessionId,
   ShellStreamMessage,
   StorageCleanupReport,
@@ -3254,13 +3256,29 @@ const SERVER_UPDATE_INSTALL_TIMEOUT_MS = 240_000;
 export async function fetchServerUpdateStatus(
   baseUrl: string,
   token: string,
+  channel?: UpdateChannel,
 ): Promise<ServerUpdateStatus> {
+  const path = channel
+    ? `/api/server/update?channel=${encodeURIComponent(channel)}`
+    : "/api/server/update";
   const payload = await requestJson<unknown>(
-    joinUrl(baseUrl, "/api/server/update"),
+    joinUrl(baseUrl, path),
     getInit(token),
     SERVER_UPDATE_CHECK_TIMEOUT_MS,
   );
   return expectRecord<ServerUpdateStatus>(payload, "server update status");
+}
+
+export async function setServerUpdateChannel(
+  baseUrl: string,
+  token: string,
+  channel: UpdateChannel,
+): Promise<ServerUpdateChannelResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/server/update/channel"),
+    putJsonInit(token, { channel }),
+  );
+  return expectRecord<ServerUpdateChannelResponse>(payload, "server update channel");
 }
 
 export async function triggerServerUpdate(

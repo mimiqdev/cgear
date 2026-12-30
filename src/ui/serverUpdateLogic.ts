@@ -1,6 +1,7 @@
-import type { RuntimeMode, ServerUpdateStatus } from "../contracts";
+import type { RuntimeMode, ServerUpdateStatus, UpdateChannel } from "../contracts";
 
 export const DEFAULT_SERVER_UPDATE_COMMAND = "cgear update";
+export const NIGHTLY_SERVER_UPDATE_COMMAND = "cgear update --channel nightly";
 
 interface ParsedSemver {
   readonly major: number;
@@ -95,6 +96,33 @@ export function formatVersionTag(raw: string | null | undefined): string {
   return trimmed.startsWith("v") || trimmed.startsWith("V") ? trimmed : `v${trimmed}`;
 }
 
+/** Normalizes a git SHA to a lowercase 7-character short string, or `null` when unavailable. */
+export function formatShortSha(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "" || trimmed === "unknown") return null;
+  if (trimmed.length < 7 || !/^[0-9a-f]+$/.test(trimmed)) return null;
+  return trimmed.slice(0, 7);
+}
+
+/** Formats version with optional short commit SHA when running on the `nightly` channel. */
+export function formatVersionWithSha(
+  version: string | null | undefined,
+  commitSha: string | null | undefined,
+  channel: UpdateChannel,
+): string {
+  const tag = formatVersionTag(version);
+  if (channel !== "nightly") return tag;
+  const short = formatShortSha(commitSha);
+  return short !== null ? `${tag} (${short})` : tag;
+}
+
+export function updateCliCommandForChannel(channel: UpdateChannel): string {
+  return channel === "nightly"
+    ? NIGHTLY_SERVER_UPDATE_COMMAND
+    : DEFAULT_SERVER_UPDATE_COMMAND;
+}
+
 export type ServerUpdatePhase =
   | "idle"
   | "checking"
@@ -107,13 +135,17 @@ export interface ServerUpdateUiSnapshot {
   readonly serverVersion: string | null;
   readonly clientVersion: string;
   readonly status: ServerUpdateStatus | null;
+  readonly selectedChannel?: UpdateChannel;
   readonly maxRuntimeMode: RuntimeMode | null;
   readonly phase: ServerUpdatePhase;
 }
 
 export interface ServerUpdatePresentation {
+  readonly channel: UpdateChannel;
   readonly currentVersionLabel: string;
+  readonly currentCommitSha: string | null;
   readonly targetVersion: string | null;
+  readonly latestCommitSha: string | null;
   readonly updateAvailable: boolean;
   readonly isOutdatedVsClient: boolean;
   readonly canRemoteUpdate: boolean;
@@ -125,43 +157,69 @@ export interface ServerUpdatePresentation {
 export function deriveServerUpdatePresentation(
   input: ServerUpdateUiSnapshot,
 ): ServerUpdatePresentation {
+  const channel: UpdateChannel =
+    input.selectedChannel ?? input.status?.channel ?? "stable";
   const currentVersion = input.status?.currentVersion ?? input.serverVersion;
-  const currentVersionLabel = formatVersionTag(currentVersion);
-  const isOutdatedVsClient = isVersionOutdated(currentVersion, input.clientVersion);
-  const remoteAvailable = input.status?.updateAvailable === true;
-  // Once the server has returned an explicit update check, trust it instead of
-  // letting the passive client-vs-server heuristic override it or emit `vX → vX`.
-  const updateAvailable = input.status !== null ? remoteAvailable : isOutdatedVsClient;
-  const targetVersion =
-    input.status !== null
-      ? input.status.latestVersion?.trim() || null
-      : isOutdatedVsClient
-        ? input.clientVersion
-        : null;
+  const currentCommitSha = formatShortSha(input.status?.currentCommitSha);
+  const latestCommitSha = formatShortSha(input.status?.latestCommitSha);
+  const currentVersionLabel = formatVersionWithSha(
+    currentVersion,
+    currentCommitSha,
+    channel,
+  );
+  const isOutdatedVsClient =
+    channel === "stable" && isVersionOutdated(currentVersion, input.clientVersion);
+  const statusMatchesChannel =
+    input.status !== null && input.status.channel === channel;
+  const remoteAvailable = statusMatchesChannel && input.status.updateAvailable === true;
+  // Once the server has returned an explicit update check for the active channel,
+  // trust it instead of letting the passive client-vs-server heuristic override it.
+  const updateAvailable = statusMatchesChannel ? remoteAvailable : isOutdatedVsClient;
+  const targetVersion = statusMatchesChannel
+    ? input.status.latestVersion?.trim() || null
+    : isOutdatedVsClient
+      ? input.clientVersion
+      : null;
   const hasPermission = input.maxRuntimeMode === "full-access";
-  const canSelfRestart = input.status?.canSelfRestart === true;
+  const canSelfRestart = statusMatchesChannel && input.status.canSelfRestart === true;
   const canRemoteUpdate = remoteAvailable && hasPermission && canSelfRestart;
-  const showCliFallback = updateAvailable && (!hasPermission || (input.status !== null && !canSelfRestart));
+  const showCliFallback =
+    updateAvailable && (!hasPermission || (statusMatchesChannel && !canSelfRestart));
 
   let noticeText: string | null = null;
   if (updateAvailable) {
-    if (targetVersion !== null && compareSemver(currentVersion, targetVersion) !== 0) {
+    if (channel === "nightly") {
+      if (
+        currentCommitSha !== null &&
+        latestCommitSha !== null &&
+        currentCommitSha !== latestCommitSha
+      ) {
+        noticeText = `Update available: ${currentCommitSha} → ${latestCommitSha}`;
+      } else if (latestCommitSha !== null) {
+        noticeText = `Update available: ${currentVersionLabel} → ${latestCommitSha}`;
+      } else {
+        noticeText = `Nightly update available (${currentVersionLabel})`;
+      }
+    } else if (targetVersion !== null && compareSemver(currentVersion, targetVersion) !== 0) {
       noticeText = `Update available: ${currentVersionLabel} → ${formatVersionTag(targetVersion)}`;
     } else {
       noticeText = `Server update available (${currentVersionLabel})`;
     }
-  } else if (input.status !== null) {
+  } else if (statusMatchesChannel) {
     noticeText = `Up to date (${currentVersionLabel})`;
   }
 
   return {
+    channel,
     currentVersionLabel,
+    currentCommitSha,
     targetVersion,
+    latestCommitSha,
     updateAvailable,
     isOutdatedVsClient,
     canRemoteUpdate,
     showCliFallback,
     noticeText,
-    cliCommand: DEFAULT_SERVER_UPDATE_COMMAND,
+    cliCommand: updateCliCommandForChannel(channel),
   };
 }

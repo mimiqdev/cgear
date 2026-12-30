@@ -10,11 +10,13 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+pub use cgear_contracts::UpdateChannel;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/mimiqdev/cgear/releases";
@@ -23,6 +25,130 @@ const ARCHIVE_TIMEOUT_SECS: u64 = 180;
 const MAX_VERSION_TAG_LEN: usize = 64;
 const RESTART_DELAY_MS: u64 = 1500;
 const SYSTEMD_SERVICE_NAME: &str = "cgear.service";
+const UPDATE_CHANNEL_FILENAME: &str = "update-channel.txt";
+const RELEASE_MANIFEST_FILENAME: &str = "release-manifest.json";
+
+static INITIAL_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Caches the running executable path on first lookup so repeated updates on
+/// Linux do not resolve to a `<path> (deleted)` symlink target.
+pub fn current_exe_cached() -> Result<PathBuf> {
+    if let Some(path) = INITIAL_EXE.get() {
+        return Ok(path.clone());
+    }
+    let path =
+        std::env::current_exe().context("failed to determine current cgear executable path")?;
+    let _ = INITIAL_EXE.set(path.clone());
+    Ok(path)
+}
+
+/// Normalizes a commit SHA to a lowercase 7-character short hex string.
+/// Returns `None` for empty strings, `"unknown"`, strings shorter than 7 chars,
+/// or non-hex values.
+pub fn normalize_commit_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "unknown" {
+        return None;
+    }
+    if trimmed.len() < 7 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed[..7].to_owned())
+}
+
+/// Returns the embedded 7-char git SHA compiled into this binary, or `None`
+/// when unavailable (`"unknown"`).
+pub fn current_commit_sha() -> Option<String> {
+    normalize_commit_sha(env!("CGEAR_GIT_SHA"))
+}
+
+/// Parses `"stable"` or `"nightly"` (case-insensitive, trimmed).
+pub fn parse_update_channel(raw: &str) -> Result<UpdateChannel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(UpdateChannel::Stable),
+        "nightly" => Ok(UpdateChannel::Nightly),
+        other => bail!("invalid update channel `{other}`; expected `stable` or `nightly`"),
+    }
+}
+
+/// Loads the persisted update channel from `<data_dir>/update-channel.txt`,
+/// defaulting to [`UpdateChannel::Stable`] when absent or unreadable.
+pub fn load_update_channel(data_dir: Option<&Path>) -> UpdateChannel {
+    let Some(dir) = data_dir else {
+        return UpdateChannel::Stable;
+    };
+    let path = dir.join(UPDATE_CHANNEL_FILENAME);
+    let Ok(contents) = fs::read_to_string(path) else {
+        return UpdateChannel::Stable;
+    };
+    parse_update_channel(&contents).unwrap_or(UpdateChannel::Stable)
+}
+
+/// Atomically persists the selected update channel under `<data_dir>/update-channel.txt`.
+pub fn save_update_channel(data_dir: &Path, channel: UpdateChannel) -> Result<()> {
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+    let dest = data_dir.join(UPDATE_CHANNEL_FILENAME);
+    let nonce = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let tmp = data_dir.join(format!(".{UPDATE_CHANNEL_FILENAME}.tmp.{nonce}"));
+    let content = format!("{}\n", channel.as_str());
+    if let Err(err) = fs::write(&tmp, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to write temp channel file {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to persist update channel to {}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Metadata emitted by release CI as `release-manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseManifest {
+    pub channel: UpdateChannel,
+    pub tag: String,
+    pub version: String,
+    pub commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+/// Parses and validates `release-manifest.json`.
+pub fn parse_release_manifest(bytes: &[u8]) -> Result<ReleaseManifest> {
+    let mut manifest: ReleaseManifest =
+        serde_json::from_slice(bytes).context("release-manifest.json is not valid JSON")?;
+    let tag = manifest.tag.trim();
+    if tag.is_empty() || tag.len() > MAX_VERSION_TAG_LEN || tag.contains('/') || tag.contains("..") {
+        bail!("invalid tag in release-manifest.json: {:?}", manifest.tag);
+    }
+    if parse_semver(&manifest.version).is_none() {
+        bail!("invalid version in release-manifest.json: {:?}", manifest.version);
+    }
+    let normalized_sha = normalize_commit_sha(&manifest.commit_sha)
+        .with_context(|| format!("invalid commitSha in release-manifest.json: {:?}", manifest.commit_sha))?;
+    manifest.commit_sha = normalized_sha;
+    manifest.tag = tag.to_owned();
+    if let Some(ref full) = manifest.full_commit_sha {
+        let trimmed = full.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            manifest.full_commit_sha = None;
+        } else if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid fullCommitSha in release-manifest.json: {:?}", full);
+        } else {
+            manifest.full_commit_sha = Some(trimmed);
+        }
+    }
+    if let Some(ref pub_at) = manifest.published_at
+        && pub_at.trim().is_empty()
+    {
+        manifest.published_at = None;
+    }
+    Ok(manifest)
+}
 
 /// Shared in-flight guard preventing concurrent remote self-update calls.
 #[derive(Debug, Default)]
@@ -87,9 +213,11 @@ impl Drop for OwnedUpdateLockGuard {
 /// Configuration for release checking and installation.
 #[derive(Debug, Clone)]
 pub struct UpdaterConfig {
+    pub channel: UpdateChannel,
     pub base_url: String,
     pub target: String,
     pub current_version: String,
+    pub current_commit_sha: Option<String>,
     pub bin_dest: PathBuf,
     pub web_dest: Option<PathBuf>,
 }
@@ -97,14 +225,19 @@ pub struct UpdaterConfig {
 impl UpdaterConfig {
     /// Builds default runtime configuration using the current executable path
     /// and optional data directory for locating the bundled `web/` folder.
-    pub fn from_runtime(data_dir: Option<&Path>, active_web_dir: Option<&Path>) -> Result<Self> {
-        let bin_dest =
-            std::env::current_exe().context("failed to determine current cgear executable path")?;
+    pub fn from_runtime(
+        channel: UpdateChannel,
+        data_dir: Option<&Path>,
+        active_web_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let bin_dest = current_exe_cached()?;
         let web_dest = resolve_update_web_dest(&bin_dest, data_dir, active_web_dir);
         Ok(Self {
+            channel,
             base_url: default_release_base_url(),
             target: current_target_name()?.to_owned(),
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            current_commit_sha: current_commit_sha(),
             bin_dest,
             web_dest,
         })
@@ -434,7 +567,11 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn release_download_dir_url(base_url: &str, requested_version: Option<&str>) -> Result<(String, Option<String>)> {
+fn release_download_dir_url(
+    base_url: &str,
+    channel: UpdateChannel,
+    requested_version: Option<&str>,
+) -> Result<(String, Option<String>, String)> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         bail!("release base URL must not be empty");
@@ -442,9 +579,67 @@ fn release_download_dir_url(base_url: &str, requested_version: Option<&str>) -> 
     match requested_version {
         Some(raw) => {
             let (tag, plain) = validate_version_tag(raw)?;
-            Ok((format!("{base}/download/{tag}"), Some(plain)))
+            Ok((
+                format!("{base}/download/{tag}"),
+                Some(plain),
+                format!("{base}/tag/{tag}"),
+            ))
         }
-        None => Ok((format!("{base}/latest/download"), None)),
+        None => match channel {
+            UpdateChannel::Stable => Ok((
+                format!("{base}/latest/download"),
+                None,
+                format!("{base}/latest"),
+            )),
+            UpdateChannel::Nightly => Ok((
+                format!("{base}/download/nightly"),
+                None,
+                format!("{base}/tag/nightly"),
+            )),
+        },
+    }
+}
+
+fn fetch_release_manifest(
+    dir_url: &str,
+    channel: UpdateChannel,
+    required: bool,
+) -> Result<Option<ReleaseManifest>> {
+    let manifest_url = format!("{dir_url}/{RELEASE_MANIFEST_FILENAME}");
+    let bytes = match curl_download_bytes(&manifest_url, CHECKSUM_TIMEOUT_SECS) {
+        Ok(b) => b,
+        Err(err) if required => {
+            return Err(err).context("failed to download nightly release-manifest.json");
+        }
+        Err(_) => return Ok(None),
+    };
+    let manifest = match parse_release_manifest(&bytes) {
+        Ok(m) => m,
+        Err(err) if required => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    if required && manifest.channel != channel {
+        bail!(
+            "release-manifest.json channel mismatch: expected `{}`, got `{}`",
+            channel.as_str(),
+            manifest.channel.as_str()
+        );
+    }
+    Ok(Some(manifest))
+}
+
+fn is_update_available_for_channel(
+    channel: UpdateChannel,
+    current_version: &str,
+    current_commit_sha: Option<&str>,
+    candidate_version: &str,
+    candidate_commit_sha: Option<&str>,
+) -> bool {
+    match channel {
+        UpdateChannel::Stable => is_newer_version(current_version, candidate_version),
+        UpdateChannel::Nightly => {
+            candidate_commit_sha.is_some() && current_commit_sha != candidate_commit_sha
+        }
     }
 }
 
@@ -926,20 +1121,32 @@ pub fn schedule_delayed_restart(guard: OwnedUpdateLockGuard) -> Result<()> {
 /// Outcome of a check-only update probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckUpdateResult {
+    pub channel: UpdateChannel,
     pub current_version: String,
+    pub current_commit_sha: Option<String>,
     pub latest_version: Option<String>,
+    pub latest_commit_sha: Option<String>,
     pub update_available: bool,
+    pub release_url: Option<String>,
+    pub published_at: Option<String>,
     pub can_self_restart: bool,
     pub target: String,
     pub asset: ReleaseAsset,
 }
 
-/// Checks `SHA256SUMS` at the configured release base URL without downloading the archive.
+/// Checks `SHA256SUMS` (and `release-manifest.json`) at the configured release base URL
+/// without downloading the archive.
 pub fn check_for_update_blocking(
     config: &UpdaterConfig,
     requested_version: Option<&str>,
 ) -> Result<CheckUpdateResult> {
-    let (dir_url, plain_version) = release_download_dir_url(&config.base_url, requested_version)?;
+    let effective_channel = if requested_version.is_some() {
+        UpdateChannel::Stable
+    } else {
+        config.channel
+    };
+    let (dir_url, plain_version, default_release_url) =
+        release_download_dir_url(&config.base_url, effective_channel, requested_version)?;
     let checksums_url = format!("{dir_url}/SHA256SUMS");
     let checksums_bytes = curl_download_bytes(&checksums_url, CHECKSUM_TIMEOUT_SECS)?;
     let checksums_text = String::from_utf8(checksums_bytes)
@@ -949,11 +1156,33 @@ pub fn check_for_update_blocking(
         &config.target,
         plain_version.as_deref(),
     )?;
-    let update_available = is_newer_version(&config.current_version, &asset.version);
+    let manifest_required =
+        requested_version.is_none() && effective_channel == UpdateChannel::Nightly;
+    let manifest = fetch_release_manifest(&dir_url, effective_channel, manifest_required)?;
+    let latest_commit_sha = manifest.as_ref().map(|m| m.commit_sha.clone());
+    let published_at = manifest.as_ref().and_then(|m| m.published_at.clone());
+    let update_available = is_update_available_for_channel(
+        effective_channel,
+        &config.current_version,
+        config.current_commit_sha.as_deref(),
+        &asset.version,
+        latest_commit_sha.as_deref(),
+    );
+    let release_url = if requested_version.is_none() && effective_channel == UpdateChannel::Stable {
+        let base = config.base_url.trim().trim_end_matches('/');
+        format!("{base}/tag/v{}", asset.version)
+    } else {
+        default_release_url
+    };
     Ok(CheckUpdateResult {
+        channel: effective_channel,
         current_version: config.current_version.clone(),
+        current_commit_sha: config.current_commit_sha.clone(),
         latest_version: Some(asset.version.clone()),
+        latest_commit_sha,
         update_available,
+        release_url: Some(release_url),
+        published_at,
         can_self_restart: can_self_restart(),
         target: config.target.clone(),
         asset,
@@ -963,8 +1192,11 @@ pub fn check_for_update_blocking(
 /// Outcome of applying an update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformUpdateResult {
+    pub channel: UpdateChannel,
     pub previous_version: String,
+    pub previous_commit_sha: Option<String>,
     pub target_version: String,
+    pub target_commit_sha: Option<String>,
     pub updated: bool,
     pub web_updated: bool,
     pub sha256: String,
@@ -996,7 +1228,13 @@ pub fn perform_update_blocking(
     config: &UpdaterConfig,
     requested_version: Option<&str>,
 ) -> Result<PerformUpdateResult> {
-    let (dir_url, plain_version) = release_download_dir_url(&config.base_url, requested_version)?;
+    let effective_channel = if requested_version.is_some() {
+        UpdateChannel::Stable
+    } else {
+        config.channel
+    };
+    let (dir_url, plain_version, _release_url) =
+        release_download_dir_url(&config.base_url, effective_channel, requested_version)?;
     let checksums_url = format!("{dir_url}/SHA256SUMS");
     let checksums_bytes = curl_download_bytes(&checksums_url, CHECKSUM_TIMEOUT_SECS)?;
     let checksums_text = String::from_utf8(checksums_bytes)
@@ -1006,12 +1244,27 @@ pub fn perform_update_blocking(
         &config.target,
         plain_version.as_deref(),
     )?;
+    let manifest_required =
+        requested_version.is_none() && effective_channel == UpdateChannel::Nightly;
+    let manifest = fetch_release_manifest(&dir_url, effective_channel, manifest_required)?;
+    let target_commit_sha = manifest.as_ref().map(|m| m.commit_sha.clone());
 
-    // When checking latest (no explicit version pin), skip download if already up to date.
-    if requested_version.is_none() && !is_newer_version(&config.current_version, &asset.version) {
+    // When checking latest/nightly (no explicit version pin), skip download if already up to date.
+    if requested_version.is_none()
+        && !is_update_available_for_channel(
+            effective_channel,
+            &config.current_version,
+            config.current_commit_sha.as_deref(),
+            &asset.version,
+            target_commit_sha.as_deref(),
+        )
+    {
         return Ok(PerformUpdateResult {
+            channel: effective_channel,
             previous_version: config.current_version.clone(),
+            previous_commit_sha: config.current_commit_sha.clone(),
             target_version: asset.version,
+            target_commit_sha,
             updated: false,
             web_updated: false,
             sha256: asset.sha256,
@@ -1046,8 +1299,11 @@ pub fn perform_update_blocking(
     )?;
 
     Ok(PerformUpdateResult {
+        channel: effective_channel,
         previous_version: config.current_version.clone(),
+        previous_commit_sha: config.current_commit_sha.clone(),
         target_version: asset.version,
+        target_commit_sha,
         updated: true,
         web_updated,
         sha256: actual_sha,
@@ -1077,13 +1333,13 @@ pub async fn perform_update(
 }
 
 /// Checks whether a test or caller should skip invoking `systemctl` during restarts.
-/// Always `true` in production; tests can construct `AppState` with
-/// `disable_auto_restart_for_tests()` so POST /api/server/update returns `restarting`
-/// without restarting the host's live `cgear.service`.
+/// Always `true` in production; tests can construct `AppState` with custom overrides
+/// so POST /api/server/update returns `restarting` without restarting the host's live `cgear.service`.
 #[derive(Debug, Clone)]
 pub struct SelfUpdatePolicy {
     pub base_url: Option<String>,
     pub target: Option<String>,
+    pub current_commit_sha: Option<String>,
     pub bin_dest: Option<PathBuf>,
     pub web_dest: Option<PathBuf>,
     pub force_can_self_restart: Option<bool>,
@@ -1095,6 +1351,7 @@ impl Default for SelfUpdatePolicy {
         Self {
             base_url: None,
             target: None,
+            current_commit_sha: None,
             bin_dest: None,
             web_dest: None,
             force_can_self_restart: None,
@@ -1106,14 +1363,14 @@ impl Default for SelfUpdatePolicy {
 impl SelfUpdatePolicy {
     pub fn resolve_config(
         &self,
+        channel: UpdateChannel,
         current_version: &str,
         data_dir: Option<&Path>,
         active_web_dir: Option<&Path>,
     ) -> Result<UpdaterConfig> {
         let bin_dest = match &self.bin_dest {
             Some(p) => p.clone(),
-            None => std::env::current_exe()
-                .context("failed to determine current cgear executable path")?,
+            None => current_exe_cached()?,
         };
         let web_dest = match &self.web_dest {
             Some(p) => Some(p.clone()),
@@ -1127,10 +1384,16 @@ impl SelfUpdatePolicy {
             Some(t) => t.clone(),
             None => current_target_name()?.to_owned(),
         };
+        let current_commit_sha = self
+            .current_commit_sha
+            .clone()
+            .or_else(current_commit_sha);
         Ok(UpdaterConfig {
+            channel,
             base_url,
             target,
             current_version: current_version.to_owned(),
+            current_commit_sha,
             bin_dest,
             web_dest,
         })
@@ -1314,5 +1577,142 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn normalize_commit_sha_accepts_hex_and_rejects_unknown() {
+        assert_eq!(normalize_commit_sha("CD85DC8"), Some("cd85dc8".to_owned()));
+        assert_eq!(
+            normalize_commit_sha("cd85dc8f1234567890abcdef1234567890abcdef\n"),
+            Some("cd85dc8".to_owned())
+        );
+        for bad in ["", "unknown", "abc", "zzzzzzz", "cd85dc8;rm"] {
+            assert_eq!(normalize_commit_sha(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_channel_parse_and_persistence_round_trip() {
+        assert_eq!(parse_update_channel("stable").unwrap(), UpdateChannel::Stable);
+        assert_eq!(parse_update_channel(" NIGHTLY ").unwrap(), UpdateChannel::Nightly);
+        assert!(parse_update_channel("beta").is_err());
+
+        let dir = TempDirGuard::new("cgear-channel-persist").expect("temp dir");
+        assert_eq!(load_update_channel(Some(dir.path())), UpdateChannel::Stable);
+
+        save_update_channel(dir.path(), UpdateChannel::Nightly).expect("save nightly");
+        assert_eq!(load_update_channel(Some(dir.path())), UpdateChannel::Nightly);
+
+        save_update_channel(dir.path(), UpdateChannel::Stable).expect("save stable");
+        assert_eq!(load_update_channel(Some(dir.path())), UpdateChannel::Stable);
+
+        // Corrupt contents gracefully fall back to Stable.
+        fs::write(dir.path().join(UPDATE_CHANNEL_FILENAME), "invalid\n").unwrap();
+        assert_eq!(load_update_channel(Some(dir.path())), UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn release_manifest_parses_and_validates_fields() {
+        let valid = br#"{
+            "channel": "nightly",
+            "tag": "nightly",
+            "version": "0.1.0",
+            "commitSha": "CD85DC8AABB",
+            "fullCommitSha": "CD85DC8AABBCCDDEEFF001122334455667788990",
+            "publishedAt": "2026-12-30T12:00:00Z"
+        }"#;
+        let parsed = parse_release_manifest(valid).expect("valid manifest");
+        assert_eq!(parsed.channel, UpdateChannel::Nightly);
+        assert_eq!(parsed.tag, "nightly");
+        assert_eq!(parsed.version, "0.1.0");
+        assert_eq!(parsed.commit_sha, "cd85dc8");
+        assert_eq!(
+            parsed.full_commit_sha.as_deref(),
+            Some("cd85dc8aabbccddeeff001122334455667788990")
+        );
+        assert_eq!(parsed.published_at.as_deref(), Some("2026-12-30T12:00:00Z"));
+
+        // Invalid commit SHA, version, or tag fails closed.
+        let bad_sha = br#"{"channel":"nightly","tag":"nightly","version":"0.1.0","commitSha":"unknown"}"#;
+        assert!(parse_release_manifest(bad_sha).is_err());
+
+        let bad_ver = br#"{"channel":"nightly","tag":"nightly","version":"dev","commitSha":"cd85dc8"}"#;
+        assert!(parse_release_manifest(bad_ver).is_err());
+
+        let bad_tag = br#"{"channel":"nightly","tag":"../evil","version":"0.1.0","commitSha":"cd85dc8"}"#;
+        assert!(parse_release_manifest(bad_tag).is_err());
+    }
+
+    #[test]
+    fn release_download_dir_url_handles_stable_nightly_and_pinned() {
+        let (stable_dir, stable_ver, stable_url) =
+            release_download_dir_url("https://example.com/releases/", UpdateChannel::Stable, None)
+                .unwrap();
+        assert_eq!(stable_dir, "https://example.com/releases/latest/download");
+        assert_eq!(stable_ver, None);
+        assert_eq!(stable_url, "https://example.com/releases/latest");
+
+        let (nightly_dir, nightly_ver, nightly_url) =
+            release_download_dir_url("https://example.com/releases", UpdateChannel::Nightly, None)
+                .unwrap();
+        assert_eq!(nightly_dir, "https://example.com/releases/download/nightly");
+        assert_eq!(nightly_ver, None);
+        assert_eq!(nightly_url, "https://example.com/releases/tag/nightly");
+
+        let (pinned_dir, pinned_ver, pinned_url) = release_download_dir_url(
+            "https://example.com/releases",
+            UpdateChannel::Nightly,
+            Some("0.2.0"),
+        )
+        .unwrap();
+        assert_eq!(pinned_dir, "https://example.com/releases/download/v0.2.0");
+        assert_eq!(pinned_ver.as_deref(), Some("0.2.0"));
+        assert_eq!(pinned_url, "https://example.com/releases/tag/v0.2.0");
+    }
+
+    #[test]
+    fn update_available_compares_semver_for_stable_and_sha_for_nightly() {
+        assert!(is_update_available_for_channel(
+            UpdateChannel::Stable,
+            "0.1.0",
+            Some("aaaaaaa"),
+            "0.2.0",
+            Some("aaaaaaa"),
+        ));
+        assert!(!is_update_available_for_channel(
+            UpdateChannel::Stable,
+            "0.1.0",
+            Some("aaaaaaa"),
+            "0.1.0",
+            Some("bbbbbbb"),
+        ));
+        assert!(is_update_available_for_channel(
+            UpdateChannel::Nightly,
+            "0.1.0",
+            Some("aaaaaaa"),
+            "0.1.0",
+            Some("bbbbbbb"),
+        ));
+        assert!(is_update_available_for_channel(
+            UpdateChannel::Nightly,
+            "0.1.0",
+            None,
+            "0.1.0",
+            Some("bbbbbbb"),
+        ));
+        assert!(!is_update_available_for_channel(
+            UpdateChannel::Nightly,
+            "0.1.0",
+            Some("aaaaaaa"),
+            "0.1.0",
+            Some("aaaaaaa"),
+        ));
+        assert!(!is_update_available_for_channel(
+            UpdateChannel::Nightly,
+            "0.1.0",
+            Some("aaaaaaa"),
+            "0.1.0",
+            None,
+        ));
     }
 }

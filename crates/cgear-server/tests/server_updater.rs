@@ -16,7 +16,7 @@ use cgear_contracts::{
 use cgear_core::{Database, Orchestrator, OrchestratorConfig, ProviderRegistry};
 use cgear_server::auth::{create_invite, default_scopes, exchange_invite};
 use cgear_server::updater::{
-    SelfUpdatePolicy, UpdaterConfig, check_for_update, compute_file_sha256,
+    SelfUpdatePolicy, UpdateChannel, UpdaterConfig, check_for_update, compute_file_sha256,
     perform_update,
 };
 use cgear_server::{AppState, build_router};
@@ -255,9 +255,11 @@ async fn updater_checks_and_atomically_swaps_binary_and_web() {
     std::fs::write(web_dest.join("index.html"), "old-index").unwrap();
 
     let cfg = UpdaterConfig {
+        channel: UpdateChannel::Stable,
         base_url,
         target: "linux-x86_64".to_owned(),
         current_version: "0.1.0".to_owned(),
+        current_commit_sha: Some("aaaaaaa".to_owned()),
         bin_dest: bin_dest.clone(),
         web_dest: Some(web_dest.clone()),
     };
@@ -316,9 +318,11 @@ async fn updater_fails_closed_on_sha256_mismatch() {
     std::fs::write(web_dest.join("index.html"), "original-index").unwrap();
 
     let cfg = UpdaterConfig {
+        channel: UpdateChannel::Stable,
         base_url,
         target: "linux-x86_64".to_owned(),
         current_version: "0.1.0".to_owned(),
+        current_commit_sha: Some("aaaaaaa".to_owned()),
         bin_dest: bin_dest.clone(),
         web_dest: Some(web_dest.clone()),
     };
@@ -375,6 +379,7 @@ async fn updater_http_api_enforces_auth_validation_conflict_and_updates() {
         SelfUpdatePolicy {
             base_url: Some(base_url),
             target: Some("linux-x86_64".to_owned()),
+            current_commit_sha: Some("cd85dc8".to_owned()),
             bin_dest: Some(bin_dest.clone()),
             web_dest: Some(web_dest.clone()),
             force_can_self_restart: Some(true),
@@ -486,6 +491,127 @@ async fn updater_http_api_enforces_auth_validation_conflict_and_updates() {
         std::fs::read_to_string(web_dest.join("index.html"))
             .unwrap()
             .contains("remote-v0.2.0")
+    );
+
+    server_handle.abort();
+    mock_handle.abort();
+}
+
+#[tokio::test]
+async fn updater_nightly_channel_compares_commit_sha_and_persists_channel() {
+    let temp = TempDir::new("cgear-updater-nightly");
+    let archive_name = "cgear-0.1.0-linux-x86_64.tar.gz";
+    let (archive_path, sha) = build_release_tarball(
+        temp.path(),
+        archive_name,
+        "nightly-updated-bin",
+        "<!doctype html><title>nightly-58798a7</title>",
+    );
+    let manifest_json = json!({
+        "channel": "nightly",
+        "tag": "nightly",
+        "version": "0.1.0",
+        "commitSha": "58798a7",
+        "fullCommitSha": "58798a70123456789abcdef0123456789abcdef0",
+        "publishedAt": "2026-12-30T13:00:00Z"
+    });
+    let mut files = HashMap::new();
+    files.insert(
+        "download/nightly/SHA256SUMS".to_owned(),
+        format!("{sha}  {archive_name}\n").into_bytes(),
+    );
+    files.insert(
+        "download/nightly/release-manifest.json".to_owned(),
+        serde_json::to_vec(&manifest_json).unwrap(),
+    );
+    files.insert(
+        format!("download/nightly/{archive_name}"),
+        std::fs::read(&archive_path).expect("read archive"),
+    );
+    let (base_url, mock_handle) = start_mock_release_server(files).await;
+
+    let bin_dest = temp.path().join("bin/cgear");
+    let web_dest = temp.path().join("data/web");
+    std::fs::create_dir_all(bin_dest.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&web_dest).unwrap();
+    std::fs::write(&bin_dest, "old-bin").unwrap();
+    std::fs::write(web_dest.join("index.html"), "old-web").unwrap();
+
+    let (state, addr, server_handle) = build_test_state(
+        &temp,
+        SelfUpdatePolicy {
+            base_url: Some(base_url),
+            target: Some("linux-x86_64".to_owned()),
+            current_commit_sha: Some("cd85dc8".to_owned()),
+            bin_dest: Some(bin_dest.clone()),
+            web_dest: Some(web_dest.clone()),
+            force_can_self_restart: Some(true),
+            spawn_restart: false,
+        },
+    );
+
+    let full_token = issue_token(&state, default_scopes(), RuntimeMode::FullAccess);
+    let read_only_token = issue_token(
+        &state,
+        vec![AuthScope::OrchestrationRead],
+        RuntimeMode::ApprovalRequired,
+    );
+
+    // Read-only session cannot switch server update channel.
+    let (status, _) = http_request(
+        addr,
+        "PUT",
+        "/api/server/update/channel",
+        Some(&read_only_token),
+        Some(&json!({ "channel": "nightly" })),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Full-access session persists nightly channel.
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        "/api/server/update/channel",
+        Some(&full_token),
+        Some(&json!({ "channel": "nightly" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["channel"], "nightly");
+
+    // GET /api/server/update uses persisted nightly channel and flags SHA mismatch.
+    let (status, body) =
+        http_request(addr, "GET", "/api/server/update", Some(&read_only_token), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["channel"], "nightly");
+    assert_eq!(body["currentVersion"], "0.1.0");
+    assert_eq!(body["currentCommitSha"], "cd85dc8");
+    assert_eq!(body["latestVersion"], "0.1.0");
+    assert_eq!(body["latestCommitSha"], "58798a7");
+    assert_eq!(body["updateAvailable"], true);
+    assert_eq!(body["publishedAt"], "2026-12-30T13:00:00Z");
+
+    // POST /api/server/update installs nightly tarball and respects restart: false.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/server/update",
+        Some(&full_token),
+        Some(&json!({ "restart": false })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["channel"], "nightly");
+    assert_eq!(body["previousCommitSha"], "cd85dc8");
+    assert_eq!(body["targetCommitSha"], "58798a7");
+    assert_eq!(body["updated"], true);
+    assert_eq!(body["restarting"], false);
+    assert_eq!(std::fs::read_to_string(&bin_dest).unwrap(), "nightly-updated-bin");
+    assert!(
+        std::fs::read_to_string(web_dest.join("index.html"))
+            .unwrap()
+            .contains("nightly-58798a7")
     );
 
     server_handle.abort();

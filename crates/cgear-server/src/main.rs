@@ -176,7 +176,10 @@ struct PeerPairArgs {
 
 #[derive(Debug, Args)]
 struct UpdateArgs {
-    /// Release tag to check or install (e.g. v0.2.0). Defaults to latest GitHub Release.
+    /// Update channel to check or install (`stable` or `nightly`).
+    #[arg(long, default_value = "stable", value_parser = parse_update_channel_arg)]
+    channel: cgear_contracts::UpdateChannel,
+    /// Release tag to check or install (e.g. v0.2.0). Overrides --channel.
     #[arg(long)]
     version: Option<String>,
     /// Check for an available update without downloading or replacing files.
@@ -188,6 +191,10 @@ struct UpdateArgs {
     /// Emit machine-readable JSON to stdout.
     #[arg(long)]
     json: bool,
+}
+
+fn parse_update_channel_arg(raw: &str) -> Result<cgear_contracts::UpdateChannel, String> {
+    cgear_server::updater::parse_update_channel(raw).map_err(|err| format!("{err:#}"))
 }
 
 fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, String> {
@@ -281,6 +288,7 @@ fn main() -> ExitCode {
         }
         Commands::Update(args) => cli::update::run_update(
             &data_dir,
+            args.channel,
             args.version.as_deref(),
             args.check,
             args.restart,

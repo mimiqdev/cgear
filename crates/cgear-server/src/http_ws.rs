@@ -2433,14 +2433,25 @@ async fn get_environment_endpoints(
     Ok(Json(response))
 }
 
+#[derive(Debug, Deserialize)]
+struct ServerUpdateQuery {
+    #[serde(default)]
+    channel: Option<cgear_contracts::UpdateChannel>,
+}
+
 async fn get_server_update(
     State(state): State<AppState>,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ServerUpdateQuery>,
 ) -> ApiResult<cgear_contracts::ServerUpdateStatus> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let channel = query
+        .channel
+        .unwrap_or_else(|| crate::updater::load_update_channel(state.state_dir.as_deref()));
     let config = state
         .self_update_policy
         .resolve_config(
+            channel,
             &state.version,
             state.state_dir.as_deref(),
             state.web_dir.as_deref(),
@@ -2458,11 +2469,41 @@ async fn get_server_update(
             )
         })?;
     Ok(Json(cgear_contracts::ServerUpdateStatus {
+        channel: result.channel,
         current_version: result.current_version,
+        current_commit_sha: result.current_commit_sha,
         latest_version: result.latest_version,
+        latest_commit_sha: result.latest_commit_sha,
         update_available: result.update_available,
+        release_url: result.release_url,
+        published_at: result.published_at,
         can_self_restart,
         target: result.target,
+    }))
+}
+
+async fn put_server_update_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<cgear_contracts::ServerUpdateChannelResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    if session.max_runtime_mode != RuntimeMode::FullAccess
+        || state.orchestrator.config().host_max_runtime_mode != RuntimeMode::FullAccess
+    {
+        return Err(ApiError::from_auth(AuthError::Forbidden));
+    }
+    let req: cgear_contracts::ServerUpdateChannelRequest = serde_json::from_slice(&body)
+        .map_err(|err| ApiError::bad_request(format!("Invalid update channel request body: {err}")))?;
+    let Some(data_dir) = state.state_dir.as_deref() else {
+        return Err(ApiError::internal(
+            "Server data directory is not configured; cannot persist update channel.",
+        ));
+    };
+    crate::updater::save_update_channel(data_dir, req.channel)
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    Ok(Json(cgear_contracts::ServerUpdateChannelResponse {
+        channel: req.channel,
     }))
 }
 
@@ -2500,9 +2541,13 @@ async fn post_server_update(
         ));
     };
 
+    let channel = req
+        .channel
+        .unwrap_or_else(|| crate::updater::load_update_channel(state.state_dir.as_deref()));
     let config = state
         .self_update_policy
         .resolve_config(
+            channel,
             &state.version,
             state.state_dir.as_deref(),
             state.web_dir.as_deref(),
@@ -2511,6 +2556,7 @@ async fn post_server_update(
 
     let can_self_restart = state.self_update_policy.can_self_restart();
     let spawn_restart = state.self_update_policy.spawn_restart;
+    let want_restart = req.restart.unwrap_or(true);
     let requested_version = req.version;
 
     let (result, restarting) = tokio::task::spawn_blocking(move || {
@@ -2521,7 +2567,7 @@ async fn post_server_update(
             &config,
             requested_version.as_deref(),
         )?;
-        let mut restarting = result.updated && can_self_restart;
+        let mut restarting = result.updated && can_self_restart && want_restart;
         if restarting
             && spawn_restart
             && let Err(err) = crate::updater::schedule_delayed_restart(guard)
@@ -2550,8 +2596,11 @@ async fn post_server_update(
     })?;
 
     Ok(Json(cgear_contracts::ServerUpdateResponse {
+        channel: result.channel,
         previous_version: result.previous_version,
+        previous_commit_sha: result.previous_commit_sha,
         target_version: result.target_version,
+        target_commit_sha: result.target_commit_sha,
         updated: result.updated,
         restarting,
     }))
@@ -2564,6 +2613,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/server/update",
             get(get_server_update).post(post_server_update),
+        )
+        .route(
+            "/api/server/update/channel",
+            axum::routing::put(put_server_update_channel).patch(put_server_update_channel),
         )
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route(
