@@ -8,17 +8,113 @@ import type {
 } from "../contracts";
 
 export type SettingsSection =
+  | "appearance"
+  | "keybindings"
   | "general"
-  | "projects"
   | "providers"
+  | "workers"
   | "mcp"
   | "secrets"
-  | "workers"
-  | "environments"
   | "scheduler"
+  | "projects"
+  | "environments"
+  | "diagnostics"
   | "storage"
-  | "usage"
-  | "diagnostics";
+  | "usage";
+
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  "appearance",
+  "keybindings",
+  "general",
+  "providers",
+  "workers",
+  "mcp",
+  "secrets",
+  "scheduler",
+  "projects",
+  "environments",
+  "diagnostics",
+  "storage",
+  "usage",
+];
+
+export type SettingsNavGroupId =
+  | "preferences"
+  | "agents"
+  | "code"
+  | "connections"
+  | "maintenance";
+
+export interface SettingsNavGroupDef {
+  readonly id: SettingsNavGroupId;
+  readonly heading: string;
+  readonly items: readonly SettingsSection[];
+}
+
+export const SETTINGS_SECTION_GROUPS: readonly SettingsNavGroupDef[] = [
+  {
+    id: "preferences",
+    heading: "PREFERENCES",
+    items: ["appearance", "keybindings", "general"],
+  },
+  {
+    id: "agents",
+    heading: "AGENTS",
+    items: ["providers", "workers", "mcp", "secrets", "scheduler"],
+  },
+  {
+    id: "code",
+    heading: "CODE",
+    items: ["projects"],
+  },
+  {
+    id: "connections",
+    heading: "CONNECTIONS",
+    items: ["environments", "diagnostics"],
+  },
+  {
+    id: "maintenance",
+    heading: "MAINTENANCE",
+    items: ["storage", "usage"],
+  },
+];
+
+export function isDeviceLocalSection(section: SettingsSection): boolean {
+  return section === "appearance" || section === "keybindings";
+}
+
+const LEGACY_SECTION_ALIASES: Readonly<Record<string, SettingsSection>> = {
+  theme: "appearance",
+  notifications: "appearance",
+  shortcuts: "keybindings",
+  vim: "keybindings",
+  servers: "environments",
+  sessions: "environments",
+  invites: "environments",
+  updates: "environments",
+  "desktop-updates": "environments",
+  "local-server": "environments",
+  "host-resources": "storage",
+  resources: "storage",
+  "scheduled-tasks": "scheduler",
+  "worker-presets": "workers",
+};
+
+export function resolveSettingsSection(value: string | undefined): SettingsSection | null {
+  if (value === undefined) return null;
+  const normalized = value.trim().toLowerCase();
+  if ((SETTINGS_SECTIONS as readonly string[]).includes(normalized)) {
+    return normalized as SettingsSection;
+  }
+  return LEGACY_SECTION_ALIASES[normalized] ?? null;
+}
+
+export function resolveSectionForTarget(
+  target: SettingsTargetId | undefined,
+): SettingsSection | undefined {
+  if (target === undefined) return undefined;
+  return SETTINGS_SEARCH_ITEMS.find((entry) => entry.targetId === target)?.section;
+}
 
 export type SettingsFieldScope =
   | "device"
@@ -73,17 +169,19 @@ export type SettingsTargetId =
   | "host-resources";
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> = {
+  appearance: "Appearance",
+  keybindings: "Keybindings",
   general: "General",
-  projects: "Projects",
   providers: "Providers",
+  workers: "Worker Presets",
   mcp: "MCP Servers",
   secrets: "Secrets",
-  workers: "Worker Presets",
-  environments: "Environments & Sessions",
-  scheduler: "Scheduled Tasks",
-  storage: "Storage",
+  scheduler: "Scheduler",
+  projects: "Projects",
+  environments: "Servers & Access",
+  diagnostics: "Diagnostics",
+  storage: "Storage & Resources",
   usage: "Usage",
-  diagnostics: "Keybindings & Diagnostics",
 };
 
 export interface SettingsSearchItem {
@@ -100,12 +198,12 @@ export interface SettingsSearchItem {
 }
 
 export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
-  // General & Appearance
+  // Appearance (Device-local)
   {
     id: "notifications",
     title: "Notifications",
     description: "Desktop notifications, sound and in-app alerts on this device",
-    section: "general",
+    section: "appearance",
     targetId: "notifications",
     scope: "device",
     terms: ["sound", "alerts", "notification mode", "only when needed"],
@@ -114,7 +212,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "theme",
     title: "Theme",
     description: "Auto, dark, or light appearance stored on this device",
-    section: "general",
+    section: "appearance",
     targetId: "theme",
     scope: "device",
     terms: ["appearance", "color scheme", "dark", "light", "system", "auto", "mode"],
@@ -123,19 +221,29 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "theme-style",
     title: "Style",
     description: "Clean or the C-Gear handheld look, stored on this device",
-    section: "general",
+    section: "appearance",
     targetId: "theme-style",
     scope: "device",
     terms: ["appearance", "c-gear", "cgear", "pokemon", "hexagon", "clean", "decoration", "frame"],
   },
+  // Servers & Access (Device/Server updates & local backend)
   {
     id: "desktop-updates",
     title: "Updates",
     description: "Check for c-gear desktop updates and choose update channel",
-    section: "general",
+    section: "environments",
     targetId: "desktop-updates",
     scope: "device",
     terms: ["update", "updates", "upgrade", "version", "channel", "stable", "nightly", "release"],
+  },
+  {
+    id: "local-server",
+    title: "Local server",
+    description: "Manage the bundled local cgear-server process on this desktop",
+    section: "environments",
+    targetId: "local-server",
+    scope: "device",
+    terms: ["local", "backend", "sidecar", "daemon", "start", "stop", "restart", "logs"],
   },
   {
     id: "default-runtime-mode",
@@ -527,15 +635,14 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     terms: ["usage", "tokens", "cache", "hit rate", "cost", "pricing", "spend", "billing", "models", "daily", "dashboard"],
   },
 
-  // Keybindings & Diagnostics
+  // Keybindings (Device-local)
   {
     id: "keybindings-reference",
     title: "Keyboard shortcuts",
-    description: "Record, change or reset workspace shortcuts on this device",
-    section: "diagnostics",
+    description: "Record, change or reset workspace shortcuts and Vim mode on this device",
+    section: "keybindings",
     targetId: "keybindings-reference",
     scope: "device",
-    secondary: true,
     terms: [
       "keybindings",
       "shortcuts",
@@ -553,6 +660,8 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
       "hjkl",
     ],
   },
+
+  // Diagnostics (Device/Server)
   {
     id: "server-diagnostics",
     title: "Active server diagnostics",
@@ -564,11 +673,13 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     secondary: true,
     terms: ["diagnostics", "status", "connection", "protocol version", "server version", "host", "port", "check session", "retry connection", "credential", "redacted report"],
   },
+
+  // Storage & Resources
   {
     id: "host-resources",
     title: "Host resources & pressure",
     description: "Monitor live CPU, memory, disk usage, load average and pressure warnings",
-    section: "diagnostics",
+    section: "storage",
     targetId: "host-resources",
     scope: "reference",
     requiresEnvironment: true,

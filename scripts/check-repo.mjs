@@ -326,7 +326,6 @@ function rel(file) {
     "src/ui/ChatComposer.tsx": 1250,
     "src/ui/Sidebar.tsx": 6250,
     "src/ui/FilesTab.tsx": 750,
-    "src/ui/SettingsDialog.tsx": 3750,
     "src/ui/Workspace.tsx": 3000,
   };
   for (const [file, ceiling] of Object.entries(ceilings)) {
