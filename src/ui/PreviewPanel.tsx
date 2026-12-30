@@ -520,20 +520,6 @@ export function PreviewPanel(props: {
       return { message: "Preview disconnected. Reconnect to open a page.", rows: [] };
     if (!allowed) return { message: "Preview requires preview:operate permission.", rows: [] };
     const { host, port, sessionId } = profile;
-    const store = registry.getStore(env);
-    const activeThread =
-      store?.activeThreadDetail()?.thread.id === thread
-        ? store.activeThreadDetail()!.thread
-        : (store?.threads().find((entry) => entry.id === thread) ?? null);
-    const topic = store?.getTopicByLeadThreadId(thread) ?? null;
-    const isTopicLead = isTopicLeadThread({ threadId: thread, topicByLeadThread: topic });
-    const effectiveProjectId = resolveEffectiveProjectId({
-      thread: activeThread,
-      topicByLeadThread: topic,
-      projects: store?.projects(),
-      fallbackProjectId: null,
-    });
-    const needsBoundProject = isTopicLead && effectiveProjectId === null;
     return {
       message: "",
       rows: [
@@ -542,8 +528,8 @@ export function PreviewPanel(props: {
           thread,
           host,
           port,
-          needsBoundProject,
-          key: JSON.stringify([env, thread, effectiveProjectId, host, port, sessionId]),
+          // Keep 5-part key matching previewTarget.ts:scriptPreviewRequest().
+          key: JSON.stringify([env, thread, host, port, sessionId]),
         },
       ],
     };
@@ -563,7 +549,26 @@ export function PreviewPanel(props: {
       </If>
       <Each of={context().rows} key={row => row.key}>
         {row => {
-          const { env, thread, host, port, needsBoundProject } = row();
+          const { env, thread, host, port } = row();
+          const projectScope = computed(() => {
+            const store = props.registry.getStore(env);
+            const activeThread =
+              store?.activeThreadDetail()?.thread.id === thread
+                ? store.activeThreadDetail()!.thread
+                : (store?.threads().find((entry) => entry.id === thread) ?? null);
+            const topic = store?.getTopicByLeadThreadId(thread) ?? null;
+            const isTopicLead = isTopicLeadThread({ threadId: thread, topicByLeadThread: topic });
+            const effectiveProjectId = resolveEffectiveProjectId({
+              thread: activeThread,
+              topicByLeadThread: topic,
+              projects: store?.projects(),
+              fallbackProjectId: null,
+            });
+            return {
+              effectiveProjectId,
+              needsBoundProject: isTopicLead && effectiveProjectId === null,
+            };
+          });
           const controller = new AbortController();
           const address = signal("");
           const error = signal("");
@@ -699,16 +704,24 @@ export function PreviewPanel(props: {
             }, { when: "always", repeat: false }));
           });
 
-          if (!needsBoundProject) {
-            void props.registry.listProjectScripts(env, thread, controller.signal).then(result => {
-              if (controller.signal.aborted) return;
+          effect(() => {
+            const { effectiveProjectId: _pid, needsBoundProject } = projectScope();
+            choices.set([]);
+            scriptsError.set(false);
+            if (needsBoundProject) return;
+            const scriptsController = new AbortController();
+            void props.registry.listProjectScripts(env, thread, scriptsController.signal).then(result => {
+              if (controller.signal.aborted || scriptsController.signal.aborted) return;
               const urls = result.scripts.flatMap(script => {
                 const target = script.previewUrl && resolve(script.previewUrl);
                 return target ? [target.url] : [];
               });
               choices.set([...new Set(urls)]);
-            }).catch(() => { if (!controller.signal.aborted) scriptsError.set(true); });
-          }
+            }).catch(() => {
+              if (!controller.signal.aborted && !scriptsController.signal.aborted) scriptsError.set(true);
+            });
+            cleanup(() => scriptsController.abort());
+          });
 
           void props.registry.fetchThreadPreview(env, thread, controller.signal).catch(() => undefined);
 
@@ -1199,12 +1212,12 @@ export function PreviewPanel(props: {
                       class="text-xs"
                     />
                   </EmptyHeader>
-                  <If when={needsBoundProject}>
+                  <If when={projectScope().needsBoundProject}>
                     <Text class="text-[11px] text-muted-foreground" testID="preview-topic-unbound-hint">
                       Bind a project to this Topic to load project preview addresses.
                     </Text>
                   </If>
-                  <If when={!needsBoundProject && scriptsError()}>
+                  <If when={!projectScope().needsBoundProject && scriptsError()}>
                     <Text class="text-[11px] text-muted-foreground">Project addresses unavailable.</Text>
                   </If>
                   <If when={choices().length > 0}>

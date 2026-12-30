@@ -211,6 +211,15 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     const d = detail();
     const body = commentDraft().trim();
     if (!env || !tid || !d || body === "" || commenting() || !d.writable || needsBoundProject()) return;
+    const expectedSeq = fetchSeq;
+    const expectedProjectId = effectiveProjectId();
+    const isStillCurrent = () =>
+      expectedSeq === fetchSeq &&
+      !needsBoundProject() &&
+      envId() === env &&
+      threadId() === tid &&
+      effectiveProjectId() === expectedProjectId &&
+      currentTarget()?.number === d.number;
     commenting.set(true);
     commentError.set(null);
     try {
@@ -219,6 +228,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         host: d.host,
         repository: d.repository,
       });
+      if (!isStillCurrent()) return;
       commentDraft.set("");
       await loadIssue({
         number: d.number,
@@ -228,7 +238,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         nonce: Date.now(),
       });
     } catch (err) {
-      commentError.set(describeError(err));
+      if (isStillCurrent()) commentError.set(describeError(err));
     } finally {
       commenting.set(false);
     }

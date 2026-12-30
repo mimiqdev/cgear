@@ -2673,13 +2673,9 @@ export class ClientRegistry {
   }
 
   private reloadBranchPr(environmentId: EnvironmentId, threadId: ThreadId): void {
-    const key = JSON.stringify([environmentId, threadId]);
-    this.statusReads.delete(key);
-    this.pullRequestsByThread.update((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
+    const statusKey = JSON.stringify([environmentId, threadId]);
+    this.statusReads.delete(statusKey);
+    this.clearThreadPullRequest(environmentId, threadId);
     void this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
   }
 
@@ -2921,7 +2917,7 @@ export class ClientRegistry {
       create,
     );
     if (this.connections.get(environmentId) === connection &&
-        this.prReads.has(JSON.stringify([environmentId, threadId]))) {
+        this.prReads.has(this.pullRequestCacheKey(environmentId, threadId))) {
       this.reloadBranchPr(environmentId, threadId);
     }
     return status;

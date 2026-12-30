@@ -87,6 +87,7 @@ export function TerminalTab(props: TerminalTabProps) {
     return store()?.projects().find((entry) => entry.id === pid)?.workspaceRoot ?? null;
   });
   const normalizeRoot = (value: string) => value.replace(/\/+$/, "");
+  const loadedScopeKey = signal<string | null>(null);
   let refreshGeneration = 0;
   const canOperate = computed(() =>
     props.registry.hasSessionScope(environmentId(), "orchestration:operate"),
@@ -236,8 +237,14 @@ export function TerminalTab(props: TerminalTabProps) {
       const list = filterSessionsForScope(await props.registry.listTerminals(env, tid));
       if (mine !== refreshGeneration || expectedScope !== lastScopeKey) return;
       terminals.set(list);
+      loadedScopeKey.set(expectedScope);
+      const req = props.requestedTerminalId ?? null;
+      const requestedMatch = req !== null ? list.find((t) => t.id === req) : undefined;
       const current = activeId();
-      if (current === null || !list.some((t) => t.id === current)) {
+      if (requestedMatch !== undefined) {
+        activeId.set(requestedMatch.id);
+        void props.registry.attachTerminal(env, tid, requestedMatch.id);
+      } else if (current === null || !list.some((t) => t.id === current)) {
         const next = list[0]?.id ?? null;
         activeId.set(next);
         if (next !== null) void props.registry.attachTerminal(env, tid, next);
@@ -258,6 +265,7 @@ export function TerminalTab(props: TerminalTabProps) {
     if (key !== lastScopeKey) {
       lastScopeKey = key;
       refreshGeneration += 1;
+      loadedScopeKey.set(null);
       error.set(null);
       activeId.set(null);
       terminals.set([]);
@@ -275,14 +283,18 @@ export function TerminalTab(props: TerminalTabProps) {
     const req = props.requestedTerminalId ?? null;
     const env = environmentId();
     const tid = threadId();
+    const loaded = loadedScopeKey();
     if (req === null || env === null || tid === null || needsBoundProject()) return;
+    if (loaded !== lastScopeKey) {
+      void refresh();
+      return;
+    }
     const matching = terminals().some((t) => t.id === req);
     if (!isTopicLead() || matching) {
       activeId.set(req);
       void props.registry.attachTerminal(env, tid, req);
     }
     props.onTerminalOpened?.(req);
-    void refresh();
   });
 
   const selectTerminal = (id: TerminalId) => {
@@ -307,12 +319,23 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || busy()) return;
+    const expectedScope = lastScopeKey;
+    const expectedGen = refreshGeneration;
     busy.set(true);
     error.set(null);
     try {
       const cols = pendingResize?.cols ?? 100;
       const rows = pendingResize?.rows ?? 28;
       const created = await props.registry.createTerminal(env, tid, { cols, rows });
+      if (
+        expectedScope !== lastScopeKey ||
+        expectedGen !== refreshGeneration ||
+        environmentId() !== env ||
+        threadId() !== tid ||
+        filterSessionsForScope([created]).length === 0
+      ) {
+        return;
+      }
       terminals.update((prev) => [...prev.filter((t) => t.id !== created.id), created]);
       clearResizeTimer();
       pendingResize = null;
@@ -323,6 +346,7 @@ export function TerminalTab(props: TerminalTabProps) {
         setTimeout(() => terminalRef()?.focus(), 0);
       }
     } catch (err) {
+      if (expectedScope !== lastScopeKey || expectedGen !== refreshGeneration) return;
       const message = describeError(err);
       error.set(message);
       toast.error(message);
