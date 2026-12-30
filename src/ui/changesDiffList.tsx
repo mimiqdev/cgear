@@ -25,7 +25,7 @@ import {
   type DiffViewIndex,
   type ReviewCommentTarget,
 } from "./changesReviewController";
-import { UiIcon, UiIconButton } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
 import type { VcsEntryRow } from "./logic";
 import { UiBadge, UiTooltip } from "./primitives";
 import { formatDiffFileStatus } from "./pullRequestDiff";
@@ -232,7 +232,7 @@ export function ChangesDiffListRow(props: ChangesDiffListRowProps) {
         onFocusIn={() => hovered.set(true)}
         onFocusOut={() => hovered.set(false)}
       >
-        <BaseButton
+        <HoverBaseButton
           testID={`vcs-diff-file-toggle-${meta().path}`}
           accessibilityLabel={`${props.isExpanded() ? "Collapse" : "Expand"} diff for ${meta().path}`}
           onPress={() => props.onToggleFile(meta().path)}
@@ -249,7 +249,7 @@ export function ChangesDiffListRow(props: ChangesDiffListRowProps) {
           >
             {displayPath()}
           </Text>
-        </BaseButton>
+        </HoverBaseButton>
 
         <If when={hasStaged() && props.diffScope() === "working"}>
           <Badge

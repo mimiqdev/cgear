@@ -34,7 +34,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { HoverBaseButton, UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
+import { createIconHover, HoverBaseButton, HoverButton, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { openExternalUrl } from "./PullRequestPanel";
 import {
@@ -1208,49 +1208,58 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         )}
       </Each>
       <If when={previousCount() > 0}>
-        <Collapsible
-          open={previousExpanded()}
-          onOpenChange={({ open: next }) => previousExpanded.set(next)}
-        >
-          <CollapsibleTrigger
-            testID="lineage-previous"
-            accessibilityState={{ expanded: previousExpanded() }}
-            class={compactRowClass}
-          >
-            <UiIcon
-              name={previousExpanded() ? "chevronDown" : "chevronRight"}
-              class="size-3 shrink-0 tint-muted-foreground"
-            />
-            <Text class="text-xs text-muted-foreground">
-              {`Previous agents (${previousCount()})`}
-            </Text>
-          </CollapsibleTrigger>
-          <CollapsibleContent contentClass="gap-0.5">
-            <Each
-              of={agents().entries.filter((entry) => !isSubagentStatusActive(entry.status))}
-              key={(entry) => entry.id}
+        {() => {
+          const previousHover = createIconHover();
+          return (
+            <Collapsible
+              open={previousExpanded()}
+              onOpenChange={({ open: next }) => previousExpanded.set(next)}
             >
-              {(agent) => (
-                <BaseButton
-                  class={compactRowClass}
-                  testID={`lineage-agent-${agent().id}`}
-                  onPress={() => showAgent(agent().id)}
-                >
-                  <View
-                    class="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                    classList={{ "bg-amber-500": agent().attentionKind !== null }}
+              <CollapsibleTrigger
+                testID="lineage-previous"
+                accessibilityState={{ expanded: previousExpanded() }}
+                onMouseEnter={previousHover.onMouseEnter}
+                onMouseLeave={previousHover.onMouseLeave}
+                class={compactRowClass}
+              >
+                <IconHoverScope hover={previousHover.hovered}>
+                  <UiIcon
+                    name={previousExpanded() ? "chevronDown" : "chevronRight"}
+                    class="size-3 shrink-0 tint-muted-foreground"
                   />
-                  <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                    {agent().title}
+                  <Text class="text-xs text-muted-foreground">
+                    {`Previous agents (${previousCount()})`}
                   </Text>
-                  <Text class="shrink-0 text-xs text-muted-foreground">
-                    {agent().progressLabel}
-                  </Text>
-                </BaseButton>
-              )}
-            </Each>
-          </CollapsibleContent>
-        </Collapsible>
+                </IconHoverScope>
+              </CollapsibleTrigger>
+              <CollapsibleContent contentClass="gap-0.5">
+                <Each
+                  of={agents().entries.filter((entry) => !isSubagentStatusActive(entry.status))}
+                  key={(entry) => entry.id}
+                >
+                  {(agent) => (
+                    <BaseButton
+                      class={compactRowClass}
+                      testID={`lineage-agent-${agent().id}`}
+                      onPress={() => showAgent(agent().id)}
+                    >
+                      <View
+                        class="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                        classList={{ "bg-amber-500": agent().attentionKind !== null }}
+                      />
+                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                        {agent().title}
+                      </Text>
+                      <Text class="shrink-0 text-xs text-muted-foreground">
+                        {agent().progressLabel}
+                      </Text>
+                    </BaseButton>
+                  )}
+                </Each>
+              </CollapsibleContent>
+            </Collapsible>
+          );
+        }}
       </If>
     </View>
   );

@@ -346,6 +346,7 @@ export interface IconHoverState {
   readonly hovered: Accessor<boolean>;
   readonly onMouseEnter: () => void;
   readonly onMouseLeave: () => void;
+  readonly reset: () => void;
 }
 
 /** Creates local hover state and mouse handlers for an interactive icon trigger. */
@@ -355,6 +356,7 @@ export function createIconHover(disabled?: () => boolean): IconHoverState {
     hovered: () => !(disabled?.() ?? false) && hovered(),
     onMouseEnter: () => hovered.set(true),
     onMouseLeave: () => hovered.set(false),
+    reset: () => hovered.set(false),
   };
 }
 

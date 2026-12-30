@@ -354,6 +354,7 @@ const COMPACT_SELECT_GROUP_CLASS =
  */
 export function CompactSelect(props: CompactSelectProps) {
   const ownValue = signal<string | null>(props.defaultValue ?? null);
+  const triggerHover = createIconHover(() => props.disabled === true);
   const currentValue = computed(() =>
     props.value !== undefined ? props.value : ownValue(),
   );
@@ -416,20 +417,26 @@ export function CompactSelect(props: CompactSelectProps) {
         </View>
       )}
       trigger={
-        <View class={triggerClass()}>
-          <Text
-            class="min-w-0 flex-1 truncate text-xs"
-            classList={{
-              "text-muted-foreground": selectedTitle() === null,
-              "font-mono": isMono(),
-            }}
-          >
-            {selectedTitle() ?? props.placeholder ?? ""}
-          </Text>
-          <UiIcon
-            name="chevronDown"
-            class="size-3 shrink-0 tint-muted-foreground opacity-70"
-          />
+        <View
+          class={triggerClass()}
+          onMouseEnter={triggerHover.onMouseEnter}
+          onMouseLeave={triggerHover.onMouseLeave}
+        >
+          <IconHoverScope hover={triggerHover.hovered}>
+            <Text
+              class="min-w-0 flex-1 truncate text-xs"
+              classList={{
+                "text-muted-foreground": selectedTitle() === null,
+                "font-mono": isMono(),
+              }}
+            >
+              {selectedTitle() ?? props.placeholder ?? ""}
+            </Text>
+            <UiIcon
+              name="chevronDown"
+              class="size-3 shrink-0 tint-muted-foreground opacity-70"
+            />
+          </IconHoverScope>
         </View>
       }
       onChange={({ value }) => {

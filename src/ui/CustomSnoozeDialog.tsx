@@ -146,6 +146,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     view.set(props.initialView);
     mode.set("date");
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     dateText.set(localSnoozeDate(initialWake));
     timeText.set(localSnoozeTime(initialWake));
     amountText.set("2");
@@ -159,6 +161,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const finalizeClose = () => {
     if (!wasOpen) return;
     wasOpen = false;
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     if (focusTimer !== null) {
       clearTimeout(focusTimer);
       focusTimer = null;
@@ -244,6 +248,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const switchView = (nextView: SnoozeDialogInitialView) => {
     view.set(nextView);
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     error.set(null);
     errorField.set(null);
     if (nextView === "presets") {
@@ -255,6 +261,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const switchMode = (nextMode: "date" | "duration") => {
     mode.set(nextMode);
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     error.set(null);
     errorField.set(null);
     focusActiveView("custom", nextMode);
