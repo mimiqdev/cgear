@@ -648,6 +648,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["issue", "issues", "github", "forgejo", "forge", "list"],
     },
     ToolSpec {
+        name: "issue_create",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "create", "new", "open"],
+    },
+    ToolSpec {
+        name: "issue_update",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "update", "edit", "close", "reopen", "label"],
+    },
+    ToolSpec {
         name: "issue_comment",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -847,6 +863,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["git", "log", "commits", "history", "worktree"],
     },
+    ToolSpec {
+        name: "cgear_file_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["file", "read", "repo", "source", "code", "inspect"],
+    },
+    ToolSpec {
+        name: "cgear_file_search",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["file", "search", "grep", "find", "repo", "code", "paths", "inspect"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -956,6 +988,8 @@ const TOPIC_LEAD_READONLY_REPO_TOOLS: &[&str] = &[
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
+    "cgear_file_read",
+    "cgear_file_search",
     "pull_request_read",
     "pull_request_list",
     "issue_read",
@@ -984,6 +1018,8 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
+    "cgear_file_read",
+    "cgear_file_search",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -998,6 +1034,18 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_thread_send_attachments",
     "html_preview",
     "html_render",
+    "preview_status",
+    "preview_open",
+    "preview_navigate",
+    "preview_snapshot",
+    "preview_click",
+    "preview_type",
+    "preview_screenshot",
+    "preview_console",
+    "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
     "cgear_pending_request_list",
     "cgear_pending_request_respond",
     "cgear_project_list",
@@ -1024,6 +1072,8 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "ci_rerun",
     "issue_read",
     "issue_list",
+    "issue_create",
+    "issue_update",
     "issue_comment",
     "link_issue",
     "unlink_issue",
@@ -1217,6 +1267,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "unlink_issue",
     "issue_read",
     "issue_list",
+    "issue_create",
+    "issue_update",
     "issue_comment",
     "preview_status",
     "preview_open",
@@ -1242,6 +1294,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
+    "cgear_file_read",
+    "cgear_file_search",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -1316,6 +1370,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "unlink_issue",
     "issue_read",
     "issue_list",
+    "issue_create",
+    "issue_update",
     "issue_comment",
     "preview_status",
     "preview_open",
@@ -1341,6 +1397,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
+    "cgear_file_read",
+    "cgear_file_search",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1593,6 +1651,7 @@ pub struct OrchestratorMcpService {
     preview_browser: Option<crate::preview_browser::PreviewBrowserManager>,
     attachment_store: Option<std::sync::Arc<cgear_core::AttachmentStore>>,
     projects_root: Option<std::path::PathBuf>,
+    internal_paths: Option<crate::workspace_api::ServerInternalPaths>,
 }
 
 impl OrchestratorMcpService {
@@ -1609,7 +1668,16 @@ impl OrchestratorMcpService {
             preview_browser: None,
             attachment_store: None,
             projects_root: None,
+            internal_paths: None,
         }
+    }
+
+    pub(crate) fn with_internal_paths(
+        mut self,
+        internal_paths: crate::workspace_api::ServerInternalPaths,
+    ) -> Self {
+        self.internal_paths = Some(internal_paths);
+        self
     }
 
     pub fn with_projects_root(mut self, projects_root: std::path::PathBuf) -> Self {
@@ -1857,6 +1925,8 @@ impl OrchestratorMcpService {
             "cgear_git_status" => self.cgear_git_status(args).await,
             "cgear_git_diff" => self.cgear_git_diff(args).await,
             "cgear_git_log" => self.cgear_git_log(args).await,
+            "cgear_file_read" => Box::pin(self.cgear_file_read(args)).await,
+            "cgear_file_search" => Box::pin(self.cgear_file_search(args)).await,
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_import" => self.thread_import(args).await,
@@ -1918,6 +1988,8 @@ impl OrchestratorMcpService {
             "unlink_issue" => self.unlink_issue(args).await,
             "issue_read" => self.issue_read(args).await,
             "issue_list" => self.issue_list(args).await,
+            "issue_create" => Box::pin(self.issue_create(args)).await,
+            "issue_update" => Box::pin(self.issue_update(args)).await,
             "issue_comment" => self.issue_comment(args).await,
             "preview_status" => self.preview_status(args).await,
             "preview_open" => self.preview_open(args).await,
@@ -1953,7 +2025,7 @@ impl OrchestratorMcpService {
             .workspace
             .as_ref()
             .map(|ws| ws.root_path.trim())
-            .filter(|root| !root.is_empty())
+            .filter(|root| !root.is_empty() && !self.orchestrator.overlaps_topic_cwd_root(root))
         {
             return Ok(root.to_owned());
         }
@@ -5627,7 +5699,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "tool_search",
-            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Searchable domains: Git (`cgear_git_status`, `cgear_git_diff`, `cgear_git_log`), PR/CI (`watch_pull_request`, `unwatch_pull_request`, `ci_logs`, `ci_rerun`, `pull_request_*`), issues (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_comment`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`, `cgear_pending_request_*`), `task_cancel`, `schedule_task`, and `html_preview`. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
+            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Searchable domains: Git (`cgear_git_status`, `cgear_git_diff`, `cgear_git_log`), read-only files (`cgear_file_read`, `cgear_file_search`), PR/CI (`watch_pull_request`, `unwatch_pull_request`, `ci_logs`, `ci_rerun`, `pull_request_*`), issues (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_create`, `issue_update`, `issue_comment`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`, `cgear_pending_request_*`), `task_cancel`, `schedule_task`, and `html_preview`. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6102,6 +6174,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(html_tools::definitions());
     defs.extend(topic_tools::definitions());
     defs.extend(git_tools::definitions());
+    defs.extend(file_tools::definitions());
     defs
 }
 
@@ -6435,7 +6508,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
                 state.preview_browser.clone(),
                 state.attachment_store.clone(),
             )
-            .with_projects_root(state.projects_root());
+            .with_projects_root(state.projects_root())
+            .with_internal_paths(crate::workspace_api::ServerInternalPaths::from_state(state));
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(
@@ -6586,7 +6660,7 @@ mod tests {
         let deferred = deferred_tool_definitions();
         let bytes = utf8_json_bytes(&json!({ "tools": deferred }));
         // Informational sanity bound: ensures the deferred catalog stays reasonably sized.
-        assert!(bytes > 0 && bytes < 65_536, "unexpected deferred size: {bytes}");
+        assert!(bytes > 0 && bytes < 81_920, "unexpected deferred size: {bytes}");
     }
 }
 
@@ -6634,3 +6708,6 @@ mod topic_tools;
 
 #[path = "mcp/git_tools.rs"]
 mod git_tools;
+
+#[path = "mcp/file_tools.rs"]
+mod file_tools;

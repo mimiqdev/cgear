@@ -21,6 +21,9 @@ use crate::forge::{
 pub const DEFAULT_ISSUE_LIST_LIMIT: usize = 30;
 pub const MAX_ISSUE_LIST_LIMIT: usize = 100;
 pub const MAX_ISSUE_COMMENT_BYTES: usize = 65_536;
+pub const MAX_ISSUE_TITLE_CHARS: usize = 256;
+pub const MAX_ISSUE_BODY_BYTES: usize = 65_536;
+pub const MAX_ISSUE_LABELS: usize = 20;
 const MAX_ISSUE_COMMENTS_FETCH: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -971,21 +974,7 @@ pub fn comment_issue(
     );
 
     let root = cwd.as_ref();
-    let default_remote = require_forge_remote(root)?;
-    let remote = match remote_override {
-        Some(r) => {
-            if !remotes_match(&default_remote, r) {
-                bail!(
-                    "This issue belongs to `{}` on `{}`, which is outside the project's repository `{}` and cannot be commented on from here.",
-                    r.slug(),
-                    r.host,
-                    default_remote.slug()
-                );
-            }
-            default_remote
-        }
-        None => default_remote,
-    };
+    let remote = ensure_writable_remote(root, remote_override)?;
 
     match remote.forge {
         ForgeKind::Github => {
@@ -1024,6 +1013,282 @@ pub fn comment_issue(
             )
             .with_context(|| format!("failed to comment on Forgejo issue #{number}"))?;
             Ok(parse_comment_value(&val))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateIssueInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateIssueInput {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<IssueState>,
+    pub labels: Option<Vec<String>>,
+}
+
+impl UpdateIssueInput {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.body.is_none()
+            && self.state.is_none()
+            && self.labels.is_none()
+    }
+}
+
+fn ensure_writable_remote(
+    root: &Path,
+    remote_override: Option<&ForgeRemote>,
+) -> Result<ForgeRemote> {
+    let default_remote = require_forge_remote(root)?;
+    match remote_override {
+        Some(r) => {
+            if !remotes_match(&default_remote, r) {
+                bail!(
+                    "This issue belongs to `{}` on `{}`, which is outside the project's repository `{}` and cannot be modified from here.",
+                    r.slug(),
+                    r.host,
+                    default_remote.slug()
+                );
+            }
+            Ok(default_remote)
+        }
+        None => Ok(default_remote),
+    }
+}
+
+fn validate_issue_title(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "Issue title cannot be empty.");
+    ensure!(
+        trimmed.chars().count() <= MAX_ISSUE_TITLE_CHARS,
+        "Issue title exceeds maximum length ({MAX_ISSUE_TITLE_CHARS} characters)."
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_issue_labels(raw: &[String]) -> Result<Vec<String>> {
+    ensure!(
+        raw.len() <= MAX_ISSUE_LABELS,
+        "At most {MAX_ISSUE_LABELS} labels may be specified."
+    );
+    let mut out = Vec::with_capacity(raw.len());
+    for label in raw {
+        let trimmed = label.trim();
+        ensure!(!trimmed.is_empty(), "Issue label cannot be empty.");
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_forgejo_label_ids(
+    base: &str,
+    remote: &ForgeRemote,
+    token: Option<&str>,
+    names: &[String],
+) -> Result<Vec<u64>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels_url = format!("{base}/repos/{}/{}/labels", remote.owner, remote.repo);
+    let repo_labels = run_curl_json("GET", &labels_url, token, None)
+        .context("failed to list Forgejo repository labels")?;
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        let id = repo_labels
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    let label_name = item.get("name").and_then(Value::as_str)?;
+                    if label_name.eq_ignore_ascii_case(name) {
+                        item.get("id").and_then(Value::as_u64)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .ok_or_else(|| anyhow!("Label `{name}` not found in repository `{}`.", remote.slug()))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn issue_state_api_str(state: IssueState) -> &'static str {
+    match state {
+        IssueState::Open => "open",
+        IssueState::Closed => "closed",
+    }
+}
+
+/// Creates a new issue in the project's own GitHub or Forgejo repository.
+pub fn create_issue(
+    cwd: impl AsRef<Path>,
+    remote_override: Option<&ForgeRemote>,
+    input: &CreateIssueInput,
+) -> Result<IssueDetail> {
+    let title = validate_issue_title(&input.title)?;
+    if let Some(ref body) = input.body {
+        ensure!(
+            body.len() <= MAX_ISSUE_BODY_BYTES,
+            "Issue body exceeds maximum size ({MAX_ISSUE_BODY_BYTES} bytes)."
+        );
+    }
+    let labels = normalize_issue_labels(&input.labels)?;
+
+    let root = cwd.as_ref();
+    let remote = ensure_writable_remote(root, remote_override)?;
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let endpoint = format!("repos/{}/{}/issues", remote.owner, remote.repo);
+            let mut body_obj = serde_json::Map::new();
+            body_obj.insert("title".to_owned(), json!(title));
+            if let Some(ref body) = input.body {
+                body_obj.insert("body".to_owned(), json!(body));
+            }
+            if !labels.is_empty() {
+                body_obj.insert("labels".to_owned(), json!(labels));
+            }
+            let mut args = vec!["api".to_owned(), "-X".to_owned(), "POST".to_owned()];
+            args.extend(gh_hostname_args(&remote));
+            args.push(endpoint.clone());
+            args.push("--input".to_owned());
+            args.push("-".to_owned());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let payload = serde_json::to_vec(&Value::Object(body_obj))?;
+            let (ok, stdout, stderr) = run_gh_with_stdin(root, &arg_refs, &payload)
+                .context("failed to create GitHub issue")?;
+            if !ok {
+                bail!("gh api POST {endpoint} failed: {}", stderr.trim());
+            }
+            let val: Value =
+                serde_json::from_str(&stdout).context("invalid JSON from gh api issue create")?;
+            parse_issue_detail_json(&remote, &val, None, false, true)
+        }
+        ForgeKind::Forgejo => {
+            let base = issue_api_base(&remote);
+            let token = forgejo_token();
+            let mut body_obj = serde_json::Map::new();
+            body_obj.insert("title".to_owned(), json!(title));
+            if let Some(ref body) = input.body {
+                body_obj.insert("body".to_owned(), json!(body));
+            }
+            if !labels.is_empty() {
+                let ids = resolve_forgejo_label_ids(&base, &remote, token.as_deref(), &labels)?;
+                body_obj.insert("labels".to_owned(), json!(ids));
+            }
+            let url = format!("{base}/repos/{}/{}/issues", remote.owner, remote.repo);
+            let val = run_curl_json("POST", &url, token.as_deref(), Some(&Value::Object(body_obj)))
+                .context("failed to create Forgejo issue")?;
+            parse_issue_detail_json(&remote, &val, None, false, true)
+        }
+    }
+}
+
+/// Updates an existing issue's title, body, state (`open`/`closed`), or labels in the
+/// project's own GitHub or Forgejo repository.
+pub fn update_issue(
+    cwd: impl AsRef<Path>,
+    remote_override: Option<&ForgeRemote>,
+    number: u64,
+    input: &UpdateIssueInput,
+) -> Result<IssueDetail> {
+    ensure!(number > 0, "Issue number must be positive.");
+    ensure!(
+        !input.is_empty(),
+        "Provide at least one field to update (`title`, `body`, `state`, or `labels`)."
+    );
+    let title = input.title.as_deref().map(validate_issue_title).transpose()?;
+    if let Some(ref body) = input.body {
+        ensure!(
+            body.len() <= MAX_ISSUE_BODY_BYTES,
+            "Issue body exceeds maximum size ({MAX_ISSUE_BODY_BYTES} bytes)."
+        );
+    }
+    let labels = input
+        .labels
+        .as_deref()
+        .map(normalize_issue_labels)
+        .transpose()?;
+
+    let root = cwd.as_ref();
+    let remote = ensure_writable_remote(root, remote_override)?;
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let endpoint = format!("repos/{}/{}/issues/{number}", remote.owner, remote.repo);
+            let mut patch = serde_json::Map::new();
+            if let Some(ref t) = title {
+                patch.insert("title".to_owned(), json!(t));
+            }
+            if let Some(ref b) = input.body {
+                patch.insert("body".to_owned(), json!(b));
+            }
+            if let Some(s) = input.state {
+                patch.insert("state".to_owned(), json!(issue_state_api_str(s)));
+            }
+            if let Some(ref ls) = labels {
+                patch.insert("labels".to_owned(), json!(ls));
+            }
+            let mut args = vec!["api".to_owned(), "-X".to_owned(), "PATCH".to_owned()];
+            args.extend(gh_hostname_args(&remote));
+            args.push(endpoint.clone());
+            args.push("--input".to_owned());
+            args.push("-".to_owned());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let payload = serde_json::to_vec(&Value::Object(patch))?;
+            let (ok, stdout, stderr) = run_gh_with_stdin(root, &arg_refs, &payload)
+                .with_context(|| format!("failed to update GitHub issue #{number}"))?;
+            if !ok {
+                bail!("gh api PATCH {endpoint} failed: {}", stderr.trim());
+            }
+            let val: Value =
+                serde_json::from_str(&stdout).context("invalid JSON from gh api issue update")?;
+            parse_issue_detail_json(&remote, &val, None, false, true)
+        }
+        ForgeKind::Forgejo => {
+            let base = issue_api_base(&remote);
+            let token = forgejo_token();
+            let issue_url = format!("{base}/repos/{}/{}/issues/{number}", remote.owner, remote.repo);
+            let mut patch = serde_json::Map::new();
+            if let Some(ref t) = title {
+                patch.insert("title".to_owned(), json!(t));
+            }
+            if let Some(ref b) = input.body {
+                patch.insert("body".to_owned(), json!(b));
+            }
+            if let Some(s) = input.state {
+                patch.insert("state".to_owned(), json!(issue_state_api_str(s)));
+            }
+            let mut updated_json = None;
+            if !patch.is_empty() {
+                let val = run_curl_json(
+                    "PATCH",
+                    &issue_url,
+                    token.as_deref(),
+                    Some(&Value::Object(patch)),
+                )
+                .with_context(|| format!("failed to update Forgejo issue #{number}"))?;
+                updated_json = Some(val);
+            }
+            if let Some(ref ls) = labels {
+                let ids = resolve_forgejo_label_ids(&base, &remote, token.as_deref(), ls)?;
+                let labels_url = format!("{issue_url}/labels");
+                run_curl_json("PUT", &labels_url, token.as_deref(), Some(&json!({ "labels": ids })))
+                    .with_context(|| format!("failed to update labels on Forgejo issue #{number}"))?;
+                let val = run_curl_json("GET", &issue_url, token.as_deref(), None)
+                    .with_context(|| format!("failed to reload Forgejo issue #{number}"))?;
+                updated_json = Some(val);
+            }
+            let val = updated_json.ok_or_else(|| anyhow!("No fields updated for issue #{number}."))?;
+            parse_issue_detail_json(&remote, &val, None, false, true)
         }
     }
 }
