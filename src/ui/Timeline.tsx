@@ -7,7 +7,6 @@ import type { JumpRequest } from "./jumpRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
 import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
-  Button as BaseButton,
   Dialog,
   TextView,
   type TextViewRange,
@@ -91,7 +90,7 @@ import {
   type FileQuickPreviewTarget,
 } from "./FileQuickPreviewDialog";
 import { resolveActiveToolMotion, resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, type IconName, HoverButton } from "./icons";
+import { HoverBaseButton, UiIcon, type IconName, HoverButton } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
@@ -4801,7 +4800,7 @@ function ToolCallRow(props: {
                             text={path()}
                             side="top"
                             trigger={
-                              <BaseButton
+                              <HoverBaseButton
                                 onPress={() => props.onOpenFile?.(path())}
                                 accessibilityLabel={`Open ${path()}`}
                                 class="min-w-0 max-w-full flex-row items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition hover:bg-accent/60 active:opacity-80"
@@ -4813,7 +4812,7 @@ function ToolCallRow(props: {
                                 <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground/85">
                                   {displayPath()}
                                 </Text>
-                              </BaseButton>
+                              </HoverBaseButton>
                             }
                           />
                         </If>

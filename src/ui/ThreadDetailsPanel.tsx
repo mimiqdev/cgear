@@ -34,7 +34,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { describeError } from "./logic";
 import { openExternalUrl } from "./PullRequestPanel";
 import {
@@ -799,7 +799,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-accent/60"
               testID={`thread-details-issue-${issue().number}`}
             >
-              <BaseButton
+              <HoverBaseButton
                 class="min-w-0 flex-1 flex-row items-center gap-1.5 text-left"
                 accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
                 onPress={() => {
@@ -817,7 +817,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                   {issue().title}
                 </Text>
-              </BaseButton>
+              </HoverBaseButton>
               <Text
                 class={`shrink-0 text-[11px] font-medium ${
                   issue().state === "open"
@@ -982,7 +982,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           </If>
           <If when={info().pr}>
             {(pr) => (
-              <BaseButton
+              <HoverBaseButton
                 testID="thread-details-pr"
                 class={rowClass}
                 disabled={props.onOpenPullRequest === undefined}
@@ -1010,7 +1010,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                     </If>
                   </View>
                 </View>
-              </BaseButton>
+              </HoverBaseButton>
             )}
           </If>
         </View>
@@ -1021,7 +1021,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
   const renderChanges = () => (
     <If when={changesSummary()}>
       {(info) => (
-        <BaseButton
+        <HoverBaseButton
           testID="thread-details-changes"
           class={compactRowClass}
           disabled={props.onOpenChanges === undefined}
@@ -1043,7 +1043,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           <If when={info().sync !== ""}>
             <Text class="shrink-0 font-mono text-xs text-muted-foreground">{info().sync}</Text>
           </If>
-        </BaseButton>
+        </HoverBaseButton>
       )}
     </If>
   );
@@ -1171,7 +1171,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
       </View>
       <Each of={related()} key={(t) => t.id}>
         {(thread) => (
-          <BaseButton
+          <HoverBaseButton
             testID={`lineage-thread-${thread().id}`}
             class={compactRowClass}
             onPress={() => {
@@ -1184,7 +1184,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
             <Text class="shrink-0 text-[11px] text-muted-foreground/80">
               {thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
             </Text>
-          </BaseButton>
+          </HoverBaseButton>
         )}
       </Each>
       <Each of={agents().entries.filter((entry) => isSubagentStatusActive(entry.status))} key={(entry) => entry.id}>

@@ -102,6 +102,7 @@ import {
   Wrench,
   X,
 } from "kubai-icons-nsh/line";
+import { Button as BaseButton } from "nsh/base";
 import { Button, DropdownMenuTrigger } from "nsh-shadcn";
 import {
   buildRotateSpringSpec,
@@ -381,6 +382,28 @@ export function HoverButton(props: HoverButtonProps) {
     >
       <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
     </Button>
+  );
+}
+
+export type HoverBaseButtonProps = Parameters<typeof BaseButton>[0];
+
+/** `nsh/base` `Button` that propagates hover state to descendant `UiIcon`s. */
+export function HoverBaseButton(props: HoverBaseButtonProps) {
+  const iconHover = createIconHover(() => Boolean(props.disabled));
+  return (
+    <BaseButton
+      {...props}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>{props.children}</IconHoverScope>
+    </BaseButton>
   );
 }
 

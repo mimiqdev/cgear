@@ -2,6 +2,7 @@ import { mount, signal, Text, View } from "nsh";
 import { Button, DropdownMenu } from "nsh-shadcn";
 import {
   CGearMark,
+  HoverBaseButton,
   HoverButton,
   HoverDropdownMenuTrigger,
   HoverView,
@@ -111,6 +112,12 @@ function IconsFixture() {
         <HoverView testID="probe-hoverview" role="button" focusable>
           <HoverProbe testID="probe-hoverview-state" />
         </HoverView>
+        <HoverBaseButton testID="probe-hoverbasebutton">
+          <HoverProbe testID="probe-hoverbasebutton-state" />
+        </HoverBaseButton>
+        <HoverBaseButton testID="probe-hoverbasebutton-disabled" disabled>
+          <HoverProbe testID="probe-hoverbasebutton-disabled-state" />
+        </HoverBaseButton>
       </View>
       <View class="flex-row items-center gap-2">
         <Button

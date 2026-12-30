@@ -128,6 +128,15 @@ describe("kubai icons migration", () => {
       await app.waitUntil(() => app.texts("id:probe-hoverview-state")[0] === "true");
       await app.hover("id:fixture-away");
       await app.waitUntil(() => app.texts("id:probe-hoverview-state")[0] === "false");
+
+      await app.hover("id:probe-hoverbasebutton");
+      await app.waitUntil(() => app.texts("id:probe-hoverbasebutton-state")[0] === "true");
+      await app.hover("id:fixture-away");
+      await app.waitUntil(() => app.texts("id:probe-hoverbasebutton-state")[0] === "false");
+
+      await app.hover("id:probe-hoverbasebutton-disabled");
+      await app.wait(50);
+      expect(app.texts("id:probe-hoverbasebutton-disabled-state")[0]).toBe("false");
     } finally {
       app.dispose();
     }

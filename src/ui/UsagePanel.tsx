@@ -42,7 +42,7 @@ import {
 import type { EnvironmentId, UsageSummaryResponse } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 import {
   USAGE_RANGE_OPTIONS,
   computeUsageSummary,
@@ -478,7 +478,7 @@ export function UsagePanel(props: UsagePanelProps) {
               }}
             </Each>
           </ToggleGroup>
-          <BaseButton
+          <HoverBaseButton
             disabled={loading() || props.environmentId === null}
             accessibilityLabel="Refresh usage"
             testID="usage-refresh-btn"
@@ -493,7 +493,7 @@ export function UsagePanel(props: UsagePanelProps) {
               motion={loading() ? "spin" : undefined}
               class="size-3.5 tint-foreground"
             />
-          </BaseButton>
+          </HoverBaseButton>
         </View>
       </View>
 

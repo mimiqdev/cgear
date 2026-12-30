@@ -8,7 +8,7 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Button as BaseButton, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -33,7 +33,7 @@ import { parseFileLineReference } from "./filesSelection";
 import { createFilesTreeController } from "./filesTreeController";
 import { FilesTreePanel } from "./FilesTreePanel";
 import { recallFilesViewState, rememberFilesViewState } from "./filesViewState";
-import { UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 import { HtmlPreviewDialog } from "./MarkdownExtensions";
 import { isTopicLeadScratchThread } from "./topicUiLogic";
 
@@ -337,7 +337,7 @@ export function FilesTab(props: FilesTabProps) {
                     ? `L${ref.startLine}`
                     : `L${ref.startLine}-L${ref.endLine}`;
                 return (
-                  <BaseButton
+                  <HoverBaseButton
                     onPress={() => editor.openFileLineReference(ref)}
                     accessibilityLabel={`Open ${ref.path} ${range} from draft`}
                     testID={`files-draft-reference-${ref.path}:${ref.startLine}-${ref.endLine}`}
@@ -347,7 +347,7 @@ export function FilesTab(props: FilesTabProps) {
                     <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
                       {`${ref.path}:${range}`}
                     </Text>
-                  </BaseButton>
+                  </HoverBaseButton>
                 );
               }}
             </Each>

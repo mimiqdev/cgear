@@ -33,7 +33,7 @@ import type {
 import type { ClientRegistry, PullRequestMergeMethod } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
-import { UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
@@ -1065,7 +1065,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           text="Open on host"
                           side="bottom"
                           trigger={
-                            <BaseButton
+                            <HoverBaseButton
                               onPress={() => openExternalUrl(pr().url)}
                               accessibilityLabel={`Open pull request #${pr().number} on host`}
                               class="shrink-0 flex-row items-center gap-0.5 rounded px-0.5 hover:underline"
@@ -1079,7 +1079,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                                 name="externalLink"
                                 class={`size-2.5 shrink-0 ${stateVisual().iconTintClass}`}
                               />
-                            </BaseButton>
+                            </HoverBaseButton>
                           }
                         />
                       </View>

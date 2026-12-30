@@ -19,7 +19,7 @@ import {
 
 import type { EnvironmentId, ThreadGroup, ThreadShell } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { ICONS, UiIcon, type IconName } from "./icons";
+import { HoverBaseButton, ICONS, UiIcon, type IconName } from "./icons";
 import { describeError } from "./logic";
 
 const SHADCN_INPUT_CLASS =
@@ -568,7 +568,7 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
                     <View class="flex-row flex-wrap items-center gap-1.5">
                       <Each of={THREAD_GROUP_ICONS} key={(iconName) => iconName}>
                         {(iconName) => (
-                          <BaseButton
+                          <HoverBaseButton
                             accessibilityLabel={`Group icon ${iconName()}`}
                             selected={selectedIcon() === iconName()}
                             onPress={() =>
@@ -592,7 +592,7 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
                                   : "size-4 shrink-0 tint-muted-foreground"
                               }
                             />
-                          </BaseButton>
+                          </HoverBaseButton>
                         )}
                       </Each>
                     </View>

@@ -29,7 +29,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 import {
   PROVIDER_FILTER_OPTIONS,
   filterAgentSessions,
@@ -257,7 +257,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps) {
                 </Each>
               </ToggleGroup>
 
-              <BaseButton
+              <HoverBaseButton
                 disabled={loading() || importing() || props.environmentId === null}
                 accessibilityLabel="Refresh session scan"
                 testID="import-sessions-refresh"
@@ -276,7 +276,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps) {
                 <Text class="text-xs font-medium text-foreground">
                   {loading() ? "Scanning…" : "Refresh"}
                 </Text>
-              </BaseButton>
+              </HoverBaseButton>
             </View>
 
             <View class="flex-row items-center gap-2">
