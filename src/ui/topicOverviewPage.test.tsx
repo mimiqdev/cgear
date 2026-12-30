@@ -12,7 +12,7 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       await app.waitFor("id:topic-pinned-rule-flat-hairline-layout");
       await app.waitFor("id:topic-usage-snapshot-total");
 
-      // Header includes title, Active status pill, primary project chip, concise meta, Pause, and Return to Lead.
+      // Header includes title, Active status pill, primary project chip, concise meta, and Pause (no redundant Return to Lead).
       const headerText = app.texts("id:topic-overview-header").join(" ");
       expect(headerText).toContain("Unify C-Gear Workspace Surfaces");
       expect(headerText).toContain("Active");
@@ -22,16 +22,13 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       expect(headerText).toContain("1.5k 7d");
       expect(headerText).toContain("Epoch 2");
       expect(headerText).toContain("rev 7");
-      expect(headerText).toContain("Return to Lead");
+      expect(headerText).not.toContain("Return to Lead");
+      expect(app.shows("id:topic-overview-back")).toBe(false);
       expect(app.shows("id:topic-overview-pause-toggle")).toBe(true);
       expect(app.shows("id:topic-tab-overview")).toBe(true);
       expect(app.shows("id:topic-tab-memory")).toBe(true);
       expect(app.shows("id:topic-tab-workers")).toBe(true);
       expect(app.shows("id:topic-tab-settings")).toBe(true);
-
-      // Return to Lead routes cleanly from the header.
-      await app.press("id:topic-overview-back");
-      await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("back"));
 
       // Archived state reveals Restore Topic in the header.
       expect(app.shows("id:topic-overview-restore")).toBe(false);
@@ -304,12 +301,11 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
         await app.waitFor("id:topic-overview-restore");
 
         const pageBox = app.layout("id:topic-overview-page");
-        const backBox = app.layout("id:topic-overview-back");
         const restoreBox = app.layout("id:topic-overview-restore");
-        expect(pageBox && backBox && restoreBox).toBeTruthy();
-        if (pageBox && backBox && restoreBox) {
+        expect(app.shows("id:topic-overview-back")).toBe(false);
+        expect(pageBox && restoreBox).toBeTruthy();
+        if (pageBox && restoreBox) {
           const rightBound = Math.min(width, pageBox.x + pageBox.width) + 1;
-          expect(backBox.x + backBox.width).toBeLessThanOrEqual(rightBound);
           expect(restoreBox.x + restoreBox.width).toBeLessThanOrEqual(rightBound);
         }
 

@@ -35,6 +35,7 @@ import {
   COMPACT_SEGMENT_ITEM_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
   CompactSelect,
+  UiButton,
   UiErrorBanner,
 } from "./primitives";
 import { mapWorkerStatus } from "./topicDagLogic";
@@ -373,12 +374,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 testID="topic-brief-cancel"
                 onPress={props.briefDirty() ? props.onDiscardBrief : props.onCancelEditBrief}
               />
-              <Button
-                variant={props.briefDirty() ? "default" : "outline"}
+              <UiButton
+                variant={props.briefDirty() ? "primary" : "secondary"}
                 size="xs"
                 label={props.briefSaving() ? "Saving..." : "Save Brief"}
                 disabled={props.briefSaving() || props.briefReloading() || !props.briefDirty()}
-                class="h-6 px-2.5 text-xs"
+                class="px-2.5"
                 onPress={props.onSaveBrief}
                 testID="topic-brief-save"
               />

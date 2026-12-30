@@ -38,7 +38,7 @@ import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuick
 import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverButton, HoverDropdownMenuTrigger } from "./icons";
 import { prCiBadge, prReviewBadge, prStateBadge } from "./inboxLogic";
 import { describeError } from "./logic";
-import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import { PullRequestCodeTab } from "./PullRequestCodeTab";
@@ -1153,9 +1153,14 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         </View>
                       }
                     >
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant={mergeConfirmArmed() ? "destructive" : "default"}
+                        variant={mergeConfirmArmed() ? "danger" : "success"}
+                        leading={
+                          mergeBusy() ? (
+                            <Spinner class="size-3" accessibilityLabel="Merging pull request" />
+                          ) : undefined
+                        }
                         label={
                           mergeBusy()
                             ? "Merging…"
@@ -1165,13 +1170,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         }
                         disabled={!canMerge()}
                         testID="pr-merge-submit"
-                        class="h-6 px-2.5 text-xs"
+                        class="px-2.5"
                         onPress={() => void triggerMerge()}
-                      >
-                        <If when={mergeBusy()}>
-                          <Spinner class="size-3" accessibilityLabel="Merging pull request" />
-                        </If>
-                      </Button>
+                      />
                     </If>
 
                     <UiTooltip

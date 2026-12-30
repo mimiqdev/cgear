@@ -1,5 +1,5 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import { Button, toast } from "nsh-shadcn";
+import { toast } from "nsh-shadcn";
 
 import type {
   DelegatedAcceptanceState,
@@ -24,9 +24,9 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, HoverButton } from "./icons";
+import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
-import { UiErrorBanner } from "./primitives";
+import { UiButton, UiErrorBanner } from "./primitives";
 import {
   buildTopicWorkerDag,
   buildTopicWorkerWaveGroups,
@@ -1182,47 +1182,34 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
               </Text>
             </View>
 
-            {/* Right: Pause/Resume, Restore (if archived), Return to Lead */}
+            {/* Right: Pause/Resume, Restore (if archived) */}
             <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5 shrink-0">
               <If when={isArchived()}>
-                <Button
-                  variant="outline"
-                  size="xs"
+                <UiButton
+                  variant="primary"
+                  size="sm"
                   label={restoreBusy() ? "Restoring..." : "Restore Topic"}
                   disabled={restoreBusy()}
-                  class="h-7 px-2.5 text-xs"
                   testID="topic-overview-restore"
                   onPress={() => void handleRestoreTopic()}
                 />
               </If>
               <If when={!isArchived()}>
-                <HoverButton
-                  variant="outline"
-                  size="xs"
+                <UiButton
+                  variant="ghost"
+                  size="sm"
                   leading={
                     <UiIcon
                       name={liveTopic().automationPaused ? "play" : "pause"}
-                      class="size-3 shrink-0 tint-foreground"
+                      class="size-3 shrink-0 tint-muted-foreground"
                     />
                   }
                   label={liveTopic().automationPaused ? "Resume" : "Pause"}
                   disabled={scopeBusy()}
-                  class="h-7 px-2.5 text-xs"
                   testID="topic-overview-pause-toggle"
                   onPress={() =>
                     void updateTopicSetting({ automationPaused: !liveTopic().automationPaused })
                   }
-                />
-              </If>
-              <If when={props.onBackToChat !== undefined}>
-                <HoverButton
-                  variant="default"
-                  size="xs"
-                  leading={<UiIcon name="arrowLeft" class="size-3 shrink-0 tint-primary-foreground" />}
-                  label="Return to Lead"
-                  class="h-7 px-2.5 text-xs"
-                  testID="topic-overview-back"
-                  onPress={props.onBackToChat}
                 />
               </If>
             </View>
