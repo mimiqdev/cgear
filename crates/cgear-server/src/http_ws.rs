@@ -2491,7 +2491,7 @@ async fn post_server_update(
             .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     }
 
-    let Some(_guard) = state.update_lock.try_acquire() else {
+    let Some(guard) = state.update_lock.try_acquire_owned() else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "update_in_progress",
@@ -2509,24 +2509,45 @@ async fn post_server_update(
         )
         .map_err(|err| ApiError::internal(format!("{err:#}")))?;
 
-    let result = crate::updater::perform_update(config, req.version)
-        .await
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "update_failed",
-                format!("{err:#}"),
-                false,
-            )
-        })?;
+    let can_self_restart = state.self_update_policy.can_self_restart();
+    let spawn_restart = state.self_update_policy.spawn_restart;
+    let requested_version = req.version;
 
-    let mut restarting = result.updated && state.self_update_policy.can_self_restart();
-    if restarting && state.self_update_policy.spawn_restart
-        && let Err(err) = crate::updater::schedule_delayed_restart()
-    {
-        tracing::warn!(error = %err, "update installed but failed to schedule delayed restart");
-        restarting = false;
-    }
+    let (result, restarting) = tokio::task::spawn_blocking(move || {
+        // Hold the lock inside the blocking task so client disconnects cannot
+        // release it while the install or restart scheduling is still running.
+        let _guard = guard;
+        let result = crate::updater::perform_update_blocking(
+            &config,
+            requested_version.as_deref(),
+        )?;
+        let mut restarting = result.updated && can_self_restart;
+        if restarting
+            && spawn_restart
+            && let Err(err) = crate::updater::schedule_delayed_restart()
+        {
+            tracing::warn!(error = %err, "update installed but failed to schedule delayed restart");
+            restarting = false;
+        }
+        Ok::<_, anyhow::Error>((result, restarting))
+    })
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update_failed",
+            format!("update install task panicked: {err}"),
+            false,
+        )
+    })?
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update_failed",
+            format!("{err:#}"),
+            false,
+        )
+    })?;
 
     Ok(Json(cgear_contracts::ServerUpdateResponse {
         previous_version: result.previous_version,

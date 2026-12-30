@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
@@ -51,6 +52,20 @@ impl UpdateLock {
             None
         }
     }
+
+    pub fn try_acquire_owned(self: &Arc<Self>) -> Option<OwnedUpdateLockGuard> {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(OwnedUpdateLockGuard {
+                lock: Arc::clone(self),
+            })
+        } else {
+            None
+        }
+    }
 }
 
 pub struct UpdateLockGuard<'a> {
@@ -58,6 +73,16 @@ pub struct UpdateLockGuard<'a> {
 }
 
 impl Drop for UpdateLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.in_flight.store(false, Ordering::Release);
+    }
+}
+
+pub struct OwnedUpdateLockGuard {
+    lock: Arc<UpdateLock>,
+}
+
+impl Drop for OwnedUpdateLockGuard {
     fn drop(&mut self) {
         self.lock.in_flight.store(false, Ordering::Release);
     }
@@ -624,6 +649,25 @@ fn make_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn rollback_binary_backup(
+    bin_was_present: bool,
+    bin_old: &Path,
+    bin_dest: &Path,
+) -> std::result::Result<(), String> {
+    if bin_was_present && bin_old.exists() {
+        fs::rename(bin_old, bin_dest).map_err(|rb_err| {
+            format!(
+                "failed to restore binary backup ({}) to {}: {rb_err}",
+                bin_old.display(),
+                bin_dest.display()
+            )
+        })
+    } else {
+        let _ = fs::remove_file(bin_dest);
+        Ok(())
+    }
+}
+
 /// Stages both the new binary and optional `web/` directory in their target parent
 /// directories, then atomically swaps them with rollback if the `web/` swap fails.
 pub fn stage_and_swap_install(
@@ -670,27 +714,31 @@ pub fn stage_and_swap_install(
         .as_ref()
         .map(|(_, _, parent)| parent.join(format!(".web.old.{nonce}")));
 
-    let cleanup = |bin_tmp: &Path, bin_old: &Path, web_tmp: Option<&Path>, web_old: Option<&Path>| {
-        let _ = fs::remove_file(bin_tmp);
-        let _ = fs::remove_file(bin_old);
-        if let Some(p) = web_tmp {
+    let cleanup = |keep_bin_old: bool, keep_web_old: bool| {
+        let _ = fs::remove_file(&bin_tmp);
+        if !keep_bin_old {
+            let _ = fs::remove_file(&bin_old);
+        }
+        if let Some(p) = web_tmp.as_deref() {
             let _ = fs::remove_dir_all(p);
         }
-        if let Some(p) = web_old {
+        if !keep_web_old
+            && let Some(p) = web_old.as_deref()
+        {
             let _ = fs::remove_dir_all(p);
         }
     };
 
     // 1. Stage binary and web bundle before mutating either live path.
     if let Err(err) = fs::copy(src_bin, &bin_tmp).and_then(|_| make_executable(&bin_tmp).map_err(io::Error::other)) {
-        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        cleanup(false, false);
         return Err(err).with_context(|| format!("failed to stage new binary at {}", bin_tmp.display()));
     }
 
     if let (Some((src_w, _, _)), Some(tmp_w)) = (&swap_web, &web_tmp)
         && let Err(err) = copy_dir_no_symlinks(src_w, tmp_w)
     {
-        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        cleanup(false, false);
         return Err(err).with_context(|| format!("failed to stage new Web UI at {}", tmp_w.display()));
     }
 
@@ -700,7 +748,7 @@ pub fn stage_and_swap_install(
         let backup_ok = fs::hard_link(bin_dest, &bin_old)
             .or_else(|_| fs::copy(bin_dest, &bin_old).map(|_| ()));
         if let Err(err) = backup_ok {
-            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+            cleanup(false, false);
             return Err(err).with_context(|| {
                 format!("failed to back up existing binary at {}", bin_dest.display())
             });
@@ -709,7 +757,7 @@ pub fn stage_and_swap_install(
 
     // 3. Atomically replace binary.
     if let Err(err) = fs::rename(&bin_tmp, bin_dest) {
-        cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+        cleanup(false, false);
         return Err(err).with_context(|| {
             format!("failed to replace binary at {}", bin_dest.display())
         });
@@ -717,62 +765,90 @@ pub fn stage_and_swap_install(
 
     // 4. Atomically swap web directory; roll back binary if anything fails.
     if let (Some((_, dst_w, _)), Some(tmp_w), Some(old_w)) = (&swap_web, &web_tmp, &web_old) {
-        let rollback_bin = || {
-            if bin_was_present && bin_old.exists() {
-                let _ = fs::rename(&bin_old, bin_dest);
-            } else {
-                let _ = fs::remove_file(bin_dest);
-            }
-        };
-
         let web_existed = dst_w.exists();
         if web_existed && let Err(err) = fs::rename(dst_w, old_w) {
-            rollback_bin();
-            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
-            return Err(err).with_context(|| {
-                format!("failed to move existing Web UI aside at {}", dst_w.display())
+            let rb_err = rollback_binary_backup(bin_was_present, &bin_old, bin_dest).err();
+            cleanup(rb_err.is_some(), false);
+            return Err(anyhow::Error::new(err)).with_context(|| match rb_err {
+                Some(note) => format!(
+                    "failed to move existing Web UI aside at {}; {note}",
+                    dst_w.display()
+                ),
+                None => format!("failed to move existing Web UI aside at {}", dst_w.display()),
             });
         }
         if let Err(err) = fs::rename(tmp_w, dst_w) {
-            if web_existed && old_w.exists() {
-                let _ = fs::rename(old_w, dst_w);
+            let mut notes = Vec::new();
+            let mut keep_web_old = false;
+            if web_existed
+                && old_w.exists()
+                && let Err(rb_err) = fs::rename(old_w, dst_w)
+            {
+                keep_web_old = true;
+                notes.push(format!(
+                    "failed to restore Web UI backup ({}) to {}: {rb_err}",
+                    old_w.display(),
+                    dst_w.display()
+                ));
             }
-            rollback_bin();
-            cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
-            return Err(err).with_context(|| {
-                format!("failed to move new Web UI into {}", dst_w.display())
+            let keep_bin_old = match rollback_binary_backup(bin_was_present, &bin_old, bin_dest) {
+                Ok(()) => false,
+                Err(note) => {
+                    notes.push(note);
+                    true
+                }
+            };
+            cleanup(keep_bin_old, keep_web_old);
+            return Err(anyhow::Error::new(err)).with_context(|| {
+                if notes.is_empty() {
+                    format!("failed to move new Web UI into {}", dst_w.display())
+                } else {
+                    format!(
+                        "failed to move new Web UI into {}; {}",
+                        dst_w.display(),
+                        notes.join("; ")
+                    )
+                }
             });
         }
     }
 
-    cleanup(&bin_tmp, &bin_old, web_tmp.as_deref(), web_old.as_deref());
+    cleanup(false, false);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_systemd_main_pid(output_stdout: &str, current_pid: u32) -> bool {
+    let trimmed = output_stdout.trim();
+    !trimmed.is_empty() && trimmed != "0" && trimmed == current_pid.to_string()
 }
 
 /// Checks whether this server process can restart itself automatically.
 pub fn can_self_restart() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var("INVOCATION_ID").is_ok_and(|v| !v.trim().is_empty()) {
-            return true;
-        }
-        Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", SYSTEMD_SERVICE_NAME])
-            .stdout(Stdio::null())
+        let Ok(output) = Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "-p",
+                "MainPID",
+                "--value",
+                SYSTEMD_SERVICE_NAME,
+            ])
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        is_systemd_main_pid(&stdout, std::process::id())
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var("XPC_SERVICE_NAME")
-            .ok()
-            .is_some_and(|v| {
-                let trimmed = v.trim();
-                !trimmed.is_empty() && trimmed != "0" && trimmed.contains("cgear")
-            })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
@@ -1117,5 +1193,56 @@ mod tests {
         assert!(validate_archive_entry_path("../evil").is_err());
         assert!(validate_archive_entry_path("web/../../evil").is_err());
         assert!(validate_archive_entry_path("web\\index.html").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_main_pid_matches_only_current_process() {
+        assert!(is_systemd_main_pid("12345\n", 12345));
+        assert!(is_systemd_main_pid("42", 42));
+        assert!(!is_systemd_main_pid("12346\n", 12345));
+        assert!(!is_systemd_main_pid("0\n", 12345));
+        assert!(!is_systemd_main_pid("\n", 12345));
+        assert!(!is_systemd_main_pid("", 0));
+    }
+
+    #[test]
+    fn rollback_binary_backup_preserves_backup_on_restore_failure() {
+        let dir = TempDirGuard::new("cgear-updater-rollback-test").expect("create temp dir");
+        let bin_old = dir.path().join(".cgear.old.test");
+        let bin_dest = dir.path().join("cgear");
+        fs::write(&bin_old, b"original-binary").expect("write backup");
+        // Replacing a file over a directory fails on Unix (EISDIR/ENOTDIR).
+        fs::create_dir_all(&bin_dest).expect("create blocking dir");
+
+        let err = rollback_binary_backup(true, &bin_old, &bin_dest)
+            .expect_err("expected rename over directory to fail");
+        assert!(
+            err.contains(&bin_old.display().to_string()),
+            "expected backup path in error message, got: {err}"
+        );
+        assert!(bin_old.is_file(), "backup must be preserved when restore fails");
+        assert_eq!(fs::read(&bin_old).unwrap(), b"original-binary");
+    }
+
+    #[test]
+    fn owned_update_lock_guard_holds_until_dropped() {
+        let lock = Arc::new(UpdateLock::new());
+        let owned = lock.try_acquire_owned().expect("first acquire succeeds");
+        assert!(lock.try_acquire().is_none(), "concurrent acquire must fail");
+        assert!(
+            lock.try_acquire_owned().is_none(),
+            "concurrent owned acquire must fail"
+        );
+        let lock_for_thread = Arc::clone(&lock);
+        let handle = std::thread::spawn(move || {
+            let _guard = owned;
+            assert!(lock_for_thread.try_acquire().is_none());
+        });
+        handle.join().expect("thread join");
+        assert!(
+            lock.try_acquire_owned().is_some(),
+            "lock must be released after owned guard drops"
+        );
     }
 }
