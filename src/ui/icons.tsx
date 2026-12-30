@@ -674,6 +674,7 @@ export interface UiIconButtonProps {
   onPress?: () => void;
   disabled?: boolean;
   active?: boolean;
+  expanded?: boolean;
   /** True when rendered inside a segmented track (`COMPACT_SEGMENT_TRACK_CLASS`) so active uses a raised thumb. */
   segment?: boolean;
   size?: "xs" | "sm" | "md";
@@ -699,10 +700,18 @@ export function UiIconButton(props: UiIconButtonProps) {
       size={props.size === "xs" ? "icon-xs" : "icon-sm"}
       disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel}
-      accessibilityState={{
-        selected: props.active,
-        disabled: props.disabled,
-      }}
+      accessibilityState={
+        props.expanded !== undefined
+          ? {
+              selected: props.active,
+              disabled: props.disabled,
+              expanded: props.expanded,
+            }
+          : {
+              selected: props.active,
+              disabled: props.disabled,
+            }
+      }
       onPress={props.onPress}
       onMouseEnter={iconHover.onMouseEnter}
       onMouseLeave={iconHover.onMouseLeave}

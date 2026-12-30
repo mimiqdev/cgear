@@ -2125,6 +2125,7 @@ function RequestCard(props: RequestCardProps) {
             <UiIconButton
               icon={isCollapsed() ? "chevronDown" : "chevronUp"}
               size="xs"
+              expanded={!isCollapsed()}
               accessibilityLabel={
                 isCollapsed()
                   ? "Show the question and its options"
