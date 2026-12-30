@@ -6,6 +6,7 @@ import type { ClientRegistry } from "../runtime";
 import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   CGEAR_CHROME,
+  chamferClipPath,
   contextMeterColor,
   countThreadStatuses,
   formatContextMeterTooltip,
@@ -69,12 +70,12 @@ export function CGearFrame(props: CGearFrameProps) {
       <View
         class="flex-1 flex-col"
         style={{
-          padding: active() ? 2 : 0,
+          padding: active() ? 1 : 0,
           paddingTop: 0,
           backgroundImage: active()
             ? `linear-gradient(160deg, ${palette().edgeLight}, ${palette().edgeBlue} 40%, ${palette().edgeLight} 75%, ${palette().edgeBlue})`
             : undefined,
-          clipPath: active() ? chamfer(FRAME_INSET, props.titleBar) : "none",
+          clipPath: active() ? windowChamferClipPath(FRAME_INSET, props.titleBar) : "none",
         }}
       >
         <View class="flex-1 flex-col bg-background">
@@ -111,11 +112,13 @@ export function CGearFrame(props: CGearFrameProps) {
  * crisp 90 degrees). The top-left corner stays square where desktop window controls occupy a
  * title bar inset on that side, since a cut would crowd them.
  */
-function chamfer(inset: number, titleBar: TitleBarArea): string {
-  const c = `${inset}px`;
-  const far = `calc(100% - ${inset}px)`;
-  const topLeft = titleBar.left > 0 ? "0 0" : `0 ${c}, ${c} 0`;
-  return `polygon(${topLeft}, 100% 0, 100% ${far}, ${far} 100%, 0 100%)`;
+export function windowChamferClipPath(inset: number, titleBar: TitleBarArea): string {
+  if (titleBar.left > 0) {
+    const c = `${Math.round(Math.max(0, inset) * 10) / 10}px`;
+    const far = `calc(100% - ${c})`;
+    return `polygon(0 0, 100% 0, 100% ${far}, ${far} 100%, 0 100%)`;
+  }
+  return chamferClipPath(inset);
 }
 
 function useThreadCounts(registry: ClientRegistry) {
