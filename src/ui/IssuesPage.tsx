@@ -6,7 +6,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -27,13 +26,14 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
   CompactSelect,
   UiBadge,
+  UiButton,
 } from "./primitives";
 import { openExternalUrl } from "./PullRequestPanel";
 import { issueStateBadgeClass, issueStateIconClass, issueStateLabel } from "./threadIssues";
@@ -273,11 +273,12 @@ export function IssuesPage(props: IssuesPageProps) {
           </If>
         </View>
         <View class="shrink-0 flex-row items-center gap-2">
-          <HoverButton
-            variant="outline"
+          <UiButton
+            variant="secondary"
             size="sm"
             label={loading() ? "Refreshing…" : "Refresh"}
             disabled={!isConnected() || loading()}
+            busy={loading()}
             leading={
               loading()
                 ? <Spinner class="size-3.5" />
@@ -285,7 +286,6 @@ export function IssuesPage(props: IssuesPageProps) {
             }
             onPress={() => void refresh()}
             testID="issues-refresh"
-            class="h-7 px-2.5 text-xs"
           />
         </View>
       </View>
@@ -424,8 +424,8 @@ export function IssuesPage(props: IssuesPageProps) {
             </EmptyHeader>
             <If when={searchQuery().trim() !== ""}>
               <EmptyContent>
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="sm"
                   label="Clear search"
                   onPress={() => searchQuery.set("")}
@@ -525,7 +525,7 @@ export function IssuesPage(props: IssuesPageProps) {
                                   <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
                                     <Each of={item().linkedThreads} key={(t) => t.threadId}>
                                       {(thread) => (
-                                        <HoverButton
+                                        <UiButton
                                           variant="secondary"
                                           size="xs"
                                           label={thread().title}
@@ -555,11 +555,12 @@ export function IssuesPage(props: IssuesPageProps) {
                                   onPress={() => openExternalUrl(item().url)}
                                   testID={`issue-inbox-open-url-${item().number}`}
                                 />
-                                <HoverButton
-                                  variant="outline"
+                                <UiButton
+                                  variant="secondary"
                                   size="xs"
                                   label={isCreating() ? "Creating…" : "Start thread"}
                                   disabled={creatingKey() !== null}
+                                  busy={isCreating()}
                                   leading={
                                     isCreating()
                                       ? <Spinner class="size-3" />
@@ -567,7 +568,6 @@ export function IssuesPage(props: IssuesPageProps) {
                                   }
                                   onPress={() => void startIssueThread(item())}
                                   testID={`issue-inbox-start-thread-${item().number}`}
-                                  class="h-6 px-2 text-xs"
                                 />
                               </View>
                             </View>
@@ -645,9 +645,9 @@ export function IssuesPage(props: IssuesPageProps) {
                     <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
                     <Each of={issue().linkedThreads} key={(t) => t.threadId}>
                       {(thread) => (
-                        <HoverButton
+                        <UiButton
                           variant="ghost"
-                          size="xs"
+                          size="sm"
                           label={thread().title}
                           leading={<UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />}
                           onPress={() => {
@@ -656,7 +656,7 @@ export function IssuesPage(props: IssuesPageProps) {
                               props.onOpenThread(env, issue().projectId, thread().threadId);
                             }
                           }}
-                          class="h-7 w-full justify-start px-2 text-xs"
+                          class="w-full justify-start px-2"
                         />
                       )}
                     </Each>
@@ -666,21 +666,21 @@ export function IssuesPage(props: IssuesPageProps) {
                 <View class="flex-1" />
 
                 <View class="flex-row items-center gap-2">
-                  <Button
-                    variant="default"
-                    size="sm"
+                  <UiButton
+                    variant="primary"
+                    size="md"
                     label="Start thread"
                     disabled={creatingKey() !== null}
                     onPress={() => void startIssueThread(issue())}
-                    class="flex-1 h-8 text-xs"
+                    class="flex-1 text-xs"
                   />
-                  <HoverButton
-                    variant="outline"
-                    size="sm"
+                  <UiButton
+                    variant="secondary"
+                    size="md"
                     label="Open"
                     leading={<UiIcon name="externalLink" class="size-3.5 shrink-0 tint-foreground" />}
                     onPress={() => openExternalUrl(issue().url)}
-                    class="h-8 px-2.5 text-xs"
+                    class="px-2.5 text-xs"
                   />
                 </View>
               </View>

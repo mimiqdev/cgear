@@ -10,7 +10,6 @@ import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "n
 import {
   Alert,
   AlertDescription,
-  Button as ShadcnButton,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -1959,23 +1958,21 @@ export function Workspace(props: WorkspaceProps) {
                 </View>
                 <View class="shrink-0 flex-row items-center gap-1">
                   <If when={updater.state().status === "available" && updater.state().canInstall}>
-                    <ShadcnButton
+                    <UiButton
                       size="xs"
-                      variant="default"
+                      variant="primary"
                       label="Download"
                       onPress={() => void updater.downloadUpdate()}
                       testID="workspace-update-banner-download"
-                      class="h-6 px-2 text-xs"
                     />
                   </If>
                   <If when={updater.state().status === "ready"}>
-                    <ShadcnButton
+                    <UiButton
                       size="xs"
-                      variant="default"
+                      variant="primary"
                       label="Restart to Update"
                       onPress={() => void updater.installAndRestart()}
                       testID="workspace-update-banner-restart"
-                      class="h-6 px-2 text-xs"
                     />
                   </If>
                   <UiIconButton

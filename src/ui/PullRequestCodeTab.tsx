@@ -17,7 +17,6 @@ import {
 import {
   Alert,
   AlertDescription,
-  Button,
   Card,
   CardContent,
   Checkbox,
@@ -50,6 +49,7 @@ import {
   COMPACT_INPUT_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
   UiBadge,
+  UiButton,
   UiErrorBanner,
   UiTooltip,
 } from "./primitives";
@@ -727,12 +727,12 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             </Text>
           </If>
           <If when={hiddenTestFileCount() > 0}>
-            <Button
+            <UiButton
               testID="pr-code-hidden-tests"
               size="xs"
               variant="ghost"
               label={`${hiddenTestFileCount()} test ${hiddenTestFileCount() === 1 ? "file" : "files"} hidden`}
-              class="h-6 px-1.5 text-xs text-primary hover:underline"
+              class="px-1.5 text-sky-600 hover:underline dark:text-sky-400"
               onPress={() => hideTestFiles.set(false)}
             />
           </If>
@@ -983,15 +983,14 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                   />
                 </EmptyHeader>
                 <EmptyContent>
-                  <Button
+                  <UiButton
                     size="xs"
-                    variant="outline"
+                    variant="secondary"
                     label={filterQuery().trim() !== "" ? "Clear filter" : "Show test files"}
                     onPress={() => {
                       if (filterQuery().trim() !== "") filterQuery.set("");
                       else hideTestFiles.set(false);
                     }}
-                    class="h-6 px-2 text-xs"
                   />
                 </EmptyContent>
               </Empty>

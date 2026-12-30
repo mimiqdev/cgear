@@ -2,7 +2,6 @@ import type { Accessor } from "nsh";
 import { computed, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
-  Button,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -26,9 +25,9 @@ import type {
   TopicMemorySourceAnchor,
   TurnItemId,
 } from "../contracts";
-import { UiIcon, HoverButton, HoverView } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { CompactSelect, UiErrorBanner } from "./primitives";
+import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
 import {
   filterTopicMemories,
   formatShortDate,
@@ -194,12 +193,12 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
               testID="topic-memory-search"
             />
           </View>
-          <HoverButton
-            variant="outline"
-            size="xs"
-            leading={<UiIcon name="plus" class="size-3 shrink-0 tint-foreground" />}
+          <UiButton
+            variant="primary"
+            size="sm"
+            leading={<UiIcon name="plus" class="size-3 shrink-0 text-current" />}
             label="New"
-            class="h-7 shrink-0 px-2.5 text-xs"
+            class="shrink-0"
             onPress={handleOpenCreate}
             testID="topic-memory-add"
           />
@@ -245,12 +244,12 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
               <Spinner class="size-3 text-muted-foreground" />
             </If>
           </View>
-          <Button
+          <UiButton
             variant="ghost"
             size="xs"
             label={props.showSuperseded() ? "Active / Superseded" : "Active only"}
             testID="topic-memory-toggle-superseded"
-            class="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            class="px-1.5 text-[11px]"
             onPress={props.onToggleShowSuperseded}
           />
         </View>
@@ -336,13 +335,13 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
     <View testID="topic-memory-detail-pane" class="flex-1 min-w-0 min-h-0 flex flex-col bg-background">
       <If when={!props.wideLayout()}>
         <View class="shrink-0 border-b border-border/50 px-4 py-2">
-          <HoverButton
+          <UiButton
             variant="ghost"
             size="xs"
             leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 tint-muted-foreground" />}
             label="Back to Memory list"
             testID="topic-memory-back-to-list"
-            class="-ml-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+            class="-ml-2"
             onPress={() => {
               if (props.editorMode() !== "none") props.onCancelEditMemory();
               props.onChangeNarrowShowDetail(false);
@@ -438,18 +437,20 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
               </View>
 
               <View class="flex-row items-center justify-end gap-2">
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="sm"
                   label="Cancel"
                   disabled={props.memBusy()}
                   onPress={props.onCancelEditMemory}
                   testID="topic-memory-cancel-edit"
                 />
-                <Button
+                <UiButton
+                  variant="primary"
                   size="sm"
                   label={props.memBusy() ? "Saving..." : "Save Memory"}
                   disabled={props.memBusy()}
+                  busy={props.memBusy()}
                   onPress={props.onSaveMemory}
                   testID="topic-memory-save"
                 />
@@ -518,37 +519,33 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                       </View>
 
                       <View class="shrink-0 flex-row flex-wrap items-center gap-1">
-                        <Button
+                        <UiButton
                           variant="ghost"
-                          size="xs"
+                          size="sm"
                           label="History"
                           testID="topic-memory-detail-history"
-                          class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                           onPress={() => props.onOpenHistory(entry())}
                         />
-                        <Button
+                        <UiButton
                           variant="ghost"
-                          size="xs"
+                          size="sm"
                           label={entry().locked ? "Unlock" : "Lock"}
                           testID="topic-memory-detail-lock"
-                          class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                           onPress={() => props.onToggleLock(entry())}
                         />
-                        <Button
+                        <UiButton
                           variant="ghost"
-                          size="xs"
+                          size="sm"
                           label={entry().status === "active" ? "Supersede" : "Restore"}
                           testID="topic-memory-detail-supersede"
-                          class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                           onPress={() => props.onSupersedeOrRestore(entry())}
                         />
-                        <HoverButton
-                          variant="outline"
-                          size="xs"
+                        <UiButton
+                          variant="secondary"
+                          size="sm"
                           leading={<UiIcon name="pencil" class="size-3 shrink-0 tint-foreground" />}
                           label="Edit"
                           testID="topic-memory-detail-edit"
-                          class="h-7 px-2.5 text-xs"
                           onPress={() => props.onOpenEditMemory(entry())}
                         />
                       </View>
@@ -737,7 +734,7 @@ export function TopicMemoryHistoryDialog(props: TopicMemoryHistoryDialogProps) {
           </View>
         </Scroll>
         <DialogFooter>
-          <Button variant="outline" label="Close" onPress={props.onCloseHistory} />
+          <UiButton variant="secondary" label="Close" onPress={props.onCloseHistory} />
         </DialogFooter>
       </DialogContent>
     </Dialog>

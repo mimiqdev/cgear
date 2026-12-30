@@ -13,7 +13,6 @@ import { Combobox, Input, Menu, MenuItem, MenuSeparator, type ComboboxRef } from
 import {
   Alert,
   AlertDescription,
-  Button,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -52,7 +51,7 @@ import {
   shouldRestoreBranchTriggerFocus,
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
-import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
+import { UiIcon, UiIconButton, HoverView } from "./icons";
 import { describeError, environmentById, resolvePiModelSelection } from "./logic";
 import {
   clearPendingWorktree,
@@ -1268,20 +1267,16 @@ export function BranchToolbar(props: BranchToolbarProps) {
                       {(item) => {
                         const active = () => refKind() === item().value;
                         return (
-                          <Button
+                          <UiButton
                             variant={active() ? "secondary" : "ghost"}
+                            selected={active()}
                             size="xs"
                             label={item().label}
                             disabled={busy()}
-                            accessibilityState={{ selected: active(), disabled: busy() }}
                             accessibilityLabel={`Show ${item().label.toLowerCase()} branches`}
                             onPress={() => handleSelectRefKind(item().value)}
                             testID={item().testID}
                             class="h-5 rounded-sm px-1.5 text-[11px] font-medium"
-                            classList={{
-                              "bg-accent text-foreground": active(),
-                              "bg-transparent text-muted-foreground": !active(),
-                            }}
                           />
                         );
                       }}
@@ -1311,9 +1306,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   }
                 >
                   <If when={!newBranchOpen()}>
-                    <HoverButton
+                    <UiButton
                       variant="ghost"
-                      size="xs"
+                      size="sm"
                       label="New branch"
                       disabled={busy()}
                       onPress={() => {
@@ -1325,7 +1320,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                         <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
                       }
                       testID="branch-toolbar-new-toggle"
-                      class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                      class="w-full justify-start px-2"
                     />
                   </If>
 

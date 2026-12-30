@@ -26,7 +26,6 @@ import {
   AttachmentTrigger,
   Bubble,
   BubbleContent,
-  Button,
   Card,
   Collapsible,
   CollapsibleContent,
@@ -90,7 +89,7 @@ import {
   type FileQuickPreviewTarget,
 } from "./FileQuickPreviewDialog";
 import { resolveActiveToolMotion, resolveChevronRotateDeg } from "./iconMotion";
-import { HoverBaseButton, UiIcon, type IconName, HoverButton } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
@@ -102,7 +101,7 @@ import {
   type NonUserTimelineMessageMeta,
 } from "./logic";
 import { UsageLimitRecoveryBanner } from "./UsageLimitRecoveryBanner";
-import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
   deriveTimelineMinimapItems,
@@ -2833,16 +2832,17 @@ export function Timeline(props: TimelineProps) {
                 <If when={hasEarlierItems()}>
                   <Marker variant="separator">
                     <MarkerContent>
-                      <Button
-                        variant="outline"
+                      <UiButton
+                        variant="secondary"
                         size="xs"
                         disabled={loadingEarlier()}
+                        busy={loadingEarlier()}
                         accessibilityLabel={loadEarlierLabel()}
                         label={loadEarlierLabel()}
                         leading={loadingEarlier() ? <Spinner class="size-3 shrink-0" /> : undefined}
                         onPress={() => void loadEarlier()}
                         testID="timeline-load-earlier"
-                        class="h-6 rounded-full bg-muted/30 px-2.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        class="px-2.5 text-muted-foreground"
                       />
                     </MarkerContent>
                   </Marker>
@@ -3098,13 +3098,13 @@ export function Timeline(props: TimelineProps) {
                           <MarkerContent class="flex-row items-center gap-1.5">
                             <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
                             <If when={originalThread() !== null}>
-                              <Button
+                              <UiButton
                                 variant="ghost"
                                 size="xs"
                                 label="Open original thread"
                                 testID="timeline-import-open"
                                 onPress={openOriginalThread}
-                                class="h-5 px-1.5 text-xs"
+                                class="h-5 px-1.5"
                               />
                             </If>
                           </MarkerContent>
@@ -3183,15 +3183,15 @@ export function Timeline(props: TimelineProps) {
       </If>
 
       <If when={selectionQuote() !== null && toolbarSelection() === null}>
-        <View class="absolute bottom-14 self-center flex-row items-center gap-1 rounded-full border border-border/80 bg-background/95 py-0.5 pl-1 pr-1 shadow-sm">
-          <HoverButton
+        <View class="absolute bottom-14 self-center flex-row items-center gap-1 rounded-md border border-border/80 bg-background/95 py-0.5 pl-1 pr-1 shadow-sm">
+          <UiButton
             variant="ghost"
             size="xs"
             onPress={quoteSelection}
             accessibilityLabel="Quote selection"
             testID="timeline-quote-selection"
             leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
-            class="h-6 rounded-full px-1.5"
+            class="px-1.5"
           >
             <Text class="shrink-0 text-xs font-medium text-foreground">Quote selection</Text>
             <If when={selectionQuote()?.citation !== null}>
@@ -3205,19 +3205,18 @@ export function Timeline(props: TimelineProps) {
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
             </Text>
-          </HoverButton>
+          </UiButton>
           <Tooltip
             side="top"
             delayDuration={400}
             trigger={
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="x"
+                size="xs"
                 accessibilityLabel="Dismiss quote selection"
                 onPress={dismissSelectionQuote}
                 testID="timeline-quote-dismiss"
-                class="rounded-full"
-              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             }
           >
             <TooltipContent text="Dismiss" />
@@ -3231,14 +3230,14 @@ export function Timeline(props: TimelineProps) {
             side="top"
             delayDuration={350}
             trigger={
-              <HoverButton
-                variant="outline"
-                size="icon-sm"
+              <UiIconButton
+                icon="arrowDown"
+                size="md"
                 onPress={jumpToLatest}
                 accessibilityLabel="Jump to latest message"
                 testID="timeline-jump-latest"
-                class="size-8 rounded-full border-border/80 bg-background/95 shadow-sm"
-              ><UiIcon name="arrowDown" class="size-3.5 shrink-0 text-current" /></HoverButton>
+                class="bg-background/95 shadow-sm"
+              />
             }
           >
             <TooltipContent text="Jump to latest" />
@@ -3345,7 +3344,7 @@ function DelegationNotificationGroup(props: {
               ? props.notifications()[0]?.preview : `${props.notifications().length} agent updates`}
           </Text>
           <If when={compact()}>
-            <Button
+            <UiButton
               variant="ghost"
               size="xs"
               testID={`timeline-delegation-group-toggle-${firstId()}`}
@@ -3452,14 +3451,14 @@ function DelegationNotificationRow(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon="externalLink"
+                  size="xs"
                   accessibilityLabel={props.notification().childThreadId === null
                     ? "Open subagents" : `Open subagent thread ${props.notification().childThreadId}`}
                   onPress={props.onOpenThread}
                   testID={`timeline-delegation-open-${id()}`}
-                ><UiIcon name="externalLink" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               }
             >
               <TooltipContent
@@ -4101,11 +4100,10 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="quote"
+                    size="xs"
                     accessibilityLabel="Quote message"
-                    leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
                     onPress={() =>
                       props.onQuoteText?.({
                         text: props.item().text.slice(0, 400),
@@ -4124,12 +4122,11 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="gitFork"
+                    size="xs"
                     accessibilityLabel="Fork from here"
                     disabled={props.forking}
-                    leading={<UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />}
                     onPress={props.onFork}
                     testID={`fork-from-user-${props.item().id}`}
                   />
@@ -4142,9 +4139,9 @@ function UserMessageRow(props: {
               side="top"
               delayDuration={400}
               trigger={
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon="copy"
+                  size="xs"
                   accessibilityLabel="Copy message"
                   onPress={() => {
                     const write = writeTextToBrowserClipboard(props.item().text);
@@ -4155,7 +4152,7 @@ function UserMessageRow(props: {
                       );
                     }
                   }}
-                ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               }
             >
               <TooltipContent text="Copy message" />
@@ -4459,24 +4456,14 @@ function AssistantMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon={copied() ? "check" : "copy"}
+                    iconMotion={copied() ? "pop" : undefined}
+                    size="xs"
                     accessibilityLabel={copied() ? "Copied" : "Copy response"}
                     onPress={copyResponse}
                     testID={`copy-assistant-${props.item().id}`}
-                  >
-                    <If when={copied()}>
-                      <UiIcon
-                        name="check"
-                        motion="pop"
-                        class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400"
-                      />
-                    </If>
-                    <If when={!copied()}>
-                      <UiIcon name="copy" class="size-3 shrink-0 tint-muted-foreground" />
-                    </If>
-                  </HoverButton>
+                  />
                 }
               >
                 <TooltipContent text={copied() ? "Copied" : "Copy response"} />
@@ -4486,11 +4473,10 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <HoverButton
-                      variant="ghost"
-                      size="icon-xs"
+                    <UiIconButton
+                      icon="quote"
+                      size="xs"
                       accessibilityLabel="Quote response"
-                      leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
                       onPress={quoteResponse}
                       testID={`quote-assistant-${props.item().id}`}
                     />
@@ -4504,12 +4490,11 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <HoverButton
-                      variant="ghost"
-                      size="icon-xs"
+                    <UiIconButton
+                      icon="gitFork"
+                      size="xs"
                       accessibilityLabel="Fork from here"
                       disabled={props.forking}
-                      leading={<UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />}
                       onPress={props.onFork}
                       testID={`fork-from-run-${props.item().runId ?? ""}`}
                     />
@@ -4821,13 +4806,13 @@ function ToolCallRow(props: {
                             }
                           />
                         </If>
-                        <HoverButton
-                          variant="ghost"
-                          size="icon-xs"
+                        <UiIconButton
+                          icon="copy"
+                          size="xs"
                           accessibilityLabel="Copy file path"
                           onPress={() => copySectionText(path(), "Path")}
-                          class="size-5 shrink-0 rounded text-muted-foreground"
-                        ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+                          class="size-5 shrink-0"
+                        />
                       </View>
                     );
                   }}
@@ -4842,13 +4827,13 @@ function ToolCallRow(props: {
                       ? `Command · ${presentation().commandLineCount} lines`
                       : "Command"}
                   </Text>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="copy"
+                    size="xs"
                     accessibilityLabel="Copy command"
                     onPress={() => copySectionText(presentation().rawCommand!, "Command")}
-                    class="size-5 rounded text-muted-foreground"
-                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+                    class="size-5"
+                  />
                 </View>
                 <Scroll style={{ maxHeight: 220 }}>
                   <Text
@@ -4881,13 +4866,13 @@ function ToolCallRow(props: {
               <View class="min-w-0 gap-1" selectable>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs text-muted-foreground">Input</Text>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="copy"
+                    size="xs"
                     accessibilityLabel="Copy input"
                     onPress={() => copySectionText(inputText(), "Input")}
-                    class="size-5 rounded text-muted-foreground"
-                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+                    class="size-5"
+                  />
                 </View>
                 <Scroll style={{ maxHeight: 220 }}>
                   <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
@@ -4900,13 +4885,13 @@ function ToolCallRow(props: {
                   <Text class="text-xs text-muted-foreground">
                     {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
                   </Text>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="copy"
+                    size="xs"
                     accessibilityLabel="Copy output"
                     onPress={() => copySectionText(outputText(), "Output")}
-                    class="size-5 rounded text-muted-foreground"
-                  ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+                    class="size-5"
+                  />
                 </View>
                 <Scroll
                   style={{ maxHeight: 280 }}
@@ -4931,12 +4916,11 @@ function ToolCallRow(props: {
                 <Text class="flex-1 min-w-0 text-xs text-red-600 dark:text-red-400">
                   {`Failed to load tool details: ${detailsError() ?? ""}`}
                 </Text>
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="xs"
                   label="Retry"
                   onPress={fetchFullDetails}
-                  class="h-6 rounded-md px-2 text-xs"
                 />
               </View>
             </If>

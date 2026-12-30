@@ -1,9 +1,9 @@
 import { computed, Text, View } from "nsh";
-import { Button } from "nsh-shadcn";
 
 import type { DelegatedAcceptanceState, DelegatedTaskRecord, TurnItemId } from "../contracts";
 import { type EvidenceRow, resultCardView } from "./delegatedResultLogic";
 import { UiIcon, HoverView } from "./icons";
+import { UiButton } from "./primitives";
 
 const ROW_ICON: Record<EvidenceRow["state"], "check" | "x" | "minus" | "alertTriangle"> = {
   ok: "check",
@@ -167,29 +167,30 @@ export function DelegatedResultCard(props: {
 
             <If when={v().userDecision !== null}>
               <View class="flex-row flex-wrap items-center gap-1.5 pt-0.5">
-                <Button
+                <UiButton
                   size="xs"
+                  variant="success"
                   label="Accept"
                   testID={`${testID()}-accept`}
-                  class="h-6 px-2 text-[11px]"
+                  class="text-[11px]"
                   disabled={props.busy() || !(v().userDecision?.canAccept ?? false)}
                   onPress={() => props.onDecide("accepted")}
                 />
-                <Button
+                <UiButton
                   size="xs"
-                  variant="outline"
+                  variant="secondary"
                   label="Request changes"
                   testID={`${testID()}-changes`}
-                  class="h-6 px-2 text-[11px]"
+                  class="text-[11px]"
                   disabled={props.busy()}
                   onPress={() => props.onDecide("changes_requested")}
                 />
-                <Button
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Mark blocked"
                   testID={`${testID()}-blocked`}
-                  class="h-6 px-2 text-[11px]"
+                  class="text-[11px]"
                   disabled={props.busy()}
                   onPress={() => props.onDecide("blocked")}
                 />

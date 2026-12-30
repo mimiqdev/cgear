@@ -7,7 +7,6 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
-  Button,
   Input,
   Spinner,
   Tabs,
@@ -24,8 +23,8 @@ import {
   previewModeLabel,
 } from "./filesPreviewMode";
 import { FilesPreviewViews } from "./FilesPreviewViews";
-import { UiIcon, HoverButton } from "./icons";
-import { COMPACT_TABS_LIST_CLASS, COMPACT_TABS_TRIGGER_CLASS } from "./primitives";
+import { UiIcon, UiIconButton } from "./icons";
+import { COMPACT_TABS_LIST_CLASS, COMPACT_TABS_TRIGGER_CLASS, UiButton } from "./primitives";
 
 export interface FilesEditorPaneProps {
   editor: FilesEditorController;
@@ -108,13 +107,13 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           </If>
           <Tooltip
             trigger={
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="copy"
+                size="xs"
                 accessibilityLabel="Copy file path"
                 onPress={() => void editor.copyOpenedFilePath()}
                 testID="files-copy-path"
-              ><UiIcon name="copy" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             }
           >
             <TooltipContent text="Copy path" />
@@ -127,16 +126,16 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           >
             <Tooltip
               trigger={
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon="download"
+                  size="xs"
                   accessibilityLabel="Open or download raw file"
                   onPress={() => {
                     const path = editor.openedFile()?.path;
                     if (path) void editor.openOrDownloadRawFile(path);
                   }}
                   testID="files-open-raw"
-                ><UiIcon name="download" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               }
             >
               <TooltipContent text="Open / Download raw" />
@@ -145,28 +144,29 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           <If when={editor.openedFile()?.binary !== true && !editor.isPureBinaryPreview()}>
             <Tooltip
               trigger={
-                <HoverButton
-                  variant={editor.quoteOpen() ? "secondary" : "ghost"}
-                  size="icon-xs"
+                <UiIconButton
+                  icon="messageSquare"
+                  size="xs"
+                  active={editor.quoteOpen()}
                   disabled={editor.quoting()}
                   accessibilityLabel="Quote file excerpt to chat"
                   onPress={editor.handleQuoteButton}
                   testID="files-quote-to-chat"
-                ><UiIcon name="messageSquare" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               }
             >
               <TooltipContent text="Quote to composer" />
             </Tooltip>
           </If>
           <If when={editor.openedFile()?.binary !== true && !editor.isPureBinaryPreview()}>
-            <Button
+            <UiButton
               size="xs"
-              variant="default"
+              variant="primary"
               label={editor.saving() ? "Saving…" : "Save"}
               disabled={!editor.canSave()}
+              busy={editor.saving()}
               onPress={() => void editor.save()}
               testID="files-save"
-              class="h-6 px-2.5 text-xs font-medium border border-transparent bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100"
             />
           </If>
         </View>
@@ -182,9 +182,9 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
             >
               {editor.draftRestored() ? "Restored unsaved draft" : "Unsaved draft"}
             </Text>
-            <Button
+            <UiButton
               size="xs"
-              variant="outline"
+              variant="danger"
               label="Discard draft"
               onPress={editor.discardDraft}
               testID="files-discard-draft"
@@ -223,12 +223,12 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                 class="h-6 w-14 px-1.5 font-mono text-xs"
               />
               <View class="flex-1" />
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="x"
+                size="xs"
                 accessibilityLabel="Close quote strip"
                 onPress={editor.closeQuoteStrip}
-              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             </View>
             <View class="flex-row items-center gap-1.5">
               <BaseInput
@@ -247,7 +247,7 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                 submitBehavior="submit"
                 class="h-6 flex-1 min-w-0 rounded border border-input bg-background px-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
               />
-              <Button
+              <UiButton
                 size="xs"
                 variant="secondary"
                 label={editor.quoting() ? "Inserting…" : "Insert into composer"}
@@ -319,9 +319,9 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                 </View>
                 <If when={!editor.conflictDiscardConfirm()}>
                   <View class="flex-row flex-wrap items-center gap-1.5 pt-1">
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="outline"
+                      variant="secondary"
                       label={
                         editor.openConflictContent() === null
                           ? "Differences unavailable"
@@ -340,26 +340,26 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                       onPress={() => editor.conflictDiffOpen.update((open) => !open)}
                       testID="files-conflict-diff-toggle"
                     />
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="outline"
+                      variant="secondary"
                       label="Reload disk version"
                       disabled={editor.conflict()?.missing === true || editor.saving()}
                       onPress={editor.requestConflictDiscard}
                       testID="files-conflict-reload"
                     />
-                    <Button
+                    <UiButton
                       size="xs"
-                      variant="destructive"
+                      variant="danger"
                       label="Overwrite disk"
                       disabled={editor.saving() || editor.openConflictContent() === null}
                       onPress={() => void editor.save("overwrite")}
                       testID="files-conflict-overwrite"
                     />
                     <If when={editor.conflict()?.missing === true}>
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="default"
+                        variant="primary"
                         label="Recreate file"
                         disabled={editor.saving() || editor.fileLoading()}
                         onPress={() => void editor.save("recreate")}
@@ -385,9 +385,9 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                       Discard your local draft and load the disk version? This cannot be undone.
                     </Text>
                     <View class="flex-row flex-wrap items-center gap-1.5">
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="destructive"
+                        variant="danger"
                         label="Discard draft and load disk"
                         disabled={editor.saving() || editor.fileLoading()}
                         onPress={editor.confirmConflictDiscard}

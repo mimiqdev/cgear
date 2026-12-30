@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -30,7 +29,8 @@ import {
   type TerminalContextChip,
 } from "./terminalContextChips";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
-import { HoverButton, UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
+import { UiButton } from "./primitives";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -409,7 +409,7 @@ export function TerminalTab(props: TerminalTabProps) {
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>
-                <Button
+                <UiButton
                   size="sm"
                   variant="secondary"
                   label="Open Overview"
@@ -456,14 +456,14 @@ export function TerminalTab(props: TerminalTabProps) {
                     {canOperate() ? (
                       <Tooltip
                         trigger={
-                          <HoverButton
-                            variant="ghost"
-                            size="icon-xs"
+                          <UiIconButton
+                            icon="x"
+                            size="xs"
                             disabled={busy()}
                             accessibilityLabel="Close terminal"
                             onPress={() => void closeTerminal(item.id)}
                             class="size-4 shrink-0"
-                          ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+                          />
                         }
                       >
                         <TooltipContent text="Close terminal" />
@@ -494,7 +494,7 @@ export function TerminalTab(props: TerminalTabProps) {
             side="bottom"
             delayDuration={400}
             trigger={
-              <HoverButton
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label="Attach to chat"
@@ -502,9 +502,9 @@ export function TerminalTab(props: TerminalTabProps) {
                 accessibilityLabel="Attach terminal output to chat"
                 onPress={attachActiveOutputToChat}
                 testID="terminal-attach-to-chat"
-                class="h-6 shrink-0 px-2 text-xs"
+                class="shrink-0"
                 leading={<UiIcon name="paperclip" class="size-3 shrink-0 text-current" />}
-               />
+              />
             }
           >
             <TooltipContent text="Attach recent terminal output (up to 80 lines) to chat" />
@@ -514,14 +514,14 @@ export function TerminalTab(props: TerminalTabProps) {
           canOperate() ? (
             <Tooltip
               trigger={
-                <HoverButton
-                  variant="ghost"
-                  size="icon-xs"
+                <UiIconButton
+                  icon="plus"
+                  size="xs"
                   disabled={busy()}
                   accessibilityLabel="New terminal"
                   onPress={() => void spawnTerminal()}
                   testID="terminal-new"
-                ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
+                />
               }
             >
               <TooltipContent text="New terminal" />
@@ -551,14 +551,14 @@ export function TerminalTab(props: TerminalTabProps) {
             </EmptyHeader>
             {canOperate() ? (
               <EmptyContent>
-                <HoverButton
+                <UiButton
                   variant="secondary"
                   size="sm"
                   label="New terminal"
                   disabled={busy()}
                   onPress={() => void spawnTerminal()}
                   leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
-                 />
+                />
               </EmptyContent>
             ) : null}
           </Empty>

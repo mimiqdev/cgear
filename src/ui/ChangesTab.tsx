@@ -14,7 +14,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Checkbox,
@@ -59,7 +58,7 @@ import type { ClientRegistry } from "../runtime";
 import { expandReviewPatch } from "./reviewContents";
 import { completeReviewMetadata, readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { HoverButton, UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
   CHANGES_AUTO_REFRESH_INTERVAL_MS,
@@ -135,7 +134,6 @@ import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
   CompactSelect,
-  GHOST_TOOLBAR_BUTTON_CLASS,
   UiBadge,
   UiButton,
   UiErrorBanner,
@@ -2489,13 +2487,12 @@ export function ChangesTab(props: ChangesTabProps) {
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>
-                <Button
+                <UiButton
                   size="sm"
                   variant="secondary"
                   label="Open Overview"
                   onPress={() => props.onOpenTopicOverview?.()}
                   testID="vcs-topic-unbound-open-overview"
-                  class="h-7 px-3 text-xs"
                 />
               </EmptyContent>
             </If>
@@ -2518,19 +2515,19 @@ export function ChangesTab(props: ChangesTabProps) {
               />
             </EmptyHeader>
             <EmptyContent>
-              <Button
+              <UiButton
                 size="sm"
-                variant="default"
+                variant="primary"
                 label={gitOpBusy() === "init" ? "Initializing…" : "Initialize Git repository"}
                 disabled={gitOpBusy() !== null}
+                busy={gitOpBusy() === "init"}
                 onPress={() => void handleGitInit()}
                 testID="vcs-init-repo"
-                class="h-7 px-3 text-xs"
               >
                 <If when={gitOpBusy() === "init"}>
                   <Spinner class="size-3" />
                 </If>
-              </Button>
+              </UiButton>
               <If when={gitOpFeedback() !== null}>
                 <View class="w-full" style={{ maxWidth: 320 }} testID="vcs-git-op-feedback">
                   <UiErrorBanner
@@ -2996,7 +2993,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     : status()?.hasPrimaryRemote ? "No upstream" : "Local"}
               </Text>
               <View class="flex-1" />
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 leading={
@@ -3012,9 +3009,8 @@ export function ChangesTab(props: ChangesTabProps) {
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPull()}
                 testID="vcs-pull"
-                class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
               />
-              <HoverButton
+              <UiButton
                 size="xs"
                 variant="ghost"
                 leading={
@@ -3030,7 +3026,6 @@ export function ChangesTab(props: ChangesTabProps) {
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPush(false)}
                 testID="vcs-push"
-                class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
               />
               <UiTooltip
                 text={newBranchOpen() ? "Cancel new branch" : "New branch"}
@@ -3162,14 +3157,13 @@ export function ChangesTab(props: ChangesTabProps) {
                             </Text>
                           </CollapsibleTrigger>
                           <If when={fileSelectionOpen() && commitFileCandidates().length > 0}>
-                            <Button
+                            <UiButton
                               size="xs"
                               variant="ghost"
                               label={allCommitFilesSelected() ? "Clear" : "Select all"}
                               disabled={commitBusy()}
                               onPress={toggleAllCommitFiles}
                               testID="vcs-commit-files-all"
-                              class="h-6 px-2 text-xs"
                             />
                           </If>
                         </View>
@@ -3317,14 +3311,13 @@ export function ChangesTab(props: ChangesTabProps) {
                       />
                     </View>
                     <If when={hasFeatureSelection()}>
-                      <Button
+                      <UiButton
                         size="xs"
                         variant="secondary"
                         label={stackedActionLabel(stackedAction(), false) + " on new branch"}
                         disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === "" || explicitCommitSelectionEmpty()}
                         onPress={() => void runStackedAction(false, undefined, true)}
                         testID="vcs-commit-feature"
-                        class="h-6 px-2 text-xs"
                       />
                     </If>
                     <If when={commitBusy()}>
@@ -3354,14 +3347,14 @@ export function ChangesTab(props: ChangesTabProps) {
                             <Text class="text-xs text-foreground">
                               {`Committed ${retryAction()?.resume?.commit.slice(0, 10)} on ${retryAction()?.expectedBranch}. Retry without committing again.`}
                             </Text>
-                            <Button
+                            <UiButton
                               testID="vcs-stacked-retry"
                               label={retryAction()?.resume?.step === "push" ? "Retry push" : "Retry PR"}
                               size="xs"
                               variant="secondary"
                               disabled={commitBusy() || currentBranch() !== retryAction()?.expectedBranch}
                               onPress={() => void runStackedAction(true)}
-                              class="h-6 self-start px-2 text-xs"
+                              class="self-start"
                             />
                           </If>
                           <Each of={stackedResult()?.steps ?? []} key="index">
@@ -3562,14 +3555,13 @@ export function ChangesTab(props: ChangesTabProps) {
 
         <If when={showWindowPagination()}>
           <View class="shrink-0 flex-row items-center gap-1 border-b border-border/50 px-3 py-1" testID="vcs-review-window">
-            <Button
+            <UiButton
               label="Prev"
               size="xs"
               variant="ghost"
               testID="vcs-review-prev"
               disabled={completingReview() || diffLoading() || !visibleWindow()?.start}
               onPress={() => moveWindow(visibleWindow()?.previous.at(-1) ?? 0, true)}
-              class="h-6 px-2 text-xs"
             />
             <View class="flex-1 min-w-0">
               <CompactSelect
@@ -3586,14 +3578,13 @@ export function ChangesTab(props: ChangesTabProps) {
                 class="w-full"
               />
             </View>
-            <Button
+            <UiButton
               label="Next"
               size="xs"
               variant="ghost"
               testID="vcs-review-next"
               disabled={completingReview() || diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
               onPress={() => moveWindow(visibleWindow()?.end ?? 0)}
-              class="h-6 px-2 text-xs"
             />
           </View>
         </If>
@@ -3603,13 +3594,13 @@ export function ChangesTab(props: ChangesTabProps) {
             <Text class="text-xs text-muted-foreground">
               {`${changesModel().hiddenTestFileCount} test ${changesModel().hiddenTestFileCount === 1 ? "file" : "files"} hidden`}
             </Text>
-            <Button
+            <UiButton
               testID="vcs-show-hidden-tests"
               size="xs"
               variant="ghost"
               label="Show test files"
               onPress={() => hideTestFiles.set(false)}
-              class="h-5 px-1.5 text-xs text-primary hover:underline"
+              class="h-5 px-1.5 text-sky-600 hover:underline dark:text-sky-400"
             />
           </View>
         </If>
@@ -3672,15 +3663,14 @@ export function ChangesTab(props: ChangesTabProps) {
                       />
                     </EmptyHeader>
                     <EmptyContent>
-                      <Button
+                      <UiButton
                         size="xs"
-                        variant="outline"
+                        variant="secondary"
                         label={fileTreeFilterQuery().trim() !== "" ? "Clear filter" : "Show test files"}
                         onPress={() => {
                           if (fileTreeFilterQuery().trim() !== "") fileTreeFilterQuery.set("");
                           else hideTestFiles.set(false);
                         }}
-                        class="h-6 px-2 text-xs"
                       />
                     </EmptyContent>
                   </Empty>
@@ -3833,10 +3823,10 @@ export function ChangesTab(props: ChangesTabProps) {
             />
           </DialogHeader>
           <If when={pendingPush()?.feature !== undefined}>
-            <Button
+            <UiButton
               size="sm"
               label="Check out feature branch & continue"
-              variant="default"
+              variant="primary"
               testID="vcs-default-feature"
               disabled={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef || commitBusy() || gitOpBusy() !== null}
               onPress={() => confirmDefaultPush(true)}
@@ -3849,17 +3839,17 @@ export function ChangesTab(props: ChangesTabProps) {
             </Alert>
           </If>
           <DialogFooter>
-            <Button
+            <UiButton
               size="sm"
-              variant="outline"
+              variant="secondary"
               label="Cancel"
               testID="vcs-default-cancel"
               onPress={() => pendingPush.set(null)}
             />
-            <Button
+            <UiButton
               size="sm"
               label="Continue"
-              variant={pendingPush()?.feature ? "secondary" : "default"}
+              variant={pendingPush()?.feature ? "secondary" : "primary"}
               testID="vcs-default-confirm"
               disabled={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef || commitBusy() || gitOpBusy() !== null}
               onPress={() => confirmDefaultPush()}
@@ -3913,7 +3903,7 @@ export function ChangesTab(props: ChangesTabProps) {
           </If>
 
           <DialogFooter>
-            <Button
+            <UiButton
               size="sm"
               variant="ghost"
               label="Cancel"
@@ -3921,22 +3911,23 @@ export function ChangesTab(props: ChangesTabProps) {
               onPress={cancelRollback}
               testID="checkpoint-rollback-cancel"
             />
-            <Button
+            <UiButton
               size="sm"
-              variant="destructive"
+              variant="danger"
               label={pendingRollbackBusy() ? "Rolling back…" : "Confirm rollback"}
               disabled={
                 pendingRollbackBusy() ||
                 pendingRollbackLiveCheckpoint() === null ||
                 pendingRollbackBlockReason() !== null
               }
+              busy={pendingRollbackBusy()}
               onPress={() => void confirmRollback()}
               testID="checkpoint-rollback-confirm"
             >
               <If when={pendingRollbackBusy()}>
                 <Spinner class="size-3" />
               </If>
-            </Button>
+            </UiButton>
           </DialogFooter>
         </DialogContent>
       </Dialog>

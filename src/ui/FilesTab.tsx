@@ -12,7 +12,6 @@ import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -33,8 +32,9 @@ import { parseFileLineReference } from "./filesSelection";
 import { createFilesTreeController } from "./filesTreeController";
 import { FilesTreePanel } from "./FilesTreePanel";
 import { recallFilesViewState, rememberFilesViewState } from "./filesViewState";
-import { HoverBaseButton, UiIcon, HoverButton } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 import { HtmlPreviewDialog } from "./MarkdownExtensions";
+import { UiButton } from "./primitives";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 
 export interface FilesTabProps {
@@ -319,13 +319,12 @@ export function FilesTab(props: FilesTabProps) {
             </EmptyHeader>
             <If when={props.onOpenTopicOverview !== undefined}>
               <EmptyContent>
-                <Button
+                <UiButton
                   size="sm"
                   variant="secondary"
                   label="Open Overview"
                   onPress={() => props.onOpenTopicOverview?.()}
                   testID="files-topic-lead-open-overview"
-                  class="h-7 px-3 text-xs"
                 />
               </EmptyContent>
             </If>
@@ -456,7 +455,7 @@ export function FilesTab(props: FilesTabProps) {
                 onMouseLeave={() => editor.setToolbarPointerInside(false)}
                 class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
               >
-                <HoverButton
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Quote"
@@ -475,8 +474,8 @@ export function FilesTab(props: FilesTabProps) {
                   }}
                   testID="file-selection-quote"
                   leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
-                 />
-                <HoverButton
+                />
+                <UiButton
                   size="xs"
                   variant="ghost"
                   label="Comment"
@@ -496,7 +495,7 @@ export function FilesTab(props: FilesTabProps) {
                   }}
                   testID="file-selection-comment"
                   leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
-                 />
+                />
               </View>
             </Overlay>
           )}

@@ -15,7 +15,6 @@ import { Button as BaseButton, Input as BaseInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Button,
   Card,
   CardContent,
   DropdownMenu,
@@ -42,7 +41,7 @@ import type {
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { resolveApprovalPresentation } from "./approvalPresentation";
 import { statusMarkStyle } from "./cgearTheme";
-import { UiIcon, UiIconButton, HoverView, HoverButton, HoverDropdownMenuTrigger } from "./icons";
+import { UiIcon, UiIconButton, HoverView, HoverDropdownMenuTrigger } from "./icons";
 import {
   attentionNotice,
   attentionViewKey,
@@ -68,17 +67,10 @@ import {
   runtimeModeAllowed,
   runtimeModeLabel,
 } from "./logic";
-import { UiBadge } from "./primitives";
+import { UiBadge, UiButton } from "./primitives";
 
 const SHADCN_INPUT_CLASS =
   "w-full min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
-
-/** High-contrast monochrome primary action consistent across Clean & C-Gear themes in Dark & Light modes. */
-const MONOCHROME_PRIMARY_BUTTON_CLASS =
-  "border border-transparent bg-foreground text-background shadow-xs hover:bg-foreground/90 active:opacity-85 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100";
-
-const SUBTLE_OUTLINE_BUTTON_CLASS =
-  "border-border/80 bg-transparent text-foreground shadow-none hover:bg-accent/70 dark:bg-transparent dark:hover:bg-accent/60";
 
 interface MergedTopicAttention {
   readonly index: number;
@@ -470,14 +462,14 @@ function RequestErrorRow(props: RequestErrorRowProps) {
         }}
       />
       <If when={props.onRetry !== undefined && props.retryTestID !== undefined && props.canRetry?.() === true}>
-        <Button
+        <UiButton
           size="xs"
-          variant="outline"
+          variant="secondary"
           label="Retry"
           disabled={props.retryDisabled?.() === true}
           onPress={() => props.onRetry?.()}
           testID={props.retryTestID}
-          class="h-6 shrink-0 px-2 text-xs"
+          class="shrink-0"
         />
       </If>
     </Alert>
@@ -1018,24 +1010,24 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     topicAttentionFocus().focused?.stale !== true
                   }
                 >
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     size="xs"
                     label="Resume"
                     disabled={resumingTopicFromBar()}
                     testID="approval-bar-resume-topic"
-                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={() => void handleResumeTopicFromBar()}
                   />
                 </If>
                 <If when={focusedResummarize() !== null}>
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     size="xs"
                     label={focusedResummarize()?.label ?? ""}
                     disabled={focusedResummarize()?.disabled === true || resummarizingFromBar()}
                     testID="approval-bar-resummarize"
-                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={() => void handleResummarizeFromBar()}
                   />
                 </If>
@@ -1046,43 +1038,42 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     topicAttentionFocus().focused?.stale !== true
                   }
                 >
-                  <Button
-                    variant="default"
+                  <UiButton
+                    variant="primary"
                     size="xs"
                     label="Allow once"
                     disabled={answeringAskFromBar()}
                     testID="approval-bar-ask-allow-once"
-                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={() => void handleTopicAskFromBar("allow_once")}
                   />
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label="Always"
                     disabled={answeringAskFromBar()}
                     testID="approval-bar-ask-allow-always"
-                    class={`h-6 px-2 text-[11px] font-medium ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={() => void handleTopicAskFromBar("allow_always")}
                   />
-                  <Button
-                    variant="ghost"
+                  <UiButton
+                    variant="danger"
                     size="xs"
                     label="Deny"
                     disabled={answeringAskFromBar()}
                     testID="approval-bar-ask-deny"
-                    class="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                    class="text-[11px]"
                     onPress={() => void handleTopicAskFromBar("deny")}
                   />
                 </If>
                 <If when={topicAttentionItems().length > 1}>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="chevronLeft"
+                    size="xs"
                     accessibilityLabel="Previous attention request"
                     testID="approval-switcher-prev"
-                    class="size-6 text-muted-foreground hover:text-foreground"
                     onPress={() => stepFocusedAttention(-1)}
-                  ><UiIcon name="chevronLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+                  />
                 </If>
                 <Text
                   testID="approval-switcher-counter"
@@ -1091,14 +1082,13 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   {`${topicAttentionFocus().focusedIndex + 1} / ${topicAttentionItems().length}`}
                 </Text>
                 <If when={topicAttentionItems().length > 1}>
-                  <HoverButton
-                    variant="ghost"
-                    size="icon-xs"
+                  <UiIconButton
+                    icon="chevronRight"
+                    size="xs"
                     accessibilityLabel="Next attention request"
                     testID="approval-switcher-next"
-                    class="size-6 text-muted-foreground hover:text-foreground"
                     onPress={() => stepFocusedAttention(1)}
-                  ><UiIcon name="chevronRight" class="size-3 shrink-0 text-current" /></HoverButton>
+                  />
                 </If>
                 <If
                   when={
@@ -1106,12 +1096,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     topicAttentionFocus().focused!.item.threadId !== detail()?.thread.id
                   }
                 >
-                  <Button
+                  <UiButton
                     variant="ghost"
                     size="xs"
                     label="View context"
                     testID="approval-switcher-open-context"
-                    class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    class="text-[11px]"
                     onPress={() => {
                       const focused = topicAttentionFocus().focused;
                       if (focused !== null) {
@@ -1159,22 +1149,22 @@ export function ApprovalBar(props: ApprovalBarProps) {
               </View>
               <View class="shrink-0 flex-row items-center gap-1">
                 <If when={notice() === "next_request"}>
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label="Next request"
                     testID="approval-notice-next"
-                    class={`h-6 px-2 text-[11px] ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={openNextRequest}
                   />
                 </If>
                 <If when={notice() === "all_handled"}>
-                  <Button
-                    variant="outline"
+                  <UiButton
+                    variant="secondary"
                     size="xs"
                     label="Return to Lead"
                     testID="approval-notice-return-to-lead"
-                    class={`h-6 px-2 text-[11px] ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
+                    class="text-[11px]"
                     onPress={() => props.onReturnToLead?.()}
                   />
                   <UiIconButton
@@ -1285,7 +1275,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                         </Text>
                       </View>
                     </View>
-                    <Button
+                    <UiButton
                       size="xs"
                       variant="ghost"
                       label="View context"
@@ -1294,7 +1284,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                           props.registry.selectThread(task().childThreadId);
                         }
                       }}
-                      class="h-6 shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                      class="shrink-0 text-[11px]"
                     />
                   </View>
                 );
@@ -2132,19 +2122,18 @@ function RequestCard(props: RequestCardProps) {
             </View>
           </If>
           <If when={questionMode() && totalQuestions() > 0}>
-            <HoverButton
-              variant="ghost"
-              size="icon-xs"
+            <UiIconButton
+              icon={isCollapsed() ? "chevronDown" : "chevronUp"}
+              size="xs"
+              expanded={!isCollapsed()}
               accessibilityLabel={
                 isCollapsed()
                   ? "Show the question and its options"
                   : "Hide the question and its options"
               }
-              accessibilityState={{ expanded: !isCollapsed() }}
               onPress={toggleCollapsed}
               testID={`question-toggle-${targetRequestId}`}
-              class="size-6 text-muted-foreground hover:text-foreground"
-            ><UiIcon name={isCollapsed() ? "chevronDown" : "chevronUp"} class="size-3 shrink-0 text-current" /></HoverButton>
+            />
           </If>
           <If when={awaitingSync() && isPending()}>
             <UiBadge
@@ -2162,14 +2151,13 @@ function RequestCard(props: RequestCardProps) {
           </If>
           <If when={topicAttention() !== null}>
             <If when={(topicAttention()?.total ?? 0) > 1}>
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="chevronLeft"
+                size="xs"
                 accessibilityLabel="Previous attention request"
                 testID="approval-switcher-prev"
-                class="size-6 text-muted-foreground hover:text-foreground"
                 onPress={() => topicAttention()?.onStep(-1)}
-              ><UiIcon name="chevronLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             </If>
             <Text
               testID="approval-switcher-counter"
@@ -2178,24 +2166,23 @@ function RequestCard(props: RequestCardProps) {
               {`${(topicAttention()?.index ?? 0) + 1} / ${topicAttention()?.total ?? 1}`}
             </Text>
             <If when={(topicAttention()?.total ?? 0) > 1}>
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="chevronRight"
+                size="xs"
                 accessibilityLabel="Next attention request"
                 testID="approval-switcher-next"
-                class="size-6 text-muted-foreground hover:text-foreground"
                 onPress={() => topicAttention()?.onStep(1)}
-              ><UiIcon name="chevronRight" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             </If>
           </If>
           <If when={topicAttention()?.isCrossThread === true}>
-            <Button
+            <UiButton
               size="xs"
               variant="ghost"
               label="View context"
               onPress={() => topicAttention()?.onOpenContext()}
               testID="approval-switcher-open-context"
-              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              class="text-[11px]"
             />
           </If>
           <If
@@ -2205,13 +2192,13 @@ function RequestCard(props: RequestCardProps) {
               props.onJump !== undefined
             }
           >
-            <Button
+            <UiButton
               size="xs"
               variant="ghost"
               label="View context"
               onPress={() => props.onJump?.()}
               testID="approval-open-child"
-              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              class="text-[11px]"
             />
           </If>
         </View>
@@ -2471,9 +2458,9 @@ function RequestCard(props: RequestCardProps) {
                             class={`${SHADCN_INPUT_CLASS} flex-1`}
                           />
                           <If when={question().isSecret === true}>
-                            <HoverButton
-                              variant="ghost"
-                              size="icon-xs"
+                            <UiIconButton
+                              icon={isSecretQuestionRevealed(question().id) ? "eyeOff" : "eye"}
+                              size="xs"
                               disabled={actionsDisabled()}
                               testID={`answer-secret-toggle-${targetRequestId}-${question().id}`}
                               accessibilityLabel={
@@ -2482,7 +2469,7 @@ function RequestCard(props: RequestCardProps) {
                                   : "Show secret answer"
                               }
                               onPress={() => toggleSecretQuestionReveal(question().id)}
-                            ><UiIcon name={isSecretQuestionRevealed(question().id) ? "eyeOff" : "eye"} class="size-3 shrink-0 text-current" /></HoverButton>
+                            />
                           </If>
                         </View>
                       </If>
@@ -2507,24 +2494,22 @@ function RequestCard(props: RequestCardProps) {
 
           <View class="flex-row items-center gap-1.5">
             <If when={totalQuestions() > 1}>
-              <Button
-                variant="outline"
+              <UiButton
+                variant="secondary"
                 size="xs"
                 label="Previous"
                 disabled={safeStep() <= 0 || busy() || awaitingSync()}
                 onPress={() => setQuestionStep(safeStep() - 1, true)}
                 testID={`question-prev-${targetRequestId}`}
-                class="h-6 px-2 text-xs"
               />
               <If when={!isLastStep()}>
-                <Button
-                  variant="outline"
+                <UiButton
+                  variant="secondary"
                   size="xs"
                   label="Next"
                   disabled={busy() || awaitingSync()}
                   onPress={() => setQuestionStep(safeStep() + 1, true)}
                   testID={`question-next-${targetRequestId}`}
-                  class="h-6 px-2 text-xs"
                 />
               </If>
               <View class="flex-row items-center gap-1 px-1">
@@ -2554,34 +2539,32 @@ function RequestCard(props: RequestCardProps) {
             </If>
             <View class="flex-1" />
             <If when={form() !== null}>
-              <Button
+              <UiButton
                 variant="ghost"
                 size="xs"
                 label="Cancel"
                 disabled={actionsDisabled()}
                 testID={`question-cancel-${targetRequestId}`}
                 onPress={() => void respondApproval("cancel")}
-                class="h-6 px-2 text-xs"
               />
-              <Button
-                variant="outline"
+              <UiButton
+                variant="danger"
                 size="xs"
                 label="Decline"
                 disabled={actionsDisabled()}
                 testID={`question-decline-${targetRequestId}`}
                 onPress={() => void respondApproval("decline")}
-                class="h-6 px-2 text-xs"
               />
             </If>
             <If when={isLastStep()}>
-              <Button
-                variant="default"
+              <UiButton
+                variant="primary"
                 size="sm"
                 label={busy() ? "Submitting…" : awaitingSync() ? "Submitted" : "Submit answer"}
                 disabled={actionsDisabled()}
+                busy={busy()}
                 onPress={() => void submitAnswers()}
                 testID={`submit-answer-${targetRequestId}`}
-                class={`h-7 gap-1.5 px-3 text-xs font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
                 leading={busy() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
@@ -2682,16 +2665,15 @@ function RequestCard(props: RequestCardProps) {
                 testID={`feedback-${targetRequestId}`}
                 class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30"
               />
-              <HoverButton
-                variant="ghost"
-                size="icon-xs"
+              <UiIconButton
+                icon="x"
+                size="xs"
                 accessibilityLabel="Close feedback input"
                 onPress={() => {
                   feedbackOpen.set(false);
                   feedbackText.set("");
                 }}
-                class="size-6 text-muted-foreground hover:text-foreground"
-              ><UiIcon name="x" class="size-3 shrink-0 text-current" /></HoverButton>
+              />
             </View>
           </If>
 
@@ -2708,33 +2690,31 @@ function RequestCard(props: RequestCardProps) {
           </If>
 
           <View class="min-w-0 flex-row flex-wrap items-center gap-1.5">
-            <Button
-              variant="default"
+            <UiButton
+              variant="success"
               size="sm"
               label={busy() ? "Submitting…" : awaitingSync() ? "Submitted" : "Approve"}
               disabled={actionsDisabled()}
+              busy={busy()}
               onPress={() => void respondApproval("accept")}
               testID={`approve-${targetRequestId}`}
-              class={`h-7 gap-1.5 px-3 text-xs font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
               leading={busy() ? <Spinner class="size-3" /> : undefined}
             />
-            <Button
-              variant="outline"
+            <UiButton
+              variant="danger"
               size="sm"
               label="Decline"
               disabled={actionsDisabled()}
               onPress={() => void respondApproval("decline")}
               testID={`deny-${targetRequestId}`}
-              class={`h-7 px-2.5 text-xs font-medium ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
             />
-            <Button
+            <UiButton
               variant="ghost"
-              size="xs"
+              size="sm"
               label={feedbackOpen() ? "Hide note" : "Add note"}
               disabled={actionsDisabled()}
               onPress={() => feedbackOpen.update((v) => !v)}
               testID={`feedback-toggle-${targetRequestId}`}
-              class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
             />
             <View class="flex-1" />
             <DropdownMenu

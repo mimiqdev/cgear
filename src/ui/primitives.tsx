@@ -1,4 +1,4 @@
-import type { JSX, StyleProp, ViewStyle } from "nsh";
+import type { AccessibilityState, JSX, StyleProp, ViewRef, ViewStyle } from "nsh";
 import { colorScheme, computed, Image, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
@@ -198,17 +198,26 @@ export function resolveUiButtonTextColorClass(
 }
 
 export interface UiButtonProps {
+  ref?: (el: ViewRef | null) => void;
   variant?: ButtonVariant;
   size?: ButtonSize;
   label?: string;
   leading?: JSX.Element;
+  trailing?: JSX.Element;
   children?: JSX.Element;
   onPress?: () => void;
+  onMouseEnter?: (e: any) => void;
+  onMouseLeave?: (e: any) => void;
   disabled?: boolean;
   busy?: boolean;
   selected?: boolean;
+  expanded?: boolean | null;
   accessibilityLabel?: string;
+  accessibilityHint?: string | null;
+  accessibilityState?: AccessibilityState;
   class?: string;
+  classList?: Record<string, boolean | undefined>;
+  contentClass?: string;
   style?: StyleProp<ViewStyle>;
   testID?: string;
   mono?: boolean;
@@ -297,18 +306,29 @@ export function UiButton(props: UiButtonProps) {
 
   return (
     <BaseButton
+      ref={props.ref}
       disabled={isDisabled()}
       selected={props.selected}
       busy={props.busy}
+      expanded={props.expanded}
       accessibilityLabel={props.accessibilityLabel ?? props.label ?? null}
+      accessibilityHint={props.accessibilityHint}
       accessibilityState={{
-        selected: props.selected,
-        busy: props.busy,
+        ...props.accessibilityState,
+        selected: props.selected ?? props.accessibilityState?.selected,
+        busy: props.busy ?? props.accessibilityState?.busy,
         disabled: isDisabled(),
+        expanded: props.expanded ?? props.accessibilityState?.expanded,
       }}
       onPress={props.onPress}
-      onMouseEnter={iconHover.onMouseEnter}
-      onMouseLeave={iconHover.onMouseLeave}
+      onMouseEnter={(e) => {
+        iconHover.onMouseEnter();
+        props.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        iconHover.onMouseLeave();
+        props.onMouseLeave?.(e);
+      }}
       onLayout={(event) => {
         if (!chamfered()) return;
         const w = Math.round(event.bounds.size.width);
@@ -321,6 +341,7 @@ export function UiButton(props: UiButtonProps) {
       style={props.style}
       testID={props.testID}
       class={rootClass()}
+      classList={props.classList}
     >
       <If when={chamfered()}>
         <Image
@@ -340,8 +361,13 @@ export function UiButton(props: UiButtonProps) {
           <Text class={`relative ${labelClass()}`}>{props.label}</Text>
         </If>
         <If when={props.children !== undefined}>
-          <View class="relative flex-row items-center justify-center gap-1.5">
+          <View class={props.contentClass ?? "relative flex-row items-center justify-center gap-1.5"}>
             {props.children}
+          </View>
+        </If>
+        <If when={props.trailing !== undefined}>
+          <View class="relative shrink-0 flex-row items-center justify-center">
+            {props.trailing}
           </View>
         </If>
       </IconHoverScope>

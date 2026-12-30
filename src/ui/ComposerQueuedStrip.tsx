@@ -12,7 +12,6 @@ import {
   AttachmentMedia,
   AttachmentTitle,
   AttachmentTrigger,
-  Button,
   ButtonGroup,
   Card,
   Kbd,
@@ -33,7 +32,7 @@ import type {
   QueuedRunEntry,
   QueuedSavedDraftEntry,
 } from "./composerQueueController";
-import { UiIcon, UiIconButton, HoverButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { decodeModelValue, resolveQueuedRunModelDisplay } from "./logic";
 import { CompactSelect, UiButton } from "./primitives";
 
@@ -182,8 +181,8 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
               <AlertTitle title="Queue paused" class="text-xs font-medium text-foreground" />
             </View>
-            <HoverButton
-              variant="outline"
+            <UiButton
+              variant="secondary"
               size="xs"
               leading={<UiIcon name="play" class="size-3 shrink-0 tint-foreground" />}
               label="Resume queue"
@@ -191,7 +190,6 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               disabled={props.queue.busyQueuedRunId() !== null}
               testID="queued-resume-all"
               onPress={() => void props.queue.resumeQueuedRuns()}
-              class="h-6 gap-1 rounded-md border-border/70 bg-background/80 px-2 text-xs font-medium text-foreground"
             />
           </Alert>
         </If>
@@ -403,7 +401,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                         resultRecovery: entry().resultRecovery,
                       })}
                     >
-                      <HoverButton
+                      <UiButton
                         variant="secondary"
                         size="xs"
                         leading={
@@ -417,7 +415,6 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                         disabled={props.queue.busyQueuedRunId() !== null}
                         testID={`queued-steer-${entry().run.id}`}
                         onPress={() => void props.queue.steerQueuedNow(entry().run.id)}
-                        class="h-6 shrink-0 gap-1 rounded-md border border-border/60 px-2 text-xs font-medium text-foreground hover:bg-accent"
                       />
                     </If>
                     <If when={!entry().resultRecovery}>
@@ -565,7 +562,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
 
         <If when={props.queue.queuedVisible().collapsible}>
           <View class="flex-row justify-end">
-            <Button
+            <UiButton
               variant="ghost"
               size="xs"
               label={
@@ -580,7 +577,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               }
               testID="queued-toggle-show-all"
               onPress={() => props.queue.queueShowAll.update((v) => !v)}
-              class="h-6 px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+              class="px-1.5"
             />
           </View>
         </If>

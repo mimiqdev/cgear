@@ -4,7 +4,6 @@ import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal
 import { ContextMenu, Input, Popover } from "nsh/base";
 import {
   Badge,
-  Button,
   ButtonGroup,
   Card,
   Dialog,
@@ -70,7 +69,7 @@ import {
 } from "./ThreadNotificationsControl";
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { CGearMark, createIconHover, HoverButton, HoverDropdownMenuTrigger, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
+import { CGearMark, createIconHover, HoverDropdownMenuTrigger, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
   dispatchChecked,
@@ -2100,32 +2099,32 @@ export function Sidebar(props: SidebarProps) {
                   text="Back"
                   side="bottom"
                   trigger={
-                    <HoverButton
+                    <UiIconButton
                       ref={(el) => { backButton = el; }}
-                      variant="ghost"
-                      size="icon-xs"
+                      icon="arrowLeft"
+                      size="xs"
                       testID="sidebar-nav-back"
                       accessibilityLabel="Navigate back"
                       disabled={!props.registry.canGoBack()}
                       onPress={() => navigate(true)}
-                      class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
-                    ><UiIcon name="arrowLeft" class="size-3 shrink-0 text-current" /></HoverButton>
+                      class="hover:bg-sidebar-accent/80 hover:text-sidebar-foreground"
+                    />
                   }
                 />
                 <UiTooltip
                   text="Forward"
                   side="bottom"
                   trigger={
-                    <HoverButton
+                    <UiIconButton
                       ref={(el) => { forwardButton = el; }}
-                      variant="ghost"
-                      size="icon-xs"
+                      icon="arrowRight"
+                      size="xs"
                       testID="sidebar-nav-forward"
                       accessibilityLabel="Navigate forward"
                       disabled={!props.registry.canGoForward()}
                       onPress={() => navigate(false)}
-                      class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
-                    ><UiIcon name="arrowRight" class="size-3 shrink-0 text-current" /></HoverButton>
+                      class="hover:bg-sidebar-accent/80 hover:text-sidebar-foreground"
+                    />
                   }
                 />
               </View>
@@ -2136,17 +2135,17 @@ export function Sidebar(props: SidebarProps) {
                   text="Add project"
                   side="bottom"
                   trigger={
-                    <HoverButton
+                    <UiIconButton
                       ref={(el) => {
                         headerAddProjectRef = el;
                       }}
-                      variant="ghost"
-                      size="icon-xs"
+                      icon="plus"
+                      size="sm"
                       accessibilityLabel="Add project"
                       onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
                       testID="sidebar-add-project"
-                      class="size-7 rounded-md text-muted-foreground hover:bg-accent/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
+                      class="hover:bg-accent/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    />
                   }
                 />
               </If>
@@ -2285,9 +2284,10 @@ export function Sidebar(props: SidebarProps) {
             </View>
 
             <View class="gap-0.5">
-              <HoverButton
-                variant="ghost"
-                size="xs"
+              <UiButton
+                variant={effectiveScopedProject() === null ? "secondary" : "ghost"}
+                selected={effectiveScopedProject() === null}
+                size="sm"
                 label="All projects"
                 accessibilityLabel="Show all projects"
                 leading={<UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />}
@@ -2297,19 +2297,17 @@ export function Sidebar(props: SidebarProps) {
                   projectScopeQuery.set("");
                 }}
                 testID="sidebar-scope-all"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+                class="w-full justify-start gap-2 px-2 text-xs"
+                contentClass="relative flex-1 min-w-0 flex-row items-center justify-end"
                 classList={{
-                  "bg-accent font-medium text-foreground hover:bg-accent":
-                    effectiveScopedProject() === null,
-                  "font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground":
-                    effectiveScopedProject() !== null,
+                  "font-medium": effectiveScopedProject() === null,
+                  "font-normal text-foreground/85": effectiveScopedProject() !== null,
                 }}
               >
-                <View class="flex-1" />
                 <If when={effectiveScopedProject() === null}>
                   <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
                 </If>
-              </HoverButton>
+              </UiButton>
             </View>
 
             <Scroll style={{ maxHeight: 180 }} contentClass="gap-0.5">
@@ -2330,9 +2328,9 @@ export function Sidebar(props: SidebarProps) {
                         "bg-accent text-foreground hover:bg-accent": isSelected(),
                       }}
                     >
-                      <HoverButton
+                      <UiButton
                         variant="ghost"
-                        size="xs"
+                        size="sm"
                         accessibilityLabel={
                           item().sameTitleCount > 1
                             ? `Scope sidebar to ${item().project.title} on ${item().environmentName} (${item().project.workspaceRoot})`
@@ -2352,7 +2350,8 @@ export function Sidebar(props: SidebarProps) {
                           projectScopeQuery.set("");
                         }}
                         testID={`sidebar-scope-project-${item().project.id}`}
-                        class="flex-1 min-w-0 h-7 justify-start gap-2 rounded-md pl-2 pr-1 font-normal hover:bg-transparent"
+                        class="flex-1 min-w-0 justify-start pl-2 pr-1 font-normal hover:bg-transparent"
+                        contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-2"
                       >
                         <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                         <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -2385,7 +2384,7 @@ export function Sidebar(props: SidebarProps) {
                         <If when={isSelected()}>
                           <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
                         </If>
-                      </HoverButton>
+                      </UiButton>
                       <UiIconButton
                         icon="settings"
                         size="xs"
@@ -2443,18 +2442,18 @@ export function Sidebar(props: SidebarProps) {
                   {(option) => {
                     const active = () => orgPrefs().threadListMode === option().id;
                     return (
-                      <Button
+                      <UiButton
                         variant="ghost"
                         size="xs"
+                        selected={active()}
                         label={option().label}
                         accessibilityLabel={option().accessibilityLabel}
                         onPress={() => setThreadListMode(option().id)}
-                        accessibilityState={{ selected: active() }}
                         testID={`sidebar-view-${option().id}`}
-                        class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
+                        class="rounded-[5px] px-2.5 text-xs font-medium"
                         classList={{
                           [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
-                          "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
+                          "hover:bg-transparent": !active(),
                         }}
                       />
                     );
@@ -2474,22 +2473,18 @@ export function Sidebar(props: SidebarProps) {
                   {(option) => {
                     const active = () => threadFilter() === option().id;
                     return (
-                      <Button
+                      <UiButton
                         variant="ghost"
                         size="xs"
+                        selected={active()}
                         label={option().shortLabel}
                         accessibilityLabel={`Filter threads: ${option().label} (${filterCounts()[option().id]})`}
                         onPress={() => {
                           rowMoveGuard.recordUserInput();
                           threadFilter.set(option().id);
                         }}
-                        accessibilityState={{ selected: active() }}
                         testID={`sidebar-scope-filter-${option().id}`}
-                        class="h-6 gap-1 rounded-md border-0 px-2 text-xs font-medium"
-                        classList={{
-                          "bg-accent text-foreground": active(),
-                          "text-muted-foreground hover:bg-accent/50 hover:text-foreground": !active(),
-                        }}
+                        class="gap-1 px-2 text-xs font-medium"
                       >
                         <Text
                           testID={`sidebar-scope-filter-count-${option().id}`}
@@ -2497,7 +2492,7 @@ export function Sidebar(props: SidebarProps) {
                         >
                           {String(filterCounts()[option().id])}
                         </Text>
-                      </Button>
+                      </UiButton>
                     );
                   }}
                 </Each>
@@ -2517,18 +2512,18 @@ export function Sidebar(props: SidebarProps) {
                       {(option) => {
                         const active = () => orgPrefs().projectGroupingMode === option().id;
                         return (
-                          <Button
+                          <UiButton
                             variant="ghost"
                             size="xs"
+                            selected={active()}
                             label={option().label}
                             accessibilityLabel={option().accessibilityLabel}
                             onPress={() => setGroupingMode(option().id)}
-                            accessibilityState={{ selected: active() }}
                             testID={`sidebar-grouping-${option().id}`}
-                            class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
+                            class="rounded-[5px] px-2.5 text-xs font-medium"
                             classList={{
                               [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
-                              "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
+                              "hover:bg-transparent": !active(),
                             }}
                           />
                         );
@@ -2548,14 +2543,14 @@ export function Sidebar(props: SidebarProps) {
                         orgPrefs().manualProjectOrder.length > 0
                       }
                     >
-                      <Button
+                      <UiButton
                         variant="ghost"
                         size="xs"
                         label="Reset"
                         accessibilityLabel="Reset manual project order"
                         onPress={resetManualProjectOrder}
                         testID="sidebar-project-order-reset"
-                        class="h-5 rounded px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                        class="h-5 rounded px-1.5 text-[10px]"
                       />
                     </If>
                   </View>
@@ -2564,19 +2559,15 @@ export function Sidebar(props: SidebarProps) {
                       {(option) => {
                         const active = () => orgPrefs().projectSortOrder === option().id;
                         return (
-                          <Button
+                          <UiButton
                             variant="ghost"
                             size="xs"
+                            selected={active()}
                             label={option().label}
                             accessibilityLabel={option().accessibilityLabel}
                             onPress={() => setProjectSortOrder(option().id)}
-                            accessibilityState={{ selected: active() }}
                             testID={`sidebar-project-sort-${option().id}`}
-                            class="h-6 rounded-md border-0 px-2 text-xs font-medium"
-                            classList={{
-                              "bg-accent text-foreground": active(),
-                              "text-muted-foreground hover:bg-accent/50 hover:text-foreground": !active(),
-                            }}
+                            class="px-2 text-xs font-medium"
                           />
                         );
                       }}
@@ -2589,9 +2580,10 @@ export function Sidebar(props: SidebarProps) {
             <Separator />
 
             <View class="gap-0.5">
-              <HoverButton
-                variant="ghost"
-                size="xs"
+              <UiButton
+                variant={selectionMode() ? "secondary" : "ghost"}
+                selected={selectionMode()}
+                size="sm"
                 leading={<UiIcon name="check" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label={selectionMode() ? "Done selecting" : "Select threads"}
                 accessibilityLabel={
@@ -2608,26 +2600,26 @@ export function Sidebar(props: SidebarProps) {
                   }
                 }}
                 testID="sidebar-scope-select-mode"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+                class="w-full justify-start gap-2 px-2 text-xs"
                 classList={{
-                  "bg-accent font-medium text-foreground hover:bg-accent": selectionMode(),
-                  "font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground": !selectionMode(),
+                  "font-medium": selectionMode(),
+                  "font-normal text-foreground/85": !selectionMode(),
                 }}
               />
-              <HoverButton
+              <UiButton
                 variant="ghost"
-                size="xs"
+                size="sm"
                 leading={<UiIcon name="plus" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label="Add project…"
                 accessibilityLabel="Add project"
                 disabled={defaultEnvId() === null}
                 onPress={() => openAddProjectDialog(undefined, "path", scopeTriggerRef)}
                 testID="sidebar-scope-add-project"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground"
+                class="w-full justify-start gap-2 px-2 text-xs font-normal text-foreground/85"
               />
-              <HoverButton
+              <UiButton
                 variant="ghost"
-                size="xs"
+                size="sm"
                 leading={<UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label="New scratch project"
                 accessibilityLabel="New scratch project"
@@ -2638,7 +2630,7 @@ export function Sidebar(props: SidebarProps) {
                   if (targetEnvId !== null) void createScratchProject(targetEnvId);
                 }}
                 testID="sidebar-scope-scratch"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground"
+                class="w-full justify-start gap-2 px-2 text-xs font-normal text-foreground/85"
               />
             </View>
           </View>
@@ -2731,7 +2723,7 @@ export function Sidebar(props: SidebarProps) {
         <View class="shrink-0 px-2.5 pb-1.5 flex-row flex-wrap items-center gap-1">
           <If when={effectiveScopedProject()}>
             {(scoped) => (
-              <HoverButton
+              <UiButton
                 variant="secondary"
                 size="xs"
                 onPress={() => scopedProjectTarget.set(null)}
@@ -2741,7 +2733,8 @@ export function Sidebar(props: SidebarProps) {
                     : `Clear project scope ${scoped().project.title}`
                 }
                 testID="sidebar-scope-clear"
-                class="h-5 max-w-full gap-1 rounded-full bg-sidebar-accent px-2 text-[11px] font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent/80"
+                class="h-5 max-w-full px-2 text-[11px] font-medium"
+                contentClass="relative flex-row items-center gap-1"
               >
                 <UiIcon name="folder" class="size-2.5 shrink-0 tint-muted-foreground" />
                 <Text class="truncate text-[11px] font-medium text-sidebar-accent-foreground">
@@ -2750,47 +2743,44 @@ export function Sidebar(props: SidebarProps) {
                     : scoped().project.title}
                 </Text>
                 <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-              </HoverButton>
+              </UiButton>
             )}
           </If>
           <If when={threadFilter() !== "all"}>
-            <HoverButton
+            <UiButton
               variant="secondary"
               size="xs"
               label={`Filtering: ${filterShortLabel(threadFilter())}`}
+              trailing={<UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />}
               onPress={() => threadFilter.set("all")}
               accessibilityLabel={`Clear filter ${filterShortLabel(threadFilter())}`}
               testID="sidebar-filter-clear"
-              class="h-5 gap-1 rounded-full bg-sidebar-accent px-2 text-[11px] font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent/80"
-            >
-              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-            </HoverButton>
+              class="h-5 px-2 text-[11px] font-medium"
+            />
           </If>
           <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode !== "separate"}>
-            <HoverButton
+            <UiButton
               variant="secondary"
               size="xs"
               label="Grouped by path"
+              trailing={<UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />}
               onPress={() => setGroupingMode("separate")}
               accessibilityLabel="Switch back to grouping projects by environment"
               testID="sidebar-grouping-clear"
-              class="h-5 gap-1 rounded-full bg-sidebar-accent px-2 text-[11px] font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent/80"
-            >
-              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-            </HoverButton>
+              class="h-5 px-2 text-[11px] font-medium"
+            />
           </If>
           <If when={!isUnifiedMode() && orgPrefs().projectSortOrder === "manual"}>
-            <HoverButton
+            <UiButton
               variant="secondary"
               size="xs"
               label="Manual order"
+              trailing={<UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />}
               onPress={() => setProjectSortOrder("updated_at")}
               accessibilityLabel="Switch back to sorting projects by recent activity"
               testID="sidebar-sort-manual-badge"
-              class="h-5 gap-1 rounded-full bg-sidebar-accent px-2 text-[11px] font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent/80"
-            >
-              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-            </HoverButton>
+              class="h-5 px-2 text-[11px] font-medium"
+            />
           </If>
         </View>
       </If>
@@ -2912,11 +2902,11 @@ export function Sidebar(props: SidebarProps) {
                 />
               </If>
               <If when={bulkSummary().snoozableCount > 0}>
-                <Button
+                <UiButton
                   ref={(el) => {
                     bulkSnoozeButtonRef = el;
                   }}
-                  variant="outline"
+                  variant="secondary"
                   size="xs"
                   label={`Snooze (${bulkSummary().snoozableCount})`}
                   accessibilityLabel={`Snooze ${bulkSummary().snoozableCount} selected threads on this device only`}
@@ -2924,7 +2914,6 @@ export function Sidebar(props: SidebarProps) {
                     openSnoozeDialog(selectedVisibleTargets(), "presets", bulkSnoozeButtonRef)
                   }
                   testID="sidebar-bulk-snooze"
-                  class="h-6 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
                 />
               </If>
               <If when={bulkSummary().snoozedCount > 0}>
@@ -3069,8 +3058,9 @@ export function Sidebar(props: SidebarProps) {
                     label="Topics"
                     count={() => header().count}
                   >
-                    <Button
+                    <UiButton
                       variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
+                      selected={props.activePage?.() === "all-topics"}
                       size="xs"
                       label="All"
                       class="h-5 px-1.5 text-[10px]"
@@ -3142,9 +3132,9 @@ export function Sidebar(props: SidebarProps) {
                         style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
                       />
                     </If>
-                    <HoverButton
+                    <UiButton
                       variant="ghost"
-                      size="sm"
+                      size="xs"
                       onPress={() =>
                         toggleTopicCompleted(meta().environmentId, meta().topicId)
                       }
@@ -3153,9 +3143,10 @@ export function Sidebar(props: SidebarProps) {
                           ? `Collapse completed threads in ${meta().topicTitle} (${meta().count})`
                           : `Expand completed threads in ${meta().topicTitle} (${meta().count})`
                       }
-                      accessibilityState={{ expanded: meta().expanded }}
+                      expanded={meta().expanded}
                       testID={`sidebar-topic-completed-header-${safeDomToken(shelfKey())}`}
-                      class="h-6 min-w-0 flex-1 flex-row items-center justify-start gap-1 rounded-md px-1.5 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      class="min-w-0 flex-1 justify-start px-1.5 font-normal"
+                      contentClass="relative flex-1 min-w-0 flex-row items-center justify-start gap-1"
                     >
                       <UiIcon
                         name="chevronRight"
@@ -3166,7 +3157,7 @@ export function Sidebar(props: SidebarProps) {
                       <Text class="truncate text-[11px] font-medium text-muted-foreground">
                         {`Completed (${meta().count})`}
                       </Text>
-                    </HoverButton>
+                    </UiButton>
                     <UiTooltip
                       text="Archive completed threads"
                       side="right"
@@ -3370,11 +3361,11 @@ export function Sidebar(props: SidebarProps) {
                           }
                         >
                           <View class="pt-1 flex-row">
-                            <Button
+                            <UiButton
                               ref={(el) => {
                                 emptyAddRef = el;
                               }}
-                              variant="outline"
+                              variant="secondary"
                               size="xs"
                               label="Add project"
                               onPress={() => {
@@ -3382,7 +3373,6 @@ export function Sidebar(props: SidebarProps) {
                                 if (envId !== undefined) openEnvAddProject(envId, emptyAddRef);
                               }}
                               testID="empty-add-project"
-                              class="h-6 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
                             />
                           </View>
                         </If>
@@ -3418,7 +3408,7 @@ export function Sidebar(props: SidebarProps) {
                       "pt-1.5": !header().topBorder,
                     }}
                   >
-                    <Button
+                    <UiButton
                       ref={(el) => {
                         headerNode = el;
                         const section = header().section;
@@ -3435,9 +3425,10 @@ export function Sidebar(props: SidebarProps) {
                         else toggleSnoozedShelf();
                       }}
                       accessibilityLabel={header().accessibilityLabel}
-                      accessibilityState={{ expanded: header().expanded }}
+                      expanded={header().expanded}
                       testID={header().headerTestID}
-                      class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      class="w-full px-2 font-normal"
+                      contentClass="relative flex-1 min-w-0 flex-row items-center gap-1.5"
                     >
                       <IconHoverScope hover={shelfHeaderHover.hovered}>
                         <UiIcon
@@ -3462,7 +3453,7 @@ export function Sidebar(props: SidebarProps) {
                           class="size-3 shrink-0 tint-muted-foreground"
                         />
                       </IconHoverScope>
-                    </Button>
+                    </UiButton>
                   </View>
                 );
               }}
@@ -3474,16 +3465,16 @@ export function Sidebar(props: SidebarProps) {
                   () => row() as Extract<SidebarListRow, { kind: "settled_show_more" }>,
                 );
                 return (
-                  <HoverButton
+                  <UiButton
                     variant="ghost"
-                    size="xs"
+                    size="sm"
                     label={`Show ${more().nextBatchCount} more`}
                     testID="sidebar-settled-show-more"
                     accessibilityLabel={`Show ${more().nextBatchCount} more settled threads`}
                     onPress={showMoreSettled}
-                    class="h-7 w-full justify-start gap-2 rounded-md px-3 text-xs font-medium text-muted-foreground"
+                    class="w-full justify-start gap-2 px-3 text-xs font-medium text-muted-foreground"
                     leading={<UiIcon name="chevronDown" class="size-3 shrink-0 text-current" />}
-                   />
+                  />
                 );
               }}
             </If>
@@ -3556,12 +3547,13 @@ export function Sidebar(props: SidebarProps) {
                         {env().hostPort}
                       </Text>
                     </View>
-                    <HoverButton
+                    <UiIconButton
                       ref={(el) => {
                         envAddRef = el;
                       }}
-                      variant={addProjectEnvId() === env().environmentId ? "secondary" : "ghost"}
-                      size="icon-xs"
+                      icon="plus"
+                      size="xs"
+                      active={addProjectEnvId() === env().environmentId}
                       accessibilityLabel={`Add project on ${env().displayName}`}
                       onPress={() => openEnvAddProject(env().environmentId, envAddRef)}
                       testID={
@@ -3569,8 +3561,8 @@ export function Sidebar(props: SidebarProps) {
                           ? "toggle-add-project"
                           : `add-project-${env().environmentId}`
                       }
-                      class="size-6 rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    ><UiIcon name="plus" class="size-3 shrink-0 text-current" /></HoverButton>
+                      class="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    />
                   </View>
                 );
               }}
@@ -3651,7 +3643,7 @@ export function Sidebar(props: SidebarProps) {
                   <View class="pl-8 pr-2 pb-0.5 flex-row flex-wrap items-center gap-1">
                     <Each of={chipsRow().chips} key={(chip) => chip.member.identityKey}>
                       {(chip) => (
-                        <Button
+                        <UiButton
                           variant="secondary"
                           size="xs"
                           label={chip().label}
@@ -3670,7 +3662,7 @@ export function Sidebar(props: SidebarProps) {
                               sizeClass="size-1.5"
                             />
                           }
-                          class="h-5 gap-1 rounded bg-muted/60 px-1.5 text-[10px] text-muted-foreground hover:bg-sidebar-accent"
+                          class="h-5 px-1.5 text-[10px]"
                         />
                       )}
                     </Each>
@@ -3749,7 +3741,7 @@ export function Sidebar(props: SidebarProps) {
           class="shrink-0 border-t border-sidebar-border/80 bg-sidebar"
         >
           <View class="px-2 py-1">
-            <HoverButton
+            <UiButton
               variant="ghost"
               size="sm"
               onPress={toggleArchivedShelf}
@@ -3758,9 +3750,10 @@ export function Sidebar(props: SidebarProps) {
                   ? `Collapse archived threads (${archivedDockEntries().length})`
                   : `Expand archived threads (${archivedDockEntries().length})`
               }
-              accessibilityState={{ expanded: unifiedArchivedExpanded() }}
+              expanded={unifiedArchivedExpanded()}
               testID="sidebar-archived-header"
-              class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              class="w-full px-2 font-normal"
+              contentClass="relative flex-1 min-w-0 flex-row items-center gap-1.5"
             >
               <UiIcon name="archive" class="size-3 shrink-0 tint-muted-foreground" />
               <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -3780,7 +3773,7 @@ export function Sidebar(props: SidebarProps) {
                 recycleKey={() => "dock:archived"}
                 class="size-3 shrink-0 tint-muted-foreground"
               />
-            </HoverButton>
+            </UiButton>
           </View>
           <If when={unifiedArchivedExpanded()}>
             <Scroll
