@@ -1,7 +1,7 @@
 mod cli;
 
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -91,7 +91,7 @@ struct ServeArgs {
     /// Optional Antigravity `--gemini-dir` profile directory (also read from `CGEAR_AGY_GEMINI_DIR`).
     #[arg(long)]
     agy_gemini_dir: Option<PathBuf>,
-    /// Optional directory containing packaged NSH Web UI assets (e.g. `.nsh/out/web/c-gear`).
+    /// Optional directory containing packaged NSH Web UI assets (auto-detected next to the binary or in `<data_dir>/web` when omitted).
     #[arg(long)]
     web_dir: Option<PathBuf>,
     /// Optional Chromium binary path for server-side `preview_*` tools (also read from `CGEAR_PREVIEW_BROWSER_BIN`).
@@ -187,6 +187,34 @@ fn default_data_dir() -> PathBuf {
         return PathBuf::from(home).join(".local/share/cgear");
     }
     PathBuf::from(".cgear")
+}
+
+/// Resolve the Web UI directory for `cgear serve`.
+///
+/// An explicit `--web-dir` is always honored as-is. Otherwise, probe standard
+/// bundled locations in order for a directory containing `index.html`:
+/// 1. `<exe_dir>/web`
+/// 2. `<exe_dir>/../share/cgear/web`
+/// 3. `<data_dir>/web`
+///
+/// Returns `None` when no bundled Web UI is found (API-only mode).
+fn resolve_web_dir(
+    explicit: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("web"));
+        candidates.push(dir.join("..").join("share").join("cgear").join("web"));
+    }
+    candidates.push(data_dir.join("web"));
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.join("index.html").is_file())
 }
 
 fn main() -> ExitCode {
@@ -411,6 +439,17 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         preview_config.allowed_origins =
             cgear_server::preview_browser::parse_allowed_origins_env(raw_origins);
     }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let resolved_web_dir = resolve_web_dir(args.web_dir.clone(), exe_dir.as_deref(), &data_dir);
+    if let Some(ref dir) = resolved_web_dir {
+        tracing::info!(
+            web_dir = %dir.display(),
+            auto_detected = args.web_dir.is_none(),
+            "serving web UI"
+        );
+    }
     let state = AppState::new_with_worktrees_root(
         orchestrator.clone(),
         registry.clone(),
@@ -418,7 +457,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         data_dir.join("worktrees"),
     )
     .with_data_dir(data_dir.clone())
-    .with_web_dir(args.web_dir.clone())
+    .with_web_dir(resolved_web_dir)
     .with_preview_browser_config(preview_config);
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
     let warm_registry = registry.clone();
@@ -610,5 +649,120 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_web_dir;
+    use std::path::PathBuf;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("cgear-web-dir-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn write_index(&self, rel: &str) -> PathBuf {
+            let dir = self.0.join(rel);
+            std::fs::create_dir_all(&dir).expect("create web dir");
+            std::fs::write(dir.join("index.html"), "<!doctype html>").expect("write index.html");
+            dir
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_web_dir_prefers_explicit_path() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        let data_dir = tmp.path().join("data");
+        tmp.write_index("bin/web");
+        tmp.write_index("share/cgear/web");
+        tmp.write_index("data/web");
+
+        let explicit = tmp.path().join("custom-web");
+        let resolved = resolve_web_dir(Some(explicit.clone()), Some(&exe_dir), &data_dir);
+        assert_eq!(resolved, Some(explicit));
+    }
+
+    #[test]
+    fn resolve_web_dir_finds_exe_sibling_web() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        let data_dir = tmp.path().join("data");
+        let expected = tmp.write_index("bin/web");
+        tmp.write_index("share/cgear/web");
+        tmp.write_index("data/web");
+
+        let resolved = resolve_web_dir(None, Some(&exe_dir), &data_dir);
+        assert_eq!(resolved, Some(expected));
+    }
+
+    #[test]
+    fn resolve_web_dir_finds_share_cgear_web() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&exe_dir).expect("create bin dir");
+        let data_dir = tmp.path().join("data");
+        tmp.write_index("share/cgear/web");
+        tmp.write_index("data/web");
+
+        let resolved = resolve_web_dir(None, Some(&exe_dir), &data_dir);
+        assert_eq!(
+            resolved,
+            Some(exe_dir.join("..").join("share").join("cgear").join("web"))
+        );
+    }
+
+    #[test]
+    fn resolve_web_dir_finds_data_dir_web() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        let data_dir = tmp.path().join("data");
+        let expected = tmp.write_index("data/web");
+
+        let resolved = resolve_web_dir(None, Some(&exe_dir), &data_dir);
+        assert_eq!(resolved, Some(expected));
+    }
+
+    #[test]
+    fn resolve_web_dir_skips_directories_without_index_html() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(exe_dir.join("web")).expect("create empty exe web dir");
+        std::fs::write(exe_dir.join("web").join("app.js"), "// not index").expect("write dummy");
+        std::fs::create_dir_all(tmp.path().join("share/cgear/web"))
+            .expect("create empty share web dir");
+        let expected = tmp.write_index("data/web");
+
+        let resolved = resolve_web_dir(None, Some(&exe_dir), &data_dir);
+        assert_eq!(resolved, Some(expected.clone()));
+
+        // If data_dir/web also lacks index.html, return None.
+        std::fs::remove_file(expected.join("index.html")).expect("remove index.html");
+        assert_eq!(resolve_web_dir(None, Some(&exe_dir), &data_dir), None);
+    }
+
+    #[test]
+    fn resolve_web_dir_returns_none_when_no_candidate_matches() {
+        let tmp = TestDir::new();
+        let exe_dir = tmp.path().join("bin");
+        let data_dir = tmp.path().join("data");
+        assert_eq!(resolve_web_dir(None, Some(&exe_dir), &data_dir), None);
+        assert_eq!(resolve_web_dir(None, None, &data_dir), None);
     }
 }

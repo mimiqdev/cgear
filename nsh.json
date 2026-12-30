@@ -94,6 +94,7 @@
     },
     "process": {
       "execute": [
+        "asset:/bin/cgear",
         "/opt/homebrew/bin/cgear",
         "/usr/local/bin/cgear",
         "/usr/bin/cgear",
