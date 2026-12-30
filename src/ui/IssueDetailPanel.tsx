@@ -18,7 +18,13 @@ import {
   Spinner,
 } from "nsh-shadcn";
 
-import type { IssueDetail, ThreadIssueLink } from "../contracts";
+import type {
+  GlobalIssueEntry,
+  IssueDetail,
+  ProjectId,
+  ProjectShell,
+  ThreadIssueLink,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, HoverButton } from "./icons";
 import { UiTooltip } from "./primitives";
@@ -32,7 +38,12 @@ import {
   issueStateIconClass,
   issueStateLabel,
 } from "./threadIssues";
-import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { TopicBoundIssuesList } from "./TopicBoundInboxLists";
+import {
+  isTopicLeadThread,
+  resolveEffectiveProjectId,
+  resolveTopicBoundProjectIds,
+} from "./topicUiLogic";
 
 export interface RequestedIssueTarget {
   readonly number: number;
@@ -40,6 +51,7 @@ export interface RequestedIssueTarget {
   readonly repository?: string;
   readonly url?: string;
   readonly title?: string;
+  readonly projectId?: ProjectId;
   readonly nonce: number;
 }
 
@@ -47,6 +59,7 @@ export interface IssueDetailPanelProps {
   registry: ClientRegistry;
   targetIssue: RequestedIssueTarget | null;
   onSelectIssue?: (link: ThreadIssueLink) => void;
+  onClearTargetIssue?: () => void;
   onUnlinked?: (link: { host: string; repository: string; number: number }) => void;
   onOpenTopicOverview?: () => void;
 }
@@ -59,6 +72,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
   const commentDraft = signal("");
   const commenting = signal(false);
   const commentError = signal<string | null>(null);
+  const selectedTopicIssue = signal<RequestedIssueTarget | null>(null);
 
   const envId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
@@ -81,6 +95,15 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       topicByLeadThread: activeTopic(),
     }),
   );
+  const boundProjects = computed<ProjectShell[]>(() => {
+    if (!isTopicLead()) return [];
+    const projects = activeStore()?.projects() ?? [];
+    const ids = resolveTopicBoundProjectIds(activeTopic(), projects);
+    const byId = new Map(projects.map((project) => [project.id, project]));
+    return ids
+      .map((id) => byId.get(id))
+      .filter((project): project is ProjectShell => project !== undefined);
+  });
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: activeThread(),
@@ -89,12 +112,15 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       fallbackProjectId: props.registry.activeProjectId(),
     }),
   );
-  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const needsBoundProject = computed(() => isTopicLead() && boundProjects().length === 0);
   const linkedIssues = computed<ThreadIssueLink[]>(() => activeThread()?.issues ?? []);
 
-  const currentTarget = computed(() => {
+  const currentTarget = computed<RequestedIssueTarget | null>(() => {
     const requested = props.targetIssue;
     if (requested !== null) return requested;
+    const selected = selectedTopicIssue();
+    if (selected !== null) return selected;
+    if (isTopicLead()) return null;
     const first = linkedIssues()[0];
     if (!first) return null;
     return {
@@ -105,6 +131,69 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       title: first.title,
       nonce: 0,
     };
+  });
+
+  const targetProjectId = computed<ProjectId | null>(() => {
+    if (!isTopicLead()) return effectiveProjectId();
+    const targetPid = currentTarget()?.projectId;
+    if (targetPid && boundProjects().some((project) => project.id === targetPid)) {
+      return targetPid;
+    }
+    return effectiveProjectId();
+  });
+
+  const showTopicIssueList = computed(
+    () =>
+      isTopicLead() &&
+      !needsBoundProject() &&
+      currentTarget() === null &&
+      envId() !== null,
+  );
+
+  const handleBackToIssues = () => {
+    selectedTopicIssue.set(null);
+    detail.set(null);
+    error.set(null);
+    loading.set(false);
+    commentDraft.set("");
+    commentError.set(null);
+    if (props.targetIssue !== null) {
+      props.onClearTargetIssue?.();
+    }
+  };
+
+  const handleSelectTopicIssue = (issue: GlobalIssueEntry) => {
+    selectedTopicIssue.set({
+      number: issue.number,
+      host: issue.host,
+      repository: issue.repository,
+      url: issue.url,
+      title: issue.title,
+      projectId: issue.projectId,
+      nonce: Date.now(),
+    });
+  };
+
+  let lastThreadScope = "";
+  effect(() => {
+    const scope = `${envId() ?? ""}|${threadId() ?? ""}`;
+    if (scope === lastThreadScope) return;
+    lastThreadScope = scope;
+    untracked(() => {
+      selectedTopicIssue.set(null);
+      commentDraft.set("");
+      commentError.set(null);
+    });
+  });
+
+  effect(() => {
+    if (!isTopicLead()) return;
+    const selected = selectedTopicIssue();
+    if (!selected?.projectId) return;
+    const known = boundProjects().some((project) => project.id === selected.projectId);
+    if (!known) {
+      untracked(() => selectedTopicIssue.set(null));
+    }
   });
 
   const matchingLink = computed<ThreadIssueLink | null>(() => {
@@ -130,7 +219,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     const env = envId();
     const tid = threadId();
     const topicLead = isTopicLead();
-    const projectId = effectiveProjectId();
+    const projectId = targetProjectId();
     if (!env || !tid || !target || (topicLead && projectId === null)) {
       detail.set(null);
       error.set(null);
@@ -162,7 +251,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
   effect(() => {
     const env = envId();
     const tid = threadId();
-    const projectId = isTopicLead() ? effectiveProjectId() : null;
+    const projectId = isTopicLead() ? targetProjectId() : null;
     const target = currentTarget();
     const key =
       target && (!isTopicLead() || projectId !== null)
@@ -225,13 +314,13 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       return;
     }
     const expectedSeq = fetchSeq;
-    const expectedProjectId = effectiveProjectId();
+    const expectedProjectId = targetProjectId();
     const isStillCurrent = () =>
       expectedSeq === fetchSeq &&
       !needsBoundProject() &&
       envId() === env &&
       threadId() === tid &&
-      effectiveProjectId() === expectedProjectId &&
+      targetProjectId() === expectedProjectId &&
       currentTarget()?.number === d.number;
     commenting.set(true);
     commentError.set(null);
@@ -248,6 +337,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         host: d.host,
         repository: d.repository,
         url: d.url,
+        ...(expectedProjectId ? { projectId: expectedProjectId } : {}),
         nonce: Date.now(),
       });
     } catch (err) {
@@ -326,7 +416,31 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         </Empty>
       </If>
 
-      <If when={!needsBoundProject() && currentTarget() === null}>
+      <If when={showTopicIssueList()}>
+        <TopicBoundIssuesList
+          registry={props.registry}
+          environmentId={envId()!}
+          boundProjects={boundProjects()}
+          onSelectIssue={handleSelectTopicIssue}
+        />
+      </If>
+
+      <If when={isTopicLead() && !needsBoundProject() && currentTarget() !== null}>
+        <View class="shrink-0 flex-row items-center justify-between border-b border-border/60 bg-muted/25 px-2.5 py-1.5">
+          <HoverButton
+            variant="ghost"
+            size="xs"
+            onPress={handleBackToIssues}
+            testID="issue-back-to-list"
+            class="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <UiIcon name="arrowLeft" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="text-xs font-medium text-foreground">Issues</Text>
+          </HoverButton>
+        </View>
+      </If>
+
+      <If when={!isTopicLead() && !needsBoundProject() && currentTarget() === null}>
         <Empty class="flex-1 justify-center p-6">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -334,11 +448,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
             </EmptyMedia>
             <EmptyTitle title="No issue selected" class="text-sm font-medium text-foreground" />
             <EmptyDescription
-              description={
-                isTopicLead()
-                  ? "Click an issue link in chat or open a Worker thread to inspect its issue."
-                  : "Link an issue from Thread details or ask the agent to link one."
-              }
+              description="Link an issue from Thread details or ask the agent to link one."
               class="text-xs text-muted-foreground"
             />
           </EmptyHeader>
