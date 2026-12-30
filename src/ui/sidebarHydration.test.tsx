@@ -335,4 +335,108 @@ describe("Sidebar shell snapshot hydration", () => {
       app.dispose();
     }
   });
+
+  test("toggles Topic auto-advance Pause on hover and keeps Resume persistently visible when paused without navigating", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:sidebar-topic-topic-2");
+      await app.waitFor("id:thread-thread-normal-1");
+
+      // Select a regular thread so we can prove Pause/Resume never steals navigation.
+      await app.press("id:open-normal-thread");
+      await app.waitUntil(() => app.texts("id:active-thread").includes("thread-normal-1"));
+
+      // Active topics hide Pause until hovered.
+      expect(app.count("id:topic-pause-toggle-topic-1")).toBe(0);
+      expect(app.count("id:topic-pause-toggle-topic-2")).toBe(0);
+
+      // Pause active idle Topic (topic-2) from hover action bar.
+      await app.hover("id:sidebar-topic-topic-2");
+      await app.waitFor("id:topic-pause-toggle-topic-2");
+      await app.press("id:topic-pause-toggle-topic-2");
+      await app.waitUntil(() => {
+        const raw = app.texts("id:dispatched-commands")[0] ?? "[]";
+        const cmds = JSON.parse(raw) as Array<Record<string, unknown>>;
+        return cmds.some(
+          (c) =>
+            c.type === "topicUpdate" &&
+            c.topicId === "topic-2" &&
+            c.expectedRevision === 1 &&
+            c.automationPaused === true,
+        );
+      });
+      expect(app.texts("id:active-thread")).toContain("thread-normal-1");
+
+      // After leaving hover, paused idle Topic keeps persistent Resume ("Paused") button visible.
+      await app.hover("id:thread-thread-normal-1");
+      await app.waitFor("id:topic-pause-toggle-topic-2");
+      expect(app.texts("id:topic-pause-toggle-topic-2")).toContain("Paused");
+      const idleResumeAtRest = frameOf(app, "topic-pause-toggle-topic-2");
+
+      // Hovering paused idle Topic keeps Resume in the exact same right-most slot, with Archive/Pin to its left.
+      await app.hover("id:sidebar-topic-topic-2");
+      await app.waitFor("id:archive-topic-topic-2");
+      const idleResumeHovered = frameOf(app, "topic-pause-toggle-topic-2");
+      const idleArchiveHovered = frameOf(app, "archive-topic-topic-2");
+      const idlePinHovered = frameOf(app, "pin-thread-thread-lead-2");
+      expect(idleResumeHovered).toEqual(idleResumeAtRest);
+      expect(idleArchiveHovered.x + idleArchiveHovered.width <= idleResumeHovered.x).toBe(true);
+      expect(idlePinHovered.x + idlePinHovered.width <= idleResumeHovered.x).toBe(true);
+
+      // Pause active running Topic (topic-1) from hover action bar and verify Running + persistent Resume coexist.
+      await app.hover("id:sidebar-topic-topic-1");
+      await app.waitFor("id:topic-pause-toggle-topic-1");
+      await app.press("id:topic-pause-toggle-topic-1");
+      await app.waitUntil(() => {
+        const raw = app.texts("id:dispatched-commands")[0] ?? "[]";
+        const cmds = JSON.parse(raw) as Array<Record<string, unknown>>;
+        return cmds.some(
+          (c) =>
+            c.type === "topicUpdate" &&
+            c.topicId === "topic-1" &&
+            c.expectedRevision === 1 &&
+            c.automationPaused === true,
+        );
+      });
+      await app.hover("id:thread-thread-normal-1");
+      await app.waitFor("id:topic-pause-toggle-topic-1");
+      await app.waitFor("id:topic-status-topic-1");
+      expect(app.texts("id:topic-status-topic-1")).toContain("Running");
+      expect(app.texts("id:active-thread")).toContain("thread-normal-1");
+      const runningResumeAtRest = frameOf(app, "topic-pause-toggle-topic-1");
+
+      // Hovering paused running Topic keeps Resume pinned at its resting frame, never replaced by Archive.
+      await app.hover("id:sidebar-topic-topic-1");
+      await app.waitFor("id:archive-topic-topic-1");
+      const runningResumeHovered = frameOf(app, "topic-pause-toggle-topic-1");
+      const runningArchiveHovered = frameOf(app, "archive-topic-topic-1");
+      expect(runningResumeHovered).toEqual(runningResumeAtRest);
+      expect(runningArchiveHovered.x + runningArchiveHovered.width <= runningResumeHovered.x).toBe(true);
+      await app.hover("id:thread-thread-normal-1");
+
+      // Clicking persistent Resume on topic-2 without hovering resumes with updated expectedRevision (2).
+      await app.press("id:topic-pause-toggle-topic-2");
+      await app.waitUntil(() => {
+        const raw = app.texts("id:dispatched-commands")[0] ?? "[]";
+        const cmds = JSON.parse(raw) as Array<Record<string, unknown>>;
+        return cmds.some(
+          (c) =>
+            c.type === "topicUpdate" &&
+            c.topicId === "topic-2" &&
+            c.expectedRevision === 2 &&
+            c.automationPaused === false,
+        );
+      });
+      expect(app.texts("id:active-thread")).toContain("thread-normal-1");
+      await app.waitFor("id:topic-status-topic-2");
+      expect(app.texts("id:topic-status-topic-2")).toContain("Idle");
+    } finally {
+      app.dispose();
+    }
+  });
 });

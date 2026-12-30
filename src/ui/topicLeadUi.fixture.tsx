@@ -199,6 +199,7 @@ export default function TopicLeadUiFixture() {
   };
 
   const store = new EnvironmentStore(ENV_ID);
+  store.connectionState.set("connected");
   store.projects.set(PROJECTS);
   store.threads.set(THREADS);
   store.providers.set([PROVIDER]);
@@ -367,7 +368,7 @@ export default function TopicLeadUiFixture() {
         </Text>
       </View>
 
-      <View class="w-full" style={{ width: 464 }}>
+      <View class="w-full" style={{ width: 464 }} testID="chat-header-wrapper">
         <ChatHeader
           registry={registry}
           topicViewMode={topicViewMode}

@@ -16,20 +16,28 @@ describe("Topic Lead UI polish", () => {
       expect(app.shows("id:branch-toolbar")).toBe(false);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:composer-permission-pill")).toBe(false);
-      expect(app.texts("id:topic-lead-mode-badge")).toContain("Read-only");
-      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(true);
+      // Noisy Topic Lead status/mode/count/enforcement badges and header Pause button are removed.
+      expect(app.shows("id:topic-lead-mode-badge")).toBe(false);
+      expect(app.shows("id:topic-pause-toggle")).toBe(false);
+      expect(app.shows("id:header-topic-controls")).toBe(false);
+      const leadHeaderTexts = app.texts("id:chat-header-wrapper");
+      for (const noisy of ["Running", "2 projects", "1 project", "Read-only", "Full", "Enforced", "Advisory", "Pause", "Resume"]) {
+        expect(leadHeaderTexts).not.toContain(noisy);
+      }
 
-      // Toggle Lead mode to Full: badge flips to Full, Enforced badge hides, permission pill returns.
+      // Toggle Lead mode to Full: noisy header badges stay absent, permission pill returns.
       await app.press("id:toggle-lead-mode");
-      await app.waitUntil(() => app.texts("id:topic-lead-mode-badge").includes("Full"));
-      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(false);
       await app.waitFor("id:composer-permission-pill");
+      expect(app.shows("id:topic-lead-mode-badge")).toBe(false);
+      expect(app.shows("id:header-topic-controls")).toBe(false);
+      expect(app.texts("id:chat-header-wrapper")).not.toContain("Full");
+      expect(app.texts("id:chat-header-wrapper")).not.toContain("Enforced");
 
       // Toggle back to Read-only before checking the remaining empty-state assertions.
       await app.press("id:toggle-lead-mode");
-      await app.waitUntil(() => app.texts("id:topic-lead-mode-badge").includes("Read-only"));
-      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(true);
-      expect(app.shows("id:composer-permission-pill")).toBe(false);
+      await app.waitUntil(() => !app.shows("id:composer-permission-pill"));
+      expect(app.shows("id:topic-lead-mode-badge")).toBe(false);
+      expect(app.shows("id:header-topic-controls")).toBe(false);
 
       // Open Overview action from empty state works.
       await app.press("id:vcs-topic-lead-open-overview");
@@ -38,15 +46,10 @@ describe("Topic Lead UI polish", () => {
       // Header narrow width (464px): title truncates cleanly with no overlap against Chat | Overview.
       const titleLayout = app.layout("id:header-title-button");
       const chatToggleLayout = app.layout("id:topic-view-toggle-chat");
-      const controlsLayout = app.layout("id:header-topic-controls");
       expect(titleLayout).not.toBeNull();
       expect(chatToggleLayout).not.toBeNull();
-      expect(controlsLayout).not.toBeNull();
-      if (titleLayout && chatToggleLayout && controlsLayout) {
+      if (titleLayout && chatToggleLayout) {
         expect(titleLayout.x + titleLayout.width).toBeLessThanOrEqual(chatToggleLayout.x + 1);
-        expect(controlsLayout.y).toBeGreaterThanOrEqual(
-          chatToggleLayout.y + chatToggleLayout.height - 1,
-        );
       }
 
       // Files tab empty state.
@@ -63,17 +66,30 @@ describe("Topic Lead UI polish", () => {
       await app.wait(250);
       expect(app.texts("id:recorded-calls")[0]).toBe("NONE");
 
-      // Worker thread restores permission pill and hides worker ceiling.
+      // Worker thread restores permission pill, hides worker ceiling, and shows only breadcrumb bar.
       await app.press("id:switch-worker");
       await app.waitUntil(() => app.texts("id:active-mode")[0] === "worker");
       await app.waitFor("id:composer-permission-pill");
+      await app.waitFor("id:header-topic-controls");
+      await app.waitFor("id:topic-worker-breadcrumb");
+      const workerChatToggle = app.layout("id:topic-view-toggle-chat");
+      const workerControlsLayout = app.layout("id:header-topic-controls");
+      expect(workerControlsLayout).not.toBeNull();
+      if (workerChatToggle && workerControlsLayout) {
+        expect(workerControlsLayout.y).toBeGreaterThanOrEqual(
+          workerChatToggle.y + workerChatToggle.height - 1,
+        );
+      }
+      expect(app.shows("id:topic-lead-mode-badge")).toBe(false);
+      expect(app.shows("id:topic-pause-toggle")).toBe(false);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:branch-toolbar")).toBe(true);
 
-      // Normal thread keeps permission pill and branch toolbar.
+      // Normal thread keeps permission pill and branch toolbar without topic controls bar.
       await app.press("id:switch-normal");
       await app.waitUntil(() => app.texts("id:active-mode")[0] === "normal");
       await app.waitFor("id:composer-permission-pill");
+      expect(app.shows("id:header-topic-controls")).toBe(false);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:branch-toolbar")).toBe(true);
     } finally {

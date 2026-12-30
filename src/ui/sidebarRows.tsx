@@ -56,9 +56,10 @@ import {
   threadIdentityKey,
   type SidebarProjectGroupingMode,
 } from "./sidebarOrganization";
+import { cgearChamferStyle } from "./cgearTheme";
 import { TopicStatusIndicator } from "./sidebarChrome";
 import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
-import type { SidebarListRow, TopicLeadMeta } from "./sidebarListRows";
+import { resolveTopicLeadStatus, type SidebarListRow, type TopicLeadMeta } from "./sidebarListRows";
 import type {
   PressModifiersLike,
   SidebarVisibleThreadEntry,
@@ -991,6 +992,34 @@ export function ThreadRow(props: ThreadRowProps) {
     }
   };
 
+  const topicAutomationPaused = computed(() => topicLead()?.topic.automationPaused === true);
+  const topicLeadStatusKind = computed(() => {
+    const meta = topicLead();
+    return meta !== undefined ? resolveTopicLeadStatus(meta).kind : null;
+  });
+
+  const toggleTopicAutomationPaused = async () => {
+    const meta = topicLead();
+    if (meta === undefined || rowBusy()) return;
+    const envId = meta.environmentId;
+    const key = threadKey();
+    const nextPaused = !meta.topic.automationPaused;
+    busy.set(true);
+    rowError.set(null);
+    try {
+      await dispatchChecked(props.registry, envId, {
+        type: "topicUpdate",
+        topicId: meta.topic.id,
+        expectedRevision: meta.topic.revision,
+        automationPaused: nextPaused,
+      });
+    } catch (error) {
+      if (threadKey() === key) rowError.set(describeError(error));
+    } finally {
+      if (threadKey() === key) busy.set(false);
+    }
+  };
+
   const toggleArchive = async () => {
     if (busy()) return;
     const envId = props.environmentId();
@@ -1439,46 +1468,53 @@ export function ThreadRow(props: ThreadRowProps) {
 
         <View
           class="relative shrink-0 h-7 flex-row items-center justify-end"
+          classList={{
+            "gap-0.5": !inSelectionMode() && showQuickActions(),
+          }}
           style={{ minWidth: 32 }}
         >
-          <View
-            class="flex-row items-center justify-end transition-opacity"
-            classList={{
-              "pr-1.5": isFlatInset() && !inSelectionMode(),
-              "opacity-0": showQuickActions() && !inSelectionMode(),
-              "opacity-100": !showQuickActions() || inSelectionMode(),
-            }}
+          <If
+            when={
+              (inSelectionMode() || !showQuickActions()) &&
+              (!isTopicLead() || !topicAutomationPaused() || topicLeadStatusKind() !== "paused")
+            }
           >
-            <If when={topicLead()}>
-              {(meta) => <TopicStatusIndicator meta={meta} themeStyle={props.registry.themeStyle()} />}
-            </If>
-            <If when={!isTopicLead()}>
-              <If when={thread().status === "running"}>
-                <ThreadActivityIndicator
-                  threadId={thread().id}
-                  activity={thread().activeActivity}
-                />
+            <View
+              class="flex-row items-center justify-end gap-1"
+              classList={{
+                "pr-1.5": isFlatInset() && !inSelectionMode() && !topicAutomationPaused(),
+                "pr-1": isFlatInset() && !inSelectionMode() && topicAutomationPaused(),
+              }}
+            >
+              <If when={topicLead()}>
+                {(meta) => (
+                  <TopicStatusIndicator meta={meta} themeStyle={props.registry.themeStyle()} />
+                )}
               </If>
-              <If when={thread().status !== "running" && statusBadge() !== null}>
-                <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
-                  {statusBadge()!.label}
-                </Text>
+              <If when={!isTopicLead()}>
+                <If when={thread().status === "running"}>
+                  <ThreadActivityIndicator
+                    threadId={thread().id}
+                    activity={thread().activeActivity}
+                  />
+                </If>
+                <If when={thread().status !== "running" && statusBadge() !== null}>
+                  <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
+                    {statusBadge()!.label}
+                  </Text>
+                </If>
+                <If when={statusBadge() === null}>
+                  <Text class="shrink-0 text-xs tabular-nums text-muted-foreground/70">
+                    {formatRelativeShort(thread().updatedAt)}
+                  </Text>
+                </If>
               </If>
-              <If when={statusBadge() === null}>
-                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground/70">
-                  {formatRelativeShort(thread().updatedAt)}
-                </Text>
-              </If>
-            </If>
-          </View>
+            </View>
+          </If>
 
           <If when={!inSelectionMode() && showQuickActions()}>
             <View
-              class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1"
-              classList={{
-                "bg-sidebar-accent": active(),
-                "bg-sidebar-accent/95": !active(),
-              }}
+              class="flex-row items-center gap-0.5 rounded-md pl-1"
             >
               <If when={topicLead()}>
                 {(meta) => (
@@ -1686,6 +1722,102 @@ export function ThreadRow(props: ThreadRowProps) {
                 }
               />
             </View>
+          </If>
+
+          <If when={topicLead()}>
+            {(meta) => (
+              <If when={topicAutomationPaused() || (!inSelectionMode() && showQuickActions())}>
+                <View
+                  class="shrink-0 flex-row items-center justify-end"
+                  classList={{
+                    "pr-1.5": topicAutomationPaused() && isFlatInset() && !inSelectionMode(),
+                  }}
+                >
+                  <If when={topicAutomationPaused() && topicLeadStatusKind() === "paused"}>
+                    <UiTooltip
+                      text="Resume Topic auto-advance"
+                      side="top"
+                      trigger={
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={rowBusy()}
+                          accessibilityLabel={`Resume Topic auto-advance for ${meta().topic.title}`}
+                          accessibilityState={{ disabled: rowBusy() }}
+                          onPress={() => void toggleTopicAutomationPaused()}
+                          testID={`topic-pause-toggle-${meta().topic.id}`}
+                          style={cgearChamferStyle(props.registry.themeStyle(), 3)}
+                          class="h-5 shrink-0 flex-row items-center gap-1 px-1.5 bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 active:opacity-80 disabled:opacity-35 dark:text-amber-300"
+                          classList={{
+                            "rounded-md border border-amber-500/30":
+                              props.registry.themeStyle() !== "cgear",
+                          }}
+                        >
+                          <UiIcon
+                            name="play"
+                            class="size-2.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                          />
+                          <Text class="shrink-0 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            Paused
+                          </Text>
+                        </Button>
+                      }
+                    />
+                  </If>
+                  <If when={topicAutomationPaused() && topicLeadStatusKind() !== "paused"}>
+                    <UiTooltip
+                      text="Resume Topic auto-advance"
+                      side="top"
+                      trigger={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={rowBusy()}
+                          accessibilityLabel={`Resume Topic auto-advance for ${meta().topic.title}`}
+                          accessibilityState={{ disabled: rowBusy() }}
+                          onPress={() => void toggleTopicAutomationPaused()}
+                          testID={`topic-pause-toggle-${meta().topic.id}`}
+                          style={cgearChamferStyle(props.registry.themeStyle(), 3)}
+                          class="size-5 shrink-0 items-center justify-center bg-amber-500/12 hover:bg-amber-500/20 active:opacity-80 disabled:opacity-35"
+                          classList={{
+                            "rounded-md border border-amber-500/30":
+                              props.registry.themeStyle() !== "cgear",
+                          }}
+                        >
+                          <UiIcon
+                            name="play"
+                            class="size-2.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                          />
+                        </Button>
+                      }
+                    />
+                  </If>
+                  <If when={!topicAutomationPaused()}>
+                    <UiTooltip
+                      text="Pause Topic auto-advance"
+                      side="top"
+                      trigger={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={rowBusy()}
+                          accessibilityLabel={`Pause Topic auto-advance for ${meta().topic.title}`}
+                          accessibilityState={{ disabled: rowBusy() }}
+                          onPress={() => void toggleTopicAutomationPaused()}
+                          testID={`topic-pause-toggle-${meta().topic.id}`}
+                          class="size-6 shrink-0 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/70 active:opacity-80 disabled:opacity-35"
+                        >
+                          <UiIcon
+                            name="pause"
+                            class="size-3 shrink-0 tint-muted-foreground"
+                          />
+                        </Button>
+                      }
+                    />
+                  </If>
+                </View>
+              </If>
+            )}
           </If>
         </View>
       </View>

@@ -55,7 +55,7 @@ import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
 import type { TopicViewMode } from "../runtime/navigationHistory";
-import { isTopicLeadScratchThread, resolveTopicEnforcementBadge } from "./topicUiLogic";
+import { isTopicLeadScratchThread } from "./topicUiLogic";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -168,56 +168,15 @@ export function ChatHeader(props: ChatHeaderProps) {
     const store = props.registry.getStore(ctx.environmentId);
     return store !== null && store.connectionState() !== "connected";
   });
-  const activeTopicIsRunning = computed(() => {
+  const showTopicControlsBar = computed(() => {
     const ctx = activeTopicCtx();
     if (ctx === null) return false;
-    const store = props.registry.getStore(ctx.environmentId);
-    if (store === null) return false;
-    return store.threads().some((t) => {
-      const belongs =
-        t.id === ctx.topic.leadThreadId ||
-        t.lineage.parentThreadId === ctx.topic.leadThreadId ||
-        t.attachedTopicId === ctx.topic.id;
-      return (
-        belongs &&
-        (t.archivedAt === undefined || t.archivedAt === null) &&
-        (t.status === "running" || t.status === "waiting_approval")
-      );
-    });
-  });
-  const topicPauseBusy = signal(false);
-
-  const activeTopicEnforcement = computed(() => {
-    const info = activeTopicInfo();
-    if (!info || info.topic.leadMode === "full") return null;
-    const store = props.registry.getStore(info.environmentId);
-    const thread = store?.threads().find((t) => t.id === info.topic.leadThreadId);
-    const provider = thread
-      ? store?.providers().find((p) => p.instanceId === thread.providerInstanceId)
-      : undefined;
-    return resolveTopicEnforcementBadge(
-      provider?.capabilities.leadEnforcement,
-      info.topic.strictEnforcement,
+    return (
+      ctx.isViewingWorker === true ||
+      activeTopicAttentionCount() > 0 ||
+      activeTopicConnectionStale()
     );
   });
-
-  const toggleTopicAutomationPaused = async () => {
-    const info = activeTopicInfo();
-    if (!info || topicPauseBusy()) return;
-    topicPauseBusy.set(true);
-    try {
-      await dispatchChecked(props.registry, info.environmentId, {
-        type: "topicUpdate",
-        topicId: info.topic.id,
-        expectedRevision: info.topic.revision,
-        automationPaused: !info.topic.automationPaused,
-      });
-    } catch (err) {
-      toast.error(describeError(err));
-    } finally {
-      topicPauseBusy.set(false);
-    }
-  };
   const createPrBusy = signal(false);
   const createPrError = signal<string | null>(null);
 
@@ -1825,7 +1784,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         </View>
       </HeaderRow>
 
-      <If when={activeTopicInfo()}>
+      <If when={showTopicControlsBar() ? activeTopicInfo() : null}>
         {(info) => (
           <View
             testID="header-topic-controls"
@@ -1849,10 +1808,6 @@ export function ChatHeader(props: ChatHeaderProps) {
               />
             </If>
 
-            <If when={activeTopicIsRunning()}>
-              <Badge variant="secondary" label="Running" class="shrink-0" />
-            </If>
-
             <If when={activeTopicAttentionCount() > 0}>
               <Badge
                 variant="destructive"
@@ -1864,47 +1819,6 @@ export function ChatHeader(props: ChatHeaderProps) {
             <If when={activeTopicConnectionStale()}>
               <Badge variant="outline" label="Stale" class="shrink-0" />
             </If>
-
-            <If when={(info().topic.projects?.length ?? 0) > 0}>
-              <Badge
-                variant="outline"
-                label={
-                  (info().topic.projects?.length ?? 0) === 1
-                    ? "1 project"
-                    : `${info().topic.projects?.length ?? 0} projects`
-                }
-                class="shrink-0"
-              />
-            </If>
-
-            <Badge
-              variant={info().topic.leadMode === "full" ? "default" : "outline"}
-              label={info().topic.leadMode === "full" ? "Full" : "Read-only"}
-              testID="topic-lead-mode-badge"
-              class="shrink-0"
-            />
-
-            <If when={activeTopicEnforcement()}>
-              {(enf) => (
-                <Badge
-                  variant={enf().strictConflict ? "destructive" : "secondary"}
-                  label={enf().label}
-                  class="shrink-0"
-                />
-              )}
-            </If>
-
-            <View class="flex-1" />
-
-            <Button
-              variant={info().topic.automationPaused ? "default" : "outline"}
-              size="xs"
-              label={info().topic.automationPaused ? "Resume" : "Pause"}
-              disabled={topicPauseBusy()}
-              testID="topic-pause-toggle"
-              class="h-6 shrink-0 px-2 text-[11px]"
-              onPress={() => void toggleTopicAutomationPaused()}
-            />
           </View>
         )}
       </If>

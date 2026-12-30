@@ -1,4 +1,4 @@
-import { mount, Text, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
@@ -38,6 +38,7 @@ const saved = {
   maxRuntimeMode: "full-access" as const,
   scopes: ["orchestration:read", "orchestration:operate"] as const,
 };
+const dispatchedCommands = signal<Record<string, unknown>[]>([]);
 const fakeSupervisor = {
   subscribeThread() {},
   unsubscribeThread() {},
@@ -48,8 +49,27 @@ const fakeSupervisor = {
   refreshShell() {
     return Promise.resolve();
   },
-  dispatchCommand() {
-    return Promise.resolve({});
+  dispatchCommand(command: Record<string, unknown>) {
+    dispatchedCommands.update((prev) => [...prev, command]);
+    if (command.type === "topicUpdate") {
+      const topicId = command.topicId;
+      store.topics.set(
+        store.topics().map((t) => {
+          if (t.id !== topicId) return t;
+          const nextPaused =
+            typeof command.automationPaused === "boolean"
+              ? command.automationPaused
+              : t.automationPaused;
+          return {
+            ...t,
+            automationPaused: nextPaused,
+            automationPausedAt: nextPaused ? "2026-12-27T18:35:00Z" : null,
+            revision: t.revision + 1,
+          };
+        }),
+      );
+    }
+    return Promise.resolve({ status: "accepted", commandId: "cmd-1", seq: 101 });
   },
   snapshotSubscriptions() {
     return {};
@@ -191,6 +211,22 @@ mount(() => (
     </View>
     <View class="flex-col gap-2">
       <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
+      <Text testID="dispatched-commands">{() => JSON.stringify(dispatchedCommands())}</Text>
+      <View
+        role="button"
+        focusable
+        testID="open-normal-thread"
+        onPress={() => {
+          registry.navigate({
+            page: "chat",
+            environmentId: ENV_ID,
+            projectId: PROJ_ID,
+            threadId: NORMAL_ID,
+          });
+        }}
+      >
+        <Text>Open normal</Text>
+      </View>
       <View
         role="button"
         focusable
