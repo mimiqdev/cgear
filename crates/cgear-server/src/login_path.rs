@@ -64,17 +64,24 @@ fn dedup_key(entry: &str) -> &str {
     }
 }
 
-/// Merges `discovered` entries after `existing`, preserving order and removing duplicates.
+/// Merges absolute `discovered` entries after `existing`, preserving order and removing duplicates.
 pub fn merge_paths(existing: &str, discovered: &str) -> String {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut merged: Vec<&str> = Vec::new();
-    for entry in existing.split(':').chain(discovered.split(':')) {
+    for (is_discovered, entry) in existing
+        .split(':')
+        .map(|entry| (false, entry))
+        .chain(discovered.split(':').map(|entry| (true, entry)))
+    {
         let trimmed = entry.trim();
         if trimmed.is_empty()
             || trimmed.contains('\0')
             || trimmed.contains('\n')
             || trimmed.contains('\r')
         {
+            continue;
+        }
+        if is_discovered && !Path::new(trimmed).is_absolute() {
             continue;
         }
         let key = dedup_key(trimmed);
@@ -104,6 +111,9 @@ pub fn resolve_login_shell_path_with(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    if !Path::new(shell).is_absolute() {
+        return None;
+    }
     let mut child = Command::new(shell)
         .args(args)
         .stdin(Stdio::null())
@@ -157,6 +167,63 @@ pub fn resolve_login_shell_path(shell: &str, timeout: Duration) -> Option<String
     resolve_login_shell_path_with(shell, &["-l", "-c", cmd], timeout)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn select_login_shell(
+    env_shell: Option<&str>,
+    pw_shell: impl FnOnce() -> Option<String>,
+    is_valid_file: impl Fn(&Path) -> bool,
+) -> String {
+    let pick = |candidate: Option<&str>| -> Option<String> {
+        let trimmed = candidate?.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+        {
+            return None;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() || !is_valid_file(path) {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    };
+    pick(env_shell)
+        .or_else(|| {
+            let from_pw = pw_shell();
+            pick(from_pw.as_deref())
+        })
+        .unwrap_or_else(|| "/bin/zsh".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn account_login_shell() -> Option<String> {
+    use std::ffi::CStr;
+    // SAFETY: `getuid()` has no preconditions; `getpwuid()` returns null or a pointer
+    // to a passwd entry whose `pw_shell` C string is valid until the next passwd call.
+    // Invoked once synchronously in `main()` before spawning threads.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            return None;
+        }
+        let raw = CStr::from_ptr((*pw).pw_shell).to_str().ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
+/// Resolves the user's login shell on macOS: `SHELL` env var, then `getpwuid`, then `/bin/zsh`.
+#[cfg(target_os = "macos")]
+pub fn resolve_login_shell() -> String {
+    let env_shell = std::env::var("SHELL").ok();
+    select_login_shell(env_shell.as_deref(), account_login_shell, Path::is_file)
+}
+
 /// On macOS, when started with a minimal `PATH`, merges entries from the user's login shell.
 ///
 /// # Safety / Threading
@@ -167,11 +234,7 @@ pub fn ensure_macos_login_shell_path() {
     if !is_minimal_path(&current) {
         return;
     }
-    let shell = std::env::var("SHELL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        .unwrap_or_else(|| "/bin/zsh".to_owned());
+    let shell = resolve_login_shell();
     let Some(discovered) = resolve_login_shell_path(&shell, LOGIN_PATH_TIMEOUT) else {
         return;
     };
@@ -243,6 +306,85 @@ mod tests {
         assert_eq!(
             merge_paths(":/usr/bin::", ":/opt/homebrew/bin:/bad\nentry:/bad\0entry:/bin"),
             "/usr/bin:/opt/homebrew/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn merge_paths_ignores_relative_discovered_entries_but_preserves_existing() {
+        assert_eq!(
+            merge_paths("./existing:/usr/bin", ".:..:bin:relative/dir:/opt/homebrew/bin:/bin"),
+            "./existing:/usr/bin:/opt/homebrew/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn select_login_shell_orders_env_then_passwd_then_zsh_and_rejects_relative() {
+        let valid = |p: &Path| {
+            matches!(
+                p.to_str(),
+                Some("/opt/homebrew/bin/fish") | Some("/bin/bash") | Some("/bin/zsh")
+            )
+        };
+
+        // Valid absolute SHELL wins without consulting passwd.
+        let mut pw_called = false;
+        let selected = select_login_shell(
+            Some("/opt/homebrew/bin/fish"),
+            || {
+                pw_called = true;
+                Some("/bin/bash".to_owned())
+            },
+            valid,
+        );
+        assert_eq!(selected, "/opt/homebrew/bin/fish");
+        assert!(!pw_called);
+
+        // Missing or relative SHELL falls back to passwd pw_shell.
+        assert_eq!(
+            select_login_shell(None, || Some("/opt/homebrew/bin/fish".to_owned()), valid),
+            "/opt/homebrew/bin/fish"
+        );
+        assert_eq!(
+            select_login_shell(
+                Some("bin/fish"),
+                || Some("/bin/bash".to_owned()),
+                valid,
+            ),
+            "/bin/bash"
+        );
+        assert_eq!(
+            select_login_shell(
+                Some("   "),
+                || Some("/opt/homebrew/bin/fish".to_owned()),
+                valid,
+            ),
+            "/opt/homebrew/bin/fish"
+        );
+
+        // Relative or invalid pw_shell falls back to /bin/zsh.
+        assert_eq!(
+            select_login_shell(None, || Some("relative/bash".to_owned()), valid),
+            "/bin/zsh"
+        );
+        assert_eq!(
+            select_login_shell(
+                Some("sh"),
+                || Some("/nonexistent/shell".to_owned()),
+                valid,
+            ),
+            "/bin/zsh"
+        );
+    }
+
+    #[test]
+    fn resolve_login_shell_path_with_rejects_relative_shell_path() {
+        assert_eq!(
+            resolve_login_shell_path_with("sh", &["-c", "echo hi"], Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            resolve_login_shell_path_with("./sh", &["-c", "echo hi"], Duration::from_secs(1)),
+            None
         );
     }
 

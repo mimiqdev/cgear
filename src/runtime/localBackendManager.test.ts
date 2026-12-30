@@ -1352,10 +1352,66 @@ describe("LocalBackendManager", () => {
     expect(fakeReg.pairCalls[0]?.expectedEnvironmentId).toBe("env_ready_json");
   });
 
-  test("fails closed on invalid --ready-json events missing key, missing envId, or wrong port", async () => {
+  test("aborts stalled response.json() body at probe timeout instead of hanging in starting", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const child = new FakeChild(9150);
+    const origKill = child.kill.bind(child);
+    child.kill = () => {
+      origKill();
+      child.emitExit({ code: null, signal: "SIGTERM" });
+    };
+    const signals: AbortSignal[] = [];
+    let calls = 0;
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      probeTimeoutMs: 1_000,
+      readinessTimeoutMs: 1_000,
+      readinessIntervalMs: 100,
+      maxRestartAttempts: 1,
+      deps: baseDeps({
+        clock,
+        spawn: () => child,
+        fetch: (async (_url, init) => {
+          calls += 1;
+          if (calls === 1) throw new Error("ECONNREFUSED");
+          if (init?.signal) signals.push(init.signal);
+          // Return headers immediately, then stall body parsing forever.
+          return {
+            ok: true,
+            status: 200,
+            body: null,
+            json: () => new Promise<unknown>(() => {}),
+          } as unknown as Response;
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    const startPromise = manager.start();
+    await flushMicrotasks();
+    expect(manager.status()).toBe("starting");
+    expect(signals.length).toBe(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    await clock.advanceBy(1_000);
+    await startPromise;
+
+    expect(signals[0]!.aborted).toBe(true);
+    expect(child.killed).toBe(1);
+    expect(manager.status()).toBe("restarting");
+  });
+
+  test("fails closed on invalid --ready-json events missing/mismatched fields", async () => {
     const invalidPayloads = [
       { type: "ready", host: "127.0.0.1", port: 7319, environmentId: "env_bad", version: "0.1.0" },
       { type: "ready", host: "127.0.0.1", port: 7319, serverPublicKey: "pub_bad", version: "0.1.0" },
+      {
+        type: "ready",
+        host: "127.0.0.1",
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
       {
         type: "ready",
         host: "127.0.0.1",
@@ -1364,8 +1420,30 @@ describe("LocalBackendManager", () => {
         serverPublicKey: "pub_bad",
         version: "0.1.0",
       },
+      {
+        type: "ready",
+        port: 7319,
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
+      {
+        type: "ready",
+        host: "0.0.0.0",
+        port: 7319,
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
     ];
-    const expectedSubstrings = ["serverPublicKey", "environmentId", "port mismatch"];
+    const expectedSubstrings = [
+      "serverPublicKey",
+      "environmentId",
+      "missing required port",
+      "port mismatch",
+      "missing required host",
+      "host mismatch",
+    ];
 
     for (let i = 0; i < invalidPayloads.length; i++) {
       const clock = new FakeClock();

@@ -213,7 +213,11 @@ function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
   };
 }
 
-function parseReadyEvent(line: string, expectedPort: number): ProbedEnvironment | null {
+function parseReadyEvent(
+  line: string,
+  expectedHost: string,
+  expectedPort: number,
+): ProbedEnvironment | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
   let parsed: unknown;
@@ -223,9 +227,25 @@ function parseReadyEvent(line: string, expectedPort: number): ProbedEnvironment 
     return null;
   }
   if (!isPlainRecord(parsed) || parsed.type !== "ready") return null;
-  if (parsed.port !== undefined && parsed.port !== expectedPort) {
+  const host = typeof parsed.host === "string" ? parsed.host.trim() : "";
+  if (host === "") {
     throw new LocalBackendSecurityError(
-      `Local server ready event port mismatch (expected ${expectedPort}, got ${String(parsed.port)}).`,
+      "Local server ready event rejected: missing required host.",
+    );
+  }
+  if (host !== expectedHost) {
+    throw new LocalBackendSecurityError(
+      `Local server ready event host mismatch (expected ${expectedHost}, got ${host}).`,
+    );
+  }
+  if (typeof parsed.port !== "number" || !Number.isInteger(parsed.port)) {
+    throw new LocalBackendSecurityError(
+      "Local server ready event rejected: missing required port.",
+    );
+  }
+  if (parsed.port !== expectedPort) {
+    throw new LocalBackendSecurityError(
+      `Local server ready event port mismatch (expected ${expectedPort}, got ${parsed.port}).`,
     );
   }
   const environmentId =
@@ -778,7 +798,7 @@ export class LocalBackendManager {
         this.appendLog("stdout", line);
         if (owned.readyEvent === null && owned.readyError === null) {
           try {
-            const ready = parseReadyEvent(line, this.port);
+            const ready = parseReadyEvent(line, this.host, this.port);
             if (ready !== null) {
               owned.readyEvent = ready;
               wakeReadyWaiters(owned);
@@ -1048,12 +1068,12 @@ export class LocalBackendManager {
     return paired.environmentId;
   }
 
-  private async fetchProbeUrl(
-    url: string,
-    timeoutMs: number,
+  private async probeEnvironment(
+    timeoutMs = this.probeTimeoutMs,
     externalSignal?: AbortSignal,
-  ): Promise<Response | null> {
+  ): Promise<ProbedEnvironment | null> {
     if (timeoutMs <= 0 || externalSignal?.aborted) return null;
+    const deadline = this.deps.now() + timeoutMs;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const onExternalAbort = controller !== null && externalSignal !== undefined
       ? () => controller.abort()
@@ -1064,42 +1084,57 @@ export class LocalBackendManager {
     const timer = controller !== null
       ? this.deps.setTimeout(() => controller.abort(), timeoutMs)
       : null;
-    try {
-      return await this.deps.fetch(url, {
-        method: "GET",
-        ...(controller !== null ? { signal: controller.signal } : {}),
-      });
-    } finally {
-      if (timer !== null) this.deps.clearTimeout(timer);
-      if (onExternalAbort !== null && externalSignal !== undefined) {
-        externalSignal.removeEventListener("abort", onExternalAbort);
-      }
-    }
-  }
+    const abortSignal = controller?.signal ?? externalSignal;
+    let cleanupAbortListener: () => void = () => {};
+    const abortedPromise = abortSignal !== undefined
+      ? new Promise<never>((_resolve, reject) => {
+          const onAbort = () => reject(new Error("probe aborted"));
+          if (abortSignal.aborted) {
+            onAbort();
+            return;
+          }
+          abortSignal.addEventListener("abort", onAbort, { once: true });
+          cleanupAbortListener = () => abortSignal.removeEventListener("abort", onAbort);
+        })
+      : null;
+    abortedPromise?.catch(() => {});
+    const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+      if (abortedPromise === null) return promise;
+      promise.catch(() => {});
+      return Promise.race([promise, abortedPromise]);
+    };
+    const fetchInit: RequestInit = {
+      method: "GET",
+      ...(controller !== null ? { signal: controller.signal } : {}),
+    };
 
-  private async probeEnvironment(
-    timeoutMs = this.probeTimeoutMs,
-    externalSignal?: AbortSignal,
-  ): Promise<ProbedEnvironment | null> {
-    if (timeoutMs <= 0 || externalSignal?.aborted) return null;
-    const deadline = this.deps.now() + timeoutMs;
     try {
-      let response = await this.fetchProbeUrl(this.healthzUrl(), timeoutMs, externalSignal);
-      if (response === null) return null;
+      let response = await raceAbort(this.deps.fetch(this.healthzUrl(), fetchInit));
       if (response.status === 404) {
-        const remainingMs = deadline - this.deps.now();
-        if (remainingMs <= 0 || externalSignal?.aborted) return null;
-        response = await this.fetchProbeUrl(this.environmentUrl(), remainingMs, externalSignal);
-        if (response === null) return null;
+        try {
+          void response.body?.cancel?.().catch(() => {});
+        } catch {
+          // Best-effort cancellation of unused 404 body.
+        }
+        if (controller?.signal.aborted || externalSignal?.aborted || this.deps.now() >= deadline) {
+          return null;
+        }
+        response = await raceAbort(this.deps.fetch(this.environmentUrl(), fetchInit));
       }
       if (!response.ok) return null;
-      const body = (await response.json()) as unknown;
+      const body = (await raceAbort(response.json())) as unknown;
       return parseProbedEnvironment(body);
     } catch (error) {
       if (error instanceof LocalBackendSecurityError) {
         throw error;
       }
       return null;
+    } finally {
+      if (timer !== null) this.deps.clearTimeout(timer);
+      if (onExternalAbort !== null && externalSignal !== undefined) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      cleanupAbortListener();
     }
   }
 
