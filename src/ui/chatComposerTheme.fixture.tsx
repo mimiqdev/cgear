@@ -27,6 +27,7 @@ import { composerContextKey, getComposerSnapshot } from "./composerDraftState";
 const ENV_ID = "env-composer-theme" as EnvironmentId;
 const PROJECT_ID = "proj-composer-theme" as ProjectId;
 const THREAD_ID = "th-composer-theme" as ThreadId;
+const EMPTY_RUNNING_THREAD_ID = "th-composer-theme-empty" as ThreadId;
 const ACTIVE_RUN_ID = "run-active-1" as RunId;
 const AT = "2026-12-29T10:00:00Z";
 
@@ -108,9 +109,9 @@ const PROJECT: ProjectShell = {
   updatedAt: AT,
 };
 
-function makeThread(running: boolean): ThreadShell {
+function makeThread(running: boolean, id: ThreadId = THREAD_ID): ThreadShell {
   return {
-    id: THREAD_ID,
+    id,
     projectId: PROJECT_ID,
     title: "C-Gear composer theme verification",
     createdBy: "user",
@@ -136,7 +137,7 @@ function makeThread(running: boolean): ThreadShell {
     lineage: {
       parentThreadId: null,
       relationshipToParent: null,
-      rootThreadId: THREAD_ID,
+      rootThreadId: id,
     },
     archivedAt: null,
     createdAt: AT,
@@ -144,15 +145,15 @@ function makeThread(running: boolean): ThreadShell {
   };
 }
 
-function makeDetail(running: boolean): ThreadDetail {
+function makeDetail(running: boolean, id: ThreadId = THREAD_ID): ThreadDetail {
   return {
-    thread: makeThread(running),
+    thread: makeThread(running, id),
     items: [],
     runs: running
       ? [
           {
             id: ACTIVE_RUN_ID,
-            threadId: THREAD_ID,
+            threadId: id,
             ordinal: 1,
             status: "running",
             providerInstanceId: "antigravity",
@@ -221,11 +222,14 @@ function ChatComposerThemeFixture() {
   store.pendingAttention.set([]);
   store.activeThreadId.set(THREAD_ID);
 
-  const setRunningState = (running: boolean) => {
-    const thread = makeThread(running);
+  const setRunningState = (running: boolean, empty = false) => {
+    const activeId = empty ? EMPTY_RUNNING_THREAD_ID : THREAD_ID;
+    const thread = makeThread(running, activeId);
     store.threads.set([thread]);
-    storeInternals.threadDetails.set(THREAD_ID, makeDetail(running));
+    storeInternals.threadDetails.set(activeId, makeDetail(running, activeId));
     storeInternals.detailsRevision.update((r) => r + 1);
+    store.activeThreadId.set(activeId);
+    registry.selectEnvironmentProjectThread(ENV_ID, PROJECT_ID, activeId);
   };
 
   setRunningState(false);
@@ -350,6 +354,7 @@ function ChatComposerThemeFixture() {
         {btn("theme-clean-light", () => applyStyle("clean", "light"))}
         {btn("mode-idle", () => setRunningState(false))}
         {btn("mode-running", () => setRunningState(true))}
+        {btn("mode-running-empty", () => setRunningState(true, true))}
         {btn("open-cite-popover", openCitePopover)}
         <Text testID="dispatched-events" class="text-[10px]">
           {() => dispatched().join("|") || "NONE"}

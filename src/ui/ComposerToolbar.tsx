@@ -165,49 +165,6 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
         onSelectRuntimeMode={(mode) => props.onSelectRuntimeMode(mode)}
       />
 
-      <If
-        when={
-          props.send.running() &&
-          props.send.hasContent() &&
-          props.queue.supportsActiveSteering()
-        }
-      >
-        <Tooltip
-          side="top"
-          delayDuration={400}
-          trigger={
-            <UiButton
-              variant="secondary"
-              size="xs"
-              leading={
-                <UiIcon
-                  name={props.queue.effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                  class="size-3 shrink-0 tint-muted-foreground"
-                />
-              }
-              label={props.queue.effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
-              accessibilityLabel={
-                props.queue.effectiveRunningMode() === "steer"
-                  ? "Switch to queue mode"
-                  : "Switch to steer mode"
-              }
-              onPress={() =>
-                props.queue.runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
-              }
-              testID="composer-run-mode-toggle"
-            />
-          }
-        >
-          <TooltipContent
-            text={
-              props.queue.effectiveRunningMode() === "steer"
-                ? "Switch to queue mode"
-                : "Switch to steer mode"
-            }
-          />
-        </Tooltip>
-      </If>
-
       <If when={props.send.running() && props.send.hasContent()}>
         <If
           when={
@@ -226,65 +183,90 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
             testID="composer-force-stop"
           />
         </If>
-        <Tooltip
-          side="top"
-          delayDuration={400}
-          trigger={
-            <UiIconButton
-              icon="square"
-              iconMotion="pulse"
-              size="sm"
-              tone="danger"
-              accessibilityLabel="Stop generation"
-              disabled={props.send.busyAction() !== null}
-              onPress={() => void props.queue.stopRun()}
-              testID="composer-stop"
-            />
-          }
-        >
-          <TooltipContent text="Stop generation" />
-        </Tooltip>
-        <Tooltip
-          side="top"
-          delayDuration={400}
-          trigger={
-            <UiButton
-              variant="primary"
-              size="sm"
-              disabled={steerSubmitDisabled()}
-              accessibilityLabel={props.send.sendHint().primaryLabel}
-              onPress={() => {
-                if (
-                  props.attachments.attachments().length === 0 &&
-                  parseSideChatCommand(props.draft.trim()) !== null
-                ) {
-                  void props.send.runAction("send");
-                  return;
+        <View class="flex-row items-center gap-1">
+          <Tooltip
+            side="top"
+            delayDuration={400}
+            trigger={
+              <UiButton
+                variant="primary"
+                size="sm"
+                disabled={steerSubmitDisabled()}
+                leading={
+                  <UiIcon
+                    name={
+                      props.queue.effectiveRunningMode() === "steer"
+                        ? "cornerUpRight"
+                        : "listPlus"
+                    }
+                    class={
+                      steerSubmitDisabled()
+                        ? "size-3.5 shrink-0 tint-muted-foreground"
+                        : "size-3.5 shrink-0 text-current"
+                    }
+                  />
                 }
-                void props.send.runAction(
-                  props.queue.effectiveRunningMode() === "steer" ? "steer" : "queue",
-                );
-              }}
-              testID={
-                props.queue.effectiveRunningMode() === "steer"
-                  ? "composer-steer"
-                  : "composer-queue"
+                label={props.queue.effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
+                accessibilityLabel={props.send.sendHint().primaryLabel}
+                onPress={() => {
+                  if (
+                    props.attachments.attachments().length === 0 &&
+                    parseSideChatCommand(props.draft.trim()) !== null
+                  ) {
+                    void props.send.runAction("send");
+                    return;
+                  }
+                  void props.send.runAction(
+                    props.queue.effectiveRunningMode() === "steer" ? "steer" : "queue",
+                  );
+                }}
+                testID={
+                  props.queue.effectiveRunningMode() === "steer"
+                    ? "composer-steer"
+                    : "composer-queue"
+                }
+                class="px-2.5"
+              />
+            }
+          >
+            <TooltipContent text={props.send.sendHint().primaryLabel} />
+          </Tooltip>
+          <If when={props.queue.supportsActiveSteering()}>
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <UiButton
+                  variant="secondary"
+                  size="sm"
+                  accessibilityLabel={
+                    props.queue.effectiveRunningMode() === "steer"
+                      ? "Switch to queue mode"
+                      : "Switch to steer mode"
+                  }
+                  onPress={() =>
+                    props.queue.runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
+                  }
+                  testID="composer-run-mode-toggle"
+                  class="w-7 px-0"
+                >
+                  <UiIcon
+                    name="arrowRightLeft"
+                    class="size-3.5 shrink-0 tint-muted-foreground"
+                  />
+                </UiButton>
               }
-              class="w-10 px-0"
             >
-              <UiIcon
-                name={props.queue.effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                class={
-                  steerSubmitDisabled()
-                    ? "size-3.5 shrink-0 tint-muted-foreground"
-                    : "size-3.5 shrink-0 text-current"
+              <TooltipContent
+                text={
+                  props.queue.effectiveRunningMode() === "steer"
+                    ? "Switch to queue mode"
+                    : "Switch to steer mode"
                 }
               />
-            </UiButton>
-          }
-        >
-          <TooltipContent text={props.send.sendHint().primaryLabel} />
-        </Tooltip>
+            </Tooltip>
+          </If>
+        </View>
       </If>
 
       <If when={props.send.running() && !props.send.hasContent()}>
