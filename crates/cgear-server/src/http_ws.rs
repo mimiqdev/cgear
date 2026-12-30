@@ -606,6 +606,33 @@ async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescripto
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthzResponse {
+    ok: bool,
+    environment_id: EnvironmentId,
+    name: String,
+    version: String,
+    protocol_version: u32,
+    server_public_key: String,
+}
+
+/// Fast non-blocking liveness probe that avoids provider CLI discovery.
+async fn get_healthz(State(state): State<AppState>) -> ApiResult<HealthzResponse> {
+    let meta = state
+        .orchestrator
+        .get_or_init_environment_meta()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(HealthzResponse {
+        ok: true,
+        environment_id: meta.environment_id,
+        name: meta.display_name,
+        version: state.version.clone(),
+        protocol_version: cgear_contracts::PROTOCOL_VERSION,
+        server_public_key: state.identity.public_key_b64().to_owned(),
+    }))
+}
+
 async fn get_environment(State(state): State<AppState>) -> ApiResult<EnvironmentDescriptor> {
     Ok(Json(environment_descriptor(&state).await?))
 }
@@ -2835,6 +2862,7 @@ fn build_inner_router(state: AppState) -> Router {
 pub fn build_router(state: AppState) -> Router {
     let inner_router = build_inner_router(state.clone());
     Router::new()
+        .route("/healthz", get(get_healthz))
         .route("/api/e2e", post(post_e2e))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_E2E_BODY_BYTES))
         .layer(axum::Extension(inner_router.clone()))

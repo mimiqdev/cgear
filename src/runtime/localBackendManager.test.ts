@@ -6,6 +6,7 @@ import type { PairAndConnectInput } from "./registry";
 import type { SavedEnvironment } from "./storage";
 import {
   DEFAULT_MAX_LOG_LINE_LENGTH,
+  DEFAULT_PROBE_TIMEOUT_MS,
   DEFAULT_TRUSTED_CGEAR_PATHS,
   KEEP_RUNNING_ON_QUIT_STORAGE_KEY,
   LocalBackendManager,
@@ -108,7 +109,7 @@ class FakeClock {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 20; i++) {
     await Promise.resolve();
   }
 }
@@ -400,7 +401,7 @@ describe("LocalBackendManager", () => {
     expect(spawnCalls).toEqual([
       {
         cmd: DEFAULT_TRUSTED_CGEAR_PATHS[0],
-        args: ["serve", "--host", "127.0.0.1", "--port", "7319"],
+        args: ["serve", "--host", "127.0.0.1", "--port", "7319", "--ready-json"],
         lines: true,
       },
     ]);
@@ -814,7 +815,7 @@ describe("LocalBackendManager", () => {
 
     const p = manager.start();
     await flushMicrotasks();
-    await clock.advanceBy(300);
+    await clock.advanceBy(250);
     await p;
 
     expect(children.length).toBe(1);
@@ -966,8 +967,8 @@ describe("LocalBackendManager", () => {
       deps: baseDeps({
         spawn: (cmd) => {
           spawnPaths.push(cmd);
-          if (cmd === "/opt/homebrew/bin/cgear") {
-            const err = new Error("spawn /opt/homebrew/bin/cgear ENOENT") as Error & {
+          if (cmd === "asset:/bin/cgear" || cmd === "/opt/homebrew/bin/cgear") {
+            const err = new Error(`spawn ${cmd} ENOENT`) as Error & {
               code: string;
             };
             err.code = "ENOENT";
@@ -992,14 +993,32 @@ describe("LocalBackendManager", () => {
 
     await manager.start();
 
-    expect(spawnPaths).toEqual(["/opt/homebrew/bin/cgear", "/usr/local/bin/cgear"]);
+    expect(spawnPaths).toEqual([
+      "asset:/bin/cgear",
+      "/opt/homebrew/bin/cgear",
+      "/usr/local/bin/cgear",
+    ]);
     expect(runPaths).toEqual(["/usr/local/bin/cgear"]);
     expect(manager.status()).toBe("running");
 
-    // Non-absolute binary paths are rejected.
+    // Non-absolute / non-asset binary paths are rejected.
     expect(
       () => new LocalBackendManager(fakeReg.registry, { binaryPath: "cgear", deps: baseDeps({}) }),
     ).toThrow("absolute path");
+    expect(
+      () =>
+        new LocalBackendManager(fakeReg.registry, {
+          binaryPath: "asset:/../bin/cgear",
+          deps: baseDeps({}),
+        }),
+    ).toThrow("asset:/");
+    expect(
+      () =>
+        new LocalBackendManager(fakeReg.registry, {
+          binaryPath: "asset:/",
+          deps: baseDeps({}),
+        }),
+    ).toThrow("asset:/");
   });
 
   test("truncates overly long log lines to DEFAULT_MAX_LOG_LINE_LENGTH", async () => {
@@ -1141,7 +1160,7 @@ describe("LocalBackendManager", () => {
 
     const startPromise = manager.start();
     await firstRunStarted;
-    expect(triedPaths).toEqual(["/opt/homebrew/bin/cgear"]);
+    expect(triedPaths).toEqual([DEFAULT_TRUSTED_CGEAR_PATHS[0]]);
 
     await manager.stop();
     const enoent = new Error("spawn ENOENT") as Error & { code: string };
@@ -1149,7 +1168,363 @@ describe("LocalBackendManager", () => {
     rejectFirstRun!(enoent);
     await startPromise;
 
-    expect(triedPaths).toEqual(["/opt/homebrew/bin/cgear"]);
+    expect(triedPaths).toEqual([DEFAULT_TRUSTED_CGEAR_PATHS[0]]);
     expect(manager.status()).toBe("stopped");
+  });
+
+  test("DEFAULT_PROBE_TIMEOUT_MS is 10000 and waitForReadiness caps probe timeout to remaining deadline", async () => {
+    expect(DEFAULT_PROBE_TIMEOUT_MS).toBe(10_000);
+    expect(DEFAULT_TRUSTED_CGEAR_PATHS).toEqual([
+      "asset:/bin/cgear",
+      "/opt/homebrew/bin/cgear",
+      "/usr/local/bin/cgear",
+      "/usr/bin/cgear",
+    ]);
+
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const child = new FakeChild(9100);
+    const origKill = child.kill.bind(child);
+    child.kill = () => {
+      origKill();
+      child.emitExit({ code: null, signal: "SIGTERM" });
+    };
+    const observedProbeDelays: number[][] = [];
+    let fetchAttempt = 0;
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      probeTimeoutMs: 10_000,
+      readinessTimeoutMs: 2_500,
+      readinessIntervalMs: 100,
+      maxRestartAttempts: 1,
+      deps: baseDeps({
+        clock,
+        spawn: () => child,
+        fetch: (async (_url, init) => {
+          fetchAttempt += 1;
+          if (fetchAttempt === 1) {
+            // Initial adoption probe fails immediately.
+            throw new Error("ECONNREFUSED");
+          }
+          // Inside waitForReadiness, record active timeout timers before aborting.
+          observedProbeDelays.push(clock.pendingDelays());
+          await new Promise<never>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+              once: true,
+            });
+          });
+          throw new Error("unreachable");
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    const p = manager.start();
+    await flushMicrotasks();
+    // The probe timeout inside waitForReadiness must be capped at 2_500ms, not 10_000ms.
+    expect(observedProbeDelays[0]).toEqual([2_500]);
+    await clock.advanceBy(2_500);
+    await p;
+
+    expect(child.killed).toBe(1);
+    expect(manager.status()).toBe("restarting");
+  });
+
+  test("probes /healthz first and falls back to /api/environment only on 404", async () => {
+    const requestedUrls1: string[] = [];
+    const fakeReg1 = createFakeRegistry();
+    const manager1 = new LocalBackendManager(fakeReg1.registry, {
+      deps: baseDeps({
+        fetch: (async (input) => {
+          requestedUrls1.push(String(input));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              environmentId: "env_healthz",
+              name: "c-gear",
+              version: "0.1.0",
+              protocolVersion: 1,
+              serverPublicKey: "pub_healthz",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }) as typeof globalThis.fetch,
+        run: async () => okInviteResult("AAAA-BBBB-CCCC-DDDD", "env_healthz", "pub_healthz"),
+      }),
+    });
+
+    await manager1.start();
+    expect(requestedUrls1).toEqual(["http://127.0.0.1:7319/healthz"]);
+    expect(manager1.status()).toBe("running");
+    expect(manager1.environmentId()).toBe("env_healthz");
+
+    // 404 on /healthz falls back to /api/environment.
+    const requestedUrls2: string[] = [];
+    const fakeReg2 = createFakeRegistry();
+    const manager2 = new LocalBackendManager(fakeReg2.registry, {
+      deps: baseDeps({
+        fetch: (async (input) => {
+          const url = String(input);
+          requestedUrls2.push(url);
+          if (url.endsWith("/healthz")) {
+            return new Response("Not Found", { status: 404 });
+          }
+          return okEnvResponse("env_fallback", "pub_fallback");
+        }) as typeof globalThis.fetch,
+        run: async () => okInviteResult("EEEE-FFFF-1111-2222", "env_fallback", "pub_fallback"),
+      }),
+    });
+
+    await manager2.start();
+    expect(requestedUrls2).toEqual([
+      "http://127.0.0.1:7319/healthz",
+      "http://127.0.0.1:7319/api/environment",
+    ]);
+    expect(manager2.status()).toBe("running");
+    expect(manager2.environmentId()).toBe("env_fallback");
+
+    // 500 on /healthz does NOT fall back to /api/environment.
+    const requestedUrls3: string[] = [];
+    const fakeReg3 = createFakeRegistry();
+    const child3 = new FakeChild(9200);
+    const origKill3 = child3.kill.bind(child3);
+    child3.kill = () => {
+      origKill3();
+      child3.emitExit({ code: null, signal: "SIGTERM" });
+    };
+    const manager3 = new LocalBackendManager(fakeReg3.registry, {
+      deps: baseDeps({
+        spawn: () => child3,
+        fetch: (async (input) => {
+          requestedUrls3.push(String(input));
+          return new Response("err", { status: 500 });
+        }) as typeof globalThis.fetch,
+      }),
+    });
+    void manager3.start();
+    await flushMicrotasks();
+    expect(requestedUrls3.every((u) => u.endsWith("/healthz"))).toBe(true);
+    await manager3.stop();
+  });
+
+  test("resolves readiness immediately from --ready-json stdout line without waiting for poll interval", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const child = new FakeChild(9300);
+    let fetchCount = 0;
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      readinessIntervalMs: 10_000,
+      readinessTimeoutMs: 30_000,
+      deps: baseDeps({
+        clock,
+        spawn: () => child,
+        fetch: (async () => {
+          fetchCount += 1;
+          throw new Error("ECONNREFUSED");
+        }) as typeof globalThis.fetch,
+        run: async () => okInviteResult("1234-ABCD-5678-EF90", "env_ready_json", "pub_ready_json"),
+      }),
+    });
+
+    const startPromise = manager.start();
+    await flushMicrotasks();
+    expect(manager.status()).toBe("starting");
+    expect(fetchCount).toBe(2); // 1 adoption probe + 1 initial readiness probe
+
+    // Emit structured ready event while sleeping on the 10s poll timer — no clock advance!
+    child.emitStdout(
+      JSON.stringify({
+        type: "ready",
+        host: "127.0.0.1",
+        port: 7319,
+        environmentId: "env_ready_json",
+        serverPublicKey: "pub_ready_json",
+        version: "0.1.0",
+      }),
+    );
+    await startPromise;
+
+    expect(manager.status()).toBe("running");
+    expect(manager.environmentId()).toBe("env_ready_json");
+    expect(fetchCount).toBe(2);
+    expect(fakeReg.pairCalls.length).toBe(1);
+    expect(fakeReg.pairCalls[0]?.serverPublicKey).toBe("pub_ready_json");
+    expect(fakeReg.pairCalls[0]?.expectedEnvironmentId).toBe("env_ready_json");
+  });
+
+  test("aborts stalled response.json() body at probe timeout instead of hanging in starting", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const child = new FakeChild(9150);
+    const origKill = child.kill.bind(child);
+    child.kill = () => {
+      origKill();
+      child.emitExit({ code: null, signal: "SIGTERM" });
+    };
+    const signals: AbortSignal[] = [];
+    let calls = 0;
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      probeTimeoutMs: 1_000,
+      readinessTimeoutMs: 1_000,
+      readinessIntervalMs: 100,
+      maxRestartAttempts: 1,
+      deps: baseDeps({
+        clock,
+        spawn: () => child,
+        fetch: (async (_url, init) => {
+          calls += 1;
+          if (calls === 1) throw new Error("ECONNREFUSED");
+          if (init?.signal) signals.push(init.signal);
+          // Return headers immediately, then stall body parsing forever.
+          return {
+            ok: true,
+            status: 200,
+            body: null,
+            json: () => new Promise<unknown>(() => {}),
+          } as unknown as Response;
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    const startPromise = manager.start();
+    await flushMicrotasks();
+    expect(manager.status()).toBe("starting");
+    expect(signals.length).toBe(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    await clock.advanceBy(1_000);
+    await startPromise;
+
+    expect(signals[0]!.aborted).toBe(true);
+    expect(child.killed).toBe(1);
+    expect(manager.status()).toBe("restarting");
+  });
+
+  test("fails closed on invalid --ready-json events missing/mismatched fields", async () => {
+    const invalidPayloads = [
+      { type: "ready", host: "127.0.0.1", port: 7319, environmentId: "env_bad", version: "0.1.0" },
+      { type: "ready", host: "127.0.0.1", port: 7319, serverPublicKey: "pub_bad", version: "0.1.0" },
+      {
+        type: "ready",
+        host: "127.0.0.1",
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
+      {
+        type: "ready",
+        host: "127.0.0.1",
+        port: 9999,
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
+      {
+        type: "ready",
+        port: 7319,
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
+      {
+        type: "ready",
+        host: "0.0.0.0",
+        port: 7319,
+        environmentId: "env_bad",
+        serverPublicKey: "pub_bad",
+        version: "0.1.0",
+      },
+    ];
+    const expectedSubstrings = [
+      "serverPublicKey",
+      "environmentId",
+      "missing required port",
+      "port mismatch",
+      "missing required host",
+      "host mismatch",
+    ];
+
+    for (let i = 0; i < invalidPayloads.length; i++) {
+      const clock = new FakeClock();
+      const fakeReg = createFakeRegistry();
+      const child = new FakeChild(9400 + i);
+      const origKill = child.kill.bind(child);
+      child.kill = () => {
+        origKill();
+        child.emitExit({ code: null, signal: "SIGTERM" });
+      };
+      const manager = new LocalBackendManager(fakeReg.registry, {
+        readinessIntervalMs: 10_000,
+        deps: baseDeps({
+          clock,
+          spawn: () => child,
+          fetch: (async () => {
+            throw new Error("ECONNREFUSED");
+          }) as typeof globalThis.fetch,
+        }),
+      });
+
+      const p = manager.start();
+      await flushMicrotasks();
+      child.emitStdout(JSON.stringify(invalidPayloads[i]));
+      await p;
+
+      expect(manager.status()).toBe("error");
+      expect(manager.lastError()).toContain(expectedSubstrings[i]!);
+      expect(child.killed).toBe(1);
+      expect(fakeReg.pairCalls.length).toBe(0);
+    }
+  });
+
+  test("falls back from asset:/bin/cgear on ERR_ACCESS_DENIED and pins resolved path", async () => {
+    const fakeReg = createFakeRegistry();
+    const spawnPaths: string[] = [];
+    const runPaths: string[] = [];
+    const child = new FakeChild(9500);
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        spawn: (cmd) => {
+          spawnPaths.push(cmd);
+          if (cmd === "asset:/bin/cgear") {
+            const err = new Error("process execution denied: ERR_ACCESS_DENIED") as Error & {
+              code: string;
+            };
+            err.code = "ERR_ACCESS_DENIED";
+            throw err;
+          }
+          return child;
+        },
+        fetch: (() => {
+          let calls = 0;
+          return async () => {
+            calls += 1;
+            if (calls === 1) throw new Error("ECONNREFUSED");
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                environmentId: "env_denied_fb",
+                name: "c-gear",
+                version: "0.1.0",
+                protocolVersion: 1,
+                serverPublicKey: "pub_denied_fb",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          };
+        })() as typeof globalThis.fetch,
+        run: async (cmd) => {
+          runPaths.push(cmd);
+          return okInviteResult("ABCD-EFGH-1234-5678", "env_denied_fb", "pub_denied_fb");
+        },
+      }),
+    });
+
+    await manager.start();
+
+    expect(spawnPaths).toEqual(["asset:/bin/cgear", "/opt/homebrew/bin/cgear"]);
+    expect(runPaths).toEqual(["/opt/homebrew/bin/cgear"]);
+    expect(manager.status()).toBe("running");
   });
 });

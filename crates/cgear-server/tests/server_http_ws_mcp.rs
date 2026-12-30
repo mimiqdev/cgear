@@ -1954,3 +1954,74 @@ async fn thread_item_endpoint_hydrates_truncated_tool_call_with_auth_and_thread_
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn healthz_returns_identity_without_provider_discovery() {
+    let dir = TempDir::new("healthz-no-discovery");
+    let marker_path = dir.path().join("pi-invoked");
+    let fake_pi = dir.path().join("slow-pi");
+    std::fs::write(
+        &fake_pi,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 3\necho '1.0.0'\n",
+            marker_path.display()
+        ),
+    )
+    .expect("write slow fake pi");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&fake_pi).expect("stat fake pi").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_pi, perms).expect("chmod fake pi");
+    }
+
+    let db = Database::open_in_memory().expect("open memory db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            display_name: "Healthz Host".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let pi_config = PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path(fake_pi.to_string_lossy().into_owned())
+        .with_extension_cache_dir(dir.path().join("pi-ext"));
+    registry.register(std::sync::Arc::new(PiProviderAdapter::new(pi_config)), "Pi", true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(orchestrator, registry, addr);
+    let expected_pub_key = state.identity.public_key_b64().to_owned();
+    let server = tokio::spawn(start_server(listener, state));
+
+    let started = std::time::Instant::now();
+    let (status, body) = http_request(addr, "GET", "/healthz", None, None).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected /healthz to avoid slow provider discovery, took {elapsed:?}"
+    );
+    assert!(
+        !marker_path.exists(),
+        "/healthz must not invoke provider CLI discovery"
+    );
+    let doc: Value = serde_json::from_str(&body).expect("parse /healthz json");
+    assert_eq!(doc["ok"].as_bool(), Some(true));
+    assert_eq!(doc["name"].as_str(), Some("Healthz Host"));
+    assert_eq!(
+        doc["protocolVersion"].as_u64(),
+        Some(u64::from(cgear_contracts::PROTOCOL_VERSION))
+    );
+    assert_eq!(doc["serverPublicKey"].as_str(), Some(expected_pub_key.as_str()));
+    assert!(doc["environmentId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["version"].as_str().is_some_and(|s| !s.is_empty()));
+
+    server.abort();
+    let _ = server.await;
+}
