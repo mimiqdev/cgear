@@ -421,7 +421,7 @@ Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。
        * 本端已解决且服务端接受（批准、拒绝、回答、密钥、恢复、重新汇总）时自动前进到当前线程的下一条请求并直接显示卡片；Lead 视图的翻页条可前进到本 Topic 的下一条。任何情况下都不切换当前线程：只剩其他线程的请求时仍提示 `Request handled` / `Next request`。失败或被拒绝的响应不算本端解决。
        * 锚定项消失后若已观察到本 Topic 列表在线且为空，之后到达当前线程的请求直接显示卡片并清除提示，不论旧请求由谁解决。
        * 环境断线或尚未同步完成时不作任何「已处理」判断。
-   * **显式 Worker 执行权限**：在创建 Topic 与 [ChatComposer.tsx:1049](../src/ui/ChatComposer.tsx#L1049) 权限选择器中，显式展示并允许调整 Worker 实际生效权限上限（默认继承用户所选权限并与 Host/会话取交集）。
+   * **显式 Worker 执行权限**：在创建 Topic 与 [ComposerToolbar.tsx:161](../src/ui/ComposerToolbar.tsx#L161) 权限选择器中，显式展示并允许调整 Worker 实际生效权限上限（默认继承用户所选权限并与 Host/会话取交集）。
    * 支持 `cgear://thread/<id>` 反幻觉深链接（编造 ID 渲染灰字删除线）。
 2. **`Overview`（Topic 详情页，按需全宽展开）**：
    * **Workers 区域（`List | Graph (DAG)` 切换）**：默认 `List` 按待处理/运行中/已完成分组；可一键切到全宽动态 **DAG 拓扑图**（以 Lead 为根连向各并行/续派 Worker 节点，标注仓库、分支与状态，卡点节点亮 `#EA5D49`），点击任意节点直接跳入该 Worker 的 `Chat` 上下文。
