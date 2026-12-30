@@ -1,0 +1,159 @@
+import { mount, Scroll, signal, Text, View } from "nsh";
+
+import type { AuthorizedSessionInfo, CreateInviteResponse } from "../contracts";
+import type { ClientRegistry } from "../runtime";
+import { EnvironmentsSessionsSection } from "./EnvironmentsSessionsSection";
+
+const ACTIVE_SESSIONS: AuthorizedSessionInfo[] = [
+  {
+    sessionId: "sess-self",
+    label: "Tony MacBook",
+    deviceOs: "macos",
+    deviceType: "desktop",
+    scopes: [
+      "orchestration:read",
+      "orchestration:operate",
+      "access:read",
+      "access:write",
+      "providers:manage",
+      "terminal:read",
+    ],
+    maxRuntimeMode: "full-access",
+    createdAt: "2026-12-27T08:00:00Z",
+    lastSeenAt: "2026-12-30T08:06:00Z",
+    expiresAt: "2027-12-30T08:00:00Z",
+    revokedAt: null,
+  },
+  {
+    sessionId: "sess-other-1",
+    label: "Linux Workstation",
+    deviceOs: "linux",
+    deviceType: "desktop",
+    scopes: ["orchestration:read", "orchestration:operate"],
+    maxRuntimeMode: "approval-required",
+    createdAt: "2026-12-28T08:00:00Z",
+    lastSeenAt: "2026-12-30T07:00:00Z",
+    expiresAt: "2027-12-30T08:00:00Z",
+    revokedAt: null,
+  },
+  {
+    sessionId: "sess-other-2",
+    label: "Phone Browser",
+    deviceOs: "ios",
+    deviceType: "mobile",
+    scopes: ["orchestration:read"],
+    maxRuntimeMode: "approval-required",
+    createdAt: "2026-12-29T08:00:00Z",
+    lastSeenAt: null,
+    expiresAt: "2027-12-30T08:00:00Z",
+    revokedAt: null,
+  },
+  {
+    sessionId: "sess-peer-1",
+    label: "Build Server",
+    deviceOs: "linux",
+    deviceType: "peer-server",
+    scopes: ["orchestration:read", "orchestration:operate", "preview:operate"],
+    maxRuntimeMode: "auto",
+    createdAt: "2026-12-20T08:00:00Z",
+    lastSeenAt: "2026-12-30T08:00:00Z",
+    expiresAt: "2027-12-30T08:00:00Z",
+    revokedAt: null,
+  },
+];
+
+const REVOKED_SESSION: AuthorizedSessionInfo = {
+  sessionId: "sess-revoked-1",
+  label: "Old Laptop",
+  deviceOs: "windows",
+  deviceType: "desktop",
+  scopes: ["orchestration:read"],
+  maxRuntimeMode: "approval-required",
+  createdAt: "2026-12-01T08:00:00Z",
+  lastSeenAt: "2026-12-05T08:00:00Z",
+  expiresAt: "2027-12-30T08:00:00Z",
+  revokedAt: "2026-12-10T08:00:00Z",
+};
+
+function EnvironmentsSessionsFixture() {
+  const sessions = signal<AuthorizedSessionInfo[]>([...ACTIVE_SESSIONS]);
+  const revokedIds = signal<string[]>([]);
+  const historyFetches = signal(0);
+  const purgeCalls = signal(0);
+
+  const mockRegistry = {
+    createPairingInvite: async (): Promise<CreateInviteResponse> => ({
+      code: "INV-268-XYZ",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      label: "Test Device",
+      maxRuntimeMode: "approval-required",
+      serverPublicKey: "x25519-pub-key-sample",
+    }),
+    revokeAuthorizedSession: async (_envId: string, sessionId: string) => {
+      revokedIds.update((list) => [...list, sessionId]);
+      return { ok: true };
+    },
+    purgeRevokedSessions: async () => {
+      purgeCalls.update((n) => n + 1);
+      return { deletedCount: 1 };
+    },
+  } as unknown as ClientRegistry;
+
+  return (
+    <Scroll class="flex-1 bg-background p-6">
+      <View class="gap-3">
+        <Text testID="fixture-history-fetches">{String(historyFetches())}</Text>
+        <Text testID="fixture-purge-calls">{String(purgeCalls())}</Text>
+        <Text testID="fixture-revoked-ids">{revokedIds().join(",")}</Text>
+        <EnvironmentsSessionsSection
+          registry={mockRegistry}
+          activeEnvironmentId="env-1"
+          currentSessionId="sess-self"
+          open={true}
+          endpoints={[
+            {
+              label: "Loopback",
+              kind: "loopback",
+              url: "http://127.0.0.1:7319",
+              tls: false,
+            },
+          ]}
+          endpointsLoading={false}
+          endpointsError={null}
+          onRefreshEndpoints={() => undefined}
+          sessions={sessions()}
+          sessionsLoading={false}
+          sessionsError={null}
+          onRefreshSessions={(_envId, options) => {
+            const revoked = new Set(revokedIds());
+            const remainingActive = ACTIVE_SESSIONS.filter(
+              (entry) => !revoked.has(entry.sessionId),
+            );
+            if (options?.includeRevoked) {
+              historyFetches.update((n) => n + 1);
+              const revokedRows = ACTIVE_SESSIONS.filter((entry) =>
+                revoked.has(entry.sessionId),
+              ).map((entry) => ({
+                ...entry,
+                revokedAt: new Date().toISOString(),
+              }));
+              sessions.set([...remainingActive, ...revokedRows, REVOKED_SESSION]);
+            } else {
+              sessions.set(remainingActive);
+            }
+          }}
+          onSessionsChange={(next) => sessions.set(next)}
+          allowPeerClientPairing={true}
+          allowPeerClientPairingMixed={false}
+          onToggleAllowPeerClientPairing={() => undefined}
+          showScopeBadge={false}
+          highlightedTargetId={null}
+          onTargetRef={() => undefined}
+          onControlRef={() => undefined}
+        />
+      </View>
+    </Scroll>
+  );
+}
+
+mount(EnvironmentsSessionsFixture);

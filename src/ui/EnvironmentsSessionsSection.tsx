@@ -1,0 +1,1117 @@
+import type { ViewRef } from "nsh";
+import { cleanup, computed, effect, signal, Text, View } from "nsh";
+import { NumberInput } from "nsh/base";
+import {
+  Badge,
+  CardContent,
+  Collapsible,
+  CollapsibleContent,
+  Popover,
+  PopoverContent,
+  Select,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
+
+import type {
+  AdvertisedEndpoint,
+  AuthorizedSessionInfo,
+  CreateInviteResponse,
+  EnvironmentId,
+  RuntimeMode,
+} from "../contracts";
+import type { ClientRegistry } from "../runtime";
+import { copyTextToClipboard } from "./commandPaletteLogic";
+import {
+  HoverButton,
+  HoverCollapsibleTrigger,
+  HoverView,
+  UiIcon,
+} from "./icons";
+import { RUNTIME_MODES, describeError, runtimeModeLabel } from "./logic";
+import { UiTooltip } from "./primitives";
+import {
+  GHOST_ACTION_BUTTON_CLASS,
+  MECHA_CHAMFER_STYLE,
+  SOFT_DANGER_BUTTON_CLASS,
+  SOFT_PRIMARY_BUTTON_CLASS,
+  deviceIconForSession,
+  formatDeviceMetaLabel,
+  formatExpiryCountdown,
+  formatRelativeTime,
+  formatScopeCountLabel,
+  isSessionExpired,
+  partitionAuthorizedSessions,
+} from "./sessionsUiLogic";
+import {
+  NoServerNotice,
+  RUNTIME_MODE_ITEMS,
+  SettingsGroup,
+  SettingsRow,
+  SettingsSectionHeading,
+  SettingsShortInput,
+  SettingsSwitch,
+  TargetAnchor,
+  ToneAlert,
+  badgeToneClass,
+  formatTimestamp,
+} from "./SettingsPrimitives";
+import type { SettingsTargetId } from "./settingsSearch";
+
+export interface EnvironmentsSessionsSectionProps {
+  registry: ClientRegistry;
+  activeEnvironmentId: EnvironmentId | null;
+  currentSessionId: string | null;
+  open: boolean;
+  endpoints: readonly AdvertisedEndpoint[];
+  endpointsLoading: boolean;
+  endpointsError: string | null;
+  onRefreshEndpoints: (envId: EnvironmentId) => void;
+  sessions: readonly AuthorizedSessionInfo[];
+  sessionsLoading: boolean;
+  sessionsError: string | null;
+  onRefreshSessions: (envId: EnvironmentId, options?: { includeRevoked?: boolean }) => void;
+  onSessionsChange: (next: AuthorizedSessionInfo[]) => void;
+  allowPeerClientPairing: boolean;
+  allowPeerClientPairingMixed: boolean;
+  onToggleAllowPeerClientPairing: (checked: boolean) => void;
+  showScopeBadge: boolean;
+  highlightedTargetId: SettingsTargetId | null;
+  onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
+  onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
+  onOpenPairing?: () => void;
+}
+
+function formatInvitePairingPayload(invite: CreateInviteResponse): string | null {
+  const serverPublicKey = invite.serverPublicKey?.trim();
+  if (!serverPublicKey) return null;
+  return JSON.stringify({ code: invite.code, serverPublicKey });
+}
+
+export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionProps) {
+  const nowMs = signal(Date.now());
+
+  const copiedEndpointUrl = signal<string | null>(null);
+  let endpointCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetEndpointCopyStatus = () => {
+    if (endpointCopyTimer !== null) {
+      clearTimeout(endpointCopyTimer);
+      endpointCopyTimer = null;
+    }
+    copiedEndpointUrl.set(null);
+  };
+
+  const inviteLabel = signal("");
+  const inviteTtl = signal<number | null>(600);
+  const inviteMaxMode = signal<RuntimeMode>("approval-required");
+  const inviteBusy = signal(false);
+  const inviteError = signal<string | null>(null);
+  const generatedInvite = signal<CreateInviteResponse | null>(null);
+  const inviteDetailsOpen = signal(false);
+  const inviteCopyStatus = signal<"idle" | "copied" | "failed">("idle");
+  let inviteCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetInviteCopyStatus = () => {
+    if (inviteCopyTimer !== null) {
+      clearTimeout(inviteCopyTimer);
+      inviteCopyTimer = null;
+    }
+    inviteCopyStatus.set("idle");
+  };
+
+  const sessionsSuccess = signal<string | null>(null);
+  const sessionsActionError = signal<string | null>(null);
+  const revokingSessionId = signal<string | null>(null);
+  const confirmingSessionId = signal<string | null>(null);
+  const confirmingRevokeAll = signal(false);
+  const revokingAll = signal(false);
+  const historyOpen = signal(false);
+  const historyLoadedEnvId = signal<EnvironmentId | null>(null);
+  const purgingHistory = signal(false);
+  const confirmingPurge = signal(false);
+
+  cleanup(() => {
+    resetEndpointCopyStatus();
+    resetInviteCopyStatus();
+  });
+
+  // Tick every second only while an invite is displayed and the section is open.
+  effect(() => {
+    const invite = generatedInvite();
+    if (!props.open || invite === null) return;
+    const timer = setInterval(() => {
+      nowMs.set(Date.now());
+    }, 1000);
+    cleanup(() => clearInterval(timer));
+  });
+
+  // Reset per-environment transient state when switching active environment.
+  let previousEnvId = props.activeEnvironmentId;
+  effect(() => {
+    const envId = props.activeEnvironmentId;
+    if (envId === previousEnvId) return;
+    previousEnvId = envId;
+    generatedInvite.set(null);
+    inviteDetailsOpen.set(false);
+    inviteError.set(null);
+    confirmingSessionId.set(null);
+    confirmingRevokeAll.set(false);
+    confirmingPurge.set(false);
+    sessionsSuccess.set(null);
+    sessionsActionError.set(null);
+    historyOpen.set(false);
+    historyLoadedEnvId.set(null);
+  });
+
+  const partitioned = computed(() =>
+    partitionAuthorizedSessions(props.sessions, nowMs()),
+  );
+  const activeCount = computed(
+    () => partitioned().devices.length + partitioned().peerLinks.length,
+  );
+  const otherActiveSessions = computed(() =>
+    [...partitioned().devices, ...partitioned().peerLinks].filter(
+      (entry) => entry.sessionId !== props.currentSessionId,
+    ),
+  );
+  const inviteCountdown = computed(() =>
+    formatExpiryCountdown(generatedInvite()?.expiresAt, nowMs()),
+  );
+
+  const copyEndpointUrl = async (url: string) => {
+    resetEndpointCopyStatus();
+    try {
+      const ok = await copyTextToClipboard(url);
+      if (ok) {
+        copiedEndpointUrl.set(url);
+        toast.success("Endpoint URL copied");
+      }
+    } catch {
+      copiedEndpointUrl.set(null);
+    }
+    endpointCopyTimer = setTimeout(() => {
+      endpointCopyTimer = null;
+      copiedEndpointUrl.set(null);
+    }, 1800);
+  };
+
+  const generateInvite = async () => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null || inviteBusy()) return;
+    const ttlNumber = inviteTtl();
+    if (ttlNumber === null || !Number.isInteger(ttlNumber) || ttlNumber <= 0) {
+      inviteError.set("TTL seconds must be a positive integer.");
+      return;
+    }
+    const label = inviteLabel().trim();
+    inviteBusy.set(true);
+    inviteError.set(null);
+    try {
+      const invite = await props.registry.createPairingInvite(envId, {
+        ...(label !== "" ? { label } : {}),
+        ttlSecs: ttlNumber,
+        maxRuntimeMode: inviteMaxMode(),
+      });
+      generatedInvite.set(invite);
+      inviteDetailsOpen.set(false);
+      nowMs.set(Date.now());
+      resetInviteCopyStatus();
+      inviteLabel.set("");
+    } catch (error) {
+      inviteError.set(describeError(error));
+    } finally {
+      inviteBusy.set(false);
+    }
+  };
+
+  const copyInvitePayload = async (invite: CreateInviteResponse) => {
+    resetInviteCopyStatus();
+    const payload = formatInvitePairingPayload(invite) ?? invite.code;
+    try {
+      const ok = await copyTextToClipboard(payload);
+      inviteCopyStatus.set(ok ? "copied" : "failed");
+      if (ok) toast.success(formatInvitePairingPayload(invite) ? "Invite JSON copied" : "Invite code copied");
+      else toast.error("Failed to copy invite");
+    } catch {
+      inviteCopyStatus.set("failed");
+      toast.error("Failed to copy invite");
+    }
+    inviteCopyTimer = setTimeout(() => {
+      inviteCopyTimer = null;
+      inviteCopyStatus.set("idle");
+    }, 2000);
+  };
+
+  const revokeSession = async (session: AuthorizedSessionInfo) => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null || revokingSessionId() !== null || revokingAll()) return;
+    confirmingSessionId.set(null);
+    revokingSessionId.set(session.sessionId);
+    sessionsActionError.set(null);
+    sessionsSuccess.set(null);
+    try {
+      await props.registry.revokeAuthorizedSession(envId, session.sessionId);
+      const next = props.sessions.filter((entry) => entry.sessionId !== session.sessionId);
+      props.onSessionsChange(next);
+      const msg =
+        session.sessionId === props.currentSessionId
+          ? "Signed out this device."
+          : `Revoked session "${session.label}".`;
+      sessionsSuccess.set(msg);
+      toast.success(msg);
+      if (historyOpen()) {
+        props.onRefreshSessions(envId, { includeRevoked: true });
+      } else {
+        historyLoadedEnvId.set(null);
+      }
+    } catch (error) {
+      sessionsActionError.set(describeError(error));
+    } finally {
+      revokingSessionId.set(null);
+    }
+  };
+
+  const revokeAllOtherDevices = async () => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null || revokingAll() || revokingSessionId() !== null) return;
+    const targets = otherActiveSessions();
+    if (targets.length === 0) {
+      confirmingRevokeAll.set(false);
+      return;
+    }
+    confirmingRevokeAll.set(false);
+    revokingAll.set(true);
+    sessionsActionError.set(null);
+    sessionsSuccess.set(null);
+    const revokedIds = new Set<string>();
+    const failures: string[] = [];
+    for (const target of targets) {
+      try {
+        await props.registry.revokeAuthorizedSession(envId, target.sessionId);
+        revokedIds.add(target.sessionId);
+      } catch (error) {
+        failures.push(`${target.label}: ${describeError(error)}`);
+      }
+    }
+    if (revokedIds.size > 0) {
+      props.onSessionsChange(
+        props.sessions.filter((entry) => !revokedIds.has(entry.sessionId)),
+      );
+      const msg =
+        revokedIds.size === 1
+          ? "Revoked 1 other session."
+          : `Revoked ${revokedIds.size} other sessions.`;
+      sessionsSuccess.set(msg);
+      toast.success(msg);
+    }
+    if (failures.length > 0) {
+      sessionsActionError.set(`Failed to revoke: ${failures.join("; ")}`);
+    }
+    if (historyOpen()) {
+      props.onRefreshSessions(envId, { includeRevoked: true });
+    } else if (revokedIds.size > 0) {
+      historyLoadedEnvId.set(null);
+    }
+    revokingAll.set(false);
+  };
+
+  const toggleHistory = (open: boolean) => {
+    historyOpen.set(open);
+    confirmingPurge.set(false);
+    nowMs.set(Date.now());
+    const envId = props.activeEnvironmentId;
+    if (open && envId !== null && historyLoadedEnvId() !== envId) {
+      historyLoadedEnvId.set(envId);
+      props.onRefreshSessions(envId, { includeRevoked: true });
+    }
+  };
+
+  const clearHistory = async () => {
+    const envId = props.activeEnvironmentId;
+    if (envId === null || purgingHistory()) return;
+    confirmingPurge.set(false);
+    purgingHistory.set(true);
+    sessionsActionError.set(null);
+    sessionsSuccess.set(null);
+    try {
+      const result = await props.registry.purgeRevokedSessions(envId);
+      const activeOnly = props.sessions.filter(
+        (entry) => entry.revokedAt === null && !isSessionExpired(entry, nowMs()),
+      );
+      props.onSessionsChange(activeOnly);
+      const msg =
+        result.deletedCount === 0
+          ? "No revoked or expired sessions to clear."
+          : result.deletedCount === 1
+            ? "Cleared 1 history entry."
+            : `Cleared ${result.deletedCount} history entries.`;
+      sessionsSuccess.set(msg);
+      toast.success(msg);
+    } catch (error) {
+      sessionsActionError.set(describeError(error));
+    } finally {
+      purgingHistory.set(false);
+    }
+  };
+
+  const combinedSessionsError = computed(
+    () => sessionsActionError() ?? props.sessionsError,
+  );
+
+  const renderSessionRow = (
+    entry: () => AuthorizedSessionInfo,
+    showDivider: boolean,
+  ) => {
+    const isSelf = () => entry().sessionId === props.currentSessionId;
+    const isRevoking = () => revokingSessionId() === entry().sessionId;
+    const isConfirming = () => confirmingSessionId() === entry().sessionId;
+    const metaParts = () => {
+      const current = entry();
+      const parts = [runtimeModeLabel(current.maxRuntimeMode)];
+      const deviceMeta = formatDeviceMetaLabel(current);
+      if (deviceMeta !== null) parts.push(deviceMeta);
+      parts.push(
+        current.lastSeenAt !== null
+          ? `Last seen ${formatRelativeTime(current.lastSeenAt, nowMs())}`
+          : "Never seen",
+      );
+      parts.push(`Created ${formatRelativeTime(current.createdAt, nowMs())}`);
+      return parts.join(" · ");
+    };
+    const exactTooltipLines = () => {
+      const current = entry();
+      const lines = [
+        `Created: ${formatTimestamp(current.createdAt)}`,
+        `Last seen: ${current.lastSeenAt !== null ? formatTimestamp(current.lastSeenAt) : "Never"}`,
+      ];
+      if (current.expiresAt) lines.push(`Expires: ${formatTimestamp(current.expiresAt)}`);
+      return lines;
+    };
+
+    return (
+      <View
+        testID={`settings-session-row-${entry().sessionId}`}
+        class="flex-row items-center gap-3 px-6 py-3.5"
+        classList={{ "border-t border-border/60": showDivider }}
+      >
+        <View class="size-8 shrink-0 items-center justify-center rounded-md bg-muted/60">
+          <UiIcon
+            name={deviceIconForSession(entry())}
+            class="size-4 shrink-0 tint-muted-foreground"
+          />
+        </View>
+        <View class="flex-1 min-w-0 gap-0.5">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-sm font-medium text-foreground truncate">
+              {entry().label}
+            </Text>
+            <If when={isSelf()}>
+              <Badge label="This device" variant="secondary" />
+            </If>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+            <UiTooltip
+              side="top"
+              align="start"
+              lines={exactTooltipLines()}
+              trigger={
+                <View focusable={false}>
+                  <Text class="text-xs text-muted-foreground">
+                    {metaParts()}
+                  </Text>
+                </View>
+              }
+            />
+            <If when={entry().scopes.length > 0}>
+              <Popover
+                side="bottom"
+                align="start"
+                trigger={
+                  <HoverView
+                    role="button"
+                    focusable
+                    testID={`settings-session-scopes-${entry().sessionId}`}
+                    accessibilityLabel={`Show scopes for ${entry().label}`}
+                    class="flex-row items-center gap-0.5 rounded px-1 py-0.5 text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                  >
+                    <Text class="text-xs text-current">
+                      {formatScopeCountLabel(entry().scopes)}
+                    </Text>
+                    <UiIcon name="chevronRight" class="size-3 shrink-0 text-current" />
+                  </HoverView>
+                }
+              >
+                <PopoverContent class="w-64 gap-1.5 p-3">
+                  <Text class="text-xs font-medium text-foreground">
+                    Authorized scopes
+                  </Text>
+                  <View class="gap-1">
+                    <Each of={entry().scopes} key={(scope) => scope}>
+                      {(scope) => (
+                        <Text class="font-mono text-xs text-muted-foreground select-text">
+                          {scope()}
+                        </Text>
+                      )}
+                    </Each>
+                  </View>
+                </PopoverContent>
+              </Popover>
+            </If>
+          </View>
+        </View>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <If
+            when={isConfirming()}
+            else={
+              <HoverButton
+                size="xs"
+                variant="ghost"
+                label={isRevoking() ? "Revoking…" : isSelf() ? "Sign out" : "Revoke"}
+                disabled={revokingSessionId() !== null || revokingAll()}
+                leading={
+                  isSelf() ? (
+                    <UiIcon name="logOut" class="size-3.5 shrink-0 text-current" />
+                  ) : undefined
+                }
+                onPress={() => confirmingSessionId.set(entry().sessionId)}
+                testID={
+                  isSelf()
+                    ? `settings-session-signout-${entry().sessionId}`
+                    : `settings-session-revoke-${entry().sessionId}`
+                }
+                class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} ${
+                  isSelf() ? "" : "hover:text-red-600 dark:hover:text-red-400"
+                }`}
+              />
+            }
+          >
+            <HoverButton
+              size="xs"
+              variant="ghost"
+              label={isSelf() ? "Confirm sign out" : "Confirm revoke"}
+              disabled={revokingSessionId() !== null}
+              leading={isRevoking() ? <Spinner class="size-3" /> : undefined}
+              onPress={() => void revokeSession(entry())}
+              testID={`settings-session-confirm-${entry().sessionId}`}
+              style={MECHA_CHAMFER_STYLE}
+              class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
+            />
+            <HoverButton
+              size="xs"
+              variant="ghost"
+              label="Cancel"
+              onPress={() => confirmingSessionId.set(null)}
+              class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+            />
+          </If>
+        </View>
+      </View>
+    );
+  };
+
+  return (
+    <View class="gap-5">
+      <SettingsSectionHeading
+        title="Environments & Sessions"
+        description="Generate one-time pairing invites, review authorized sessions, and manage paired machines."
+        actionLabel={props.onOpenPairing ? "Pair another machine" : undefined}
+        onAction={props.onOpenPairing}
+        actionTestID="settings-open-pairing"
+      />
+
+      <If
+        when={props.activeEnvironmentId !== null}
+        else={<NoServerNotice onOpenPairing={props.onOpenPairing} />}
+      >
+        <View class="gap-5">
+          <TargetAnchor
+            id="advertised-endpoints"
+            highlighted={props.highlightedTargetId === "advertised-endpoints"}
+            onTargetRef={props.onTargetRef}
+          >
+            <SettingsGroup
+              label={`Advertised Endpoints (${props.endpoints.length})`}
+              description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
+              action={
+                <HoverButton
+                  size="sm"
+                  variant="ghost"
+                  label={props.endpointsLoading ? "Refreshing…" : "Refresh"}
+                  disabled={props.endpointsLoading}
+                  leading={
+                    <UiIcon
+                      name="refresh"
+                      motion={props.endpointsLoading ? "spin" : undefined}
+                      class="size-3.5 shrink-0 text-current"
+                    />
+                  }
+                  onPress={() => {
+                    const envId = props.activeEnvironmentId;
+                    if (envId !== null) props.onRefreshEndpoints(envId);
+                  }}
+                  testID="settings-endpoints-refresh"
+                  class={GHOST_ACTION_BUTTON_CLASS}
+                />
+              }
+            >
+              <If when={props.endpointsError !== null}>
+                <View class="border-b border-border/60 px-6 py-3">
+                  <ToneAlert message={props.endpointsError} />
+                </View>
+              </If>
+              <If
+                when={props.endpoints.length > 0}
+                else={
+                  <CardContent class="py-5">
+                    <Text class="text-sm text-muted-foreground">
+                      {props.endpointsLoading
+                        ? "Discovering endpoints…"
+                        : "No advertised endpoints returned by this server."}
+                    </Text>
+                  </CardContent>
+                }
+              >
+                <Each of={props.endpoints} key={(ep) => ep.url}>
+                  {(ep, index) => (
+                    <View>
+                      <If when={index() > 0}>
+                        <Separator />
+                      </If>
+                      <View class="flex-row items-center justify-between gap-4 px-6 py-3">
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <View class="flex-row items-center gap-2">
+                            <Text class="text-sm font-medium text-foreground">{ep().label}</Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {ep().kind === "tailscale"
+                                ? "Tailscale"
+                                : ep().kind === "lan"
+                                  ? "LAN"
+                                  : "Loopback"}
+                              {ep().tls ? " · TLS" : ""}
+                            </Text>
+                          </View>
+                          <Text class="font-mono text-xs text-muted-foreground select-text">
+                            {ep().url}
+                          </Text>
+                        </View>
+                        <HoverButton
+                          size="xs"
+                          variant="ghost"
+                          leading={
+                            copiedEndpointUrl() === ep().url ? (
+                              <UiIcon
+                                name="check"
+                                motion="pop"
+                                class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                              />
+                            ) : (
+                              <UiIcon
+                                name="copy"
+                                class="size-3.5 shrink-0 text-current"
+                              />
+                            )
+                          }
+                          label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
+                          onPress={() => void copyEndpointUrl(ep().url)}
+                          testID={`settings-endpoint-copy-${ep().kind}`}
+                          class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                        />
+                      </View>
+                    </View>
+                  )}
+                </Each>
+              </If>
+            </SettingsGroup>
+          </TargetAnchor>
+
+          <TargetAnchor
+            id="invite-generate"
+            highlighted={props.highlightedTargetId === "invite-generate"}
+            onTargetRef={props.onTargetRef}
+          >
+            <SettingsGroup
+              label="Generate Pairing Invite"
+              description="Create a single-use invite for another device or peer server."
+            >
+              <SettingsRow
+                targetId="invite-label"
+                scope="environment"
+                showScopeBadge={props.showScopeBadge}
+                highlighted={props.highlightedTargetId === "invite-label"}
+                onTargetRef={props.onTargetRef}
+                title="Invite label"
+                description="Optional label shown for the paired device."
+                control={
+                  <SettingsShortInput
+                    onInputRef={(el) => props.onControlRef("invite-label", el)}
+                    value={inviteLabel()}
+                    onChange={inviteLabel.set}
+                    placeholder="e.g. Laptop"
+                    testID="settings-invite-label"
+                    width={220}
+                  />
+                }
+              />
+              <SettingsRow
+                targetId="invite-ttl"
+                scope="environment"
+                showScopeBadge={props.showScopeBadge}
+                highlighted={props.highlightedTargetId === "invite-ttl"}
+                onTargetRef={props.onTargetRef}
+                title="TTL (seconds)"
+                description="How long the invite stays valid."
+                control={
+                  <NumberInput
+                    ref={(el) => props.onControlRef("invite-ttl", el)}
+                    value={inviteTtl()}
+                    min={1}
+                    step={60}
+                    controlsRight
+                    placeholder="600"
+                    testID="settings-invite-ttl"
+                    accessibilityLabel="Invite TTL in seconds"
+                    onChange={({ value }) => inviteTtl.set(value)}
+                    onSubmit={({ value }) => inviteTtl.set(value)}
+                    onBlur={() => {
+                      const current = inviteTtl();
+                      if (current !== null && Number.isFinite(current)) {
+                        inviteTtl.set(Math.max(1, Math.round(current)));
+                      }
+                    }}
+                    class="h-9 w-28 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
+                    inputClass="min-w-0 flex-1 bg-transparent px-2.5 text-sm font-mono text-foreground placeholder:text-muted-foreground outline-none"
+                    controlsClass="h-full w-6 shrink-0 flex-col border-l border-input"
+                    incrementButtonClass="flex-1 items-center justify-center border-b border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                    decrementButtonClass="flex-1 items-center justify-center hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                    incrementButton={<UiIcon name="chevronUp" class="size-3 tint-muted-foreground" />}
+                    decrementButton={<UiIcon name="chevronDown" class="size-3 tint-muted-foreground" />}
+                  />
+                }
+              />
+              <SettingsRow
+                targetId="invite-max-mode"
+                scope="environment"
+                showScopeBadge={props.showScopeBadge}
+                highlighted={props.highlightedTargetId === "invite-max-mode"}
+                onTargetRef={props.onTargetRef}
+                title="Max runtime mode"
+                description="Permission ceiling for the paired client."
+                control={
+                  <Select
+                    items={RUNTIME_MODE_ITEMS}
+                    value={inviteMaxMode()}
+                    onValueChange={({ value }) => {
+                      if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
+                        inviteMaxMode.set(value as RuntimeMode);
+                      }
+                    }}
+                    accessibilityLabel="Invite max runtime mode"
+                    testID="settings-invite-max-mode"
+                    class="w-[220px]"
+                  />
+                }
+              />
+              <View class="flex-row items-center justify-between gap-3 px-6 py-4">
+                <View class="flex-1 min-w-0">
+                  <ToneAlert message={inviteError()} />
+                </View>
+                <HoverButton
+                  variant="ghost"
+                  size="default"
+                  label={inviteBusy() ? "Generating…" : "Generate invite"}
+                  disabled={inviteBusy()}
+                  leading={inviteBusy() ? <Spinner class="size-3.5" /> : undefined}
+                  onPress={() => void generateInvite()}
+                  testID="settings-invite-generate"
+                  style={MECHA_CHAMFER_STYLE}
+                  class={`h-9 px-4 text-sm font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
+                />
+              </View>
+
+              <If when={generatedInvite()}>
+                {(invite) => {
+                  const jsonPayload = () => formatInvitePairingPayload(invite());
+                  return (
+                    <View class="px-6 pb-5">
+                      <View
+                        testID="settings-invite-result"
+                        class="gap-3 rounded-lg border border-border/80 bg-muted/35 p-4"
+                      >
+                        <View class="flex-row flex-wrap items-center justify-between gap-2">
+                          <View class="flex-row items-center gap-2">
+                            <UiIcon name="keyRound" class="size-3.5 shrink-0 tint-muted-foreground" />
+                            <Text class="text-xs font-medium text-muted-foreground">
+                              One-time invite · {runtimeModeLabel(invite().maxRuntimeMode)}
+                              {invite().label ? ` · ${invite().label}` : ""}
+                            </Text>
+                          </View>
+                          <Text
+                            testID="settings-invite-countdown"
+                            class="font-mono text-xs tabular-nums"
+                            classList={{
+                              "text-muted-foreground": !inviteCountdown().expired,
+                              "text-destructive": inviteCountdown().expired,
+                            }}
+                          >
+                            {inviteCountdown().expired
+                              ? "Expired"
+                              : `Expires in ${inviteCountdown().label}`}
+                          </Text>
+                        </View>
+
+                        <View class="flex-row flex-wrap items-center gap-3 rounded-md border border-border/70 bg-background px-3.5 py-2.5">
+                          <Text class="flex-1 min-w-0 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
+                            {invite().code}
+                          </Text>
+                          <HoverButton
+                            size="sm"
+                            variant="ghost"
+                            leading={
+                              inviteCopyStatus() === "copied" ? (
+                                <UiIcon
+                                  name="check"
+                                  motion="pop"
+                                  class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                                />
+                              ) : (
+                                <UiIcon
+                                  name="copy"
+                                  class="size-3.5 shrink-0 text-current"
+                                />
+                              )
+                            }
+                            label={
+                              inviteCopyStatus() === "copied"
+                                ? "Copied"
+                                : inviteCopyStatus() === "failed"
+                                  ? "Copy failed"
+                                  : jsonPayload()
+                                    ? "Copy invite JSON"
+                                    : "Copy code"
+                            }
+                            onPress={() => void copyInvitePayload(invite())}
+                            testID="settings-invite-copy-json"
+                            style={MECHA_CHAMFER_STYLE}
+                            class={`h-8 px-3 text-xs font-medium ${SOFT_PRIMARY_BUTTON_CLASS}`}
+                          />
+                        </View>
+
+                        <If when={jsonPayload()}>
+                          {(payload) => (
+                            <Collapsible
+                              open={inviteDetailsOpen()}
+                              onOpenChange={({ open }) => inviteDetailsOpen.set(open)}
+                            >
+                              <HoverCollapsibleTrigger
+                                testID="settings-invite-details-toggle"
+                                class="flex-row items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                              >
+                                <UiIcon
+                                  name={inviteDetailsOpen() ? "chevronDown" : "chevronRight"}
+                                  class="size-3.5 shrink-0 text-current"
+                                />
+                                <Text class="text-xs text-current">
+                                  {inviteDetailsOpen()
+                                    ? "Hide payload details"
+                                    : "Show payload details"}
+                                </Text>
+                              </HoverCollapsibleTrigger>
+                              <CollapsibleContent contentClass="gap-2 pt-2.5">
+                                <View class="gap-1">
+                                  <Text class="text-xs text-muted-foreground">
+                                    Server public key (X25519)
+                                  </Text>
+                                  <Text
+                                    testID="settings-invite-server-public-key"
+                                    class="rounded-md border border-border/70 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                  >
+                                    {invite().serverPublicKey?.trim() ?? ""}
+                                  </Text>
+                                </View>
+                                <View class="gap-1">
+                                  <Text class="text-xs text-muted-foreground">
+                                    Full JSON payload
+                                  </Text>
+                                  <Text
+                                    testID="settings-invite-json-payload"
+                                    class="rounded-md border border-border/70 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                  >
+                                    {payload()}
+                                  </Text>
+                                </View>
+                              </CollapsibleContent>
+                            </Collapsible>
+                          )}
+                        </If>
+                      </View>
+                    </View>
+                  );
+                }}
+              </If>
+            </SettingsGroup>
+          </TargetAnchor>
+
+          <SettingsGroup
+            label="Linked Hosts"
+            description="How hosts that link to this server may help people connect to it."
+          >
+            <SettingsRow
+              targetId="peer-client-pairing"
+              scope="environment"
+              showScopeBadge={props.showScopeBadge}
+              mixed={props.allowPeerClientPairingMixed}
+              highlighted={props.highlightedTargetId === "peer-client-pairing"}
+              onTargetRef={props.onTargetRef}
+              title="Let Full-access links help clients connect"
+              description="When someone views one of this server's threads through a host linked here with Full access, that host can get a one-time pairing code so their device connects here in one step. The device gets no more access than it has on the linked host. Turn off to require a code from this server."
+              control={
+                <SettingsSwitch
+                  checked={props.allowPeerClientPairing}
+                  onChange={props.onToggleAllowPeerClientPairing}
+                  accessibilityLabel="Let Full-access links help clients connect"
+                  testID="settings-peer-client-pairing"
+                />
+              }
+            />
+          </SettingsGroup>
+
+          <TargetAnchor
+            id="authorized-sessions"
+            highlighted={props.highlightedTargetId === "authorized-sessions"}
+            onTargetRef={props.onTargetRef}
+          >
+            <SettingsGroup
+              label={`Authorized Sessions (${activeCount()})`}
+              description="Active devices and peer server links authorized on this server."
+              action={
+                <View class="flex-row items-center gap-1.5">
+                  <If when={otherActiveSessions().length > 1}>
+                    <If
+                      when={confirmingRevokeAll()}
+                      else={
+                        <HoverButton
+                          size="sm"
+                          variant="ghost"
+                          label={revokingAll() ? "Revoking…" : "Revoke all other devices"}
+                          disabled={revokingAll() || revokingSessionId() !== null}
+                          onPress={() => confirmingRevokeAll.set(true)}
+                          testID="settings-sessions-revoke-all"
+                          style={MECHA_CHAMFER_STYLE}
+                          class={`h-8 px-3 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
+                        />
+                      }
+                    >
+                      <HoverButton
+                        size="sm"
+                        variant="ghost"
+                        label={`Confirm (${otherActiveSessions().length})`}
+                        disabled={revokingAll()}
+                        leading={revokingAll() ? <Spinner class="size-3" /> : undefined}
+                        onPress={() => void revokeAllOtherDevices()}
+                        testID="settings-sessions-revoke-all-confirm"
+                        style={MECHA_CHAMFER_STYLE}
+                        class={`h-8 px-3 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
+                      />
+                      <HoverButton
+                        size="sm"
+                        variant="ghost"
+                        label="Cancel"
+                        onPress={() => confirmingRevokeAll.set(false)}
+                        class={`h-8 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                      />
+                    </If>
+                  </If>
+                  <HoverButton
+                    size="sm"
+                    variant="ghost"
+                    label={props.sessionsLoading ? "Refreshing…" : "Refresh"}
+                    disabled={props.sessionsLoading}
+                    leading={
+                      <UiIcon
+                        name="refresh"
+                        motion={props.sessionsLoading ? "spin" : undefined}
+                        class="size-3.5 shrink-0 text-current"
+                      />
+                    }
+                    onPress={() => {
+                      const envId = props.activeEnvironmentId;
+                      if (envId !== null) {
+                        nowMs.set(Date.now());
+                        if (!historyOpen()) {
+                          historyLoadedEnvId.set(null);
+                        }
+                        props.onRefreshSessions(
+                          envId,
+                          historyOpen() ? { includeRevoked: true } : undefined,
+                        );
+                      }
+                    }}
+                    testID="settings-sessions-refresh"
+                    class={GHOST_ACTION_BUTTON_CLASS}
+                  />
+                </View>
+              }
+            >
+              <If when={combinedSessionsError() !== null || sessionsSuccess() !== null}>
+                <View class="gap-2 border-b border-border/60 px-6 py-3">
+                  <ToneAlert message={combinedSessionsError()} />
+                  <ToneAlert message={sessionsSuccess()} tone="success" />
+                </View>
+              </If>
+
+              <If
+                when={activeCount() > 0}
+                else={
+                  <CardContent class="py-5">
+                    <Text class="text-sm text-muted-foreground">
+                      {props.sessionsLoading
+                        ? "Loading authorized sessions…"
+                        : "No active sessions on this server."}
+                    </Text>
+                  </CardContent>
+                }
+              >
+                <If when={partitioned().devices.length > 0}>
+                  <View testID="settings-sessions-group-devices">
+                    <View class="px-6 pt-3 pb-1">
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {`Devices (${partitioned().devices.length})`}
+                      </Text>
+                    </View>
+                    <Each of={partitioned().devices} key={(entry) => entry.sessionId}>
+                      {(entry, index) => renderSessionRow(entry, index() > 0)}
+                    </Each>
+                  </View>
+                </If>
+
+                <If when={partitioned().peerLinks.length > 0}>
+                  <View
+                    testID="settings-sessions-group-peers"
+                    classList={{ "border-t border-border/60": partitioned().devices.length > 0 }}
+                  >
+                    <View class="px-6 pt-3 pb-1">
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {`Peer server links (${partitioned().peerLinks.length})`}
+                      </Text>
+                    </View>
+                    <Each of={partitioned().peerLinks} key={(entry) => entry.sessionId}>
+                      {(entry, index) => renderSessionRow(entry, index() > 0)}
+                    </Each>
+                  </View>
+                </If>
+              </If>
+
+              <View class="border-t border-border/60 bg-muted/15">
+                <Collapsible
+                  open={historyOpen()}
+                  onOpenChange={({ open }) => toggleHistory(open)}
+                >
+                  <View class="flex-row items-center justify-between gap-2 px-6 py-2.5">
+                    <HoverCollapsibleTrigger
+                      testID="settings-sessions-history-toggle"
+                      class="flex-row items-center gap-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <UiIcon name="history" class="size-3.5 shrink-0 text-current" />
+                      <Text class="text-xs font-medium text-current">
+                        Revoked / expired history
+                      </Text>
+                      <If when={historyOpen() && partitioned().history.length > 0}>
+                        <Text class="text-xs text-muted-foreground tabular-nums">
+                          {`(${partitioned().history.length})`}
+                        </Text>
+                      </If>
+                      <UiIcon
+                        name={historyOpen() ? "chevronDown" : "chevronRight"}
+                        class="size-3.5 shrink-0 text-current"
+                      />
+                    </HoverCollapsibleTrigger>
+
+                    <If when={historyOpen() && partitioned().history.length > 0}>
+                      <If
+                        when={confirmingPurge()}
+                        else={
+                          <HoverButton
+                            size="xs"
+                            variant="ghost"
+                            label={purgingHistory() ? "Clearing…" : "Clear history"}
+                            disabled={purgingHistory()}
+                            onPress={() => confirmingPurge.set(true)}
+                            testID="settings-sessions-clear-history"
+                            class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS} hover:text-red-600 dark:hover:text-red-400`}
+                          />
+                        }
+                      >
+                        <View class="flex-row items-center gap-1">
+                          <HoverButton
+                            size="xs"
+                            variant="ghost"
+                            label="Confirm clear"
+                            disabled={purgingHistory()}
+                            leading={purgingHistory() ? <Spinner class="size-3" /> : undefined}
+                            onPress={() => void clearHistory()}
+                            testID="settings-sessions-clear-history-confirm"
+                            style={MECHA_CHAMFER_STYLE}
+                            class={`h-7 px-2.5 text-xs font-medium ${SOFT_DANGER_BUTTON_CLASS}`}
+                          />
+                          <HoverButton
+                            size="xs"
+                            variant="ghost"
+                            label="Cancel"
+                            onPress={() => confirmingPurge.set(false)}
+                            class={`h-7 px-2 text-xs ${GHOST_ACTION_BUTTON_CLASS}`}
+                          />
+                        </View>
+                      </If>
+                    </If>
+                  </View>
+                  <CollapsibleContent contentClass="border-t border-border/60">
+                    <If
+                      when={partitioned().history.length > 0}
+                      else={
+                        <View class="px-6 py-4">
+                          <Text class="text-xs text-muted-foreground">
+                            {props.sessionsLoading
+                              ? "Loading session history…"
+                              : "No revoked or expired sessions."}
+                          </Text>
+                        </View>
+                      }
+                    >
+                      <Each of={partitioned().history} key={(entry) => entry.sessionId}>
+                        {(entry, index) => (
+                          <View
+                            testID={`settings-session-history-${entry().sessionId}`}
+                            class="flex-row items-center justify-between gap-3 px-6 py-3 opacity-75"
+                            classList={{ "border-t border-border/50": index() > 0 }}
+                          >
+                            <View class="flex-1 min-w-0 gap-0.5">
+                              <View class="flex-row items-center gap-2">
+                                <Text class="text-sm text-foreground truncate">
+                                  {entry().label}
+                                </Text>
+                                <Badge
+                                  label={entry().revokedAt !== null ? "Revoked" : "Expired"}
+                                  variant="secondary"
+                                  class={badgeToneClass("neutral")}
+                                />
+                              </View>
+                              <Text class="text-xs text-muted-foreground">
+                                {entry().revokedAt !== null
+                                  ? `Revoked ${formatRelativeTime(entry().revokedAt, nowMs())} · ${runtimeModeLabel(entry().maxRuntimeMode)}`
+                                  : `Expired ${formatRelativeTime(entry().expiresAt, nowMs())} · ${runtimeModeLabel(entry().maxRuntimeMode)}`}
+                              </Text>
+                            </View>
+                          </View>
+                        )}
+                      </Each>
+                    </If>
+                  </CollapsibleContent>
+                </Collapsible>
+              </View>
+            </SettingsGroup>
+          </TargetAnchor>
+        </View>
+      </If>
+    </View>
+  );
+}

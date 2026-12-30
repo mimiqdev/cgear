@@ -20,7 +20,6 @@ import {
 import type {
   AdvertisedEndpoint,
   AuthorizedSessionInfo,
-  CreateInviteResponse,
   EnvironmentId,
   McpServerConfig,
   ProjectId,
@@ -73,8 +72,9 @@ import { KeybindingsSettings } from "./KeybindingsSettings";
 import { CompactSelect, UiBadge } from "./primitives";
 import type { KeybindingsStore } from "./keybindings";
 import type { VimModeStore } from "./vimMode";
-import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { EnvironmentsSessionsSection } from "./EnvironmentsSessionsSection";
+import { isSessionInactive } from "./sessionsUiLogic";
 import { HostResourcesCard } from "./HostResourcesCard";
 import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
@@ -132,7 +132,6 @@ import {
   WORKSPACE_MODE_ITEMS,
   badgeToneClass,
   badgeVariantForTone,
-  formatTimestamp,
 } from "./SettingsPrimitives";
 
 export interface SettingsDialogProps {
@@ -691,39 +690,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const endpoints = signal<AdvertisedEndpoint[]>([]);
   const endpointsLoading = signal(false);
   const endpointsError = signal<string | null>(null);
-  const copiedEndpointUrl = signal<string | null>(null);
-  let endpointCopyTimer: ReturnType<typeof setTimeout> | null = null;
-  const resetEndpointCopyStatus = () => {
-    if (endpointCopyTimer !== null) {
-      clearTimeout(endpointCopyTimer);
-      endpointCopyTimer = null;
-    }
-    copiedEndpointUrl.set(null);
-  };
-  cleanup(resetEndpointCopyStatus);
 
   const sessions = signal<AuthorizedSessionInfo[]>([]);
   const sessionsLoading = signal(false);
   const sessionsError = signal<string | null>(null);
-  const sessionsSuccess = signal<string | null>(null);
-  const revokingSessionId = signal<string | null>(null);
-
-  const inviteLabel = signal("");
-  const inviteTtl = signal<number | null>(600);
-  const inviteMaxMode = signal<RuntimeMode>("approval-required");
-  const inviteBusy = signal(false);
-  const inviteError = signal<string | null>(null);
-  const generatedInvite = signal<CreateInviteResponse | null>(null);
-  const inviteCopyStatus = signal<"idle" | "copied" | "failed">("idle");
-  let inviteCopyTimer: ReturnType<typeof setTimeout> | null = null;
-  const resetInviteCopyStatus = () => {
-    if (inviteCopyTimer !== null) {
-      clearTimeout(inviteCopyTimer);
-      inviteCopyTimer = null;
-    }
-    inviteCopyStatus.set("idle");
-  };
-  cleanup(resetInviteCopyStatus);
 
   // Scheduled Tasks state (list feeds the nav badge; drafts persist across sections).
   const scheduledTasks = createScheduledTasksSettings({
@@ -771,8 +741,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     mcpError.set(null);
     endpointsError.set(null);
     sessionsError.set(null);
-    sessionsSuccess.set(null);
-    inviteError.set(null);
     scheduledTasks.clearFeedback();
   };
 
@@ -844,28 +812,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   };
 
-  const copyEndpointUrl = async (url: string) => {
-    resetEndpointCopyStatus();
-    try {
-      const ok = await copyTextToClipboard(url);
-      if (ok) {
-        copiedEndpointUrl.set(url);
-        toast.success("Endpoint URL copied");
-      }
-    } catch {
-      copiedEndpointUrl.set(null);
-    }
-    endpointCopyTimer = setTimeout(() => {
-      endpointCopyTimer = null;
-      copiedEndpointUrl.set(null);
-    }, 1800);
-  };
-
-  const loadSessions = async (envId: EnvironmentId, gen: number) => {
+  const loadSessions = async (
+    envId: EnvironmentId,
+    gen: number,
+    options?: { includeRevoked?: boolean },
+  ) => {
     sessionsLoading.set(true);
     sessionsError.set(null);
     try {
-      const items = await props.registry.listAuthorizedSessions(envId);
+      const items = await props.registry.listAuthorizedSessions(envId, options);
       if (gen !== loadGeneration) return;
       sessions.set(items);
     } catch (error) {
@@ -946,9 +901,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!isInitialOpenLoad && requestedScope().kind !== "all_machines" && envId !== null) {
       requestedScope.set({ kind: "machine", environmentId: envId });
     }
-    generatedInvite.set(null);
-    resetInviteCopyStatus();
-    resetEndpointCopyStatus();
     scheduledTasks.editingId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -1197,8 +1149,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
         return providers().length > 0 ? String(providers().length) : null;
       case "mcp":
         return mcpServers().length > 0 ? String(mcpServers().length) : null;
-      case "environments":
-        return sessions().length > 0 ? String(sessions().length) : null;
+      case "environments": {
+        const activeCount = sessions().filter((entry) => !isSessionInactive(entry)).length;
+        return activeCount > 0 ? String(activeCount) : null;
+      }
       case "scheduler":
         return scheduledTasks.tasks().length > 0 ? String(scheduledTasks.tasks().length) : null;
       case "general":
@@ -1555,79 +1509,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (seq === pathsSaveSeq) pathsSaving.set(false);
       }
     });
-  };
-
-  // --- Handlers: Environments & Sessions -----------------------------------
-
-  const generateInvite = async () => {
-    const envId = activeEnvironmentId();
-    if (envId === null || inviteBusy()) return;
-    const ttlNumber = inviteTtl();
-    if (ttlNumber === null || !Number.isInteger(ttlNumber) || ttlNumber <= 0) {
-      inviteError.set("TTL seconds must be a positive integer.");
-      return;
-    }
-    const label = inviteLabel().trim();
-    inviteBusy.set(true);
-    inviteError.set(null);
-    try {
-      const invite = await props.registry.createPairingInvite(envId, {
-        ...(label !== "" ? { label } : {}),
-        ttlSecs: ttlNumber,
-        maxRuntimeMode: inviteMaxMode(),
-      });
-      generatedInvite.set(invite);
-      resetInviteCopyStatus();
-      inviteLabel.set("");
-    } catch (error) {
-      inviteError.set(describeError(error));
-    } finally {
-      inviteBusy.set(false);
-    }
-  };
-
-  const formatInvitePairingPayload = (invite: CreateInviteResponse): string | null => {
-    const serverPublicKey = invite.serverPublicKey?.trim();
-    if (!serverPublicKey) return null;
-    return JSON.stringify({ code: invite.code, serverPublicKey });
-  };
-
-  const copyInvitePayload = async (payload: string) => {
-    resetInviteCopyStatus();
-    try {
-      const ok = await copyTextToClipboard(payload);
-      inviteCopyStatus.set(ok ? "copied" : "failed");
-      if (ok) toast.success("Invite JSON payload copied");
-      else toast.error("Failed to copy invite payload");
-    } catch {
-      inviteCopyStatus.set("failed");
-      toast.error("Failed to copy invite payload");
-    }
-    inviteCopyTimer = setTimeout(() => {
-      inviteCopyTimer = null;
-      inviteCopyStatus.set("idle");
-    }, 2000);
-  };
-
-  const revokeSession = async (session: AuthorizedSessionInfo) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || revokingSessionId() !== null) return;
-    revokingSessionId.set(session.sessionId);
-    sessionsError.set(null);
-    sessionsSuccess.set(null);
-    try {
-      await props.registry.revokeAuthorizedSession(envId, session.sessionId);
-      sessions.update((list) =>
-        list.filter((entry) => entry.sessionId !== session.sessionId),
-      );
-      const msg = `Revoked session "${session.label}".`;
-      sessionsSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      sessionsError.set(describeError(error));
-    } finally {
-      revokingSessionId.set(null);
-    }
   };
 
   return (
@@ -3031,453 +2912,37 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
             {/* 4. Environments & Sessions */}
             <If when={section() === "environments"}>
-              <View class="gap-5">
-                <SettingsSectionHeading
-                  title="Environments & Sessions"
-                  description="Generate one-time pairing invites, review authorized device sessions, and pair other machines."
-                  actionLabel={props.onOpenPairing ? "Pair another machine" : undefined}
-                  onAction={props.onOpenPairing ? openPairing : undefined}
-                  actionTestID="settings-open-pairing"
-                />
-
-                <If
-                  when={activeEnvironmentId() !== null}
-                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
-                >
-                  <View class="gap-5">
-                    <TargetAnchor
-                      id="advertised-endpoints"
-                      highlighted={highlightedTargetId() === "advertised-endpoints"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label={`Advertised Endpoints (${endpoints().length})`}
-                        description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
-                        action={
-                          <HoverButton
-                            size="sm"
-                            variant="outline"
-                            label={endpointsLoading() ? "Refreshing…" : "Refresh"}
-                            disabled={endpointsLoading()}
-                            leading={
-                              <UiIcon
-                                name="refresh"
-                                motion={endpointsLoading() ? "spin" : undefined}
-                                class="size-3.5 shrink-0 tint-foreground"
-                              />
-                            }
-                            onPress={() => {
-                              const envId = activeEnvironmentId();
-                              if (envId !== null) void loadEndpoints(envId, loadGeneration);
-                            }}
-                            testID="settings-endpoints-refresh"
-                          />
-                        }
-                      >
-                        <If when={endpointsError() !== null}>
-                          <View class="border-b border-border/60 px-6 py-3">
-                            <ToneAlert message={endpointsError()} />
-                          </View>
-                        </If>
-                        <If
-                          when={endpoints().length > 0}
-                          else={
-                            <CardContent class="py-6">
-                              <Text class="text-sm text-muted-foreground">
-                                {endpointsLoading()
-                                  ? "Discovering endpoints…"
-                                  : "No advertised endpoints returned by this server."}
-                              </Text>
-                            </CardContent>
-                          }
-                        >
-                          <Each of={endpoints()} key={(ep) => ep.url}>
-                            {(ep, index) => (
-                              <View>
-                                <If when={index() > 0}>
-                                  <Separator />
-                                </If>
-                                <View class="flex-row items-center justify-between gap-4 px-6 py-3.5">
-                                  <View class="min-w-0 flex-1 gap-1">
-                                    <View class="flex-row items-center gap-2">
-                                      <Text class="text-sm font-medium text-foreground">{ep().label}</Text>
-                                      <Badge
-                                        label={ep().kind === "tailscale" ? "Tailscale" : ep().kind === "lan" ? "LAN" : "Loopback"}
-                                        variant={ep().kind === "loopback" ? "secondary" : "outline"}
-                                        class={
-                                          ep().kind === "tailscale"
-                                            ? badgeToneClass("info")
-                                            : ep().kind === "lan"
-                                              ? badgeToneClass("success")
-                                              : undefined
-                                        }
-                                      />
-                                      <If when={ep().tls}>
-                                        <Badge
-                                          label="TLS"
-                                          variant="outline"
-                                          class={badgeToneClass("success")}
-                                        />
-                                      </If>
-                                    </View>
-                                    <Text class="font-mono text-xs text-muted-foreground select-text">
-                                      {ep().url}
-                                    </Text>
-                                  </View>
-                                  <HoverButton
-                                    size="sm"
-                                    variant="outline"
-                                    leading={
-                                      copiedEndpointUrl() === ep().url ? (
-                                        <UiIcon
-                                          name="check"
-                                          motion="pop"
-                                          class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
-                                        />
-                                      ) : (
-                                        <UiIcon
-                                          name="copy"
-                                          class="size-3.5 shrink-0 tint-foreground"
-                                        />
-                                      )
-                                    }
-                                    label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
-                                    onPress={() => void copyEndpointUrl(ep().url)}
-                                    testID={`settings-endpoint-copy-${ep().kind}`}
-                                  />
-                                </View>
-                              </View>
-                            )}
-                          </Each>
-                        </If>
-                      </SettingsGroup>
-                    </TargetAnchor>
-
-                    <TargetAnchor
-                      id="invite-generate"
-                      highlighted={highlightedTargetId() === "invite-generate"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label="Generate Pairing Invite"
-                        description="Create a single-use code for another device or peer to connect to this server."
-                      >
-                        <SettingsRow
-                          targetId="invite-label"
-                          scope="environment"
-                          showScopeBadge={scopedProject() !== null}
-                          highlighted={highlightedTargetId() === "invite-label"}
-                          onTargetRef={registerTargetRef}
-                          title="Invite label"
-                          description="Optional label shown for the paired device."
-                          control={
-                            <SettingsShortInput
-                              onInputRef={(el) => registerControlRef("invite-label", el)}
-                              value={inviteLabel()}
-                              onChange={inviteLabel.set}
-                              placeholder="e.g. Laptop"
-                              testID="settings-invite-label"
-                              width={220}
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          targetId="invite-ttl"
-                          scope="environment"
-                          showScopeBadge={scopedProject() !== null}
-                          highlighted={highlightedTargetId() === "invite-ttl"}
-                          onTargetRef={registerTargetRef}
-                          title="TTL (seconds)"
-                          description="How long the invite stays valid."
-                          control={
-                            <NumberInput
-                              ref={(el) => registerControlRef("invite-ttl", el)}
-                              value={inviteTtl()}
-                              min={1}
-                              step={60}
-                              controlsRight
-                              placeholder="600"
-                              testID="settings-invite-ttl"
-                              accessibilityLabel="Invite TTL in seconds"
-                              onChange={({ value }) => inviteTtl.set(value)}
-                              onSubmit={({ value }) => inviteTtl.set(value)}
-                              onBlur={() => {
-                                const current = inviteTtl();
-                                if (current !== null && Number.isFinite(current)) {
-                                  inviteTtl.set(Math.max(1, Math.round(current)));
-                                }
-                              }}
-                              class="h-9 w-28 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
-                              inputClass="min-w-0 flex-1 bg-transparent px-2.5 text-sm font-mono text-foreground placeholder:text-muted-foreground outline-none"
-                              controlsClass="h-full w-6 shrink-0 flex-col border-l border-input"
-                              incrementButtonClass="flex-1 items-center justify-center border-b border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
-                              decrementButtonClass="flex-1 items-center justify-center hover:bg-accent active:bg-accent/80 disabled:opacity-35"
-                              incrementButton={<UiIcon name="chevronUp" class="size-3 tint-muted-foreground" />}
-                              decrementButton={<UiIcon name="chevronDown" class="size-3 tint-muted-foreground" />}
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          targetId="invite-max-mode"
-                          scope="environment"
-                          showScopeBadge={scopedProject() !== null}
-                          highlighted={highlightedTargetId() === "invite-max-mode"}
-                          onTargetRef={registerTargetRef}
-                          title="Max runtime mode"
-                          description="Permission ceiling for the paired client."
-                          control={
-                            <Select
-                              items={RUNTIME_MODE_ITEMS}
-                              value={inviteMaxMode()}
-                              onValueChange={({ value }) => {
-                                if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                  inviteMaxMode.set(value as RuntimeMode);
-                                }
-                              }}
-                              accessibilityLabel="Invite max runtime mode"
-                              testID="settings-invite-max-mode"
-                              class="w-[220px]"
-                            />
-                          }
-                        />
-                        <View class="flex-row items-center justify-between gap-3 px-6 py-4">
-                          <View class="flex-1 min-w-0">
-                            <ToneAlert message={inviteError()} />
-                          </View>
-                          <Button
-                            variant="default"
-                            size="default"
-                            label={inviteBusy() ? "Generating…" : "Generate invite"}
-                            disabled={inviteBusy()}
-                            leading={inviteBusy() ? <Spinner class="size-3.5" /> : undefined}
-                            onPress={() => void generateInvite()}
-                            testID="settings-invite-generate"
-                          />
-                        </View>
-
-                        <If when={generatedInvite()}>
-                          {(invite) => (
-                            <View class="px-6 pb-5">
-                              <View
-                                testID="settings-invite-result"
-                                class="gap-2.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-4"
-                              >
-                                <View class="flex-row items-center justify-between gap-2">
-                                  <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                    One-time pairing invite code
-                                  </Text>
-                                  <Badge
-                                    label={runtimeModeLabel(invite().maxRuntimeMode)}
-                                    variant="outline"
-                                    class={badgeToneClass("success")}
-                                  />
-                                </View>
-                                <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
-                                  {invite().code}
-                                </Text>
-                                <If when={formatInvitePairingPayload(invite())}>
-                                  {(payload) => (
-                                    <View class="gap-1.5 pt-1">
-                                      <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                        Server public key (E2E)
-                                      </Text>
-                                      <Text
-                                        testID="settings-invite-server-public-key"
-                                        class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
-                                      >
-                                        {invite().serverPublicKey?.trim() ?? ""}
-                                      </Text>
-                                      <View class="flex-row items-center justify-between gap-2 pt-0.5">
-                                        <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                          Full JSON payload (paste into pairing code field)
-                                        </Text>
-                                        <HoverButton
-                                          size="sm"
-                                          variant="outline"
-                                          leading={
-                                            inviteCopyStatus() === "copied" ? (
-                                              <UiIcon
-                                                name="check"
-                                                motion="pop"
-                                                class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
-                                              />
-                                            ) : (
-                                              <UiIcon
-                                                name="copy"
-                                                class="size-3.5 shrink-0 tint-foreground"
-                                              />
-                                            )
-                                          }
-                                          label={
-                                            inviteCopyStatus() === "copied"
-                                              ? "Copied"
-                                              : inviteCopyStatus() === "failed"
-                                                ? "Copy failed"
-                                                : "Copy JSON"
-                                          }
-                                          onPress={() => void copyInvitePayload(payload())}
-                                          testID="settings-invite-copy-json"
-                                        />
-                                      </View>
-                                      <Text
-                                        testID="settings-invite-json-payload"
-                                        class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
-                                      >
-                                        {payload()}
-                                      </Text>
-                                    </View>
-                                  )}
-                                </If>
-                                <Text class="text-xs text-muted-foreground select-text">
-                                  {`Expires: ${formatTimestamp(invite().expiresAt)}${
-                                    invite().label ? ` · Label: ${invite().label}` : ""
-                                  }`}
-                                </Text>
-                              </View>
-                            </View>
-                          )}
-                        </If>
-                      </SettingsGroup>
-                    </TargetAnchor>
-
-                    <SettingsGroup
-                      label="Linked Hosts"
-                      description="How hosts that link to this server may help people connect to it."
-                    >
-                      <SettingsRow
-                        targetId="peer-client-pairing"
-                        scope="environment"
-                        showScopeBadge={scopedProject() !== null}
-                        mixed={hasMixedSettingKey(mixedSettingKeys(), "allowPeerClientPairing")}
-                        highlighted={highlightedTargetId() === "peer-client-pairing"}
-                        onTargetRef={registerTargetRef}
-                        title="Let Full-access links help clients connect"
-                        description="When someone views one of this server's threads through a host linked here with Full access, that host can get a one-time pairing code so their device connects here in one step. The device gets no more access than it has on the linked host. Turn off to require a code from this server."
-                        control={
-                          <SettingsSwitch
-                            checked={allowPeerClientPairing()}
-                            onChange={(checked) => {
-                              allowPeerClientPairing.set(checked);
-                              saveGeneralDefaults({ allowPeerClientPairing: checked });
-                            }}
-                            accessibilityLabel="Let Full-access links help clients connect"
-                            testID="settings-peer-client-pairing"
-                          />
-                        }
-                      />
-                    </SettingsGroup>
-
-                    <TargetAnchor
-                      id="authorized-sessions"
-                      highlighted={highlightedTargetId() === "authorized-sessions"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label={`Authorized Sessions (${sessions().length})`}
-                        description="Active and revoked client sessions authorized on this server."
-                        action={
-                          <HoverButton
-                            size="sm"
-                            variant="outline"
-                            label={sessionsLoading() ? "Refreshing…" : "Refresh"}
-                            disabled={sessionsLoading()}
-                            leading={
-                              <UiIcon
-                                name="refresh"
-                                motion={sessionsLoading() ? "spin" : undefined}
-                                class="size-3.5 shrink-0 tint-foreground"
-                              />
-                            }
-                            onPress={() => {
-                              const envId = activeEnvironmentId();
-                              if (envId !== null) void loadSessions(envId, loadGeneration);
-                            }}
-                            testID="settings-sessions-refresh"
-                          />
-                        }
-                      >
-                        <If when={sessionsError() !== null || sessionsSuccess() !== null}>
-                          <View class="gap-2 border-b border-border/60 px-6 py-3">
-                            <ToneAlert message={sessionsError()} />
-                            <ToneAlert message={sessionsSuccess()} tone="success" />
-                          </View>
-                        </If>
-                        <If
-                          when={sessions().length > 0}
-                          else={
-                            <CardContent class="py-6">
-                              <Text class="text-sm text-muted-foreground">
-                                {sessionsLoading()
-                                  ? "Loading authorized sessions…"
-                                  : "No authorized sessions returned by this server."}
-                              </Text>
-                            </CardContent>
-                          }
-                        >
-                          <Each of={sessions()} key={(entry) => entry.sessionId}>
-                            {(entry, index) => (
-                              <View>
-                                <If when={index() > 0}>
-                                  <Separator />
-                                </If>
-                                <View class="flex-row items-center justify-between gap-4 px-6 py-4">
-                                  <View class="flex-1 min-w-0 gap-1">
-                                    <View class="flex-row flex-wrap items-center gap-2">
-                                      <Text class="text-sm font-medium text-foreground truncate">
-                                        {entry().label}
-                                      </Text>
-                                      <Badge
-                                        label={entry().revokedAt !== null ? "Revoked" : "Active"}
-                                        variant={entry().revokedAt !== null ? "secondary" : "outline"}
-                                        class={entry().revokedAt !== null ? undefined : badgeToneClass("success")}
-                                      />
-                                      <If when={activeEnvironment()?.sessionId === entry().sessionId}>
-                                        <Badge label="This device" variant="default" />
-                                      </If>
-                                    </View>
-                                    <Text class="text-xs text-muted-foreground">
-                                      {`Max permission: ${runtimeModeLabel(entry().maxRuntimeMode)}`}
-                                    </Text>
-                                    <Text class="text-xs text-muted-foreground">
-                                      {`Created: ${formatTimestamp(entry().createdAt)} · Last seen: ${
-                                        entry().lastSeenAt !== null
-                                          ? formatTimestamp(entry().lastSeenAt)
-                                          : "Never"
-                                      }`}
-                                    </Text>
-                                    <If when={entry().scopes.length > 0}>
-                                      <Text class="truncate font-mono text-xs text-muted-foreground">
-                                        {entry().scopes.join(", ")}
-                                      </Text>
-                                    </If>
-                                  </View>
-                                  <Button
-                                    size="sm"
-                                    variant="destructive"
-                                    label={
-                                      revokingSessionId() === entry().sessionId ? "Revoking…" : "Revoke"
-                                    }
-                                    disabled={
-                                      revokingSessionId() !== null || entry().revokedAt !== null
-                                    }
-                                    leading={
-                                      revokingSessionId() === entry().sessionId ? (
-                                        <Spinner class="size-3.5" />
-                                      ) : undefined
-                                    }
-                                    onPress={() => void revokeSession(entry())}
-                                    testID={`settings-session-revoke-${entry().sessionId}`}
-                                  />
-                                </View>
-                              </View>
-                            )}
-                          </Each>
-                        </If>
-                      </SettingsGroup>
-                    </TargetAnchor>
-                  </View>
-                </If>
-              </View>
+              <EnvironmentsSessionsSection
+                registry={props.registry}
+                activeEnvironmentId={activeEnvironmentId()}
+                currentSessionId={activeEnvironment()?.sessionId ?? null}
+                open={props.open && section() === "environments"}
+                endpoints={endpoints()}
+                endpointsLoading={endpointsLoading()}
+                endpointsError={endpointsError()}
+                onRefreshEndpoints={(envId) => void loadEndpoints(envId, loadGeneration)}
+                sessions={sessions()}
+                sessionsLoading={sessionsLoading()}
+                sessionsError={sessionsError()}
+                onRefreshSessions={(envId, options) =>
+                  void loadSessions(envId, loadGeneration, options)
+                }
+                onSessionsChange={(next) => sessions.set(next)}
+                allowPeerClientPairing={allowPeerClientPairing()}
+                allowPeerClientPairingMixed={hasMixedSettingKey(
+                  mixedSettingKeys(),
+                  "allowPeerClientPairing",
+                )}
+                onToggleAllowPeerClientPairing={(checked) => {
+                  allowPeerClientPairing.set(checked);
+                  saveGeneralDefaults({ allowPeerClientPairing: checked });
+                }}
+                showScopeBadge={scopedProject() !== null}
+                highlightedTargetId={highlightedTargetId()}
+                onTargetRef={registerTargetRef}
+                onControlRef={registerControlRef}
+                onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+              />
             </If>
 
             {/* 5. Scheduled Tasks */}

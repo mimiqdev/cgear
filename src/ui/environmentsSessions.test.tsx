@@ -1,0 +1,101 @@
+import { describe, expect, open, test } from "nsh/test";
+
+async function openFixture() {
+  return open("./environmentsSessions.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 900,
+  });
+}
+
+describe("EnvironmentsSessionsSection", () => {
+  test("groups active Devices vs Peer links, hides scopes behind popover, and protects This device", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:settings-sessions-group-devices");
+      expect(app.texts()).toContain("Authorized Sessions (4)");
+      expect(app.texts()).toContain("Devices (3)");
+      expect(app.texts()).toContain("Peer server links (1)");
+      expect(app.texts()).toContain("This device");
+
+      // No redundant green Active pill on every row.
+      expect(app.texts()).not.toContain("Active");
+
+      // Raw scopes are hidden until toggled open.
+      expect(app.texts()).not.toContain("orchestration:operate");
+      await app.press("id:settings-session-scopes-sess-self");
+      await app.waitUntil(() => app.texts().includes("providers:manage"));
+
+      // This device has no one-click Revoke button; it uses Sign out with confirmation.
+      expect(app.shows("id:settings-session-revoke-sess-self")).toBe(false);
+      expect(app.shows("id:settings-session-signout-sess-self")).toBe(true);
+      await app.press("id:settings-session-signout-sess-self");
+      await app.waitFor("id:settings-session-confirm-sess-self");
+      expect(app.texts("id:fixture-revoked-ids")[0]).toBe("");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("Revoke all other devices requires confirmation and history loads/clears lazily", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:settings-sessions-revoke-all");
+      expect(app.texts("id:fixture-history-fetches")[0]).toBe("0");
+
+      // Opening history fetches ?includeRevoked=true and shows Old Laptop.
+      await app.press("id:settings-sessions-history-toggle");
+      await app.waitUntil(() => app.texts("id:fixture-history-fetches")[0] === "1");
+      await app.waitFor("id:settings-session-history-sess-revoked-1");
+      // Header count stays active-only (4).
+      expect(app.texts()).toContain("Authorized Sessions (4)");
+
+      // Collapsing, refreshing active-only, then re-expanding history reloads ?includeRevoked=true.
+      await app.press("id:settings-sessions-history-toggle");
+      await app.press("id:settings-sessions-refresh");
+      await app.press("id:settings-sessions-history-toggle");
+      await app.waitUntil(() => app.texts("id:fixture-history-fetches")[0] === "2");
+      await app.waitFor("id:settings-session-history-sess-revoked-1");
+
+      // Clear history confirms and calls purgeRevokedSessions.
+      await app.press("id:settings-sessions-clear-history");
+      await app.waitFor("id:settings-sessions-clear-history-confirm");
+      await app.press("id:settings-sessions-clear-history-confirm");
+      await app.waitUntil(() => app.texts("id:fixture-purge-calls")[0] === "1");
+      expect(app.shows("id:settings-session-history-sess-revoked-1")).toBe(false);
+
+      // Revoke all other devices confirms before revoking non-self sessions.
+      await app.press("id:settings-sessions-revoke-all");
+      await app.waitFor("id:settings-sessions-revoke-all-confirm");
+      await app.press("id:settings-sessions-revoke-all-confirm");
+      await app.waitUntil(() => app.texts().includes("Authorized Sessions (1)"));
+      const revoked = app.texts("id:fixture-revoked-ids")[0];
+      expect(revoked).toContain("sess-other-1");
+      expect(revoked).toContain("sess-other-2");
+      expect(revoked).toContain("sess-peer-1");
+      expect(revoked).not.toContain("sess-self");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("generated invite uses recessed well and collapses payload details", async () => {
+    const app = await openFixture();
+    try {
+      await app.waitFor("id:settings-invite-generate");
+      await app.press("id:settings-invite-generate");
+      await app.waitFor("id:settings-invite-result");
+      expect(app.texts()).toContain("INV-268-XYZ");
+      expect(app.shows("id:settings-invite-copy-json")).toBe(true);
+      expect(app.shows("id:settings-invite-countdown")).toBe(true);
+      expect(app.shows("id:settings-invite-server-public-key")).toBe(false);
+      expect(app.shows("id:settings-invite-json-payload")).toBe(false);
+
+      await app.press("id:settings-invite-details-toggle");
+      await app.waitFor("id:settings-invite-server-public-key");
+      expect(app.shows("id:settings-invite-json-payload")).toBe(true);
+    } finally {
+      app.dispose();
+    }
+  });
+});
