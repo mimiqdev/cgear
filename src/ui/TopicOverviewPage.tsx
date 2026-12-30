@@ -1262,10 +1262,18 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       <If when={loadError() !== null || rolloverError() !== null}>
         <View class="shrink-0 mx-auto w-full max-w-5xl px-6 pt-4 flex-col gap-2">
           <If when={loadError() !== null}>
-            <UiErrorBanner message={loadError()} />
+            <UiErrorBanner
+              message={loadError()}
+              onDismiss={() => loadError.set(null)}
+              dismissTestID="topic-load-error-dismiss"
+            />
           </If>
           <If when={rolloverError() !== null}>
-            <UiErrorBanner message={rolloverError()} />
+            <UiErrorBanner
+              message={rolloverError()}
+              onDismiss={() => rolloverError.set(null)}
+              dismissTestID="topic-rollover-error-dismiss"
+            />
           </If>
         </View>
       </If>
@@ -1294,6 +1302,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             briefReloading={briefReloading}
             briefError={briefError}
             briefRemoteConflict={briefRemoteConflict}
+            onDismissBriefError={() => briefError.set(null)}
             onStartEditBrief={handleStartEditBrief}
             onCancelEditBrief={handleCancelEditBrief}
             onChangeBriefDraft={handleChangeBriefDraft}
@@ -1306,6 +1315,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             onSelectMemoryEntry={jumpToMemoryEntry}
             scopeBusy={scopeBusy}
             scopeError={scopeError}
+            onDismissScopeError={() => scopeError.set(null)}
             effectiveWorkerCeiling={effectiveWorkerCeiling}
             sessionCeiling={sessionCeiling}
             allowedCeilings={allowedCeilings}
@@ -1321,6 +1331,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             usage7d={usage7d}
             usage7dLoading={usage7dLoading}
             usage7dError={usage7dError}
+            onDismissUsage7dError={() => usage7dError.set(null)}
           />
         </Scroll>
       </If>

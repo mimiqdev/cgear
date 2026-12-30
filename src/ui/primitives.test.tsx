@@ -128,6 +128,10 @@ describe("chamfered soft-fill button primitives", () => {
       await app.press("id:btn-toggle-scheme");
       await app.waitUntil(() => app.texts("id:btn-scheme")[0] === "light");
       expect(app.layout("id:btn-success")).not.toBeNull();
+
+      expect(app.shows("id:primitives-error-banner")).toBe(true);
+      await app.press("id:primitives-error-banner-dismiss");
+      await app.waitUntil(() => !app.shows("id:primitives-error-banner"));
     } finally {
       app.dispose();
     }

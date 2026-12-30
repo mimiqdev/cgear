@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -27,7 +27,7 @@ import type {
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
-import { UiIcon, HoverView } from "./icons";
+import { HoverView, UiIcon, UiIconButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
@@ -39,11 +39,15 @@ import {
 } from "./primitives";
 import { mapWorkerStatus } from "./topicDagLogic";
 import {
+  attentionDismissKey,
   buildAutoTurnBudgetItems,
   handleTopicMarkdownLink,
+  isTaskDismissible,
   isWorkerActiveOrNeedsAttention,
+  loadDismissedTopicAlerts,
   memoryKindSurfaceClass,
   memoryKindTextClass,
+  saveDismissedTopicAlerts,
   stripMarkdownToExcerpt,
 } from "./topicOverviewHelpers";
 import {
@@ -83,6 +87,7 @@ export interface TopicOverviewSummaryTabProps {
   briefReloading: Accessor<boolean>;
   briefError: Accessor<string | null>;
   briefRemoteConflict: Accessor<boolean>;
+  onDismissBriefError?: () => void;
   onStartEditBrief: () => void;
   onCancelEditBrief: () => void;
   onChangeBriefDraft: (value: string) => void;
@@ -99,6 +104,7 @@ export interface TopicOverviewSummaryTabProps {
   // Quick Controls
   scopeBusy: Accessor<boolean>;
   scopeError: Accessor<string | null>;
+  onDismissScopeError?: () => void;
   effectiveWorkerCeiling: Accessor<RuntimeMode>;
   sessionCeiling: Accessor<RuntimeMode>;
   allowedCeilings: Accessor<readonly RuntimeMode[]>;
@@ -126,14 +132,45 @@ export interface TopicOverviewSummaryTabProps {
   usage7d: Accessor<TopicUsageSummaryResponse | null>;
   usage7dLoading: Accessor<boolean>;
   usage7dError: Accessor<string | null>;
+  onDismissUsage7dError?: () => void;
 }
 
 export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
+  const dismissedByTopic = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map());
+  const dismissedKeys = computed<ReadonlySet<string>>(() => {
+    const tid = props.topic().id;
+    return dismissedByTopic().get(tid) ?? loadDismissedTopicAlerts(tid);
+  });
+
+  const dismissTasks = (tasks: readonly DelegatedTaskRecord[]) => {
+    const dismissible = tasks.filter(isTaskDismissible);
+    if (dismissible.length === 0) return;
+    const tid = props.topic().id;
+    const next = new Set(dismissedKeys());
+    for (const task of dismissible) {
+      next.add(attentionDismissKey(task));
+    }
+    dismissedByTopic.update((prev) => {
+      const copy = new Map(prev);
+      copy.set(tid, next);
+      return copy;
+    });
+    saveDismissedTopicAlerts(tid, next);
+  };
+
   const attentionWorkers = computed(() =>
     props.workers().filter((task) => {
       const explicit = props.topicAttentionByThread().get(task.childThreadId) ?? 0;
-      return isWorkerActiveOrNeedsAttention(task, explicit);
+      if (!isWorkerActiveOrNeedsAttention(task, explicit)) return false;
+      if (isTaskDismissible(task) && dismissedKeys().has(attentionDismissKey(task))) {
+        return false;
+      }
+      return true;
     }),
+  );
+
+  const dismissibleFailedTasks = computed(() =>
+    attentionWorkers().filter((task) => task.status === "failed" && isTaskDismissible(task)),
   );
 
   const attentionSummary = computed(() => {
@@ -204,10 +241,10 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
       <If when={showLiveStrip()}>
         <View
           testID="topic-overview-live-strip"
-          class="min-w-0 flex flex-col gap-2.5 border-l-2 bg-muted/30 px-3.5 py-3 rounded-r-md"
+          class="min-w-0 flex flex-col gap-2.5 rounded-md border bg-muted/30 px-3.5 py-3"
           classList={{
-            "border-l-destructive": props.leadWaiting(),
-            "border-l-amber-500": !props.leadWaiting(),
+            "border-destructive/35": props.leadWaiting(),
+            "border-border/50": !props.leadWaiting(),
           }}
         >
           <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -227,16 +264,28 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 {attentionSummary()}
               </Text>
             </View>
-            <If when={attentionWorkers().length > 0}>
-              <UiButton
-                variant="ghost"
-                size="xs"
-                label="Inspect →"
-                testID="topic-live-strip-inspect"
-                class="text-[11px]"
-                onPress={props.onJumpToWorkers}
-              />
-            </If>
+            <View class="flex-row items-center gap-1 shrink-0">
+              <If when={dismissibleFailedTasks().length > 0}>
+                <UiButton
+                  variant="ghost"
+                  size="xs"
+                  label="Clear failed"
+                  testID="topic-live-strip-clear-failed"
+                  class="text-[11px]"
+                  onPress={() => dismissTasks(dismissibleFailedTasks())}
+                />
+              </If>
+              <If when={attentionWorkers().length > 0}>
+                <UiButton
+                  variant="ghost"
+                  size="xs"
+                  label="Inspect →"
+                  testID="topic-live-strip-inspect"
+                  class="text-[11px]"
+                  onPress={props.onJumpToWorkers}
+                />
+              </If>
+            </View>
           </View>
 
           <If when={props.leadWaiting()}>
@@ -277,34 +326,45 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                       <If when={idx() > 0}>
                         <View class="h-px bg-border/40" />
                       </If>
-                      <HoverView
-                        role="button"
-                        focusable
-                        testID={`topic-live-strip-worker-${task().childThreadId}`}
-                        onPress={() =>
-                          props.onOpenWorkerThread
-                            ? props.onOpenWorkerThread(task().childThreadId)
-                            : props.onJumpToWorkers()
-                        }
-                        class="flex-row items-center gap-2 py-1.5 rounded px-1 -mx-1 hover:bg-accent/50"
-                      >
-                        <View
-                          class="size-1.5 shrink-0 rounded-full"
-                          style={statusMarkStyle(props.themeStyle())}
-                          classList={{
-                            "bg-destructive": needsYou() || status() === "failed",
-                            "bg-primary": !needsYou() && status() === "running",
-                            "bg-muted-foreground/60": !needsYou() && status() !== "running" && status() !== "failed",
-                          }}
-                        />
-                        <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                          {task().title || task().role || task().childThreadId}
-                        </Text>
-                        <Text class="shrink-0 text-[11px] text-muted-foreground">
-                          {needsYou() ? "Needs You" : status()}
-                        </Text>
-                        <UiIcon name="chevronRight" class="size-3 shrink-0 tint-muted-foreground/60" />
-                      </HoverView>
+                      <View class="flex-row items-center gap-1">
+                        <HoverView
+                          role="button"
+                          focusable
+                          testID={`topic-live-strip-worker-${task().childThreadId}`}
+                          onPress={() =>
+                            props.onOpenWorkerThread
+                              ? props.onOpenWorkerThread(task().childThreadId)
+                              : props.onJumpToWorkers()
+                          }
+                          class="min-w-0 flex-1 flex-row items-center gap-2 py-1.5 rounded px-1 -mx-1 hover:bg-accent/50"
+                        >
+                          <View
+                            class="size-1.5 shrink-0 rounded-full"
+                            style={statusMarkStyle(props.themeStyle())}
+                            classList={{
+                              "bg-destructive": needsYou() || status() === "failed",
+                              "bg-primary": !needsYou() && status() === "running",
+                              "bg-muted-foreground/60": !needsYou() && status() !== "running" && status() !== "failed",
+                            }}
+                          />
+                          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                            {task().title || task().role || task().childThreadId}
+                          </Text>
+                          <Text class="shrink-0 text-[11px] text-muted-foreground">
+                            {needsYou() ? "Needs You" : status()}
+                          </Text>
+                          <UiIcon name="chevronRight" class="size-3 shrink-0 tint-muted-foreground/60" />
+                        </HoverView>
+                        <If when={isTaskDismissible(task())}>
+                          <UiIconButton
+                            icon="x"
+                            size="xs"
+                            accessibilityLabel="Dismiss alert"
+                            testID={`topic-live-strip-dismiss-${task().childThreadId}`}
+                            onPress={() => dismissTasks([task()])}
+                          />
+                        </If>
+                      </View>
                     </View>
                   );
                 }}
@@ -321,6 +381,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                     busy={() => props.acceptanceBusyTaskId() !== null}
                     onDecide={(state) => props.onRecordUserAcceptance(task(), state)}
                     onOpenSource={props.onOpenLeadMessage}
+                    onDismiss={isTaskDismissible(task()) ? () => dismissTasks([task()]) : undefined}
                   />
                 )}
               </Each>
@@ -386,8 +447,8 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
         </View>
 
         <If when={props.briefRemoteConflict() || props.briefError() !== null}>
-          <Alert variant="destructive">
-            <View class="flex-col gap-2">
+          <Alert variant="destructive" class="flex flex-row items-start gap-2">
+            <View class="min-w-0 flex-1 flex-col gap-2">
               <AlertDescription
                 description={
                   props.briefError() !== null
@@ -418,6 +479,16 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 </View>
               </If>
             </View>
+            <If when={props.briefError() !== null && props.onDismissBriefError !== undefined}>
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel="Dismiss error"
+                testID="topic-brief-error-dismiss"
+                class="-my-0.5 -mr-1 shrink-0"
+                onPress={() => props.onDismissBriefError?.()}
+              />
+            </If>
           </Alert>
         </If>
 
@@ -549,7 +620,11 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
         </View>
 
         <If when={props.scopeError() !== null}>
-          <UiErrorBanner message={props.scopeError()} />
+          <UiErrorBanner
+            message={props.scopeError()}
+            onDismiss={props.onDismissScopeError}
+            dismissTestID="topic-scope-error-dismiss"
+          />
         </If>
 
         {/* Lead Mode segmented toggle */}
@@ -819,9 +894,12 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
         </If>
 
         <If when={props.usage7dError() !== null && props.usage7d() === null}>
-          <Text class="text-xs text-muted-foreground">
-            {props.usage7dError() ?? ""}
-          </Text>
+          <UiErrorBanner
+            tone="warning"
+            message={props.usage7dError()}
+            onDismiss={props.onDismissUsage7dError}
+            dismissTestID="topic-usage7d-error-dismiss"
+          />
         </If>
 
         <If when={props.usage7d() !== null && usageView7d() !== null}>

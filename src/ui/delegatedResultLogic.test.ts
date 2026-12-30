@@ -1,7 +1,11 @@
 import { describe, expect, test } from "nsh/test";
 
 import type { DelegatedAcceptance, DelegatedTaskRecord } from "../contracts";
-import { resultCardView } from "./delegatedResultLogic";
+import {
+  hasResultCardDetails,
+  resultCardView,
+  summarizeResultCardDetails,
+} from "./delegatedResultLogic";
 
 function makeTask(
   acceptance: DelegatedAcceptance | undefined,
@@ -143,5 +147,45 @@ describe("resultCardView", () => {
       { text: "Benchmarks run on the CI box", origin: "Added by the Lead", sourceItemId: null },
     ]);
     expect(view?.waiver).toEqual({ reason: "Docs come later", lines: ["changelog entry"] });
+  });
+
+  test("summarizes and detects expandable details for collapsed result cards", () => {
+    const detailed = resultCardView(makeTask(userPolicyWithEvidence("run_2", ["docs/report.md missing"])))!;
+    expect(hasResultCardDetails(detailed)).toBe(true);
+    expect(summarizeResultCardDetails(detailed)).toBe("1 file · 2 checks · 1 missing · 1 unverified");
+
+    const reqOnly = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead", criteria: ["Check CLI flags"] },
+        state: "pending",
+      }),
+    )!;
+    expect(hasResultCardDetails(reqOnly)).toBe(true);
+    expect(summarizeResultCardDetails(reqOnly)).toBe("1 requirement");
+
+    const minimal = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "pending",
+      }),
+    )!;
+    expect(hasResultCardDetails(minimal)).toBe(false);
+    expect(summarizeResultCardDetails(minimal)).toBe(null);
+
+    const noteOnly = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "accepted",
+        decision: {
+          state: "accepted",
+          actor: "lead",
+          childRunId: "run_2",
+          note: "Looks good",
+          decidedAt: "2026-12-28T00:02:00Z",
+        },
+      }),
+    )!;
+    expect(hasResultCardDetails(noteOnly)).toBe(true);
+    expect(summarizeResultCardDetails(noteOnly)).toBe("note");
   });
 });

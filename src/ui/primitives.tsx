@@ -18,7 +18,7 @@ import {
   Tooltip,
 } from "nsh-shadcn";
 
-import { createIconHover, IconHoverScope, UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import type { Tone } from "./logic";
 
 /** Shared compact segmented-control track (Tier B: mutually-exclusive mode switch). */
@@ -431,6 +431,9 @@ export interface UiErrorBannerProps {
   tone?: "error" | "warning" | "info" | "success";
   actionLabel?: string;
   onAction?: () => void;
+  onDismiss?: () => void;
+  dismissTestID?: string;
+  testID?: string;
 }
 
 export function UiErrorBanner(props: UiErrorBannerProps) {
@@ -438,6 +441,7 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
     <If when={props.message}>
       {(message) => (
         <Alert
+          testID={props.testID}
           variant={
             props.tone === undefined || props.tone === "error"
               ? "destructive"
@@ -472,6 +476,16 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
               variant="secondary"
               label={props.actionLabel}
               onPress={() => props.onAction?.()}
+            />
+          </If>
+          <If when={props.onDismiss !== undefined}>
+            <UiIconButton
+              icon="x"
+              size="xs"
+              accessibilityLabel="Dismiss"
+              testID={props.dismissTestID}
+              class="-my-0.5 -mr-1 shrink-0"
+              onPress={() => props.onDismiss?.()}
             />
           </If>
         </Alert>
