@@ -1601,7 +1601,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                       class="size-7 rounded-md"
                       classList={{ "opacity-40": scriptsBusy() || scriptsSaving() }}
                     >
-                      <UiIcon name="play" class="size-3.5 shrink-0 tint-foreground" />
+                      <UiIcon name="fileTerminal" class="size-3.5 shrink-0 tint-foreground" />
                     </DropdownMenuTrigger>
                   }
                 >
