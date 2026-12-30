@@ -1,10 +1,11 @@
-//! Cross-origin access for web clients served by a linking host.
+//! Cross-origin access for web clients served by another host.
 //!
-//! A web client served by host A can reach host B directly only when B answers CORS for A's
-//! origin. B trusts exactly the origins its active peer links vouched for when they asked for a
-//! client pairing code (`POST /api/peer/client-pairing`), and stops trusting an origin once
-//! every link that vouched for it is revoked or expired. Every API call needs a bearer token,
-//! so B never allows credentials and never answers with a wildcard.
+//! A web client served by host A can pair with host B directly by presenting a valid single-use
+//! pairing code to `POST /api/pairing/exchange`. Once paired (or once an active peer link vouches
+//! for A's origin via `POST /api/peer/client-pairing`), B records the origin against that session
+//! and answers `/api/*` CORS for it while at least one associated session remains active and
+//! unexpired. Every API call needs a bearer token (or a single-use pairing code), so B never
+//! allows credentials and never answers with a wildcard.
 
 use axum::extract::{Request, State};
 use axum::http::header::{
@@ -18,12 +19,15 @@ use cgear_contracts::{IsoDateTime, SessionId};
 use cgear_core::Database;
 use rusqlite::params;
 
-use crate::auth::{PEER_SERVER_DEVICE_TYPE, is_expired};
+use crate::auth::is_expired;
 use crate::http_ws::AppState;
 
 /// The methods and request headers the C-Gear web client sends to a host's `/api/*` routes.
 const ALLOWED_METHODS: &str = "GET, POST, PUT, PATCH, DELETE";
 const ALLOWED_HEADERS: &str = "authorization, content-type, accept";
+const PAIRING_EXCHANGE_PATH: &str = "/api/pairing/exchange";
+const PAIRING_ALLOWED_METHODS: &str = "POST";
+const PAIRING_ALLOWED_HEADERS: &str = "content-type, accept";
 const PREFLIGHT_MAX_AGE_SECS: &str = "600";
 const REQUEST_PRIVATE_NETWORK: &str = "access-control-request-private-network";
 const ALLOW_PRIVATE_NETWORK: &str = "access-control-allow-private-network";
@@ -69,35 +73,36 @@ pub fn request_web_origin(headers: &HeaderMap) -> Option<String> {
         .and_then(normalize_web_origin)
 }
 
-/// Records that the peer link holding `session_id` vouches for `origin`.
-pub fn record_link_web_origin(
+/// Records that the session holding `session_id` (either a paired web client session or a
+/// peer link vouching for a client) trusts `origin`.
+pub fn record_trusted_web_origin(
     db: &Database,
     session_id: &SessionId,
     origin: &str,
 ) -> rusqlite::Result<()> {
     db.connection().execute(
-        "INSERT OR IGNORE INTO peer_link_web_origins (session_id, origin, created_at)
+        "INSERT OR IGNORE INTO trusted_web_origins (session_id, origin, created_at)
          VALUES (?1, ?2, ?3)",
         params![session_id.as_str(), origin, IsoDateTime::now().as_str()],
     )?;
     Ok(())
 }
 
-/// Whether an active, unexpired peer link vouches for `origin`.
+/// Whether an active, unexpired session trusts `origin`.
 pub fn is_trusted_web_origin(db: &Database, origin: &str) -> rusqlite::Result<bool> {
     let mut stmt = db.connection().prepare_cached(
-        "SELECT s.expires_at FROM peer_link_web_origins o
+        "SELECT s.expires_at FROM trusted_web_origins o
          JOIN auth_sessions s ON s.session_id = o.session_id
-         WHERE o.origin = ?1 AND s.revoked_at IS NULL AND s.device_type = ?2",
+         WHERE o.origin = ?1 AND s.revoked_at IS NULL",
     )?;
     let now = IsoDateTime::now();
     let expiries = stmt
-        .query_map(params![origin, PEER_SERVER_DEVICE_TYPE], |row| row.get::<_, String>(0))?
+        .query_map(params![origin], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(expiries.iter().any(|expires_at| !is_expired(expires_at, now.as_str())))
 }
 
-fn is_same_origin(origin: &str, headers: &HeaderMap) -> bool {
+pub(crate) fn is_same_origin(origin: &str, headers: &HeaderMap) -> bool {
     let authority = origin.split_once("://").map_or("", |(_, rest)| rest);
     headers
         .get(HOST)
@@ -105,8 +110,31 @@ fn is_same_origin(origin: &str, headers: &HeaderMap) -> bool {
         .is_some_and(|host| host.eq_ignore_ascii_case(authority))
 }
 
-/// Answers CORS for `/api/*` when the request comes from a trusted cross-origin web client.
-/// Other requests pass through unchanged, so the browser keeps blocking untrusted origins.
+fn preflight_response(
+    allow_origin: HeaderValue,
+    allow_methods: &'static str,
+    allow_headers: &'static str,
+    request_headers: &HeaderMap,
+) -> Response {
+    let wants_private_network = request_headers
+        .get(REQUEST_PRIVATE_NETWORK)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(allow_methods));
+    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(allow_headers));
+    headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static(PREFLIGHT_MAX_AGE_SECS));
+    if wants_private_network {
+        headers.insert(ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
+    }
+    headers.append(VARY, HeaderValue::from_static("origin"));
+    response
+}
+
+/// Answers CORS for `/api/*` when the request comes from a trusted cross-origin web client,
+/// and for `POST /api/pairing/exchange` (plus its preflight) so any web client with a valid
+/// single-use pairing code can pair directly. Other untrusted requests pass through unchanged.
 pub async fn apply(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if !request.uri().path().starts_with("/api/") {
         return next.run(request).await;
@@ -117,32 +145,48 @@ pub async fn apply(State(state): State<AppState>, request: Request, next: Next) 
     if is_same_origin(&origin, request.headers()) {
         return next.run(request).await;
     }
+    let allow_origin = HeaderValue::from_str(&origin).expect("normalized origin is a valid header");
+    let is_preflight = request.method() == Method::OPTIONS
+        && request.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
     let trusted = is_trusted_web_origin(&state.db(), &origin).unwrap_or_else(|err| {
         tracing::warn!("could not check web origin {origin}: {err}");
         false
     });
     if !trusted {
-        return next.run(request).await;
-    }
-    let allow_origin = HeaderValue::from_str(&origin).expect("normalized origin is a valid header");
-    let is_preflight = request.method() == Method::OPTIONS
-        && request.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
-    if is_preflight {
-        let wants_private_network = request
-            .headers()
-            .get(REQUEST_PRIVATE_NETWORK)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
-        let mut response = StatusCode::NO_CONTENT.into_response();
+        if request.uri().path() != PAIRING_EXCHANGE_PATH {
+            return next.run(request).await;
+        }
+        if is_preflight {
+            let wants_post = request
+                .headers()
+                .get(ACCESS_CONTROL_REQUEST_METHOD)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"POST"));
+            if !wants_post {
+                return next.run(request).await;
+            }
+            return preflight_response(
+                allow_origin,
+                PAIRING_ALLOWED_METHODS,
+                PAIRING_ALLOWED_HEADERS,
+                request.headers(),
+            );
+        }
+        if request.method() != Method::POST {
+            return next.run(request).await;
+        }
+        let mut response = next.run(request).await;
         let headers = response.headers_mut();
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
-        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(ALLOWED_METHODS));
-        headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(ALLOWED_HEADERS));
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static(PREFLIGHT_MAX_AGE_SECS));
-        if wants_private_network {
-            headers.insert(ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
-        }
         headers.append(VARY, HeaderValue::from_static("origin"));
         return response;
+    }
+    if is_preflight {
+        return preflight_response(
+            allow_origin,
+            ALLOWED_METHODS,
+            ALLOWED_HEADERS,
+            request.headers(),
+        );
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();

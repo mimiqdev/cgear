@@ -955,7 +955,7 @@ pub(crate) async fn post_peer_client_pairing(
             create_invite(&mut db, label, scopes, max_runtime_mode, PEER_CLIENT_PAIRING_TTL_SECS)
                 .map_err(ApiError::from_auth)?;
         if let Some(origin) = web_origin.as_deref() {
-            crate::cors::record_link_web_origin(&db, &session.session_id, origin)
+            crate::cors::record_trusted_web_origin(&db, &session.session_id, origin)
                 .map_err(|err| ApiError::internal(err.to_string()))?;
         }
         invite

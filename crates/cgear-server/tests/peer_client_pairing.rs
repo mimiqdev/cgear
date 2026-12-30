@@ -310,6 +310,97 @@ async fn linked_host_answers_cors_only_for_origins_its_links_vouch_for() -> Resu
     Ok(())
 }
 
+/// Sends a JSON POST through B's real router with an `Origin` header and returns
+/// `(status, access-control-allow-origin, parsed body)`.
+async fn cors_post_json(
+    host: &Host,
+    path: &str,
+    origin: &str,
+    body: Value,
+) -> (u16, Option<String>, Value) {
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", host.port))
+        .header("origin", origin)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = cgear_server::http_ws::build_router(host.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let header = |name: &str| response.headers().get(name).map(|v| v.to_str().unwrap().to_owned());
+    assert_eq!(header("access-control-allow-credentials"), None, "credentials are never allowed");
+    let status = response.status().as_u16();
+    let allow_origin = header("access-control-allow-origin");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, allow_origin, json)
+}
+
+#[tokio::test]
+async fn direct_cross_origin_pairing_trusts_origin_while_session_is_active() -> Result<()> {
+    let dir_b = TempDir::new("cgear-pair-direct-cors");
+    let b = spawn_host(dir_b.path(), "Host B").await?;
+    let web_a = "http://host-a.test:7400";
+
+    // Before pairing, only POST /api/pairing/exchange (and its preflight) answers CORS;
+    // every other API route stays blocked for untrusted origins.
+    let (status, origin, headers) = cors_probe(&b, "OPTIONS", "/api/pairing/exchange", web_a).await;
+    assert_eq!((status, origin.as_deref()), (204, Some(web_a)));
+    assert_eq!(headers.as_deref(), Some("content-type, accept"));
+    assert_eq!(cors_probe(&b, "OPTIONS", "/api/environment", web_a).await.1, None);
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", web_a).await.1, None);
+
+    // A rejected pairing attempt returns CORS so the UI can show the error,
+    // but must never add the origin to trusted_web_origins.
+    let (bad_status, bad_origin, _) = cors_post_json(
+        &b,
+        "/api/pairing/exchange",
+        web_a,
+        json!({ "code": "0000-0000-0000-0000", "deviceLabel": "c-gear (web)" }),
+    )
+    .await;
+    assert_eq!(bad_status, 401);
+    assert_eq!(bad_origin.as_deref(), Some(web_a));
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", web_a).await.1, None);
+
+    // Pairing with a valid invite code records web_a against the new session.
+    let invite = {
+        let mut db = b.state.orchestrator.db().lock().expect("db lock");
+        create_invite(&mut db, Some("web-a".to_owned()), default_scopes(), RuntimeMode::FullAccess, 600)?
+    };
+    let (paired_status, paired_origin, paired_body) = cors_post_json(
+        &b,
+        "/api/pairing/exchange",
+        web_a,
+        json!({ "code": invite.code, "deviceLabel": "c-gear (web)" }),
+    )
+    .await;
+    assert_eq!(paired_status, 200);
+    assert_eq!(paired_origin.as_deref(), Some(web_a));
+    let session_id = cgear_contracts::SessionId::from(
+        paired_body["sessionId"].as_str().expect("sessionId"),
+    );
+
+    // Immediately after pairing, web_a gets full /api/* CORS while other origins stay blocked.
+    let (status, origin, _) = cors_probe(&b, "GET", "/api/environment", web_a).await;
+    assert_eq!((status, origin.as_deref()), (200, Some(web_a)));
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", "http://host-a.test:7401").await.1, None);
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", "http://evil.test").await.1, None);
+
+    // Revoking the paired session ends CORS trust for web_a.
+    {
+        let mut db = b.state.orchestrator.db().lock().expect("db lock");
+        cgear_server::auth::revoke_session(&mut db, &session_id)?;
+    }
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", web_a).await.1, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn client_pairing_is_refused_without_full_access_policy_or_a_person() -> Result<()> {
     let (dir_a, dir_b, dir_c) = (
