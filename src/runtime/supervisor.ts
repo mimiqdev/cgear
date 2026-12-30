@@ -1289,15 +1289,13 @@ export class EnvironmentSupervisor {
       this.enterAuthError(error.message);
       return;
     }
-    if (error.code === "topic_no_bound_project") {
-      // Thread/project-level 409 from VCS/PR/branch subscriptions must not pollute
-      // the environment connection error slot shown in PairingDialog.
-      return;
-    }
-    this.store.lastError.set(error.message);
     if (shouldRefreshLinks) {
       void this.refreshPeerLinks(this.connectGeneration);
     }
+    // Non-auth, non-peer-relay RPC error frames (e.g. topic_no_bound_project,
+    // thread_not_found, validation errors) are scoped to a command or
+    // subscription and must not pollute store.lastError, which represents
+    // environment connection health in PairingDialog.
   }
 
   private rejectPendingCommands(error: Error): void {

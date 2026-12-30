@@ -3507,12 +3507,29 @@ export async function runScheduledTaskNow(
 export async function fetchAuthorizedSessions(
   baseUrl: string,
   token: string,
+  options?: { includeRevoked?: boolean },
 ): Promise<AuthorizedSessionInfo[]> {
+  const path = options?.includeRevoked ? "/api/sessions?includeRevoked=true" : "/api/sessions";
   const payload = await requestJson<unknown>(
-    joinUrl(baseUrl, "/api/sessions"),
+    joinUrl(baseUrl, path),
     getInit(token),
   );
   return expectArray<AuthorizedSessionInfo>(payload, "authorized sessions");
+}
+
+export async function purgeRevokedSessions(
+  baseUrl: string,
+  token: string,
+): Promise<{ deletedCount: number }> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/sessions/revoked"),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  const response = expectRecord<{ deletedCount?: unknown }>(payload, "session purge");
+  if (typeof response.deletedCount !== "number" || !Number.isFinite(response.deletedCount)) {
+    throw new Error("Invalid session purge response.");
+  }
+  return { deletedCount: response.deletedCount };
 }
 
 export async function revokeAuthorizedSession(

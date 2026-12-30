@@ -218,9 +218,15 @@ pub struct ScheduledTaskRecord {
 pub struct AuthorizedSessionInfo {
     pub session_id: SessionId,
     pub label: String,
+    #[serde(default)]
+    pub device_os: Option<String>,
+    #[serde(default)]
+    pub device_type: Option<String>,
     pub scopes: Vec<AuthScope>,
     pub max_runtime_mode: RuntimeMode,
     pub created_at: IsoDateTime,
+    #[serde(default)]
+    pub expires_at: Option<IsoDateTime>,
     pub last_seen_at: Option<IsoDateTime>,
     pub revoked_at: Option<IsoDateTime>,
 }

@@ -138,6 +138,14 @@ pub(crate) fn is_expired(expires_at: &str, now: &str) -> bool {
     }
 }
 
+pub(crate) fn is_session_active(
+    revoked_at: Option<&str>,
+    expires_at: Option<&str>,
+    now: &str,
+) -> bool {
+    revoked_at.is_none() && expires_at.is_none_or(|exp| !is_expired(exp, now))
+}
+
 /// Returns the positive duration remaining until `expires_at`, or `None` if already expired or unparseable.
 pub fn remaining_until_expiry(expires_at: &str) -> Option<Duration> {
     let exp = parse_iso(expires_at)?;
@@ -463,6 +471,42 @@ pub fn revoke_session(db: &Database, session_id: &SessionId) -> Result<bool, Aut
         params![now.as_str(), session_id.as_str()],
     )?;
     Ok(updated > 0)
+}
+
+/// Permanently deletes revoked and expired rows from `auth_sessions`.
+/// Returns the number of deleted rows.
+pub fn purge_revoked_sessions(db: &mut Database) -> Result<usize, AuthError> {
+    let now = IsoDateTime::now();
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let inactive_ids: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT session_id, expires_at, revoked_at FROM auth_sessions")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (session_id, expires_at, revoked_at) = row?;
+            if !is_session_active(revoked_at.as_deref(), expires_at.as_deref(), now.as_str()) {
+                ids.push(session_id);
+            }
+        }
+        ids
+    };
+    let mut deleted = 0usize;
+    for session_id in &inactive_ids {
+        deleted += tx.execute(
+            "DELETE FROM auth_sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(deleted)
 }
 
 pub fn list_sessions(db: &Database) -> Result<Vec<SessionInfo>, AuthError> {

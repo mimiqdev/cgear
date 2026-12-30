@@ -44,6 +44,7 @@ import {
   reviewThreadPullRequest,
   mergeThreadPullRequest,
   fetchVcsBranches,
+  purgeRevokedSessions,
   refreshProviderDescriptor,
   revokeAuthorizedSession,
   runScheduledTaskNow,
@@ -314,9 +315,12 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
   const session: AuthorizedSessionInfo = {
     sessionId: "sess 1",
     label: "Laptop",
+    deviceOs: "linux",
+    deviceType: "desktop",
     scopes: ["orchestration:read", "access:write"],
     maxRuntimeMode: "auto",
     createdAt: "2026-01-01T00:00:00Z",
+    expiresAt: "2026-02-01T00:00:00Z",
     lastSeenAt: null,
     revokedAt: null,
   };
@@ -368,6 +372,12 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
       return json({ ok: true });
     }
     if (url.endsWith("/api/sessions") && method === "GET") return json([session]);
+    if (url.endsWith("/api/sessions?includeRevoked=true") && method === "GET") {
+      return json([session, { ...session, sessionId: "sess 2", revokedAt: "2026-01-02T00:00:00Z" }]);
+    }
+    if (url.endsWith("/api/sessions/revoked") && method === "DELETE") {
+      return json({ deletedCount: 2 });
+    }
     if (url.endsWith("/api/sessions/sess%201") && method === "DELETE") return json({ ok: true });
     if (url.endsWith("/api/invites") && method === "POST") return json(invite);
     if (url.endsWith("/api/providers/pi%201/refresh") && method === "POST") {
@@ -506,9 +516,30 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
 
     const sessions = await fetchAuthorizedSessions(base, token);
     expect(sessions.length).toBe(1);
+    expect(sessions[0]?.deviceOs).toBe("linux");
+    expect(sessions[0]?.deviceType).toBe("desktop");
+    expect(sessions[0]?.expiresAt).toBe("2026-02-01T00:00:00Z");
     expect(last()).toEqual({
       url: "http://127.0.0.1:8080/api/sessions",
       method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const allSessions = await fetchAuthorizedSessions(base, token, { includeRevoked: true });
+    expect(allSessions.length).toBe(2);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions?includeRevoked=true",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const purged = await purgeRevokedSessions(base, token);
+    expect(purged).toEqual({ deletedCount: 2 });
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions/revoked",
+      method: "DELETE",
       auth: "Bearer tok-1",
       body: null,
     });
