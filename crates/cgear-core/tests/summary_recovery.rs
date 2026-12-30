@@ -103,7 +103,7 @@ impl Fixture {
                 title: "Topic".to_owned(),
                 brief_md: String::new(),
                 lead_thread_id: lead.clone(),
-                scratch_project_id: ProjectId::new("scratch"),
+                scratch_project_id: Some(ProjectId::new("scratch")),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

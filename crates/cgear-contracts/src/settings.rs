@@ -190,7 +190,8 @@ pub enum ScheduledThreadStrategy {
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledTaskRecord {
     pub id: String,
-    pub project_id: ProjectId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub thread_id: Option<ThreadId>,
     pub name: String,
     pub cron_expression: Option<String>,

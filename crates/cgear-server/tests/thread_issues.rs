@@ -237,7 +237,8 @@ async fn mcp_and_http_issue_lifecycle_and_guards() {
         .get_thread_shell(&thread_id)
         .unwrap()
         .unwrap()
-        .project_id;
+        .project_id
+        .expect("project_id");
 
     let scope = McpRunScope {
         parent_thread_id: thread_id.clone(),

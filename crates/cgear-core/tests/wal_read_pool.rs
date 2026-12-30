@@ -69,7 +69,7 @@ fn seed_thread(orch: &Orchestrator, project_id: &str, thread_id: &str, run_id: &
                         event: OrchestrationEvent::ThreadCreated {
                             thread: ThreadShell {
                                 id: tid.clone(),
-                                project_id: pid.clone(),
+                                project_id: Some(pid.clone()),
                                 title: "WAL concurrency thread".to_owned(),
                                 created_by: Actor::User,
                                 creation_source: CreationSource::Client,

@@ -344,7 +344,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                 tx,
                 &ThreadShell {
                     id: thread_id.clone(),
-                    project_id: proj_id,
+                    project_id: Some(proj_id),
                     title: "Active Run Thread".to_owned(),
                     created_by: Actor::User,
                     creation_source: CreationSource::Client,

@@ -153,13 +153,10 @@ impl OrchestratorMcpService {
                     .lock()
                     .map_err(|_| McpToolError::internal("database lock poisoned"))?;
                 let conn = db.connection();
-                let project = ProjectionStore::get_project_shell(conn, &target.project_id)
+                let project = ProjectionStore::resolve_effective_project(conn, &target)
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                     .ok_or_else(|| {
-                        McpToolError::not_found(format!(
-                            "Project `{}` for thread `{tid}` not found.",
-                            target.project_id
-                        ))
+                        McpToolError::invalid("Topic has no bound project. Bind a project first.")
                     })?;
                 if project.project_kind == ProjectKind::TopicScratch {
                     return Err(McpToolError::forbidden(
@@ -181,8 +178,18 @@ impl OrchestratorMcpService {
                 ensure_not_scratch_path(conn, &root)?;
                 root
             };
+            let target_project_id = match target.project_id.clone() {
+                Some(pid) => pid,
+                None => {
+                    let db = self.orchestrator.db().lock().expect("database mutex poisoned");
+                    ProjectionStore::resolve_effective_project_id(db.connection(), &target)
+                        .ok()
+                        .flatten()
+                        .expect("effective project resolved above")
+                }
+            };
             return Ok(ResolvedRepoTarget {
-                project_id: target.project_id,
+                project_id: target_project_id,
                 thread_id: Some(target.id),
                 root,
             });
@@ -213,7 +220,7 @@ impl OrchestratorMcpService {
                         "Project `{pid}` is not bound to this Topic."
                     )));
                 }
-            } else if pid != parent.project_id {
+            } else if Some(&pid) != parent.project_id.as_ref() {
                 return Err(McpToolError::forbidden(format!(
                     "Caller is not authorized to access project `{pid}`."
                 )));
@@ -272,10 +279,15 @@ impl OrchestratorMcpService {
             });
         }
 
-        let project = ProjectionStore::get_project_shell(conn, &parent.project_id)
+        let Some(parent_project_id) = parent.project_id.clone() else {
+            return Err(McpToolError::invalid(
+                "This Topic has no bound projects. Bind a project or pass `projectId` / `threadId`.",
+            ));
+        };
+        let project = ProjectionStore::get_project_shell(conn, &parent_project_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| {
-                McpToolError::not_found(format!("Project `{}` not found.", parent.project_id))
+                McpToolError::not_found(format!("Project `{parent_project_id}` not found."))
             })?;
         if project.project_kind == ProjectKind::TopicScratch {
             return Err(McpToolError::forbidden(
@@ -297,7 +309,7 @@ impl OrchestratorMcpService {
         }
         ensure_not_scratch_path(conn, &root)?;
         Ok(ResolvedRepoTarget {
-            project_id: parent.project_id,
+            project_id: parent_project_id,
             thread_id: Some(parent.id),
             root,
         })

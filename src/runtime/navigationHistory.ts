@@ -87,7 +87,7 @@ export type WorkspaceLocationStatus =
 export interface EnvironmentNavigationSnapshot {
   readonly shellReady: boolean;
   readonly projects: ReadonlyArray<{ readonly id: ProjectId }>;
-  readonly threads: ReadonlyArray<{ readonly id: ThreadId; readonly projectId: ProjectId }>;
+  readonly threads: ReadonlyArray<{ readonly id: ThreadId; readonly projectId: ProjectId | null }>;
 }
 
 export interface NavigationResolution {

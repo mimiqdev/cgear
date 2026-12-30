@@ -298,7 +298,7 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
             title: "Strict Topic".into(),
             brief_md: "Initial brief v1".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id,
+            scratch_project_id: Some(scratch_project_id),
             provider_instance_id: ProviderInstanceId::new("agy-advisory"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("agy-advisory"),
@@ -578,7 +578,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         title: "MCP Topic".into(),
         brief_md: "Brief for MCP".into(),
         lead_thread_id: lead_thread_id.clone(),
-        scratch_project_id: ProjectId::generate(),
+        scratch_project_id: Some(ProjectId::generate()),
         provider_instance_id: ProviderInstanceId::new("codex-enforced"),
         model_selection: ModelSelection {
             instance_id: ProviderInstanceId::new("codex-enforced"),
@@ -778,7 +778,7 @@ impl InterruptedSummary {
                 title: "Resummarize".into(),
                 brief_md: String::new(),
                 lead_thread_id: parent.clone(),
-                scratch_project_id: ProjectId::generate(),
+                scratch_project_id: Some(ProjectId::generate()),
                 provider_instance_id: ProviderInstanceId::new("codex-enforced"),
                 model_selection: model.clone(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -1161,7 +1161,7 @@ async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() 
             title: "Toggle Mode CWD".into(),
             brief_md: "Coordinate repo work.".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: scratch_project_id.clone(),
+            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("codex-enforced"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("codex-enforced"),
@@ -1189,11 +1189,7 @@ async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() 
         .unwrap();
     assert_eq!(create_rec.status, CommandReceiptStatus::Accepted);
 
-    let scratch_cwd = orch
-        .get_project_shell(&scratch_project_id)
-        .unwrap()
-        .unwrap()
-        .workspace_root;
+    let scratch_cwd = orch.topic_runtime_cwd(&topic_id).to_string_lossy().into_owned();
 
     let send_lead = |text: &str, instance: &str| {
         let orch = orch.clone();
@@ -1390,7 +1386,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
             title: "Full No Projects".into(),
             brief_md: "".into(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: scratch_project_id.clone(),
+            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("codex-full"),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("codex-full"),
@@ -1407,11 +1403,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
         .unwrap();
     assert_eq!(rec.status, CommandReceiptStatus::Accepted);
 
-    let scratch_cwd = orch
-        .get_project_shell(&scratch_project_id)
-        .unwrap()
-        .unwrap()
-        .workspace_root;
+    let scratch_cwd = orch.topic_runtime_cwd(&topic_id).to_string_lossy().into_owned();
     let run_id = RunId::generate();
     orch.dispatch(OrchestrationCommand::RunSendMessage {
         command_id: CommandId::generate(),
@@ -1570,7 +1562,7 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
             title: "Context MCP".into(),
             brief_md: "Private brief".into(),
             lead_thread_id: lead.clone(),
-            scratch_project_id: ProjectId::generate(),
+            scratch_project_id: Some(ProjectId::generate()),
             provider_instance_id: ProviderInstanceId::new("codex-enforced"),
             model_selection: model.clone(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,

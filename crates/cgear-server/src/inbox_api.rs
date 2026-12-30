@@ -392,11 +392,16 @@ pub(crate) async fn post_thread_pull_request_link(
         ));
     }
 
-    let root = state
-        .orchestrator
-        .get_project_shell(&thread.project_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .map(|project| project.workspace_root);
+    let root = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        ProjectionStore::resolve_effective_project(db.connection(), &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map(|project| project.workspace_root)
+    };
 
     let target = resolve_pull_request_target(
         root.as_deref().map(Path::new),

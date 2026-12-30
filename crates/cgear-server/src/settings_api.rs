@@ -1014,13 +1014,15 @@ pub(crate) async fn post_scheduled_task(
             let thread = ProjectionStore::get_thread_shell(conn, thread_id)
                 .map_err(storage_err)?
                 .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-            match &project_id {
-                Some(explicit) if explicit != &thread.project_id => {
+            let effective_pid = ProjectionStore::resolve_effective_project_id(conn, &thread)
+                .map_err(storage_err)?;
+            match (&project_id, effective_pid) {
+                (Some(explicit), Some(actual)) if explicit != &actual => {
                     return Err(ApiError::bad_request(format!(
                         "Thread {thread_id} does not belong to project {explicit}."
                     )));
                 }
-                None => project_id = Some(thread.project_id.clone()),
+                (None, Some(actual)) => project_id = Some(actual),
                 _ => {}
             }
         }
@@ -1035,8 +1037,11 @@ pub(crate) async fn post_scheduled_task(
             }
         }
     }
-    let project_id =
-        project_id.ok_or_else(|| ApiError::bad_request("Missing required `projectId`."))?;
+    if project_id.is_none() && thread_id.is_none() {
+        return Err(ApiError::bad_request(
+            "Missing required `projectId` (or `threadId` for a Topic Lead).",
+        ));
+    }
 
     let now = IsoDateTime::now();
     let next_run_at = run_at.clone().or_else(|| {
@@ -1114,7 +1119,7 @@ pub(crate) async fn put_scheduled_task(
                 "Project {project_id} not found."
             )));
         }
-        task.project_id = project_id;
+        task.project_id = Some(project_id);
     }
     if let Some(thread_value) = optional_string_field(obj, &["threadId", "thread_id"])? {
         match thread_value {
@@ -1127,9 +1132,12 @@ pub(crate) async fn put_scheduled_task(
                     .ok_or_else(|| {
                         ApiError::not_found(format!("Thread {thread_id} not found."))
                     })?;
-                if thread.project_id != task.project_id {
+                let effective_pid =
+                    ProjectionStore::resolve_effective_project_id(db.connection(), &thread)
+                        .map_err(storage_err)?;
+                if task.project_id.is_some() && effective_pid != task.project_id {
                     return Err(ApiError::bad_request(format!(
-                        "Thread {thread_id} does not belong to project {}.",
+                        "Thread {thread_id} does not belong to project {:?}.",
                         task.project_id
                     )));
                 }

@@ -136,7 +136,7 @@ impl TestHarness {
                 title: title.to_owned(),
                 brief_md: brief.to_owned(),
                 lead_thread_id: lead_thread_id.clone(),
-                scratch_project_id: scratch_project_id.clone(),
+                scratch_project_id: Some(scratch_project_id.clone()),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
                 lead_mode: TopicLeadMode::ReadOnly,
@@ -992,7 +992,7 @@ async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_
             title: tid.to_string(),
             brief_md: String::new(),
             lead_thread_id: lid,
-            scratch_project_id: sid,
+            scratch_project_id: Some(sid),
             provider_instance_id: ProviderInstanceId::new("enforced"),
             model_selection: model.clone(),
             lead_mode: mode,
@@ -1055,19 +1055,11 @@ async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_
     );
     assert!(b_open.runtime_policy.isolate_external_mcp);
     assert!(b_open.extra_mcp_servers.is_empty());
-    let b_scratch_id = orch
-        .get_topic_shell(&topic_b)
-        .unwrap()
-        .unwrap()
-        .scratch_project_id;
-    let expected_cwd = {
-        let db = orch.db().lock().unwrap();
-        ProjectionStore::get_project_shell(db.connection(), &b_scratch_id)
-            .unwrap()
-            .unwrap()
-            .workspace_root
-    };
-    assert_eq!(b_open.runtime_policy.cwd.as_deref(), Some(expected_cwd.as_str()));
+    let expected_cwd = orch.topic_runtime_cwd(&topic_b);
+    assert_eq!(
+        b_open.runtime_policy.cwd.as_deref(),
+        Some(expected_cwd.to_string_lossy().as_ref())
+    );
     worker.shutdown().await;
 }
 

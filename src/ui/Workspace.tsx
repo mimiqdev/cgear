@@ -54,6 +54,7 @@ import { CGearEdgeFragment, CGearHexField } from "./CGearHexField";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
+import { resolveTopicBoundProjectId } from "./topicUiLogic";
 import {
   computeTitleBarInsets,
   formatWindowTitle,
@@ -186,7 +187,7 @@ export function Workspace(props: WorkspaceProps) {
       page: "chat",
       topicView: "overview",
       environmentId,
-      projectId: topic.scratchProjectId,
+      projectId: resolveTopicBoundProjectId(topic),
       threadId: topic.leadThreadId,
     });
   };
@@ -649,7 +650,7 @@ export function Workspace(props: WorkspaceProps) {
         ? {
             topicView: "chat",
             environmentId: info.environmentId,
-            projectId: info.topic.scratchProjectId,
+            projectId: resolveTopicBoundProjectId(info.topic),
             threadId: info.topic.leadThreadId,
           }
         : { topicView: "chat" },

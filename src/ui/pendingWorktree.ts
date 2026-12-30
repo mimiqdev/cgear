@@ -119,6 +119,9 @@ export function buildDeferredWorktreeThreadCreateCommand(input: {
   pending: PendingWorktreeConfig;
 }): Extract<OrchestrationCommandInput, { type: "threadCreate" }> {
   const { thread, threadId, modelSelection, pending } = input;
+  if (thread.projectId === null) {
+    throw new Error("Cannot create a worktree for a thread without a bound project.");
+  }
   const baseCommand: Extract<OrchestrationCommandInput, { type: "threadCreate" }> = {
     type: "threadCreate",
     threadId,

@@ -1233,11 +1233,13 @@ pub async fn import_single_external_for_mcp(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Caller thread not found".to_owned())?;
     if let Some(ref requested_pid) = target.project_id
-        && requested_pid != &parent.project_id
+        && Some(requested_pid) != parent.project_id.as_ref()
     {
         return Err("External MCP import is restricted to the caller's project".to_owned());
     }
-    let project_id = parent.project_id;
+    let Some(project_id) = parent.project_id else {
+        return Err("Caller thread has no projectId; bind a project before importing.".to_owned());
+    };
     let project = {
         let db = orchestrator
             .db()

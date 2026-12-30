@@ -81,12 +81,15 @@ impl SetupRunner {
         let Some(workspace) = thread.workspace.filter(|w| w.root_path == path) else {
             return Ok(None);
         };
-        let Some(project) = ProjectionStore::get_project_shell(conn, &thread.project_id)?
+        let Some(project_id) = thread.project_id.as_ref() else {
+            return Ok(None);
+        };
+        let Some(project) = ProjectionStore::get_project_shell(conn, project_id)?
             .filter(|p| p.archived_at.is_none())
         else {
             return Ok(None);
         };
-        let settings = SettingsStore::get_project_scripts(conn, &thread.project_id)?;
+        let settings = SettingsStore::get_project_scripts(conn, project_id)?;
         ensure!(
             settings.revision == revision,
             "Project scripts changed before setup. Review and retry."
@@ -310,9 +313,12 @@ pub(crate) fn retry(
     let Some(ws) = thread.workspace.as_ref() else {
         return Ok(None);
     };
+    let Some(project_id) = thread.project_id.as_ref() else {
+        return Ok(None);
+    };
     if !setup_authorized(conn, &thread, ceiling)?
         || thread.active_run_id.is_some()
-        || SettingsStore::get_project_scripts(conn, &thread.project_id)?.revision
+        || SettingsStore::get_project_scripts(conn, project_id)?.revision
             != request.expected_revision
     {
         return Ok(None);

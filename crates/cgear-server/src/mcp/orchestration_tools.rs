@@ -501,7 +501,19 @@ impl OrchestratorMcpService {
             .map(|n| n as usize)
             .unwrap_or(20);
         let parent = self.parent_thread()?;
-        let project_id = parent.project_id.to_string();
+        let project_id = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::resolve_effective_project_id(db.connection(), &parent)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .ok_or_else(|| {
+                    McpToolError::invalid("Topic has no bound project. Bind a project first.")
+                })?
+                .to_string()
+        };
         if let Some(other) = requested_project
             && other.trim() != project_id
         {
@@ -875,7 +887,7 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            let title = ProjectionStore::get_project_shell(db.connection(), &local_thread.project_id)
+            let title = ProjectionStore::resolve_effective_project(db.connection(), &local_thread)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .map(|p| p.title);
             let env_id = ProjectionStore::get_or_init_environment_meta(

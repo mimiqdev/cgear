@@ -683,7 +683,7 @@ export interface ThreadNotificationObservation {
   readonly completionKey: string | null;
   readonly completedAtMs: number | null;
   readonly isUnread: boolean;
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly title: string;
   readonly archived: boolean;
   readonly isSubagent: boolean;
@@ -1047,7 +1047,7 @@ export function createThreadNotificationCoordinator(
     if (toasts().length > 0) toasts.set([]);
   };
 
-  const inScope = (environmentId: EnvironmentId, projectId: ProjectId) => {
+  const inScope = (environmentId: EnvironmentId, projectId: ProjectId | null) => {
     const scoped = latestSnapshotState.scopedProject;
     return (
       scoped === null ||

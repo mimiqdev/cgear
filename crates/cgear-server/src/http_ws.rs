@@ -995,7 +995,7 @@ async fn post_topic_starter_suggestions(
                     topic.lead_thread_id
                 ))
             })?;
-        if lead_thread.project_id != topic.scratch_project_id
+        if (lead_thread.project_id.is_some() && lead_thread.project_id != topic.scratch_project_id)
             || lead_thread.lineage.parent_thread_id.is_some()
         {
             return Err(ApiError::new(

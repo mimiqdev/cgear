@@ -257,7 +257,15 @@ export function BranchToolbar(props: BranchToolbarProps) {
     workspaceMenuOpen.set(false);
     const env = environmentId();
     const thread = activeThread();
-    if (env === null || thread === null || !canSwitchWorkspaceMode() || switchingWorkspace()) return;
+    if (
+      env === null ||
+      thread === null ||
+      thread.projectId === null ||
+      !canSwitchWorkspaceMode() ||
+      switchingWorkspace()
+    ) {
+      return;
+    }
     worktreeTargets.set([
       {
         environmentId: env,
@@ -299,6 +307,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (
       env === null ||
       thread === null ||
+      thread.projectId === null ||
       envStore === null ||
       !canSwitchWorkspaceMode() ||
       switchingWorkspace()

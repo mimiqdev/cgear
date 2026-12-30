@@ -2323,7 +2323,7 @@ async fn queued_run_without_explicit_model_follows_thread_update_across_reopen()
         "follows_thread_selection must survive SQLite reopen"
     );
     assert_eq!(pre.thread.model_selection, m2);
-    assert_eq!(pre.thread.project_id, project_id);
+    assert_eq!(pre.thread.project_id.as_ref(), Some(&project_id));
 
     // Promote via turn completion: queued run must start with m2 and thread must stay on m2.
     orch.ingest_provider_event(ProviderEvent::TurnSettled {

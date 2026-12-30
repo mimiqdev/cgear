@@ -52,7 +52,7 @@ impl Orchestrator {
         let mut result = (false, None);
         self.sink.write_internal_with(|tx| {
             let parent = ProjectionStore::get_thread_shell(tx, caller)?.context("caller not found")?;
-            anyhow::ensure!(parent.link_origin.is_none() && parent.project_id == input.project_id,
+            anyhow::ensure!(parent.link_origin.is_none() && parent.project_id.as_ref() == Some(&input.project_id),
                 "import requires the caller's local project");
             anyhow::ensure!(
                 parent.archived_at.is_none() && check_handoff_mutation_lock(&parent).is_none(),
@@ -71,7 +71,7 @@ impl Orchestrator {
             let message_id = TurnItemId::new(format!("{id}:continue"));
             let source = input.source;
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &id)? {
-                anyhow::ensure!(existing.project_id == input.project_id && existing.link_origin.is_none(), "import project or link mismatch");
+                anyhow::ensure!(existing.project_id.as_ref() == Some(&input.project_id) && existing.link_origin.is_none(), "import project or link mismatch");
                 let run: Option<String> = tx.query_row(
                     "SELECT continuation_run_id FROM thread_imports WHERE thread_id=?1 AND source_environment=?2 AND source_thread=?3 AND handoff_id=?4",
                     params![id.as_str(), source.environment_id, source.thread_id, source.handoff_id],

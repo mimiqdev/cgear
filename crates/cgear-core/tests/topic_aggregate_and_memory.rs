@@ -3,7 +3,7 @@ use std::time::Instant;
 use cgear_contracts::{
     Actor, AggregateKind, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
     DelegatedTaskRecord, DelegatedTaskWorkState, DelegatedWakePolicy, InteractionMode, IsoDateTime,
-    ModelSelection, OrchestrationCommand, ProjectId, ProjectKind, ProviderDriverKind,
+    ModelSelection, OrchestrationCommand, ProjectId, ProviderDriverKind,
     ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, SessionId, ShellStreamMessage,
     ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
     TopicLeadMode, TopicMemoryAuthor, TopicMemoryHistoryAction, TopicMemoryKind, TopicMemoryStatus,
@@ -93,7 +93,7 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
             title: "Alpha Launch".to_owned(),
             brief_md: "# Initial Brief".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: scratch_project_id.clone(),
+            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -117,19 +117,19 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     assert!(matches!(msg1, ShellStreamMessage::ThreadUpserted { ref thread, .. } if thread.id == lead_thread_id));
     assert!(matches!(msg2, ShellStreamMessage::TopicUpserted { ref topic, .. } if topic.id == topic_id));
 
-    // Dedicated scratch directory was created and Lead thread is permanently housed on it.
-    let scratch_proj = orch
-        .get_project_shell(&scratch_project_id)
-        .expect("get scratch")
-        .expect("scratch exists");
-    assert_eq!(scratch_proj.project_kind, ProjectKind::TopicScratch);
-    assert!(std::path::Path::new(&scratch_proj.workspace_root).is_dir());
+    // New Topics do not create a topic_scratch pseudo-project; Lead thread has project_id: None.
+    assert!(
+        orch.get_project_shell(&scratch_project_id)
+            .expect("get scratch")
+            .is_none(),
+        "TopicCreate must not create a topic_scratch project row"
+    );
 
     let lead_thread = orch
         .get_thread_shell(&lead_thread_id)
         .expect("get lead")
         .expect("lead exists");
-    assert_eq!(lead_thread.project_id, scratch_project_id);
+    assert_eq!(lead_thread.project_id, None);
     assert_eq!(lead_thread.session_epoch, 1);
 
     // Brief optimistic locking: stale revision rejected, matching revision accepted.
@@ -349,7 +349,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
             title: "Guard Topic".to_owned(),
             brief_md: String::new(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: scratch_project_id.clone(),
+            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -516,7 +516,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
             title: "Perf Topic".to_owned(),
             brief_md: String::new(),
             lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: scratch_project_id.clone(),
+            scratch_project_id: Some(scratch_project_id.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -574,7 +574,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                 tx,
                 &ThreadShell {
                     id: worker_thread_id.clone(),
-                    project_id: user_proj.clone(),
+                    project_id: Some(user_proj.clone()),
                     title: "Active Worker".to_owned(),
                     created_by: Actor::Agent,
                     creation_source: CreationSource::Mcp,
@@ -840,7 +840,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
                 title: "Bad ID".to_owned(),
                 brief_md: String::new(),
                 lead_thread_id: ThreadId::generate(),
-                scratch_project_id: ProjectId::generate(),
+                scratch_project_id: Some(ProjectId::generate()),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
                 lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -866,7 +866,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Iso 1".to_owned(),
             brief_md: String::new(),
             lead_thread_id: t1_lead.clone(),
-            scratch_project_id: t1_scratch.clone(),
+            scratch_project_id: Some(t1_scratch.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -893,7 +893,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Iso 2".to_owned(),
             brief_md: String::new(),
             lead_thread_id: ThreadId::new("thread_lead_iso_2"),
-            scratch_project_id: t2_scratch.clone(),
+            scratch_project_id: Some(t2_scratch.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -906,9 +906,27 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(r2.status, CommandReceiptStatus::Accepted);
 
-    let s1_root = orch.get_project_shell(&t1_scratch).unwrap().unwrap().workspace_root;
-    let s2_root = orch.get_project_shell(&t2_scratch).unwrap().unwrap().workspace_root;
-    assert_ne!(s1_root, s2_root);
+    assert!(orch.get_project_shell(&t1_scratch).unwrap().is_none());
+    assert!(orch.get_project_shell(&t2_scratch).unwrap().is_none());
+
+    // TopicCreate allocates distinct runtime cwd dirs without inserting topic_scratch rows.
+    let s1_runtime_cwd = orch.topic_runtime_cwd(&t1_id).to_string_lossy().into_owned();
+    let s2_runtime_cwd = orch.topic_runtime_cwd(&t2_id).to_string_lossy().into_owned();
+    assert_ne!(s1_runtime_cwd, s2_runtime_cwd);
+
+    // Legacy topic_scratch rows still enforce path exclusivity until PR 2 removes them.
+    let s1_root = tmp.path().join("legacy-scratch-1").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&s1_root).unwrap();
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO projects (id, title, workspace_root, project_kind, created_at, updated_at)
+                 VALUES (?1, 'Legacy Scratch', ?2, 'topic_scratch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![t1_scratch.as_str(), s1_root],
+            )
+            .unwrap();
+    }
 
     // 3. Ordinary ThreadCreate, ProjectUpdate, and overlapping ProjectCreate on scratch are rejected.
     let bad_thread = orch
@@ -1085,7 +1103,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             title: "Overlapped".to_owned(),
             brief_md: String::new(),
             lead_thread_id: ThreadId::generate(),
-            scratch_project_id: ProjectId::generate(),
+            scratch_project_id: Some(ProjectId::generate()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -1096,7 +1114,15 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         })
         .await
         .unwrap();
-    assert_eq!(overlap_topic.status, CommandReceiptStatus::Rejected);
+    assert_eq!(overlap_topic.status, CommandReceiptStatus::Accepted);
+    let overlap_proj_count: i64 = orch_overlap
+        .db()
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(overlap_proj_count, 1);
 
     // 5. offer_handoff on Topic Lead is rejected (cannot strand Topic with Released Lead).
     let lead_handoff = orch
@@ -1190,7 +1216,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
     assert_eq!(w_create.status, CommandReceiptStatus::Accepted);
     // Cross-project Topic delegation must resolve to the bound user project and never leak scratch path.
     let worker_shell = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
-    assert_ne!(worker_shell.project_id, t1_scratch);
+    assert_ne!(worker_shell.project_id.as_ref(), Some(&t1_scratch));
     let scratch_path_str = orch
         .effective_topic_scratch_root()
         .to_string_lossy()
@@ -1291,7 +1317,7 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                     tx,
                     &ThreadShell {
                         id: tid.clone(),
-                        project_id: user_proj.clone(),
+                        project_id: Some(user_proj.clone()),
                         title: tid.to_string(),
                         created_by: Actor::User,
                         creation_source: CreationSource::Client,
@@ -1601,7 +1627,7 @@ async fn topic_create_rejects_mismatched_lead_provider_and_model_selection() {
             title: "Mismatch Topic".to_owned(),
             brief_md: "Should be rejected cleanly.".to_owned(),
             lead_thread_id: ThreadId::new("thread_lead_mismatch"),
-            scratch_project_id: ProjectId::new("proj_scratch_mismatch"),
+            scratch_project_id: Some(ProjectId::new("proj_scratch_mismatch")),
             provider_instance_id: ProviderInstanceId::new("codex"),
             model_selection: test_model(), // instance_id = "pi"
             lead_mode: TopicLeadMode::ReadOnly,

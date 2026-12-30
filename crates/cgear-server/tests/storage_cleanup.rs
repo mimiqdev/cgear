@@ -237,7 +237,7 @@ fn seed_thread_and_run(
             tx,
             &ThreadShell {
                 id: tid.clone(),
-                project_id: pid,
+                project_id: Some(pid),
                 title: format!("Thread {thread_id}"),
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,

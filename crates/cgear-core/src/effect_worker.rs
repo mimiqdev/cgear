@@ -1922,13 +1922,16 @@ fn refresh_delegation_context(
         let Some(child) = ProjectionStore::get_thread_shell(tx, &task.child_thread_id)? else {
             return Ok(InternalWrite::default());
         };
+        let Some(child_project_id) = child.project_id.as_ref() else {
+            return Ok(InternalWrite::default());
+        };
         let stored = ProjectionStore::get_delegation_context(tx, task_id)?;
         let target = crate::delegation_context::ContextTarget {
             task_id,
             parent_thread_id: &task.parent_thread_id,
             parent_run_id: &task.parent_run_id,
             child_thread_id: &child.id,
-            project_id: &child.project_id,
+            project_id: child_project_id,
             context_policy: child.context_policy,
             run_id: Some(&run.id),
         };
@@ -2928,7 +2931,10 @@ async fn execute_effect(
                     let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
                         return Ok(EffectOutcome::StartSkipped);
                     };
-                    let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+                    let project = match thread.project_id.as_ref() {
+                        Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
+                        None => None,
+                    };
                     let custom_instructions = SettingsStore::get_server_settings(conn)
                         .ok()
                         .and_then(|s| s.custom_instructions);
@@ -3112,6 +3118,7 @@ async fn execute_effect(
                     }
                 }
 
+                let is_topic_lead = lead_topic_context.is_some();
                 let is_topic_scratch = project
                     .as_ref()
                     .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch);
@@ -3121,21 +3128,37 @@ async fn execute_effect(
                 let is_full_lead =
                     !is_read_only_lead
                         && requested_lead_mode == Some(cgear_contracts::TopicLeadMode::Full);
+                let runtime_topic_cwd = if is_topic_lead {
+                    lead_topic_context.as_ref().map(|(detail, _, _)| {
+                        let dir = orchestrator.topic_runtime_cwd(&detail.topic.id);
+                        let _ = crate::persistence::ensure_private_dir(&dir);
+                        dir.to_string_lossy().into_owned()
+                    })
+                } else {
+                    None
+                };
                 let cwd = if is_full_lead {
                     lead_topic_context
                         .as_ref()
                         .and_then(|(_, _, full_cwd)| full_cwd.clone())
+                        .or_else(|| {
+                            thread
+                                .workspace
+                                .as_ref()
+                                .map(|ws| ws.root_path.clone())
+                                .filter(|p| !p.trim().is_empty())
+                        })
+                        .or(runtime_topic_cwd)
+                } else if is_topic_lead {
+                    runtime_topic_cwd
                 } else {
-                    None
-                }
-                .or_else(|| {
                     thread
                         .workspace
                         .as_ref()
                         .map(|ws| ws.root_path.clone())
                         .filter(|p| !p.trim().is_empty())
-                })
-                .or_else(|| project.map(|p| p.workspace_root));
+                        .or_else(|| project.map(|p| p.workspace_root))
+                };
 
                 let policy = ProviderRuntimePolicy {
                     runtime_mode: run.runtime_mode,
@@ -3165,6 +3188,7 @@ async fn execute_effect(
                 };
 
                 if target_enabled
+                    && !is_topic_lead
                     && !is_topic_scratch
                     && let Some(ref root_path) = policy.cwd
                     && let Some(engine) = registry
@@ -4255,7 +4279,10 @@ async fn execute_effect(
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
                     return Ok(EffectOutcome::Completed);
                 };
-                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+                let project = match thread.project_id.as_ref() {
+                    Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
+                    None => None,
+                };
                 let existing = ProjectionStore::list_checkpoints(conn, thread_id)?
                     .into_iter()
                     .rev()

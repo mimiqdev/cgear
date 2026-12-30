@@ -156,9 +156,21 @@ impl OrchestratorMcpService {
         args: &Value,
     ) -> Result<(ThreadShell, cgear_contracts::ProjectShell), McpToolError> {
         let parent = self.parent_thread()?;
-        let project_id = optional_str(args, &["projectId", "project_id"])?
-            .map(ProjectId::new)
-            .unwrap_or_else(|| parent.project_id.clone());
+        let project_id = match optional_str(args, &["projectId", "project_id"])? {
+            Some(pid) => ProjectId::new(pid),
+            None => {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::resolve_effective_project_id(db.connection(), &parent)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        McpToolError::invalid("Topic has no bound project. Bind a project first.")
+                    })?
+            }
+        };
         let project = {
             let db = self
                 .orchestrator

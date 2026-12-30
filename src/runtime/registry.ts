@@ -4864,7 +4864,8 @@ export class ClientRegistry {
         const projectTitle =
           topic !== undefined &&
           (topic.projects?.length ?? 0) >= 2 &&
-          thread !== undefined
+          thread !== undefined &&
+          thread.projectId !== null
             ? projectsById.get(thread.projectId)
             : undefined;
         out.push({

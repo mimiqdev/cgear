@@ -32,7 +32,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import type { WorkspacePage } from "../runtime/navigationHistory";
-import { resolveTopicProjectsIndicator } from "./topicUiLogic";
+import { resolveTopicBoundProjectId, resolveTopicProjectsIndicator } from "./topicUiLogic";
 import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { resolveChevronRotateDeg } from "./iconMotion";
 import { UiIcon, UiIconButton } from "./icons";
@@ -854,7 +854,7 @@ export function ThreadRow(props: ThreadRowProps) {
     props.registry.navigate({
       page: "chat",
       environmentId: meta.environmentId,
-      projectId: meta.topic.scratchProjectId,
+      projectId: resolveTopicBoundProjectId(meta.topic),
       threadId: meta.topic.leadThreadId,
     });
     props.onOpenPage?.("chat");
@@ -867,7 +867,7 @@ export function ThreadRow(props: ThreadRowProps) {
       props.registry.navigate({
         page: "chat",
         environmentId: meta.environmentId,
-        projectId: meta.topic.scratchProjectId,
+        projectId: resolveTopicBoundProjectId(meta.topic),
         threadId: meta.topic.leadThreadId,
       });
       props.onOpenPage?.("chat");

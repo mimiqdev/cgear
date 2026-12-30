@@ -86,7 +86,8 @@ export function ScheduledTasksSettingsPanel(props: ScheduledTasksSettingsPanelPr
     return tasks.projects().find((project) => project.id === id)?.title ?? id;
   });
 
-  const projectTitleFor = (projectId: string): string => {
+  const projectTitleFor = (projectId: string | null): string => {
+    if (projectId === null) return "Topic";
     return tasks.projects().find((project) => project.id === projectId)?.title ?? projectId;
   };
 

@@ -1065,6 +1065,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     if (!s) return map;
     const projectsById = new Map(s.projects().map((p) => [p.id, p.title]));
     for (const t of s.threads()) {
+      if (t.projectId === null) continue;
       const title = projectsById.get(t.projectId);
       if (title !== undefined) {
         map.set(t.id, title);

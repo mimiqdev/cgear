@@ -741,7 +741,7 @@ mod tests {
             brief_md: brief_md.to_owned(),
             brief_revision: 1,
             lead_thread_id: ThreadId::new("thread_lead"),
-            scratch_project_id: ProjectId::new("proj_scratch"),
+            scratch_project_id: Some(ProjectId::new("proj_scratch")),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: RuntimeMode::FullAccess,

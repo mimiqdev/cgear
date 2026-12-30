@@ -319,7 +319,6 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     try {
       const topicId = generateClientId("topic");
       const leadThreadId = generateClientId("thread");
-      const scratchProjectId = generateClientId("proj");
       const validIds = new Set(userProjects().map((p) => p.id));
       const projectsPayload = selectedProjects()
         .filter((p) => p.environmentId === targetEnvId && validIds.has(p.projectId))
@@ -335,7 +334,6 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         title: cleanTitle,
         briefMd: briefMd().trim(),
         leadThreadId,
-        scratchProjectId,
         providerInstanceId: selection.providerInstanceId,
         modelSelection: selection.modelSelection,
         leadMode: leadMode(),
@@ -345,9 +343,13 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         projects: projectsPayload,
       });
       saveLastUsedLeadModel(targetEnvId, selection.modelSelection);
+      const effectiveProjectId =
+        projectsPayload.find((p) => p.isPrimary)?.projectId ??
+        projectsPayload[0]?.projectId ??
+        null;
       props.registry.selectEnvironmentProjectThread(
         targetEnvId,
-        scratchProjectId,
+        effectiveProjectId,
         leadThreadId,
       );
       toast.success(`Created Topic "${cleanTitle}"`);

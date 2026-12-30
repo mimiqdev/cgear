@@ -308,7 +308,7 @@ impl OrchestratorMcpService {
             )
             .map_err(|e| McpToolError::internal(e.to_string()))?
         };
-        if overlaps_scratch {
+        if overlaps_scratch || self.orchestrator.overlaps_topic_cwd_root(&dest.to_string_lossy()) {
             return Err(McpToolError::forbidden(
                 "Cannot clone a repository into a private topic scratch workspace.",
             ));
@@ -408,7 +408,7 @@ impl OrchestratorMcpService {
             ProjectionStore::has_topic_scratch_project_overlapping_path(db.connection(), &raw_root)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
-        if overlaps_scratch {
+        if overlaps_scratch || self.orchestrator.overlaps_topic_cwd_root(&raw_root) {
             return Err(McpToolError::forbidden(format!(
                 "workspaceRoot `{raw_root}` belongs to a private topic scratch workspace."
             )));
@@ -587,7 +587,7 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
             let count = threads
                 .into_iter()
-                .filter(|t| t.project_id == project_id)
+                .filter(|t| t.project_id.as_ref() == Some(&project_id))
                 .count();
             (project, count)
         };
@@ -663,7 +663,11 @@ impl OrchestratorMcpService {
                             ));
                         }
                     } else {
-                        parent.project_id.clone()
+                        parent.project_id.clone().ok_or_else(|| {
+                            McpToolError::invalid(
+                                "This Topic has no bound projects. Bind a project or pass `projectId`.",
+                            )
+                        })?
                     }
                 }
             };
@@ -688,7 +692,7 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
             let mut worktrees: Vec<Value> = Vec::new();
             for t in threads {
-                if t.project_id != project_id {
+                if t.project_id.as_ref() != Some(&project_id) {
                     continue;
                 }
                 if !self.is_thread_visible_to_caller(conn, &parent, &t)? {
@@ -747,7 +751,7 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::get_project_shell(db.connection(), &thread.project_id)
+            ProjectionStore::resolve_effective_project(db.connection(), &thread)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .map(|p| p.workspace_root)
         }
@@ -847,13 +851,25 @@ impl OrchestratorMcpService {
             let new_tid = ThreadId::generate();
             let title = optional_str(args, &["title"])?
                 .unwrap_or_else(|| format!("Handoff: {}", source.title));
+            let source_project_id = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::resolve_effective_project_id(db.connection(), &source)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        McpToolError::invalid("Topic has no bound project. Bind a project first.")
+                    })?
+            };
             let receipt = self
                 .orchestrator
                 .dispatch_with_ceiling(
                     OrchestrationCommand::ThreadCreate {
                         command_id: CommandId::generate(),
                         thread_id: new_tid.clone(),
-                        project_id: source.project_id.clone(),
+                        project_id: source_project_id,
                         title,
                         model_selection: source.model_selection.clone(),
                         runtime_mode: narrow_runtime_mode(

@@ -1429,7 +1429,8 @@ export function Sidebar(props: SidebarProps) {
         const key = threadIdentityKey(entry.environmentId, thread.id);
         if (!snoozedKeys.has(key)) continue;
         if (rawQuery !== "") {
-          const projectTitle = projectTitles.get(thread.projectId) ?? "";
+          const projectTitle =
+            thread.projectId !== null ? (projectTitles.get(thread.projectId) ?? "") : "";
           const matched =
             thread.title.toLowerCase().includes(rawQuery) ||
             (thread.latestMessagePreview ?? "").toLowerCase().includes(rawQuery) ||
@@ -1443,7 +1444,10 @@ export function Sidebar(props: SidebarProps) {
           environmentId: entry.environmentId,
           environmentName: entry.saved.displayName,
           projectId: thread.projectId,
-          scopeKey: projectIdentityKey(entry.environmentId, thread.projectId),
+          scopeKey:
+            thread.projectId !== null
+              ? projectIdentityKey(entry.environmentId, thread.projectId)
+              : `topic-thread:${entry.environmentId}:${thread.id}`,
           thread,
         });
       }

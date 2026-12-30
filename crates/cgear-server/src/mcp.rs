@@ -1957,13 +1957,10 @@ impl OrchestratorMcpService {
         {
             return Ok(root.to_owned());
         }
-        let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+        let project = ProjectionStore::resolve_effective_project(conn, &thread)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| {
-                McpToolError::not_found(format!(
-                    "Project {} for thread {thread_id} not found.",
-                    thread.project_id
-                ))
+                McpToolError::invalid("Topic has no bound project. Bind a project first.")
             })?;
         let root = project.workspace_root.trim();
         if root.is_empty() {
@@ -3992,7 +3989,7 @@ impl OrchestratorMcpService {
                 ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
                     .map_err(|e| McpToolError::internal(e.to_string()))?;
             let project_id = match requested_project {
-                Some(other) if other != parent.project_id.as_str() => {
+                Some(other) if Some(other.as_str()) != parent.project_id.as_ref().map(ProjectId::as_str) => {
                     if let Some(ref topic) = caller_topic {
                         if !topic
                             .projects
@@ -4010,13 +4007,24 @@ impl OrchestratorMcpService {
                         ));
                     }
                 }
-                _ => parent.project_id.to_string(),
+                Some(other) => other,
+                None => {
+                    if let Some(pid) = ProjectionStore::resolve_effective_project_id(conn, &parent)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?
+                    {
+                        pid.to_string()
+                    } else {
+                        return Err(McpToolError::invalid(
+                            "Topic has no bound project. Bind a project first.",
+                        ));
+                    }
+                }
             };
             let mut out = Vec::new();
             for thread in ProjectionStore::list_threads(conn, include_archived)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
             {
-                if thread.project_id.as_str() != project_id.as_str() {
+                if thread.project_id.as_ref().map(ProjectId::as_str) != Some(project_id.as_str()) {
                     continue;
                 }
                 if self.is_thread_visible_to_caller(conn, &parent, &thread)? {
@@ -4520,10 +4528,9 @@ impl OrchestratorMcpService {
             // Topic Lead can ONLY access its own authorized Topic Workers whose project is still bound.
             return Ok(
                 target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
-                    && topic
-                        .projects
-                        .iter()
-                        .any(|b| b.project_id == target.project_id),
+                    && target.project_id.as_ref().is_some_and(|pid| {
+                        topic.projects.iter().any(|b| &b.project_id == pid)
+                    }),
             );
         }
 
@@ -4654,11 +4661,9 @@ impl OrchestratorMcpService {
             first_target.expect("target exists when belongs_to_topic is true")
         };
 
-        if !topic
-            .projects
-            .iter()
-            .any(|b| b.project_id == target.project_id)
-        {
+        if !target.project_id.as_ref().is_some_and(|pid| {
+            topic.projects.iter().any(|b| &b.project_id == pid)
+        }) {
             return Err(McpToolError::forbidden(
                 "Target thread belongs to a project that is not bound to this Topic.",
             ));
@@ -4687,10 +4692,9 @@ impl OrchestratorMcpService {
             ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
             && target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
-            && topic
-                .projects
-                .iter()
-                .any(|b| b.project_id == target.project_id)
+            && target.project_id.as_ref().is_some_and(|pid| {
+                topic.projects.iter().any(|b| &b.project_id == pid)
+            })
         {
             return Ok(ProjectionStore::get_run(conn, &self.scope.parent_run_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?

@@ -24,6 +24,7 @@ import {
   type ScopedAttentionItem,
 } from "./needsYouLogic";
 import type { RemoteThreadViewState } from "./RemoteThreadView";
+import { resolveTopicBoundProjectId } from "./topicUiLogic";
 
 /** A linked host's thread shown read-only in the chat area, with the selection it was opened over. */
 export interface OpenRemoteThreadView {
@@ -144,21 +145,17 @@ export function createWorkspaceAttention(registry: ClientRegistry): WorkspaceAtt
     const projectId =
       targetThread?.projectId ??
       (entry.item.topicId !== undefined
-        ? store?.topics().find((t) => t.id === entry.item.topicId)?.scratchProjectId
-        : undefined);
+        ? resolveTopicBoundProjectId(store?.topics().find((t) => t.id === entry.item.topicId))
+        : null);
     const knownProjectId =
-      projectId ?? (registry.activeEnvironmentId() === targetEnvId ? registry.activeProjectId() : undefined);
-    registry.navigate(
-      knownProjectId !== undefined
-        ? {
-            page: "chat",
-            topicView: "chat",
-            environmentId: targetEnvId,
-            projectId: knownProjectId,
-            threadId: entry.item.threadId,
-          }
-        : { page: "chat", topicView: "chat" },
-    );
+      projectId ?? (registry.activeEnvironmentId() === targetEnvId ? registry.activeProjectId() : null);
+    registry.navigate({
+      page: "chat",
+      topicView: "chat",
+      environmentId: targetEnvId,
+      projectId: knownProjectId,
+      threadId: entry.item.threadId,
+    });
     focusAttentionRequest(entry, targetEnvId);
   }
 
@@ -208,7 +205,7 @@ export function createWorkspaceAttention(registry: ClientRegistry): WorkspaceAtt
       page: "chat",
       topicView: "chat",
       environmentId: ctx.environmentId,
-      projectId: ctx.topic.scratchProjectId,
+      projectId: resolveTopicBoundProjectId(ctx.topic),
       threadId: ctx.topic.leadThreadId,
     });
   }

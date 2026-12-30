@@ -232,7 +232,7 @@ interface TopicTreeNode {
 function synthesizeTopicLeadThread(topic: TopicShell): ThreadShell {
   return {
     id: topic.leadThreadId,
-    projectId: topic.scratchProjectId,
+    projectId: null,
     title: topic.title,
     createdBy: "user",
     creationSource: "client",
@@ -621,7 +621,7 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
   computeIncluded(leadNode, new Set());
   if (included.get(leadNode) !== true) return [];
 
-  const scopeKey = projectIdentityKey(environmentId, topic.scratchProjectId);
+  const scopeKey = `topic:${environmentId}:${topic.id}`;
   const results: TopicSectionItem[] = [];
   const walk = (node: TopicTreeNode, depth: number, visited: Set<ThreadId>): void => {
     if (visited.has(node.thread.id) || included.get(node) !== true) return;

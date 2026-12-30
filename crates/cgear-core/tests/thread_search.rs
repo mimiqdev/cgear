@@ -22,7 +22,7 @@ fn make_thread(id: &str, project_id: &str, title: &str, updated_at: &str) -> Thr
     let tid = ThreadId::new(id);
     ThreadShell {
         id: tid.clone(),
-        project_id: ProjectId::new(project_id),
+        project_id: Some(ProjectId::new(project_id)),
         title: title.to_owned(),
         created_by: Actor::User,
         creation_source: CreationSource::Client,
@@ -170,4 +170,44 @@ fn search_threads_matches_messages_and_titles_dedupes_filters_and_truncates() {
     // Empty query returns empty hits.
     let empty = ProjectionStore::search_threads(db.connection(), "   ", None, 30).expect("empty");
     assert!(empty.hits.is_empty());
+}
+
+#[test]
+fn search_finds_topic_lead_with_null_project_id() {
+    let mut db = Database::open_in_memory().expect("in-memory db");
+    db.transaction(|tx| {
+        let mut lead = make_thread("t_lead", "ignored", "Roadmap Lead", "2026-01-05T00:00:00Z");
+        lead.project_id = None;
+        ProjectionStore::upsert_thread(tx, &lead)?;
+        ProjectionStore::upsert_turn_item(
+            tx,
+            &TurnItem::UserMessage {
+                id: TurnItemId::new("i_lead"),
+                thread_id: ThreadId::new("t_lead"),
+                run_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                notification: None,
+                sender_thread_id: None,
+                text: "Check hyperionbeacon rollout notes".to_owned(),
+                attachments: Vec::new(),
+                created_at: IsoDateTime::new("2026-01-05T00:00:00Z"),
+            },
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("seed lead thread");
+
+    let by_title = ProjectionStore::search_threads(db.connection(), "Roadmap Lead", None, 10)
+        .expect("search by title");
+    assert_eq!(by_title.hits.len(), 1);
+    assert_eq!(by_title.hits[0].thread_id.as_str(), "t_lead");
+    assert_eq!(by_title.hits[0].project_id, None);
+
+    let by_msg = ProjectionStore::search_threads(db.connection(), "hyperionbeacon", None, 10)
+        .expect("search by message");
+    assert_eq!(by_msg.hits.len(), 1);
+    assert_eq!(by_msg.hits[0].thread_id.as_str(), "t_lead");
+    assert_eq!(by_msg.hits[0].project_id, None);
+    assert_eq!(by_msg.hits[0].item_id.as_ref().map(|id| id.as_str()), Some("i_lead"));
 }

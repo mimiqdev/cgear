@@ -194,7 +194,7 @@ impl OrchestratorMcpService {
                     ));
                 }
                 if let Some(raw_project) = requested_project
-                    && ProjectId::new(raw_project.trim()) != existing.project_id
+                    && Some(ProjectId::new(raw_project.trim())) != existing.project_id
                 {
                     return Err(McpToolError::forbidden(
                         "Cannot move a scheduled task to a different project.",
@@ -312,19 +312,19 @@ impl OrchestratorMcpService {
                             ));
                         }
                         let project_id = match requested_project {
-                            Some(raw) => ProjectId::new(raw.trim()),
+                            Some(raw) => Some(ProjectId::new(raw.trim())),
                             None => target.project_id.clone(),
                         };
                         if project_id != target.project_id {
                             return Err(McpToolError::invalid(format!(
-                                "Thread {tid} does not belong to project {project_id}."
+                                "Thread {tid} does not belong to project {project_id:?}."
                             )));
                         }
                         (project_id, Some(tid))
                     }
                     Some(None) => {
                         let project_id = match requested_project {
-                            Some(raw) => ProjectId::new(raw.trim()),
+                            Some(raw) => Some(ProjectId::new(raw.trim())),
                             None => current_thread.project_id.clone(),
                         };
                         if project_id != current_thread.project_id {
@@ -336,7 +336,7 @@ impl OrchestratorMcpService {
                     }
                     None => {
                         let project_id = match requested_project {
-                            Some(raw) => ProjectId::new(raw.trim()),
+                            Some(raw) => Some(ProjectId::new(raw.trim())),
                             None => current_thread.project_id.clone(),
                         };
                         if project_id != current_thread.project_id {
@@ -353,13 +353,15 @@ impl OrchestratorMcpService {
                     }
                 };
 
-                let project_exists = ProjectionStore::get_project_shell(conn, &project_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-                    .is_some();
-                if !project_exists {
-                    return Err(McpToolError::not_found(format!(
-                        "Project {project_id} not found."
-                    )));
+                if let Some(ref pid) = project_id {
+                    let project_exists = ProjectionStore::get_project_shell(conn, pid)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?
+                        .is_some();
+                    if !project_exists {
+                        return Err(McpToolError::not_found(format!(
+                            "Project {pid} not found."
+                        )));
+                    }
                 }
                 let run_at_iso = run_at.map(IsoDateTime::new);
                 let next_run_at = if enabled {
@@ -402,7 +404,7 @@ impl OrchestratorMcpService {
         let parent = self.parent_thread()?;
         let requested_project = optional_str(args, &["projectId", "project_id"])?;
         if let Some(other) = requested_project
-            && other.trim() != parent.project_id.as_str()
+            && Some(other.trim()) != parent.project_id.as_ref().map(ProjectId::as_str)
         {
             return Err(McpToolError::forbidden(
                 "Scheduled task list is restricted to the current project.",

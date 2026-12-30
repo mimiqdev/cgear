@@ -38,7 +38,7 @@ export interface UnifiedThreadEntry {
   readonly domId: string;
   readonly environmentId: EnvironmentId;
   readonly environmentName: string;
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly projectTitle: string;
   readonly scopeKey: string;
   readonly thread: ThreadShell;
@@ -265,11 +265,15 @@ export function partitionSidebarThreadSections(
     }
 
     for (const thread of env.threads) {
-      const scopeKey = projectIdentityKey(env.environmentId, thread.projectId);
+      const scopeKey =
+        thread.projectId !== null
+          ? projectIdentityKey(env.environmentId, thread.projectId)
+          : `topic-thread:${env.environmentId}:${thread.id}`;
       if (scopedProjectKey !== null && scopeKey !== scopedProjectKey) continue;
 
       const key = threadIdentityKey(env.environmentId, thread.id);
-      const projectTitle = projectTitles.get(thread.projectId) ?? "";
+      const projectTitle =
+        thread.projectId !== null ? (projectTitles.get(thread.projectId) ?? "") : "";
       const isSubagentChild = isSubagentChildThread(thread);
       const isCurrentlyActive = activeThreadKey !== null && key === activeThreadKey;
       const matchesQuery = matchesSearchQuery(thread, projectTitle, normalizedQuery);

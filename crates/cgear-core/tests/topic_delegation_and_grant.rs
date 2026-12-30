@@ -96,7 +96,7 @@ async fn create_topic(
             title: format!("Topic {topic_id}"),
             brief_md: "Test brief".to_owned(),
             lead_thread_id: lead_tid.clone(),
-            scratch_project_id: scratch_pid.clone(),
+            scratch_project_id: Some(scratch_pid.clone()),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
@@ -336,7 +336,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
         .unwrap();
     assert_eq!(ok.status, CommandReceiptStatus::Accepted);
     let worker = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
-    assert_eq!(worker.project_id, proj_b);
+    assert_eq!(worker.project_id.as_ref(), Some(&proj_b));
     assert_eq!(
         worker.workspace.as_ref().map(|w| w.root_path.as_str()),
         Some(dir.path().join("proj_repo_b").to_string_lossy().as_ref())
