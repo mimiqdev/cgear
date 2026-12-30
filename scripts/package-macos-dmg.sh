@@ -7,6 +7,7 @@ set -eu
 
 APP_PATH=""
 OUT_PATH=""
+ARCHIVE_PATH=""
 SIDECAR_PATH=""
 SIGN_IDENTITY=""
 VOLUME_NAME="C-Gear"
@@ -18,6 +19,8 @@ Usage: package-macos-dmg.sh --app <path/to/c-gear.app> --out <path/to/C-Gear.dmg
 Options:
   --app <path>          Path to the packaged macOS .app bundle (required)
   --out <path>          Output .dmg file path (required)
+  --archive <path>      Optional output .tar.gz update archive built from the same
+                        staged, sidecar-injected, signed .app bundle
   --sidecar <path>      Optional compiled cgear binary to copy to
                         <app>/Contents/Resources/nsh/assets/bin/cgear
   --sign <identity>     Optional macOS codesign identity (or "-" for ad-hoc)
@@ -42,6 +45,11 @@ while [ $# -gt 0 ]; do
     --out)
       [ $# -ge 2 ] || die "missing value for --out"
       OUT_PATH="$2"
+      shift 2
+      ;;
+    --archive)
+      [ $# -ge 2 ] || die "missing value for --archive"
+      ARCHIVE_PATH="$2"
       shift 2
       ;;
     --sidecar)
@@ -92,8 +100,12 @@ OUT_DIR="$(dirname "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cgear-dmg.XXXXXX")"
+ARCHIVE_TMP=""
 cleanup() {
   rm -rf "$STAGE_DIR"
+  if [ -n "$ARCHIVE_TMP" ] && [ -e "$ARCHIVE_TMP" ]; then
+    rm -f "$ARCHIVE_TMP"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -121,10 +133,23 @@ if [ -n "$SIDECAR_PATH" ]; then
       codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$SIDECAR_DEST"
       codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$SIGN_IDENTITY" "$STAGE_APP"
     fi
+    codesign --verify --strict "$SIDECAR_DEST" "$STAGE_APP"
     printf '[package-macos-dmg] Signed sidecar and app bundle with identity: %s\n' "$SIGN_IDENTITY"
   else
     printf 'warning: --sidecar injected without --sign; any existing bundle signature may be invalidated\n' >&2
   fi
+fi
+
+if [ -n "$ARCHIVE_PATH" ]; then
+  command -v tar >/dev/null 2>&1 || die "tar is required when --archive is specified"
+  ARCHIVE_DIR="$(dirname "$ARCHIVE_PATH")"
+  mkdir -p "$ARCHIVE_DIR"
+  ARCHIVE_TMP="${ARCHIVE_PATH}.tmp.$$"
+  rm -f "$ARCHIVE_TMP"
+  COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$ARCHIVE_TMP" "$APP_NAME"
+  mv -f "$ARCHIVE_TMP" "$ARCHIVE_PATH"
+  ARCHIVE_TMP=""
+  printf '[package-macos-dmg] Created update archive %s\n' "$ARCHIVE_PATH"
 fi
 
 ln -s /Applications "${STAGE_DIR}/Applications"

@@ -80,6 +80,7 @@ Assemble the distributable `.dmg` with an `/Applications` symlink (and optionall
 scripts/package-macos-dmg.sh \
   --app dist/macos/c-gear.app \
   --out dist/macos/C-Gear-0.1.0-universal.dmg \
+  --archive dist/macos/c-gear-0.1.0-macos-universal.tar.gz \
   --sidecar /path/to/cgear-universal \
   --sign "Developer ID Application: <Your Team Name> (<TEAM_ID>)"
 ```
@@ -113,7 +114,7 @@ See [`.github/workflows/release.yml`](../.github/workflows/release.yml) for the 
 4. `publish` — collects the Server tarballs, Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `.tar.gz`, generates `SHA256SUMS`, and publishes the GitHub Release.
 
 ### Optional Signing, Notarization & Updater Secrets
-Without secrets, the workflow still builds and publishes all Server tarballs, `SHA256SUMS`, `install.sh`, and an ad-hoc signed Mac `.dmg`. Adding these secrets upgrades macOS releases automatically:
+Without secrets, the workflow still builds and publishes all Server tarballs, `SHA256SUMS`, `install.sh`, and an ad-hoc signed Mac `.dmg`. The `web-bundle` and `macos-app` jobs install NSH from `https://nsh.dev/install.sh` (overridable via `NSH_INSTALL_URL` secret or repository variable). Adding these secrets upgrades macOS releases automatically:
 - `MACOS_SIGN_IDENTITY` — Developer ID Application signing identity for signed `.app`/sidecar bundles and update archives.
 - `MACOS_CERT_P12_BASE64` and `MACOS_CERT_PASSWORD` — base64-encoded `.p12` certificate and password for ephemeral runner keychain import.
 - `APPLE_NOTARY_KEY`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` (or `APPLE_ID`, `APPLE_ID_PASSWORD`, and `APPLE_TEAM_ID`) — Apple notarization credentials for `notarytool` + `stapler`.

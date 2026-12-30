@@ -124,8 +124,24 @@ else
   TARGET="linux-${ARCH}"
 fi
 
-if [ "$INSTALL_SYSTEMD" -eq 1 ] && [ "$OS" != "linux" ]; then
-  die "--systemd is only supported on Linux"
+NL='
+'
+validate_systemd_path() {
+  label="$1"
+  val="$2"
+  case "$val" in
+    *"$NL"*|*\"*|*%*)
+      die "${label} cannot contain newlines, '\"', or '%' when --systemd is enabled: ${val}"
+      ;;
+  esac
+}
+
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+  if [ "$OS" != "linux" ]; then
+    die "--systemd is only supported on Linux"
+  fi
+  validate_systemd_path "--bin-dir" "$BIN_DIR"
+  validate_systemd_path "--data-dir" "$DATA_DIR"
 fi
 
 # Determine SHA256 verification command (fail closed if unavailable).
@@ -173,11 +189,15 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cgear-install.XXXXXX")"
 WEB_TMP=""
 WEB_OLD=""
 BIN_TMP=""
+BIN_OLD=""
 
 cleanup() {
   rm -rf "$TMP_DIR"
   if [ -n "$BIN_TMP" ] && [ -e "$BIN_TMP" ]; then
     rm -f "$BIN_TMP"
+  fi
+  if [ -n "$BIN_OLD" ] && [ -e "$BIN_OLD" ]; then
+    rm -f "$BIN_OLD"
   fi
   if [ -n "$WEB_TMP" ] && [ -e "$WEB_TMP" ]; then
     rm -rf "$WEB_TMP"
@@ -285,36 +305,80 @@ fi
 mkdir -p "$BIN_DIR"
 mkdir -p "$DATA_DIR"
 
-# Atomically replace binary in BIN_DIR.
+# Stage both binary and Web UI before committing either swap so copy or
+# disk-full errors leave the existing binary and Web UI untouched.
 BIN_DEST="${BIN_DIR}/cgear"
 BIN_TMP="${BIN_DIR}/.cgear.tmp.$$"
+rm -f "$BIN_TMP"
 cp "$SRC_BIN" "$BIN_TMP"
 chmod 0755 "$BIN_TMP"
-mv -f "$BIN_TMP" "$BIN_DEST"
-BIN_TMP=""
-info "Installed binary to ${BIN_DEST}"
 
-# Atomically replace bundled Web UI in DATA_DIR/web when present.
 WEB_DEST="${DATA_DIR}/web"
 if [ -n "$SRC_WEB" ]; then
   WEB_TMP="${DATA_DIR}/.web.tmp.$$"
   rm -rf "$WEB_TMP"
   cp -R "$SRC_WEB" "$WEB_TMP"
+fi
+
+# Commit binary swap (retaining a backup for rollback if the Web UI swap fails).
+BIN_WAS_PRESENT=0
+if [ -e "$BIN_DEST" ] && [ -n "$SRC_WEB" ]; then
+  BIN_WAS_PRESENT=1
+  BIN_OLD="${BIN_DIR}/.cgear.old.$$"
+  rm -f "$BIN_OLD"
+  ln "$BIN_DEST" "$BIN_OLD" 2>/dev/null || cp -p "$BIN_DEST" "$BIN_OLD" || die "failed to back up existing binary at ${BIN_DEST}"
+fi
+mv -f "$BIN_TMP" "$BIN_DEST" || die "failed to move new binary into ${BIN_DEST}"
+BIN_TMP=""
+
+# Commit Web UI swap (rolling back the binary swap if it fails).
+if [ -n "$SRC_WEB" ]; then
   if [ -d "$WEB_DEST" ]; then
     WEB_OLD="${DATA_DIR}/.web.old.$$"
     rm -rf "$WEB_OLD"
-    mv "$WEB_DEST" "$WEB_OLD"
+    if ! mv "$WEB_DEST" "$WEB_OLD"; then
+      if [ "$BIN_WAS_PRESENT" -eq 1 ] && [ -n "$BIN_OLD" ] && [ -e "$BIN_OLD" ]; then
+        mv -f "$BIN_OLD" "$BIN_DEST" || true
+        BIN_OLD=""
+      else
+        rm -f "$BIN_DEST" || true
+      fi
+      die "failed to move existing Web UI aside at ${WEB_DEST}"
+    fi
     if ! mv "$WEB_TMP" "$WEB_DEST"; then
       mv "$WEB_OLD" "$WEB_DEST" || true
       WEB_OLD=""
+      if [ "$BIN_WAS_PRESENT" -eq 1 ] && [ -n "$BIN_OLD" ] && [ -e "$BIN_OLD" ]; then
+        mv -f "$BIN_OLD" "$BIN_DEST" || true
+        BIN_OLD=""
+      else
+        rm -f "$BIN_DEST" || true
+      fi
       die "failed to move new Web UI into ${WEB_DEST}"
     fi
     rm -rf "$WEB_OLD"
     WEB_OLD=""
   else
-    mv "$WEB_TMP" "$WEB_DEST"
+    if ! mv "$WEB_TMP" "$WEB_DEST"; then
+      if [ "$BIN_WAS_PRESENT" -eq 1 ] && [ -n "$BIN_OLD" ] && [ -e "$BIN_OLD" ]; then
+        mv -f "$BIN_OLD" "$BIN_DEST" || true
+        BIN_OLD=""
+      else
+        rm -f "$BIN_DEST" || true
+      fi
+      die "failed to move new Web UI into ${WEB_DEST}"
+    fi
   fi
   WEB_TMP=""
+fi
+
+if [ -n "$BIN_OLD" ] && [ -e "$BIN_OLD" ]; then
+  rm -f "$BIN_OLD"
+  BIN_OLD=""
+fi
+
+info "Installed binary to ${BIN_DEST}"
+if [ -n "$SRC_WEB" ]; then
   info "Installed Web UI to ${WEB_DEST}"
 else
   info "Archive did not include web/; server will run in API-only mode unless --web-dir is passed"

@@ -31,15 +31,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Verify NSH CLI
+      - name: Install NSH CLI
+        env:
+          NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
         run: |
           if ! command -v nsh >/dev/null 2>&1; then
-            echo "::error::nsh CLI is not installed on this runner. Install NSH ${NSH_VERSION} before packaging."
+            echo "Installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}..."
+            curl -fsSL "${NSH_INSTALL_URL}" | env NSH_VERSION="v${NSH_VERSION#v}" sh
+            export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+            printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v nsh >/dev/null 2>&1; then
+            echo "::error::nsh CLI is not on PATH after installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}."
             exit 1
           fi
           nsh --version
@@ -78,6 +88,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -138,6 +150,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -149,10 +163,18 @@ jobs:
           chmod 0755 assets/bin/cgear
           lipo -info assets/bin/cgear
 
-      - name: Verify NSH CLI
+      - name: Install NSH CLI
+        env:
+          NSH_INSTALL_URL: ${{ secrets.NSH_INSTALL_URL || vars.NSH_INSTALL_URL || 'https://nsh.dev/install.sh' }}
         run: |
           if ! command -v nsh >/dev/null 2>&1; then
-            echo "::error::nsh CLI is not installed on this runner. Install NSH ${NSH_VERSION} before packaging."
+            echo "Installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}..."
+            curl -fsSL "${NSH_INSTALL_URL}" | env NSH_VERSION="v${NSH_VERSION#v}" sh
+            export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+            printf '%s\n%s\n' "$HOME/.local/bin" "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v nsh >/dev/null 2>&1; then
+            echo "::error::nsh CLI is not on PATH after installing NSH ${NSH_VERSION} from ${NSH_INSTALL_URL}."
             exit 1
           fi
           nsh --version
@@ -200,19 +222,49 @@ jobs:
             exit 1
           fi
           APP_PATH="${APPS[0]}"
+          APP_NAME="$(basename "$APP_PATH")"
           DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-universal.dmg"
           SIDECAR_IN_APP="${APP_PATH}/Contents/Resources/nsh/assets/bin/cgear"
 
-          if [ -f "$SIDECAR_IN_APP" ]; then
-            chmod 0755 "$SIDECAR_IN_APP"
-            scripts/package-macos-dmg.sh --app "$APP_PATH" --out "$DMG_PATH"
+          EXISTING_ARCHIVES=(dist/macos/*.tar.gz)
+          ARCHIVE_PATH=""
+          if [ ${#EXISTING_ARCHIVES[@]} -gt 1 ]; then
+            echo "::error::Expected at most one .tar.gz update archive in dist/macos/, found ${#EXISTING_ARCHIVES[@]}."
+            exit 1
+          elif [ ${#EXISTING_ARCHIVES[@]} -eq 1 ]; then
+            ARCHIVE_PATH="${EXISTING_ARCHIVES[0]}"
+          elif [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            ARCHIVE_PATH="dist/macos/c-gear-${RELEASE_VERSION}-macos-universal.tar.gz"
+          fi
+
+          SIDECAR_ARGS=()
+          if [ -f "$SIDECAR_IN_APP" ] && [ -x "$SIDECAR_IN_APP" ]; then
+            if [ -n "$MACOS_SIGN_IDENTITY" ] && ! codesign --verify --strict "$SIDECAR_IN_APP" >/dev/null 2>&1; then
+              echo "::warning::Bundled sidecar signature check failed; re-injecting and re-signing sidecar."
+              SIDECAR_ARGS=(--sidecar assets/bin/cgear --sign "$SIGN_ARG")
+            fi
           else
-            echo "::warning::nsh package did not bundle assets/bin/cgear; injecting sidecar into DMG via package-macos-dmg.sh."
-            scripts/package-macos-dmg.sh \
-              --app "$APP_PATH" \
-              --out "$DMG_PATH" \
-              --sidecar assets/bin/cgear \
-              --sign "$SIGN_ARG"
+            echo "::warning::nsh package did not bundle executable assets/bin/cgear; injecting and signing sidecar."
+            SIDECAR_ARGS=(--sidecar assets/bin/cgear --sign "$SIGN_ARG")
+          fi
+
+          ARCHIVE_ARGS=()
+          if [ -n "$ARCHIVE_PATH" ]; then
+            ARCHIVE_ARGS=(--archive "$ARCHIVE_PATH")
+          fi
+
+          scripts/package-macos-dmg.sh \
+            --app "$APP_PATH" \
+            --out "$DMG_PATH" \
+            ${SIDECAR_ARGS[@]+"${SIDECAR_ARGS[@]}"} \
+            ${ARCHIVE_ARGS[@]+"${ARCHIVE_ARGS[@]}"}
+
+          if [ -n "$ARCHIVE_PATH" ]; then
+            tar -tzf "$ARCHIVE_PATH" | grep -Fq "${APP_NAME}/Contents/Resources/nsh/assets/bin/cgear" || {
+              echo "::error::Update archive ${ARCHIVE_PATH} is missing ${APP_NAME}/Contents/Resources/nsh/assets/bin/cgear."
+              exit 1
+            }
+            ls -lh "$ARCHIVE_PATH"
           fi
           ls -lh "$DMG_PATH"
 
@@ -314,6 +366,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
