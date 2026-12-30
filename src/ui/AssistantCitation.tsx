@@ -28,10 +28,8 @@ import {
 } from "./assistantCitations";
 import {
   CGEAR_DIALOG_DROP_SHADOW,
-  CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS,
   CGEAR_POPOVER_DROP_SHADOW,
   cgearChamferFrameStyles,
-  cgearChamferStyle,
 } from "./cgearTheme";
 import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { formatKeybindingLabel } from "./keybindings";
@@ -84,7 +82,6 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   const themeStyle = computed<ThemeStyle>(() => props.themeStyle ?? "clean");
   const isCGear = computed(() => themeStyle() === "cgear");
   const chamferFrame = computed(() => cgearChamferFrameStyles(themeStyle(), 7));
-  const primaryActionStyle = computed(() => cgearChamferStyle(themeStyle(), 3));
   const popoverWidth = computed(() => Math.max(260, Math.min(340, windowSize().width - 16)));
   const dialogMaxWidth = computed(() => Math.max(260, Math.min(512, windowSize().width - 16)));
 
@@ -395,15 +392,8 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
                 disabled={!validation().valid}
                 onPress={saveComment}
                 class={
-                  isCGear()
-                    ? props.onSaveAndSend !== undefined && validation().valid
-                      ? "rounded-[2px] border-border/85 bg-transparent shadow-none hover:bg-accent/70 dark:bg-transparent dark:hover:bg-accent/60"
-                      : `rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
-                    : undefined
-                }
-                style={
-                  isCGear() && !(props.onSaveAndSend !== undefined && validation().valid)
-                    ? primaryActionStyle()
+                  isCGear() && props.onSaveAndSend !== undefined && validation().valid
+                    ? "rounded-[2px] border-border/85 bg-transparent shadow-none hover:bg-accent/70 dark:bg-transparent dark:hover:bg-accent/60"
                     : undefined
                 }
                 testID="citation-comment-save"
@@ -414,12 +404,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
                   size="xs"
                   label="Send"
                   onPress={saveAndSendComment}
-                  class={
-                    isCGear()
-                      ? `rounded-none px-2.5 ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
-                      : undefined
-                  }
-                  style={isCGear() ? primaryActionStyle() : undefined}
+                  class="px-2.5"
                   testID="citation-comment-send"
                 />
               </If>
