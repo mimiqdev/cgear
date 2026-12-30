@@ -25,7 +25,7 @@ import type { ClientRegistry } from "../runtime";
 import {
   assistantCitationChipLabel,
   extractAssistantCitationPreview,
-  formatAssistantCitationsForPrompt,
+  joinLeadingAssistantCitations,
   splitLeadingAssistantCitations,
 } from "./assistantCitations";
 import { classifyMediaKind, mediaKindIconName } from "./attachmentMedia";
@@ -279,7 +279,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                       const updateBody = (nextValue: string) => {
                         const current = splitEdit();
                         const combined = current.canEditBodySeparately
-                          ? formatAssistantCitationsForPrompt(current.citations, nextValue)
+                          ? joinLeadingAssistantCitations(current.rawPrefix, nextValue)
                           : nextValue;
                         props.queue.updateEditingQueuedText(entry().run.id, combined);
                       };

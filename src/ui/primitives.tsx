@@ -13,6 +13,7 @@ import {
   FieldDescription,
   FieldLabel,
   Input,
+  Select,
   Switch,
   Textarea,
   Tooltip,
@@ -749,9 +750,11 @@ const UI_SELECT_ITEM_CLASS =
   "group relative flex-row w-full cursor-default items-center justify-between gap-2 rounded-sm py-1.5 px-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
 
 /**
- * Form-density Select matching `nsh-shadcn` `Select` (`h-9`/`h-8`, `text-sm`, bordered),
- * adding C-Gear's unified 45° top-left + bottom-right open-notch chamfer (`c = 5px`)
- * on the trigger while keeping Clean theme rounded-md unchanged.
+ * Form-density Select matching `nsh-shadcn` `Select` (`h-9`/`h-8`, `text-sm`, bordered).
+ * In Clean theme, renders `nsh-shadcn`'s `<Select>` directly (preserving default shadow,
+ * menu min-width, icon size, animation, and responsive sheet presentation on mobile).
+ * In C-Gear theme, uses a custom trigger with the unified 45° top-left + bottom-right
+ * open-notch chamfer (`c = 5px`).
  */
 export function UiSelect(props: UiSelectProps) {
   const ownValue = signal<string | null>(props.defaultValue ?? null);
@@ -771,9 +774,8 @@ export function UiSelect(props: UiSelectProps) {
     props.size === "sm" ? "h-8 gap-1.5 px-2.5 text-sm" : "h-9 gap-2 px-3 text-sm";
   const triggerClass = () =>
     [
-      "flex-row items-center justify-between border bg-transparent shadow-none outline-none transition",
+      "flex-row items-center justify-between rounded-none border bg-transparent shadow-none outline-none transition",
       "dark:bg-input/30 dark:hover:bg-input/50",
-      isCGear() ? "rounded-none" : "rounded-md",
       props.invalid === true ? "border-destructive" : "border-input",
       "focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40",
       "disabled:opacity-50",
@@ -788,63 +790,87 @@ export function UiSelect(props: UiSelectProps) {
       : UI_SELECT_POPUP_BASE;
 
   return (
-    <BaseSelect
-      items={[...(props.items ?? [])]}
-      {...(props.value !== undefined ? { value: props.value } : {})}
-      defaultValue={props.defaultValue ?? null}
-      placeholder={props.placeholder ?? null}
-      disabled={props.disabled === true}
-      accessibilityLabel={props.accessibilityLabel ?? null}
-      testID={props.testID}
-      presentation="popover"
-      placement="bottom"
-      align="start"
-      offset={4}
-      popupClass={popupClass()}
-      listClass="p-1"
-      groupClass={COMPACT_SELECT_GROUP_CLASS}
-      itemClass={UI_SELECT_ITEM_CLASS}
-      onOpenChange={props.onOpenChange}
-      renderItem={(entry: SelectEntry) => (
-        <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
-          <Text class="min-w-0 flex-1 truncate text-sm text-popover-foreground">
-            {entry.title}
-          </Text>
-          <UiIcon
-            name="check"
-            class="size-3.5 shrink-0 tint-muted-foreground opacity-0 group-selected:opacity-100"
-          />
-        </View>
-      )}
-      trigger={
-        <View
-          class={triggerClass()}
-          style={cgearChamferFrameStyles(effectiveThemeStyle(), 5).outer}
-          onMouseEnter={triggerHover.onMouseEnter}
-          onMouseLeave={triggerHover.onMouseLeave}
-        >
-          <IconHoverScope hover={triggerHover.hovered}>
-            <Text
-              class="min-w-0 flex-1 truncate text-sm"
-              classList={{
-                "text-muted-foreground": selectedTitle() === null,
-                "text-foreground": selectedTitle() !== null,
-              }}
-            >
-              {selectedTitle() ?? props.placeholder ?? ""}
+    <If
+      when={isCGear()}
+      else={
+        <Select
+          items={props.items ? [...props.items] : undefined}
+          {...(props.value !== undefined ? { value: props.value } : {})}
+          defaultValue={props.value === undefined ? ownValue() : props.defaultValue}
+          placeholder={props.placeholder}
+          size={props.size}
+          disabled={props.disabled}
+          invalid={props.invalid}
+          accessibilityLabel={props.accessibilityLabel}
+          testID={props.testID}
+          class={props.class}
+          contentClass={props.contentClass}
+          onValueChange={(event) => {
+            if (props.value === undefined) ownValue.set(event.value);
+            props.onValueChange?.(event);
+          }}
+          onOpenChange={props.onOpenChange}
+        />
+      }
+    >
+      <BaseSelect
+        items={[...(props.items ?? [])]}
+        {...(props.value !== undefined ? { value: props.value } : {})}
+        defaultValue={props.value === undefined ? ownValue() : (props.defaultValue ?? null)}
+        placeholder={props.placeholder ?? null}
+        disabled={props.disabled === true}
+        accessibilityLabel={props.accessibilityLabel ?? null}
+        testID={props.testID}
+        presentation="popover"
+        placement="bottom"
+        align="start"
+        offset={4}
+        popupClass={popupClass()}
+        listClass="p-1"
+        groupClass={COMPACT_SELECT_GROUP_CLASS}
+        itemClass={UI_SELECT_ITEM_CLASS}
+        onOpenChange={props.onOpenChange}
+        renderItem={(entry: SelectEntry) => (
+          <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+            <Text class="min-w-0 flex-1 truncate text-sm text-popover-foreground">
+              {entry.title}
             </Text>
             <UiIcon
-              name="chevronDown"
-              class="size-3.5 shrink-0 tint-muted-foreground opacity-65"
+              name="check"
+              class="size-3.5 shrink-0 tint-muted-foreground opacity-0 group-selected:opacity-100"
             />
-          </IconHoverScope>
-        </View>
-      }
-      onChange={({ value }) => {
-        if (props.value === undefined) ownValue.set(value);
-        props.onValueChange?.({ value });
-      }}
-    />
+          </View>
+        )}
+        trigger={
+          <View
+            class={triggerClass()}
+            style={cgearChamferFrameStyles("cgear", 5).outer}
+            onMouseEnter={triggerHover.onMouseEnter}
+            onMouseLeave={triggerHover.onMouseLeave}
+          >
+            <IconHoverScope hover={triggerHover.hovered}>
+              <Text
+                class="min-w-0 flex-1 truncate text-sm"
+                classList={{
+                  "text-muted-foreground": selectedTitle() === null,
+                  "text-foreground": selectedTitle() !== null,
+                }}
+              >
+                {selectedTitle() ?? props.placeholder ?? ""}
+              </Text>
+              <UiIcon
+                name="chevronDown"
+                class="size-3.5 shrink-0 tint-muted-foreground opacity-65"
+              />
+            </IconHoverScope>
+          </View>
+        }
+        onChange={({ value }) => {
+          if (props.value === undefined) ownValue.set(value);
+          props.onValueChange?.({ value });
+        }}
+      />
+    </If>
   );
 }
 

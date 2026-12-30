@@ -9,6 +9,7 @@ import {
   findExactCitationUtf16Range,
   formatAssistantCitationsForPrompt,
   formatPromptPreviewWithCitations,
+  joinLeadingAssistantCitations,
   serializeAssistantCitation,
   splitLeadingAssistantCitations,
   splitTextWithAssistantCitations,
@@ -223,13 +224,13 @@ test("splitLeadingAssistantCitations preserves leading citations cleanly across 
   expect(split.body).toBe("Original body");
 
   // Reconstructing after editing the body preserves both serialized citation links verbatim.
-  const rebuilt = formatAssistantCitationsForPrompt(split.citations, "Updated body");
+  const rebuilt = joinLeadingAssistantCitations(split.rawPrefix, "Updated body");
   expect(rebuilt).toBe(
     `${serializeAssistantCitation(first)}\n\n${serializeAssistantCitation(second)}\n\nUpdated body`,
   );
 
   // Clearing body text preserves the serialized citations rather than dropping them.
-  const keptOnly = formatAssistantCitationsForPrompt(split.citations, "");
+  const keptOnly = joinLeadingAssistantCitations(split.rawPrefix, "");
   expect(keptOnly).toBe(`${serializeAssistantCitation(first)}\n\n${serializeAssistantCitation(second)}`);
 
   // Mid-text citations fall back to raw editing so citation ordering is never altered.
@@ -237,5 +238,52 @@ test("splitLeadingAssistantCitations preserves leading citations cleanly across 
   const inlineSplit = splitLeadingAssistantCitations(inline);
   expect(inlineSplit.canEditBodySeparately).toBe(false);
   expect(inlineSplit.citations).toEqual([]);
+  expect(inlineSplit.rawPrefix).toBe("");
   expect(inlineSplit.body).toBe(inline);
+});
+
+test("splitLeadingAssistantCitations preserves duplicate leading citations and exact separators", () => {
+  const source = "Repeated quote target.";
+  const first = makeCitation("msg-1", source, 0, 8, "Note A");
+  const firstLink = serializeAssistantCitation(first);
+  const duplicated = `${firstLink}\n${firstLink}\nOriginal body`;
+
+  const split = splitLeadingAssistantCitations(duplicated);
+  expect(split.canEditBodySeparately).toBe(true);
+  expect(split.citations.length).toBe(2);
+  expect(split.rawPrefix).toBe(`${firstLink}\n${firstLink}\n`);
+  expect(split.body).toBe("Original body");
+
+  // Editing the body preserves both identical citations and their original separator verbatim.
+  expect(joinLeadingAssistantCitations(split.rawPrefix, "Edited body")).toBe(
+    `${firstLink}\n${firstLink}\nEdited body`,
+  );
+  // Clearing the body trims only the trailing separator and keeps both citations.
+  expect(joinLeadingAssistantCitations(split.rawPrefix, "")).toBe(`${firstLink}\n${firstLink}`);
+  // Typing a body onto a citation-only message inserts a separator so the link stays valid.
+  expect(joinLeadingAssistantCitations(firstLink, "Follow up")).toBe(`${firstLink}\n\nFollow up`);
+});
+
+test("collectAssistantCitations and splitLeadingAssistantCitations do not swallow unclosed brackets", () => {
+  const source = "Quoted snippet here.";
+  const valid = makeCitation("msg-9", source, 0, 6);
+  const link = serializeAssistantCitation(valid);
+
+  const multilineUnclosed = `[TODO\n${link}\n\nCheck this`;
+  const collected = collectAssistantCitations(multilineUnclosed);
+  expect(collected.length).toBe(1);
+  expect(collected[0]?.source).toBe(link);
+  expect(collected[0]?.start).toBe("[TODO\n".length);
+
+  const split = splitLeadingAssistantCitations(multilineUnclosed);
+  expect(split.canEditBodySeparately).toBe(false);
+  expect(split.citations).toEqual([]);
+  expect(split.rawPrefix).toBe("");
+  expect(split.body).toBe(multilineUnclosed);
+
+  const sameLineUnclosed = `[TODO ${link}`;
+  const sameLineCollected = collectAssistantCitations(sameLineUnclosed);
+  expect(sameLineCollected.length).toBe(1);
+  expect(sameLineCollected[0]?.source).toBe(link);
+  expect(splitLeadingAssistantCitations(sameLineUnclosed).canEditBodySeparately).toBe(false);
 });

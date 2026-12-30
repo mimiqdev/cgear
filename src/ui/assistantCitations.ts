@@ -781,7 +781,7 @@ function isInsideRanges(offset: number, ranges: readonly { start: number; end: n
   return false;
 }
 
-const CITATION_LINK_PATTERN = /\[[^\]]*\]\((cgear-citation:\/\/v1\/[^\s)]+)\)/g;
+const CITATION_LINK_PATTERN = /\[[^\[\]\r\n]+\]\((cgear-citation:\/\/v1\/[^\s)]+)\)/g;
 
 /**
  * Extracts serialized `[Assistant quote](cgear-citation://v1/...)` links from text,
@@ -1029,6 +1029,7 @@ export function formatPromptPreviewWithCitations(
 
 export interface SplitLeadingAssistantCitationsResult {
   readonly citations: readonly AssistantCitation[];
+  readonly rawPrefix: string;
   readonly body: string;
   readonly canEditBodySeparately: boolean;
 }
@@ -1036,7 +1037,8 @@ export interface SplitLeadingAssistantCitationsResult {
 /**
  * Separates purely leading serialized `[Assistant quote](cgear-citation://v1/...)` tokens
  * from the editable prompt body so inline editors can lock citations as chips and rebuild
- * the serialized prompt via `formatAssistantCitationsForPrompt(citations, body)`.
+ * the prompt verbatim via `joinLeadingAssistantCitations(rawPrefix, body)` without
+ * deduplicating or reordering citations.
  * When citations appear mid-text, returns `canEditBodySeparately: false` so callers edit
  * the full raw string without losing citation ordering.
  */
@@ -1045,21 +1047,35 @@ export function splitLeadingAssistantCitations(
 ): SplitLeadingAssistantCitationsResult {
   const collected = collectAssistantCitations(rawText);
   if (collected.length === 0) {
-    return { citations: [], body: rawText, canEditBodySeparately: false };
+    return { citations: [], rawPrefix: "", body: rawText, canEditBodySeparately: false };
   }
   let cursor = 0;
   const leading: AssistantCitation[] = [];
   for (const entry of collected) {
     if (rawText.slice(cursor, entry.start).trim() !== "") {
-      return { citations: [], body: rawText, canEditBodySeparately: false };
+      return { citations: [], rawPrefix: "", body: rawText, canEditBodySeparately: false };
     }
     leading.push(entry.citation);
     cursor = entry.end;
   }
-  const body = rawText.slice(cursor).replace(/^(?:[ \t]*\n+|[ \t]+)/, "");
+  const trailingMatch = /^(?:[ \t]*\n+|[ \t]+)/.exec(rawText.slice(cursor));
+  const prefixEnd = cursor + (trailingMatch ? trailingMatch[0].length : 0);
   return {
     citations: leading,
-    body,
+    rawPrefix: rawText.slice(0, prefixEnd),
+    body: rawText.slice(prefixEnd),
     canEditBodySeparately: true,
   };
+}
+
+/**
+ * Reconstructs a prompt from a verbatim `rawPrefix` returned by
+ * `splitLeadingAssistantCitations` and an edited body string. Trims trailing
+ * separator whitespace when `body` is empty so citation-only messages stay clean.
+ */
+export function joinLeadingAssistantCitations(rawPrefix: string, body: string): string {
+  if (rawPrefix === "") return body;
+  if (body === "") return rawPrefix.trimEnd();
+  if (/\s$/.test(rawPrefix)) return `${rawPrefix}${body}`;
+  return `${rawPrefix}\n\n${body}`;
 }
