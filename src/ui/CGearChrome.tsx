@@ -27,7 +27,7 @@ import type { NotificationSettings, ThreadNotificationCoordinator } from "./thre
 import { ThreadNotificationsControl } from "./ThreadNotificationsControl";
 import { resolveContextWindowUsage } from "./tokenUsageFormat";
 
-const FRAME_INSET = 30;
+const FRAME_INSET = 16;
 const ROW_MIN_HEIGHT = 36;
 const METER_SEGMENTS = 12;
 const LCD_FONT = HUD_FONT_FAMILY;
@@ -53,30 +53,63 @@ export interface CGearFrameProps {
  * bottom row of readouts and hexagon buttons. With the Clean theme it draws nothing
  * around `children`; the tree stays the same so switching themes never remounts the workspace.
  */
+export const hasNativeWindowControls = (titleBar: TitleBarArea): boolean =>
+  titleBar.left > 0 || titleBar.right > 0;
+
+/**
+ * Resolves the outer bezel and 1px gradient-border wrapper styles for `CGearFrame`.
+ * Native desktop windows (macOS traffic lights / OS window controls) render flush with
+ * zero bezel, zero border, and no clipPath so they never fight OS corners or crowd controls.
+ * Frameless/web windows use a 6px bezel and 1px open-notch chamfered border on all 4 sides.
+ */
+export function resolveCGearFrameStyles(
+  active: boolean,
+  titleBar: TitleBarArea,
+  palette: CGearChromePalette,
+): {
+  outer: { backgroundColor: string; padding: number };
+  border: { padding: number; backgroundImage: string | undefined; clipPath: string };
+} {
+  const framed = active && !hasNativeWindowControls(titleBar);
+  return {
+    outer: {
+      backgroundColor: framed ? palette.bezel : "transparent",
+      padding: framed ? 6 : 0,
+    },
+    border: {
+      padding: framed ? 1 : 0,
+      backgroundImage: framed
+        ? `linear-gradient(160deg, ${palette.edgeLight}, ${palette.edgeBlue} 40%, ${palette.edgeLight} 75%, ${palette.edgeBlue})`
+        : undefined,
+      clipPath: framed ? windowChamferClipPath(FRAME_INSET, titleBar) : "none",
+    },
+  };
+}
+
+export function resolveCGearTopRowPadding(titleBar: TitleBarArea): {
+  paddingLeft: number;
+  paddingRight: number;
+} {
+  return {
+    paddingLeft: titleBar.left > 0 ? titleBar.left + 8 : FRAME_INSET + 8,
+    paddingRight: titleBar.right > 0 ? titleBar.right + 8 : 16,
+  };
+}
+
 export function CGearFrame(props: CGearFrameProps) {
   const active = computed(() => props.registry.themeStyle() === "cgear");
   const palette = computed(() => CGEAR_CHROME[colorScheme()]);
+  const frameStyles = computed(() => resolveCGearFrameStyles(active(), props.titleBar, palette()));
 
   return (
     <View
       testID="cgear-frame"
       class="relative flex-1 flex-col"
-      style={{
-        backgroundColor: active() ? palette().bezel : "transparent",
-        padding: active() ? 6 : 0,
-        paddingTop: 0,
-      }}
+      style={frameStyles().outer}
     >
       <View
         class="flex-1 flex-col"
-        style={{
-          padding: active() ? 1 : 0,
-          paddingTop: 0,
-          backgroundImage: active()
-            ? `linear-gradient(160deg, ${palette().edgeLight}, ${palette().edgeBlue} 40%, ${palette().edgeLight} 75%, ${palette().edgeBlue})`
-            : undefined,
-          clipPath: active() ? windowChamferClipPath(FRAME_INSET, props.titleBar) : "none",
-        }}
+        style={frameStyles().border}
       >
         <View class="flex-1 flex-col bg-background">
           <If when={active()}>
@@ -109,14 +142,12 @@ export function CGearFrame(props: CGearFrameProps) {
 
 /**
  * Cuts the top-left and bottom-right corners at 45 degrees (keeping top-right and bottom-left
- * crisp 90 degrees). The top-left corner stays square where desktop window controls occupy a
- * title bar inset on that side, since a cut would crowd them.
+ * crisp 90 degrees) for frameless/web windows. Native desktop windows with OS titlebar controls
+ * render flush with no chamfer clip so they never crowd window controls or fight OS corners.
  */
 export function windowChamferClipPath(inset: number, titleBar: TitleBarArea): string {
-  if (titleBar.left > 0) {
-    const c = `${Math.round(Math.max(0, inset) * 10) / 10}px`;
-    const far = `calc(100% - ${c})`;
-    return `polygon(0 0, 100% 0, 100% ${far}, ${far} 100%, 0 100%)`;
+  if (hasNativeWindowControls(titleBar)) {
+    return "none";
   }
   return chamferClipPath(inset);
 }
@@ -168,9 +199,8 @@ function CGearTopRow(props: {
       class="shrink-0 flex-row items-center gap-3"
       style={{
         height: height(),
-        // Clear of the window buttons, or of the cut corner where there are none.
-        paddingLeft: props.titleBar.left > 0 ? props.titleBar.left + 18 : FRAME_INSET + 10,
-        paddingRight: props.titleBar.right > 0 ? props.titleBar.right + 18 : FRAME_INSET + 10,
+        // Clear native window controls, or the top-left chamfer on frameless/web windows.
+        ...resolveCGearTopRowPadding(props.titleBar),
         backgroundColor: p().chrome,
         borderBottomWidth: 1,
         borderBottomColor: p().chromeLine,
