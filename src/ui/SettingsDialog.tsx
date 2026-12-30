@@ -7,7 +7,6 @@ import { Button as BaseButton, Dialog, Input as BaseInput, NumberInput } from "n
 import {
   Badge,
   CardContent,
-  Select,
   Separator,
   Spinner,
   Switch,
@@ -68,7 +67,7 @@ import {
   type AppearanceSaveKind,
 } from "./appearanceSettingsLogic";
 import { KeybindingsSettings } from "./KeybindingsSettings";
-import { CompactSelect, UiBadge, UiButton } from "./primitives";
+import { CompactSelect, UiBadge, UiButton, UiSelect } from "./primitives";
 import type { KeybindingsStore } from "./keybindings";
 import type { VimModeStore } from "./vimMode";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
@@ -407,7 +406,7 @@ function SettingsScopeNotice(props: {
           {props.message}
         </Text>
       </View>
-      <Select
+      <UiSelect
         items={props.items}
         value={props.value}
         size="sm"
@@ -1936,7 +1935,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     title="Theme"
                     description="Preview a mode live before applying. Persisted on this device only."
                     control={
-                      <Select
+                      <UiSelect
                         items={THEME_ITEMS}
                         value={currentTheme()}
                         onValueChange={({ value }) => {
@@ -1976,7 +1975,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     title="Style"
                     description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows and neon hexagons."
                     control={
-                      <Select
+                      <UiSelect
                         items={THEME_STYLE_ITEMS}
                         value={props.registry.themeStyle()}
                         onValueChange={({ value }) => {
@@ -2068,7 +2067,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Default runtime mode"
                         description={runtimeModeDescription(defaultRuntimeMode())}
                         control={
-                          <Select
+                          <UiSelect
                             items={RUNTIME_MODE_ITEMS}
                             value={defaultRuntimeMode()}
                             onValueChange={({ value }) => {
@@ -2093,7 +2092,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Default workspace mode"
                         description="Choose whether threads share the checkout or create an isolated git worktree."
                         control={
-                          <Select
+                          <UiSelect
                             items={WORKSPACE_MODE_ITEMS}
                             value={defaultWorkspaceMode()}
                             onValueChange={({ value }) => {
@@ -2240,7 +2239,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Auto-compact threshold"
                         description="Automatically compact idle threads once cumulative token usage crosses this threshold."
                         control={
-                          <Select
+                          <UiSelect
                             items={AUTO_COMPACT_ITEMS}
                             value={autoCompactValue(autoCompactThresholdTokens())}
                             onValueChange={({ value }) => {
@@ -2272,7 +2271,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Auto-compact idle window"
                         description="Wait this long after the latest completed turn before auto-compacting an idle thread."
                         control={
-                          <Select
+                          <UiSelect
                             items={AUTO_COMPACT_IDLE_ITEMS}
                             value={autoCompactIdleValue(autoCompactIdleMinutes())}
                             onValueChange={({ value }) => {

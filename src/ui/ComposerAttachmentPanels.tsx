@@ -23,6 +23,7 @@ import {
 import type { ChatAttachment } from "../contracts";
 import { classifyMediaKind, mediaKindIconName } from "./attachmentMedia";
 import { MAX_ATTACHMENT_BYTES, attachmentStatusLabel } from "./composerAttachments";
+import { cgearChamferFrameStyles, cgearChamferStyle } from "./cgearTheme";
 import {
   hasImagePreview,
   toAttachmentState,
@@ -43,13 +44,16 @@ export interface ComposerAttachPanelProps {
 }
 
 export function ComposerAttachPanel(props: ComposerAttachPanelProps) {
+  const themeStyle = () => (props.isCGear ? "cgear" : "clean");
+
   return (
     <If when={props.controller.attachPanelOpen()}>
       <Card
         testID="composer-attach-panel"
+        style={cgearChamferFrameStyles(themeStyle(), 8).outer}
         class={
           props.isCGear
-            ? "gap-2 rounded-[2px] border-border/85 bg-popover p-2.5 shadow-none"
+            ? "gap-2 rounded-none border border-border/85 bg-popover p-2.5 shadow-none"
             : "gap-2 rounded-xl border-border/80 bg-popover p-2.5 shadow-sm"
         }
       >
@@ -63,12 +67,34 @@ export function ComposerAttachPanel(props: ComposerAttachPanelProps) {
               }
             }}
           >
-            <TabsList class={COMPACT_TABS_LIST_CLASS} accessibilityLabel="Attachment source">
-              <TabsTrigger value="file" label="Workspace file" class={COMPACT_TABS_TRIGGER_CLASS} />
+            <TabsList
+              style={cgearChamferStyle(themeStyle(), 5)}
+              class={
+                props.isCGear
+                  ? COMPACT_TABS_LIST_CLASS.replace("rounded-md", "rounded-none")
+                  : COMPACT_TABS_LIST_CLASS
+              }
+              accessibilityLabel="Attachment source"
+            >
+              <TabsTrigger
+                value="file"
+                label="Workspace file"
+                style={cgearChamferStyle(themeStyle(), 4)}
+                class={
+                  props.isCGear
+                    ? COMPACT_TABS_TRIGGER_CLASS.replace("rounded-[5px]", "rounded-none")
+                    : COMPACT_TABS_TRIGGER_CLASS
+                }
+              />
               <TabsTrigger
                 value="image"
                 label="Image data URL / base64"
-                class={COMPACT_TABS_TRIGGER_CLASS}
+                style={cgearChamferStyle(themeStyle(), 4)}
+                class={
+                  props.isCGear
+                    ? COMPACT_TABS_TRIGGER_CLASS.replace("rounded-[5px]", "rounded-none")
+                    : COMPACT_TABS_TRIGGER_CLASS
+                }
               />
             </TabsList>
           </Tabs>

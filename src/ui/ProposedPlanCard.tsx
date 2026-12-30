@@ -1,3 +1,4 @@
+import type { Accessor } from "nsh";
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import {
@@ -18,6 +19,8 @@ import {
 } from "nsh-shadcn";
 
 import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
+import type { ThemeStyle } from "../runtime";
+import { activeThemeStyle, cgearChamferFrameStyles } from "./cgearTheme";
 import { UiIconButton, UiIcon, HoverCollapsibleTrigger } from "./icons";
 import { describeError, formatBytes } from "./logic";
 import type { HtmlPreviewRequest } from "./markdownExtensionsLogic";
@@ -60,6 +63,8 @@ export interface ProposedPlanCardProps {
   onReadFile?: (path: string) => Promise<FileContent>;
   onWriteFile?: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onSaveDialogOpenChange?: (open: boolean) => void;
+  /** Optional explicit theme style (defaults to mirrored app theme style). */
+  themeStyle?: Accessor<ThemeStyle>;
 }
 
 const MAX_CONFLICT_PREVIEW_CHARS = 1_200;
@@ -296,10 +301,18 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
     }
   };
 
+  const effectiveThemeStyle = () => props.themeStyle?.() ?? activeThemeStyle();
+  const isCGear = () => effectiveThemeStyle() === "cgear";
+
   return (
     <Card
       testID={`${prefix()}-card`}
-      class="my-1 gap-0 overflow-hidden rounded-xl border border-border/80 bg-card/70 py-0 shadow-xs"
+      style={cgearChamferFrameStyles(effectiveThemeStyle(), 8).outer}
+      class={
+        isCGear()
+          ? "my-1 gap-0 overflow-hidden rounded-none border border-border/80 bg-card/70 py-0 shadow-none"
+          : "my-1 gap-0 overflow-hidden rounded-xl border border-border/80 bg-card/70 py-0 shadow-xs"
+      }
     >
       <View class="flex-row flex-wrap items-center justify-between gap-2 bg-muted/25 px-3 py-2">
         <View class="min-w-0 flex-1 flex-row items-center gap-1.5">

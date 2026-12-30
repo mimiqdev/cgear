@@ -1,12 +1,16 @@
 import { expect, test } from "nsh/test";
 
 import {
+  assistantCitationChipLabel,
   assistantCitationContextSnippet,
   collectAssistantCitations,
   createAssistantCitationFromMessage,
+  extractAssistantCitationPreview,
   findExactCitationUtf16Range,
   formatAssistantCitationsForPrompt,
+  formatPromptPreviewWithCitations,
   serializeAssistantCitation,
+  splitLeadingAssistantCitations,
   splitTextWithAssistantCitations,
   withAssistantCitationComment,
 } from "./assistantCitations";
@@ -176,4 +180,62 @@ test("assistantCitationContextSnippet trims long CJK and ASCII context symmetric
   const emojiPrefix = "前缀🚀测试🔥内容 ";
   const emojiTrimmed = assistantCitationContextSnippet(emojiPrefix, "prefix", 10);
   expect(() => encodeURIComponent(emojiTrimmed)).not.toThrow();
+});
+
+test("queued/stashed citation preview helpers strip raw cgear-citation links and keep concise labels", () => {
+  const source = "我们可以在 PR 中顺便把这些缺角边框也统一起来。";
+  const commented = makeCitation("msg-10", source, 0, source.length, "顺手改完合并吧");
+  const uncommented = makeCitation("msg-11", "Second quoted snippet here", 0, 26);
+
+  const singlePrompt = `${serializeAssistantCitation(commented)}\n\n好的，开始吧`;
+  const singlePreview = extractAssistantCitationPreview(singlePrompt);
+  expect(singlePreview.citations.length).toBe(1);
+  expect(assistantCitationChipLabel(singlePreview.citations[0]!)).toBe("顺手改完合并吧");
+  expect(singlePreview.text).toBe("好的，开始吧");
+
+  const multiPrompt = `${serializeAssistantCitation(commented)}\n\n${serializeAssistantCitation(uncommented)}\n\n请一起处理`;
+  const multiPreview = extractAssistantCitationPreview(multiPrompt);
+  expect(multiPreview.citations.length).toBe(2);
+  expect(assistantCitationChipLabel(multiPreview.citations[1]!)).toBe("Second quoted snippet here");
+  expect(multiPreview.text).toBe("请一起处理");
+
+  const summary = formatPromptPreviewWithCitations(multiPrompt, 120, "Queued message");
+  expect(summary).toBe("❝ 顺手改完合并吧 ❝ Second quoted snippet here 请一起处理");
+  expect(summary).not.toContain("cgear-citation://");
+
+  expect(formatPromptPreviewWithCitations("   \n  ", 80, "Empty draft")).toBe("Empty draft");
+  expect(formatPromptPreviewWithCitations("Plain queued text", 80, "Queued message")).toBe(
+    "Plain queued text",
+  );
+  const longText = "a".repeat(120);
+  expect(formatPromptPreviewWithCitations(longText, 20, "").endsWith("…")).toBe(true);
+});
+
+test("splitLeadingAssistantCitations preserves leading citations cleanly across inline edits", () => {
+  const source = "Alpha beta gamma delta.";
+  const first = makeCitation("msg-1", source, 0, 5, "First note");
+  const second = makeCitation("msg-2", source, 11, 16);
+  const serialized = formatAssistantCitationsForPrompt([first, second], "Original body");
+
+  const split = splitLeadingAssistantCitations(serialized);
+  expect(split.canEditBodySeparately).toBe(true);
+  expect(split.citations.length).toBe(2);
+  expect(split.body).toBe("Original body");
+
+  // Reconstructing after editing the body preserves both serialized citation links verbatim.
+  const rebuilt = formatAssistantCitationsForPrompt(split.citations, "Updated body");
+  expect(rebuilt).toBe(
+    `${serializeAssistantCitation(first)}\n\n${serializeAssistantCitation(second)}\n\nUpdated body`,
+  );
+
+  // Clearing body text preserves the serialized citations rather than dropping them.
+  const keptOnly = formatAssistantCitationsForPrompt(split.citations, "");
+  expect(keptOnly).toBe(`${serializeAssistantCitation(first)}\n\n${serializeAssistantCitation(second)}`);
+
+  // Mid-text citations fall back to raw editing so citation ordering is never altered.
+  const inline = `Before ${serializeAssistantCitation(first)} after`;
+  const inlineSplit = splitLeadingAssistantCitations(inline);
+  expect(inlineSplit.canEditBodySeparately).toBe(false);
+  expect(inlineSplit.citations).toEqual([]);
+  expect(inlineSplit.body).toBe(inline);
 });

@@ -6,7 +6,7 @@ import { createLocalBackendManager } from "./runtime/localBackendManager";
 import { clientRegistry } from "./runtime/registry";
 import { bindHostWakeups } from "./runtime/hostWakeups";
 import "./ui/fonts";
-import { themeForStyle } from "./ui/cgearTheme";
+import { setActiveThemeStyle, themeForStyle } from "./ui/cgearTheme";
 import { createDesktopMenuBridge, installDesktopLifecycle } from "./ui/desktopShell";
 import { Workspace } from "./ui/Workspace";
 
@@ -17,7 +17,11 @@ function App() {
     includeLocalServer: localBackendManager.isSupported,
   });
   bindHostWakeups(reason => clientRegistry.notifyWakeup(reason));
-  effect(() => setTheme(themeForStyle(clientRegistry.themeStyle())));
+  effect(() => {
+    const style = clientRegistry.themeStyle();
+    setActiveThemeStyle(style);
+    setTheme(themeForStyle(style));
+  });
   if (localBackendManager.isSupported) {
     void localBackendManager.start();
   }

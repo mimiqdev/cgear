@@ -1,6 +1,9 @@
+import type { Accessor } from "nsh";
 import { computed, signal, Text, View } from "nsh";
 
 import type { DelegatedAcceptanceState, DelegatedTaskRecord, TurnItemId } from "../contracts";
+import type { ThemeStyle } from "../runtime";
+import { activeThemeStyle, cgearChamferFrameStyles } from "./cgearTheme";
 import {
   type EvidenceRow,
   hasResultCardDetails,
@@ -38,10 +41,14 @@ export function DelegatedResultCard(props: {
   defaultExpanded?: boolean;
   /** Optional dismiss handler for stale/non-active result cards. */
   onDismiss?: () => void;
+  /** Optional explicit theme style (defaults to mirrored app theme style). */
+  themeStyle?: Accessor<ThemeStyle>;
 }) {
   const expanded = signal(props.defaultExpanded === true);
   const view = computed(() => resultCardView(props.task()));
   const testID = computed(() => `topic-worker-result-${props.task().childThreadId}`);
+  const effectiveThemeStyle = () => props.themeStyle?.() ?? activeThemeStyle();
+  const isCGear = () => effectiveThemeStyle() === "cgear";
   return (
     <If when={view() !== null}>
       {() => {
@@ -51,7 +58,12 @@ export function DelegatedResultCard(props: {
         return (
           <View
             testID={testID()}
-            class="ml-6 mr-2 mb-2 flex min-w-0 flex-col gap-1.5 rounded-md border bg-muted/35 px-3 py-2.5"
+            style={cgearChamferFrameStyles(effectiveThemeStyle(), 8).outer}
+            class={
+              isCGear()
+                ? "ml-6 mr-2 mb-2 flex min-w-0 flex-col gap-1.5 rounded-none border bg-muted/35 px-3 py-2.5"
+                : "ml-6 mr-2 mb-2 flex min-w-0 flex-col gap-1.5 rounded-md border bg-muted/35 px-3 py-2.5"
+            }
             classList={{
               "border-border/50": v().tone === "neutral",
               "border-emerald-500/35": v().tone === "success",

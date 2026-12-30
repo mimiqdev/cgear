@@ -48,6 +48,7 @@ import {
   issueLinkKey,
   issueStateDotClass,
 } from "./threadIssues";
+import { cgearChamferStyle } from "./cgearTheme";
 import { HUD_MEDIUM_FONT_FAMILY } from "./fonts";
 import { type IconName, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
@@ -1562,11 +1563,19 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={activeTopicInfo()}>
-            <View class="mr-1 shrink-0 flex-row items-center rounded-md bg-muted/60 p-0.5">
+            <View
+              style={cgearChamferStyle(props.registry.themeStyle(), 5)}
+              class={
+                props.registry.themeStyle() === "cgear"
+                  ? "mr-1 shrink-0 flex-row items-center rounded-none bg-muted/60 p-0.5"
+                  : "mr-1 shrink-0 flex-row items-center rounded-md bg-muted/60 p-0.5"
+              }
+            >
               <UiButton
                 variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
                 selected={(props.topicViewMode?.() ?? "chat") === "chat"}
                 size="xs"
+                chamferPx={props.registry.themeStyle() === "cgear" ? 4 : undefined}
                 label="Chat"
                 testID="topic-view-toggle-chat"
                 class="h-5 px-2 text-[11px]"
@@ -1576,6 +1585,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                 variant={(props.topicViewMode?.() ?? "chat") === "overview" ? "secondary" : "ghost"}
                 selected={(props.topicViewMode?.() ?? "chat") === "overview"}
                 size="xs"
+                chamferPx={props.registry.themeStyle() === "cgear" ? 4 : undefined}
                 label="Overview"
                 testID="topic-view-toggle-overview"
                 class="h-5 px-2 text-[11px]"

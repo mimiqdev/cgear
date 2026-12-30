@@ -38,6 +38,7 @@ import {
   previewCategoryIconName,
 } from "./filesPreviewMode";
 import { formatByteLength } from "./filesSearch";
+import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiButton } from "./primitives";
@@ -64,7 +65,11 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
           class="flex-1 min-h-0 flex-col gap-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
         >
           <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-1.5 border-b border-border/50 bg-muted/30 px-2 py-1">
-            <ButtonGroup accessibilityLabel="Image zoom controls">
+            <ButtonGroup
+              accessibilityLabel="Image zoom controls"
+              style={cgearChamferStyle(activeThemeStyle(), 5)}
+              class={activeThemeStyle() === "cgear" ? "rounded-none" : undefined}
+            >
               <UiIconButton
                 icon="minus"
                 size="xs"
@@ -100,11 +105,16 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
             </ButtonGroup>
 
             <View class="flex-row items-center gap-1.5">
-              <ButtonGroup accessibilityLabel="Image background tone">
+              <ButtonGroup
+                accessibilityLabel="Image background tone"
+                style={cgearChamferStyle(activeThemeStyle(), 5)}
+                class={activeThemeStyle() === "cgear" ? "rounded-none" : undefined}
+              >
                 <UiButton
                   variant={editor.imageBgTone() === "checker" ? "secondary" : "ghost"}
                   selected={editor.imageBgTone() === "checker"}
                   size="xs"
+                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
                   label="Checker"
                   accessibilityLabel="Checker background"
                   onPress={() => editor.imageBgTone.set("checker")}
@@ -115,6 +125,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                   variant={editor.imageBgTone() === "dark" ? "secondary" : "ghost"}
                   selected={editor.imageBgTone() === "dark"}
                   size="xs"
+                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
                   label="Dark"
                   accessibilityLabel="Dark background"
                   onPress={() => editor.imageBgTone.set("dark")}
@@ -125,6 +136,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                   variant={editor.imageBgTone() === "light" ? "secondary" : "ghost"}
                   selected={editor.imageBgTone() === "light"}
                   size="xs"
+                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
                   label="Light"
                   accessibilityLabel="Light background"
                   onPress={() => editor.imageBgTone.set("light")}

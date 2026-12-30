@@ -23,6 +23,7 @@ import {
   previewModeLabel,
 } from "./filesPreviewMode";
 import { FilesPreviewViews } from "./FilesPreviewViews";
+import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 import { COMPACT_TABS_LIST_CLASS, COMPACT_TABS_TRIGGER_CLASS, UiButton } from "./primitives";
 
@@ -70,7 +71,12 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
               <TabsList
                 accessibilityLabel="File preview mode"
                 testID="files-preview-mode-toggle"
-                class={`${COMPACT_TABS_LIST_CLASS} shrink-0`}
+                style={cgearChamferStyle(activeThemeStyle(), 5)}
+                class={
+                  activeThemeStyle() === "cgear"
+                    ? `${COMPACT_TABS_LIST_CLASS.replace("rounded-md", "rounded-none")} shrink-0`
+                    : `${COMPACT_TABS_LIST_CLASS} shrink-0`
+                }
               >
                 <Each
                   of={editor.currentPreviewResolution()!.modes}
@@ -82,7 +88,12 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                       label={previewModeLabel(mode())}
                       accessibilityLabel={`Switch to ${previewModeLabel(mode())} view`}
                       testID={`files-preview-mode-${mode()}`}
-                      class={`${COMPACT_TABS_TRIGGER_CLASS} gap-1`}
+                      style={cgearChamferStyle(activeThemeStyle(), 4)}
+                      class={
+                        activeThemeStyle() === "cgear"
+                          ? `${COMPACT_TABS_TRIGGER_CLASS.replace("rounded-[5px]", "rounded-none")} gap-1`
+                          : `${COMPACT_TABS_TRIGGER_CLASS} gap-1`
+                      }
                     />
                   )}
                 </Each>

@@ -9,7 +9,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ThemeStyle } from "../runtime";
-import { statusMarkStyle } from "./cgearTheme";
+import { cgearChamferStyle, statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon, HoverView } from "./icons";
 import {
@@ -129,6 +129,7 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
         </View>
         <DelegatedResultCard
           task={task}
+          themeStyle={props.themeStyle}
           busy={() => props.acceptanceBusyTaskId() !== null}
           onDecide={(state) => props.onRecordUserAcceptance(task(), state)}
           onOpenSource={props.onOpenLeadMessage}
@@ -219,10 +220,18 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
             {`${props.workers().length}`}
           </Text>
         </View>
-        <View class={COMPACT_SEGMENT_TRACK_CLASS}>
+        <View
+          style={cgearChamferStyle(props.themeStyle(), 5)}
+          class={
+            props.themeStyle() === "cgear"
+              ? COMPACT_SEGMENT_TRACK_CLASS.replace("rounded-md", "rounded-none")
+              : COMPACT_SEGMENT_TRACK_CLASS
+          }
+        >
           <UiButton
             variant="ghost"
             size="xs"
+            chamferPx={props.themeStyle() === "cgear" ? 4 : undefined}
             selected={props.workersViewMode() === "list"}
             label="List"
             testID="topic-workers-view-list"
@@ -235,6 +244,7 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
           <UiButton
             variant="ghost"
             size="xs"
+            chamferPx={props.themeStyle() === "cgear" ? 4 : undefined}
             selected={props.workersViewMode() === "dag"}
             label="Graph"
             testID="topic-workers-view-dag"
