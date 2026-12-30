@@ -34,7 +34,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { createIconHover, HoverBaseButton, HoverButton, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { openExternalUrl } from "./PullRequestPanel";
 import {
@@ -736,7 +736,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
             ? `Linked issues (${linkedIssues().length})`
             : "Linked issues"}
         </Text>
-        <Button
+        <HoverButton
           variant="ghost"
           size="xs"
           onPress={() => {
@@ -750,7 +750,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           <Text class="text-[11px] text-muted-foreground">
             {issueInputOpen() ? "Cancel" : "Link"}
           </Text>
-        </Button>
+        </HoverButton>
       </View>
 
       <If when={issueInputOpen()}>
@@ -799,7 +799,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-accent/60"
               testID={`thread-details-issue-${issue().number}`}
             >
-              <BaseButton
+              <HoverBaseButton
                 class="min-w-0 flex-1 flex-row items-center gap-1.5 text-left"
                 accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
                 onPress={() => {
@@ -817,7 +817,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                   {issue().title}
                 </Text>
-              </BaseButton>
+              </HoverBaseButton>
               <Text
                 class={`shrink-0 text-[11px] font-medium ${
                   issue().state === "open"
@@ -827,7 +827,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               >
                 {issueStateLabel(issue().state)}
               </Text>
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
                 accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())} in browser`}
@@ -835,8 +835,8 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 onPress={() => openExternalUrl(issue().url)}
               >
                 <UiIcon name="externalLink" class="size-3 tint-muted-foreground" />
-              </Button>
-              <Button
+              </HoverButton>
+              <HoverButton
                 variant="ghost"
                 size="icon-xs"
                 disabled={issueUnlinkingKey() === key}
@@ -846,7 +846,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 onPress={() => void handleUnlinkIssue(issue())}
               >
                 <UiIcon name="unlink" class="size-3 tint-muted-foreground" />
-              </Button>
+              </HoverButton>
             </View>
           );
         }}
@@ -921,7 +921,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         <View class="flex-row items-center justify-between gap-1 px-2">
           <Text class="text-xs text-muted-foreground">Scripts</Text>
           <If when={props.onOpenProjectScripts !== undefined}>
-            <Button
+            <HoverButton
               variant="ghost"
               size="icon-xs"
               testID="thread-details-edit-scripts"
@@ -933,7 +933,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               }}
             >
               <UiIcon name="pencil" class="size-3 tint-muted-foreground" />
-            </Button>
+            </HoverButton>
           </If>
         </View>
         <Each of={projectScripts()} key={(s) => s.id}>
@@ -982,7 +982,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           </If>
           <If when={info().pr}>
             {(pr) => (
-              <BaseButton
+              <HoverBaseButton
                 testID="thread-details-pr"
                 class={rowClass}
                 disabled={props.onOpenPullRequest === undefined}
@@ -1010,7 +1010,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                     </If>
                   </View>
                 </View>
-              </BaseButton>
+              </HoverBaseButton>
             )}
           </If>
         </View>
@@ -1021,7 +1021,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
   const renderChanges = () => (
     <If when={changesSummary()}>
       {(info) => (
-        <BaseButton
+        <HoverBaseButton
           testID="thread-details-changes"
           class={compactRowClass}
           disabled={props.onOpenChanges === undefined}
@@ -1043,7 +1043,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           <If when={info().sync !== ""}>
             <Text class="shrink-0 font-mono text-xs text-muted-foreground">{info().sync}</Text>
           </If>
-        </BaseButton>
+        </HoverBaseButton>
       )}
     </If>
   );
@@ -1054,7 +1054,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         <Text class="text-xs font-medium text-muted-foreground">
           {`Isolated repositories (${repositories().length})`}
         </Text>
-        <Button
+        <HoverButton
           variant="outline"
           size="xs"
           class="h-6 w-full justify-start gap-2 px-2 text-xs"
@@ -1077,7 +1077,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                   ? "Check again"
                   : "Check cleanup blockers"}
           </Text>
-        </Button>
+        </HoverButton>
         <If when={failed()}>
           <Alert variant="destructive" class="border-red-500/30 bg-red-500/10 px-2 py-1.5">
             <AlertDescription
@@ -1154,7 +1154,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           {agents().runningCount ? `Lineage · ${agents().runningCount} running` : "Lineage"}
         </Text>
         <If when={agents().totalCount > 0}>
-          <Button
+          <HoverButton
             variant="ghost"
             size="xs"
             testID="lineage-subagents"
@@ -1166,12 +1166,12 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               {`Subagents (${agents().totalCount})`}
             </Text>
             <UiIcon name="panelRight" class="size-3 tint-muted-foreground" />
-          </Button>
+          </HoverButton>
         </If>
       </View>
       <Each of={related()} key={(t) => t.id}>
         {(thread) => (
-          <BaseButton
+          <HoverBaseButton
             testID={`lineage-thread-${thread().id}`}
             class={compactRowClass}
             onPress={() => {
@@ -1184,7 +1184,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
             <Text class="shrink-0 text-[11px] text-muted-foreground/80">
               {thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
             </Text>
-          </BaseButton>
+          </HoverBaseButton>
         )}
       </Each>
       <Each of={agents().entries.filter((entry) => isSubagentStatusActive(entry.status))} key={(entry) => entry.id}>
@@ -1208,49 +1208,58 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         )}
       </Each>
       <If when={previousCount() > 0}>
-        <Collapsible
-          open={previousExpanded()}
-          onOpenChange={({ open: next }) => previousExpanded.set(next)}
-        >
-          <CollapsibleTrigger
-            testID="lineage-previous"
-            accessibilityState={{ expanded: previousExpanded() }}
-            class={compactRowClass}
-          >
-            <UiIcon
-              name={previousExpanded() ? "chevronDown" : "chevronRight"}
-              class="size-3 shrink-0 tint-muted-foreground"
-            />
-            <Text class="text-xs text-muted-foreground">
-              {`Previous agents (${previousCount()})`}
-            </Text>
-          </CollapsibleTrigger>
-          <CollapsibleContent contentClass="gap-0.5">
-            <Each
-              of={agents().entries.filter((entry) => !isSubagentStatusActive(entry.status))}
-              key={(entry) => entry.id}
+        {() => {
+          const previousHover = createIconHover();
+          return (
+            <Collapsible
+              open={previousExpanded()}
+              onOpenChange={({ open: next }) => previousExpanded.set(next)}
             >
-              {(agent) => (
-                <BaseButton
-                  class={compactRowClass}
-                  testID={`lineage-agent-${agent().id}`}
-                  onPress={() => showAgent(agent().id)}
-                >
-                  <View
-                    class="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                    classList={{ "bg-amber-500": agent().attentionKind !== null }}
+              <CollapsibleTrigger
+                testID="lineage-previous"
+                accessibilityState={{ expanded: previousExpanded() }}
+                onMouseEnter={previousHover.onMouseEnter}
+                onMouseLeave={previousHover.onMouseLeave}
+                class={compactRowClass}
+              >
+                <IconHoverScope hover={previousHover.hovered}>
+                  <UiIcon
+                    name={previousExpanded() ? "chevronDown" : "chevronRight"}
+                    class="size-3 shrink-0 tint-muted-foreground"
                   />
-                  <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                    {agent().title}
+                  <Text class="text-xs text-muted-foreground">
+                    {`Previous agents (${previousCount()})`}
                   </Text>
-                  <Text class="shrink-0 text-xs text-muted-foreground">
-                    {agent().progressLabel}
-                  </Text>
-                </BaseButton>
-              )}
-            </Each>
-          </CollapsibleContent>
-        </Collapsible>
+                </IconHoverScope>
+              </CollapsibleTrigger>
+              <CollapsibleContent contentClass="gap-0.5">
+                <Each
+                  of={agents().entries.filter((entry) => !isSubagentStatusActive(entry.status))}
+                  key={(entry) => entry.id}
+                >
+                  {(agent) => (
+                    <BaseButton
+                      class={compactRowClass}
+                      testID={`lineage-agent-${agent().id}`}
+                      onPress={() => showAgent(agent().id)}
+                    >
+                      <View
+                        class="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                        classList={{ "bg-amber-500": agent().attentionKind !== null }}
+                      />
+                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                        {agent().title}
+                      </Text>
+                      <Text class="shrink-0 text-xs text-muted-foreground">
+                        {agent().progressLabel}
+                      </Text>
+                    </BaseButton>
+                  )}
+                </Each>
+              </CollapsibleContent>
+            </Collapsible>
+          );
+        }}
       </If>
     </View>
   );
@@ -1278,7 +1287,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           <View class="gap-1" testID="thread-details-tasks">
             {sectionHeader("Tasks", () => (
               <If when={s().total > 0}>
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="xs"
                   accessibilityState={{ expanded: tasksExpanded() }}
@@ -1298,7 +1307,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                     name={tasksExpanded() ? "chevronDown" : "chevronRight"}
                     class="size-3 tint-muted-foreground"
                   />
-                </Button>
+                </HoverButton>
               </If>
             ))}
             <If when={s().goal}>
@@ -1512,7 +1521,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         <Text class="text-xs font-medium text-muted-foreground">
           {customizing() ? "Show in thread details" : "Thread details"}
         </Text>
-        <Button
+        <HoverButton
           variant="ghost"
           size="icon-xs"
           testID="thread-details-customize"
@@ -1523,7 +1532,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
           onPress={() => customizing.set(!customizing())}
         >
           <UiIcon name="slidersHorizontal" class="size-3.5 tint-muted-foreground" />
-        </Button>
+        </HoverButton>
       </View>
 
       <Scroll style={{ maxHeight: props.maxScrollHeight() }}>
@@ -1550,7 +1559,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               )}
             </Each>
             <Separator class="my-1 bg-border/50" />
-            <Button
+            <HoverButton
               variant="ghost"
               size="sm"
               testID="thread-details-reset"
@@ -1568,7 +1577,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               >
                 Reset to default
               </Text>
-            </Button>
+            </HoverButton>
           </View>
         </If>
 
@@ -1599,7 +1608,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
             <If when={activeThread() !== null}>
               <Separator class="bg-border/50" />
               <View class="p-1.5">
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="sm"
                   testID="thread-details-compact-context"
@@ -1611,13 +1620,13 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                   <Text class="text-xs font-medium text-foreground">
                     {compacting() ? "Compacting…" : "Compact context"}
                   </Text>
-                </Button>
+                </HoverButton>
               </View>
             </If>
 
             <If when={activeSections().length === 0}>
               <View class="p-1.5">
-                <Button
+                <HoverButton
                   variant="ghost"
                   size="sm"
                   testID="thread-details-empty-customize"
@@ -1628,7 +1637,7 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     Choose what to show
                   </Text>
-                </Button>
+                </HoverButton>
               </View>
             </If>
           </View>
@@ -1722,7 +1731,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               align="end"
               sideOffset={6}
               trigger={
-                <View
+                <HoverView
                   role="button"
                   focusable
                   testID="header-thread-details"
@@ -1732,7 +1741,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   classList={{ "bg-accent": isOpen() }}
                 >
                   <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
-                </View>
+                </HoverView>
               }
             >
               <PopoverContent class="w-[280px] overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">

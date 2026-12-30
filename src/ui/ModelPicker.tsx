@@ -27,7 +27,7 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { CompactSelect } from "./primitives";
 import {
   RUNTIME_MODES,
@@ -1316,7 +1316,7 @@ function FilterPill(props: {
   testID?: string;
 }) {
   return (
-    <Button
+    <HoverButton
       variant="ghost"
       size="xs"
       accessibilityState={{ selected: props.active }}
@@ -1373,7 +1373,7 @@ function FilterPill(props: {
           {props.label}
         </Text>
       </View>
-    </Button>
+    </HoverButton>
   );
 }
 
@@ -1397,7 +1397,7 @@ function ModelListRow(props: {
         "hover:bg-accent/60": !props.highlighted && !props.active,
       }}
     >
-      <View
+      <HoverView
         role="button"
         onPress={props.onSelect}
         class="flex-1 min-w-0 h-full flex-row items-center gap-2 px-1 active:opacity-80"
@@ -1430,7 +1430,7 @@ function ModelListRow(props: {
         <If when={props.active}>
           <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
         </If>
-      </View>
+      </HoverView>
       <UiIconButton
         icon="star"
         size="xs"

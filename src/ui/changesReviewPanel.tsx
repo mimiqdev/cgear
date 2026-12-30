@@ -3,7 +3,7 @@
 
 import { computed, effect, type Accessor, type InputRef } from "nsh";
 import { Scroll, Text, View } from "nsh";
-import { Button as BaseButton, Input as BaseInput } from "nsh/base";
+import { Input as BaseInput } from "nsh/base";
 import { Alert, AlertDescription, Badge, Button, Card, CardContent, Spinner } from "nsh-shadcn";
 
 import {
@@ -11,7 +11,7 @@ import {
   type ChangesReviewController,
   type ReviewCommentTarget,
 } from "./changesReviewController";
-import { UiIcon, UiIconButton } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
 import { localDiffCommentRangeLabel, sendReviewButtonLabel } from "./localDiffComments";
 import { CompactSelect } from "./primitives";
 import { reviewLocationLabel, type ResolvedReviewAnnotation } from "./reviewDiff";
@@ -57,7 +57,7 @@ export function ReviewComposer(props: ReviewComposerProps) {
       testID="vcs-review-composer"
     >
       <View class="flex-row items-center gap-1.5">
-        <BaseButton
+        <HoverBaseButton
           onPress={props.onOpenSource}
           accessibilityLabel={`Open ${targetLabel() || "review location"} in Files`}
           testID="vcs-review-composer-open"
@@ -70,7 +70,7 @@ export function ReviewComposer(props: ReviewComposerProps) {
           >
             {targetLabel()}
           </Text>
-        </BaseButton>
+        </HoverBaseButton>
       </View>
       <BaseInput
         ref={(el) => {
@@ -137,7 +137,7 @@ export function ReviewAnnotationCard(props: ReviewAnnotationCardProps) {
   return (
     <View class="gap-1 border-l-2 border-primary/50 bg-background/95 px-2.5 py-1.5 shadow-xs">
       <View class="flex-row items-center gap-1.5">
-        <BaseButton
+        <HoverBaseButton
           onPress={() => review.openAnnotationSource(entry.annotation.id)}
           accessibilityLabel={`Open ${resolvedAnnotationLocation(entry)} in Files`}
           class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
@@ -146,7 +146,7 @@ export function ReviewAnnotationCard(props: ReviewAnnotationCardProps) {
           <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
             {resolvedAnnotationLocation(entry)}
           </Text>
-        </BaseButton>
+        </HoverBaseButton>
         <If when={entry.statusLabel !== null}>
           <Badge
             variant="outline"
@@ -231,7 +231,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
       class="shrink-0 border-t border-border/60 bg-muted/20 px-3 py-2 gap-1.5"
     >
       <View class="flex-row items-center gap-1.5">
-        <BaseButton
+        <HoverBaseButton
           onPress={() => review.reviewDrawerOpen.update((open) => !open)}
           accessibilityLabel={
             review.reviewDrawerOpen() ? "Collapse review comments" : "Expand review comments"
@@ -259,7 +259,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
               Saving locally…
             </Text>
           </If>
-        </BaseButton>
+        </HoverBaseButton>
         <If when={review.totalReviewCount() > 0}>
           <Button
             size="xs"
@@ -468,7 +468,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                   testID={`vcs-review-annotation-${entry().annotation.id}`}
                 >
                   <View class="flex-row items-center gap-1.5">
-                    <BaseButton
+                    <HoverBaseButton
                       onPress={() => review.openAnnotationSource(entry().annotation.id)}
                       accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
                       testID={`vcs-review-annotation-open-${entry().annotation.id}`}
@@ -478,7 +478,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                       <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
                         {resolvedAnnotationLocation(entry())}
                       </Text>
-                    </BaseButton>
+                    </HoverBaseButton>
                     <Badge
                       variant="secondary"
                       label={`${entry().annotation.side} · ${
@@ -581,7 +581,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                   testID={`vcs-local-comment-${comment().id}`}
                 >
                   <View class="flex-row items-center gap-1.5">
-                    <BaseButton
+                    <HoverBaseButton
                       onPress={() => onJumpToFile(comment().filePath)}
                       accessibilityLabel={`Jump to ${comment().filePath}:${rangeLabel()}`}
                       testID={`vcs-local-comment-open-${comment().id}`}
@@ -591,7 +591,7 @@ export function ChangesReviewPanel(props: ChangesReviewPanelProps) {
                       <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
                         {`${comment().filePath}:${rangeLabel()}`}
                       </Text>
-                    </BaseButton>
+                    </HoverBaseButton>
                     <Badge
                       variant="secondary"
                       label={`${comment().side} · ${rangeLabel()}`}

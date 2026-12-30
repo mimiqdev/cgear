@@ -1,7 +1,7 @@
 import { Image, Text, View } from "nsh";
 
 import { hexagonPoints, withAlpha, type CGearChromePalette } from "./cgearTheme";
-import { UiIcon, type IconName } from "./icons";
+import { HoverView, UiIcon, type IconName } from "./icons";
 
 export interface CGearHexButtonProps {
   palette: CGearChromePalette;
@@ -22,7 +22,7 @@ export function CGearHexButton(props: CGearHexButtonProps) {
   const p = () => props.palette;
   const badge = () => props.badge ?? 0;
   return (
-    <View
+    <HoverView
       role="button"
       focusable
       testID={props.testID}
@@ -53,7 +53,7 @@ export function CGearHexButton(props: CGearHexButtonProps) {
           <Text style={{ color: "#ffffff", fontSize: 8, fontWeight: "700" }}>{badge() > 9 ? "9+" : String(badge())}</Text>
         </View>
       </If>
-    </View>
+    </HoverView>
   );
 }
 

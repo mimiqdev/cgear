@@ -1,7 +1,6 @@
 // Upstream reference: /tmp/t3code@739704f1
 // (apps/web/src/components/pullRequest/PullRequestChecksPopover.tsx & PullRequestSummaryTab.tsx)
 import { computed, Scroll, signal, Text, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
 import {
   Button,
   Popover,
@@ -11,7 +10,7 @@ import {
 } from "nsh-shadcn";
 
 import type { CiCheckStatus, PullRequestCheck, PullRequestInfo } from "../contracts";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverView } from "./icons";
 import { UiErrorBanner, UiTooltip } from "./primitives";
 import { groupPullRequestChecks } from "./pullRequestTimeline";
 
@@ -109,7 +108,7 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
         if (!next) showAll.set(false);
       }}
       trigger={
-        <View
+        <HoverView
           role="button"
           focusable
           testID="pr-tab-checks"
@@ -124,7 +123,7 @@ export function PullRequestChecksPopover(props: PullRequestChecksPopoverProps) {
           <Text class={`text-xs font-medium tabular-nums ${visual().textClass}`}>
             {summaryLabel()}
           </Text>
-        </View>
+        </HoverView>
       }
     >
       <PopoverContent class="w-80 gap-2 p-3">
@@ -240,7 +239,7 @@ export function PullRequestChecksSectionBody(props: PullRequestChecksSectionBody
               const vis = () => prCheckStatusVisual(check().status);
               return (
                 <View class="flex-row items-center gap-2 rounded-md px-2 py-1.5 transition hover:bg-accent/50">
-                  <BaseButton
+                  <HoverBaseButton
                     disabled={!check().detailsUrl}
                     onPress={() => {
                       if (check().detailsUrl) props.onOpenExternal(check().detailsUrl!);
@@ -262,7 +261,7 @@ export function PullRequestChecksSectionBody(props: PullRequestChecksSectionBody
                     <Text class="shrink-0 text-xs text-muted-foreground">
                       {formatCheckStatusLabel(check())}
                     </Text>
-                  </BaseButton>
+                  </HoverBaseButton>
                   <If when={Boolean(check().detailsUrl)}>
                     <UiTooltip
                       text="Open check details"

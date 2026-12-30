@@ -28,7 +28,7 @@ import type {
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
@@ -240,7 +240,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
           </View>
 
           <If when={props.leadWaiting()}>
-            <View
+            <HoverView
               role="button"
               focusable
               testID="topic-live-strip-lead-waiting"
@@ -258,7 +258,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 Open Lead
               </Text>
               <UiIcon name="chevronRight" class="size-3 shrink-0 tint-muted-foreground/60" />
-            </View>
+            </HoverView>
           </If>
 
           <If when={quickWorkerRows().length > 0}>
@@ -277,7 +277,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                       <If when={idx() > 0}>
                         <View class="h-px bg-border/40" />
                       </If>
-                      <View
+                      <HoverView
                         role="button"
                         focusable
                         testID={`topic-live-strip-worker-${task().childThreadId}`}
@@ -304,7 +304,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                           {needsYou() ? "Needs You" : status()}
                         </Text>
                         <UiIcon name="chevronRight" class="size-3 shrink-0 tint-muted-foreground/60" />
-                      </View>
+                      </HoverView>
                     </View>
                   );
                 }}
@@ -353,7 +353,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
           </View>
           <View class="flex-row items-center gap-1.5 shrink-0">
             <If when={!props.briefEditing() && !props.briefDirty()}>
-              <Button
+              <HoverButton
                 variant="ghost"
                 size="xs"
                 leading={<UiIcon name="pencil" class="size-3 shrink-0 tint-muted-foreground" />}
@@ -492,7 +492,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                   <If when={idx() > 0}>
                     <View class="h-px bg-border/40" />
                   </If>
-                  <View
+                  <HoverView
                     role="button"
                     focusable
                     testID={`topic-pinned-rule-${entry().slug}`}
@@ -518,7 +518,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                     <Text class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/70">
                       {`rev ${entry().revision}`}
                     </Text>
-                  </View>
+                  </HoverView>
                 </View>
               )}
             </Each>

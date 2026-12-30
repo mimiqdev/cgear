@@ -11,7 +11,7 @@ import type {
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_ITEM_CLASS,
@@ -263,7 +263,7 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
           <If when={completedWorkers().length > 0}>
             <View class="min-w-0 flex flex-col gap-1" testID="topic-workers-completed-section">
               <If when={activeWorkers().length > 0}>
-                <View
+                <HoverView
                   role="button"
                   focusable
                   testID="topic-workers-completed-toggle"
@@ -277,7 +277,7 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
                   <Text class="text-[11px] font-medium text-muted-foreground">
                     {`Historical (${completedWorkers().length})`}
                   </Text>
-                </View>
+                </HoverView>
               </If>
               <If when={showCompletedRows()}>
                 <View class="min-w-0 flex flex-col" testID="topic-workers-completed-list">

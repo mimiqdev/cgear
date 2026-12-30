@@ -15,7 +15,7 @@ import {
   Tooltip,
 } from "nsh-shadcn";
 
-import { UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon } from "./icons";
 import type { Tone } from "./logic";
 
 /** Shared compact segmented-control track (Tier B: mutually-exclusive mode switch). */
@@ -88,6 +88,7 @@ export interface UiButtonProps {
 
 export function UiButton(props: UiButtonProps) {
   const isDisabled = () => Boolean(props.disabled || props.busy);
+  const iconHover = createIconHover(isDisabled);
   const baseClass = () =>
     props.class
       ? `flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45 ${props.class}`
@@ -105,6 +106,8 @@ export function UiButton(props: UiButtonProps) {
         disabled: isDisabled(),
       }}
       onPress={props.onPress}
+      onMouseEnter={iconHover.onMouseEnter}
+      onMouseLeave={iconHover.onMouseLeave}
       style={props.style}
       testID={props.testID}
       class={baseClass()}
@@ -130,9 +133,11 @@ export function UiButton(props: UiButtonProps) {
       }}
     >
       <If when={props.children !== undefined}>
-        <View class="flex-row items-center justify-center gap-1.5">
-          {props.children}
-        </View>
+        <IconHoverScope hover={iconHover.hovered}>
+          <View class="flex-row items-center justify-center gap-1.5">
+            {props.children}
+          </View>
+        </IconHoverScope>
       </If>
     </Button>
   );
@@ -349,6 +354,7 @@ const COMPACT_SELECT_GROUP_CLASS =
  */
 export function CompactSelect(props: CompactSelectProps) {
   const ownValue = signal<string | null>(props.defaultValue ?? null);
+  const triggerHover = createIconHover(() => props.disabled === true);
   const currentValue = computed(() =>
     props.value !== undefined ? props.value : ownValue(),
   );
@@ -411,20 +417,26 @@ export function CompactSelect(props: CompactSelectProps) {
         </View>
       )}
       trigger={
-        <View class={triggerClass()}>
-          <Text
-            class="min-w-0 flex-1 truncate text-xs"
-            classList={{
-              "text-muted-foreground": selectedTitle() === null,
-              "font-mono": isMono(),
-            }}
-          >
-            {selectedTitle() ?? props.placeholder ?? ""}
-          </Text>
-          <UiIcon
-            name="chevronDown"
-            class="size-3 shrink-0 tint-muted-foreground opacity-70"
-          />
+        <View
+          class={triggerClass()}
+          onMouseEnter={triggerHover.onMouseEnter}
+          onMouseLeave={triggerHover.onMouseLeave}
+        >
+          <IconHoverScope hover={triggerHover.hovered}>
+            <Text
+              class="min-w-0 flex-1 truncate text-xs"
+              classList={{
+                "text-muted-foreground": selectedTitle() === null,
+                "font-mono": isMono(),
+              }}
+            >
+              {selectedTitle() ?? props.placeholder ?? ""}
+            </Text>
+            <UiIcon
+              name="chevronDown"
+              class="size-3 shrink-0 tint-muted-foreground opacity-70"
+            />
+          </IconHoverScope>
         </View>
       }
       onChange={({ value }) => {

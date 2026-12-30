@@ -24,7 +24,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { UiErrorBanner } from "./primitives";
 import {
@@ -1196,7 +1196,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 />
               </If>
               <If when={!isArchived()}>
-                <Button
+                <HoverButton
                   variant="outline"
                   size="xs"
                   leading={
@@ -1215,7 +1215,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 />
               </If>
               <If when={props.onBackToChat !== undefined}>
-                <Button
+                <HoverButton
                   variant="default"
                   size="xs"
                   leading={<UiIcon name="arrowLeft" class="size-3 shrink-0 tint-primary-foreground" />}

@@ -38,7 +38,7 @@ import type { ClientRegistry } from "../runtime";
 import type { AssistantCitation } from "./assistantCitations";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, UiIconButton, type IconName, HoverButton, HoverView } from "./icons";
 import { UiTooltip } from "./primitives";
 import { describeError, runtimeModeLabel } from "./logic";
 import { isSideChatUnused } from "./sideChat";
@@ -1205,7 +1205,7 @@ export function RightPanel(props: RightPanelProps) {
                             </View>
                           </If>
                         </View>
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
                           onPress={() => closeSurface(surface().id)}
@@ -1222,7 +1222,7 @@ export function RightPanel(props: RightPanelProps) {
                             name="x"
                             class="size-2.5 shrink-0 tint-muted-foreground"
                           />
-                        </Button>
+                        </HoverButton>
                       </View>
                     );
                     return (
@@ -1349,7 +1349,7 @@ export function RightPanel(props: RightPanelProps) {
                     popupStartingClass={ADD_MENU_STARTING_CLASS}
                     popupEndingClass={ADD_MENU_ENDING_CLASS}
                     trigger={
-                      <View
+                      <HoverView
                         role="button"
                         focusable
                         accessibilityLabel="Add panel surface"
@@ -1357,7 +1357,7 @@ export function RightPanel(props: RightPanelProps) {
                         class="size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80"
                       >
                         <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
-                      </View>
+                      </HoverView>
                     }
                   >
                     <View class="p-1">
@@ -1495,7 +1495,7 @@ export function RightPanel(props: RightPanelProps) {
                 text="Scroll tabs left"
                 side="bottom"
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     disabled={!canScrollLeft()}
@@ -1510,14 +1510,14 @@ export function RightPanel(props: RightPanelProps) {
                         class="size-3.5 shrink-0 tint-muted-foreground"
                       />
                     </View>
-                  </Button>
+                  </HoverButton>
                 }
               />
               <UiTooltip
                 text="Scroll tabs right"
                 side="bottom"
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     disabled={!canScrollRight()}
@@ -1530,7 +1530,7 @@ export function RightPanel(props: RightPanelProps) {
                       name="chevronRight"
                       class="size-3.5 shrink-0 tint-muted-foreground"
                     />
-                  </Button>
+                  </HoverButton>
                 }
               />
             </View>

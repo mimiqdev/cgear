@@ -43,7 +43,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import {
   RUNTIME_MODES,
   connectionMeta,
@@ -755,7 +755,7 @@ export function PairingDialog(props: PairingDialogProps) {
                       : "Select or pair an environment first."}
                   </Text>
                 </View>
-                <Button
+                <HoverButton
                   size="sm"
                   variant="outline"
                   label={peerLinksLoading() ? "Refreshing…" : "Refresh"}
@@ -893,7 +893,7 @@ export function PairingDialog(props: PairingDialogProps) {
                                 </Text>
                               </View>
                               <View class="flex-row items-center gap-1.5 shrink-0">
-                                <Button
+                                <HoverButton
                                   size="sm"
                                   variant="outline"
                                   label={probingId() === link().id ? "Probing…" : "Probe"}

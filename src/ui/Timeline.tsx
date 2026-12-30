@@ -7,7 +7,6 @@ import type { JumpRequest } from "./jumpRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
 import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
-  Button as BaseButton,
   Dialog,
   TextView,
   type TextViewRange,
@@ -91,7 +90,7 @@ import {
   type FileQuickPreviewTarget,
 } from "./FileQuickPreviewDialog";
 import { resolveActiveToolMotion, resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, type IconName } from "./icons";
+import { HoverBaseButton, UiIcon, type IconName, HoverButton } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
@@ -3195,7 +3194,7 @@ export function Timeline(props: TimelineProps) {
 
       <If when={selectionQuote() !== null && toolbarSelection() === null}>
         <View class="absolute bottom-14 self-center flex-row items-center gap-1 rounded-full border border-border/80 bg-background/95 py-0.5 pl-1 pr-1 shadow-sm">
-          <Button
+          <HoverButton
             variant="ghost"
             size="xs"
             onPress={quoteSelection}
@@ -3216,7 +3215,7 @@ export function Timeline(props: TimelineProps) {
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
             </Text>
-          </Button>
+          </HoverButton>
           <Tooltip
             side="top"
             delayDuration={400}
@@ -4113,7 +4112,7 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel="Quote message"
@@ -4136,7 +4135,7 @@ function UserMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel="Fork from here"
@@ -4472,7 +4471,7 @@ function AssistantMessageRow(props: {
                 side="top"
                 delayDuration={400}
                 trigger={
-                  <Button
+                  <HoverButton
                     variant="ghost"
                     size="icon-xs"
                     accessibilityLabel={copied() ? "Copied" : "Copy response"}
@@ -4489,7 +4488,7 @@ function AssistantMessageRow(props: {
                     <If when={!copied()}>
                       <UiIcon name="copy" class="size-3 shrink-0 tint-muted-foreground" />
                     </If>
-                  </Button>
+                  </HoverButton>
                 }
               >
                 <TooltipContent text={copied() ? "Copied" : "Copy response"} />
@@ -4499,7 +4498,7 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <Button
+                    <HoverButton
                       variant="ghost"
                       size="icon-xs"
                       accessibilityLabel="Quote response"
@@ -4517,7 +4516,7 @@ function AssistantMessageRow(props: {
                   side="top"
                   delayDuration={400}
                   trigger={
-                    <Button
+                    <HoverButton
                       variant="ghost"
                       size="icon-xs"
                       accessibilityLabel="Fork from here"
@@ -4801,7 +4800,7 @@ function ToolCallRow(props: {
                             text={path()}
                             side="top"
                             trigger={
-                              <BaseButton
+                              <HoverBaseButton
                                 onPress={() => props.onOpenFile?.(path())}
                                 accessibilityLabel={`Open ${path()}`}
                                 class="min-w-0 max-w-full flex-row items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition hover:bg-accent/60 active:opacity-80"
@@ -4813,7 +4812,7 @@ function ToolCallRow(props: {
                                 <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground/85">
                                   {displayPath()}
                                 </Text>
-                              </BaseButton>
+                              </HoverBaseButton>
                             }
                           />
                         </If>

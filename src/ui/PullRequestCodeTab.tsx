@@ -44,7 +44,7 @@ import type {
   PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { HoverBaseButton, UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import {
@@ -615,7 +615,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           "bg-muted/35": !diffFile.collapsed,
         }}
       >
-        <BaseButton
+        <HoverBaseButton
           testID={`pr-code-file-toggle-${diffFile.path}`}
           accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
           onPress={() => {
@@ -636,7 +636,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           >
             {displayPath}
           </Text>
-        </BaseButton>
+        </HoverBaseButton>
 
         <View class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
           <UiTooltip

@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Button,
   Card,
   CardContent,
   Separator,
@@ -34,7 +33,7 @@ import {
   cgearChamferFrameStyles,
   cgearChamferStyle,
 } from "./cgearTheme";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { formatKeybindingLabel } from "./keybindings";
 import { UiBadge, UiButton } from "./primitives";
 
@@ -600,7 +599,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
       style={{ maxWidth: 320 }}
       testID={props.testID ?? "assistant-citation-chip"}
     >
-      <Button
+      <HoverButton
         variant="ghost"
         size="xs"
         onPress={() => props.onJumpToSource(props.citation)}
@@ -619,7 +618,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         >
           {label()}
         </Text>
-      </Button>
+      </HoverButton>
 
       <If when={hasComment()}>
         <UiBadge label="Comment" tone="accent" testID="citation-chip-comment-badge" />
@@ -653,7 +652,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <View
+              <HoverView
                 role="button"
                 focusable
                 accessibilityState={{ expanded: props.editorOpen }}
@@ -662,7 +661,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
                 class="size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <UiIcon name="pencil" class="size-3 shrink-0 tint-muted-foreground" />
-              </View>
+              </HoverView>
             }
           >
             <TooltipContent text={hasComment() ? "Edit comment" : "Add comment"} />

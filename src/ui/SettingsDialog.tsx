@@ -89,7 +89,7 @@ import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
 import { WorkerPresetsPanel } from "./WorkerPresetsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import type { IconName } from "./icons";
 import {
   ALL_MACHINES_SCOPE_VALUE,
@@ -2837,7 +2837,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       )}
                                     </If>
                                   </View>
-                                  <Button
+                                  <HoverButton
                                     size="sm"
                                     variant="outline"
                                     label={
@@ -3057,7 +3057,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label={`Advertised Endpoints (${endpoints().length})`}
                         description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
                         action={
-                          <Button
+                          <HoverButton
                             size="sm"
                             variant="outline"
                             label={endpointsLoading() ? "Refreshing…" : "Refresh"}
@@ -3127,7 +3127,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       {ep().url}
                                     </Text>
                                   </View>
-                                  <Button
+                                  <HoverButton
                                     size="sm"
                                     variant="outline"
                                     leading={
@@ -3294,7 +3294,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                         <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
                                           Full JSON payload (paste into pairing code field)
                                         </Text>
-                                        <Button
+                                        <HoverButton
                                           size="sm"
                                           variant="outline"
                                           leading={
@@ -3379,7 +3379,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label={`Authorized Sessions (${sessions().length})`}
                         description="Active and revoked client sessions authorized on this server."
                         action={
-                          <Button
+                          <HoverButton
                             size="sm"
                             variant="outline"
                             label={sessionsLoading() ? "Refreshing…" : "Refresh"}

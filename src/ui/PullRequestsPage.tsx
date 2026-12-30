@@ -29,7 +29,7 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, UiIconButton, type IconName, HoverButton } from "./icons";
 import { describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
@@ -289,7 +289,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           </If>
         </View>
         <View class="shrink-0 flex-row items-center gap-2">
-          <Button
+          <HoverButton
             variant="outline"
             size="sm"
             label={loading() ? "Refreshing…" : "Refresh"}
@@ -561,7 +561,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
                                     <Each of={item().linkedThreads} key={(t) => t.threadId}>
                                       {(thread) => (
-                                        <Button
+                                        <HoverButton
                                           variant="secondary"
                                           size="xs"
                                           label={thread().title}
@@ -591,7 +591,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                                   onPress={() => openExternalUrl(item().url)}
                                   testID={`pr-inbox-open-url-${item().number}`}
                                 />
-                                <Button
+                                <HoverButton
                                   variant="outline"
                                   size="xs"
                                   label={isCreating() ? "Creating…" : "Review"}
@@ -689,7 +689,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                       <Text class="text-[11px] font-medium text-muted-foreground">Linked threads</Text>
                       <Each of={pr().linkedThreads} key={(t) => t.threadId}>
                         {(thread) => (
-                          <Button
+                          <HoverButton
                             variant="ghost"
                             size="xs"
                             label={thread().title}
@@ -717,7 +717,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                     onPress={() => void startReviewThread(pr())}
                     class="flex-1 h-8 text-xs"
                   />
-                  <Button
+                  <HoverButton
                     variant="outline"
                     size="sm"
                     label="Open"

@@ -35,7 +35,7 @@ import type { WorkspacePage } from "../runtime/navigationHistory";
 import { resolveTopicBoundProjectId, resolveTopicProjectsIndicator } from "./topicUiLogic";
 import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { resolveChevronRotateDeg } from "./iconMotion";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton, HoverView } from "./icons";
 import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
 import {
   describeError,
@@ -236,7 +236,7 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
         popupClass={SIDEBAR_MENU_POPUP_CLASS}
         class="flex-1 min-w-0 flex-row"
         trigger={
-          <Button
+          <HoverButton
             variant="ghost"
             size="sm"
             onPress={props.onToggleCollapsed}
@@ -285,7 +285,7 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
-          </Button>
+          </HoverButton>
         }
       >
         <SidebarMenuItems
@@ -421,7 +421,7 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
         popupClass={SIDEBAR_MENU_POPUP_CLASS}
         class="flex-1 min-w-0 flex-row"
         trigger={
-          <Button
+          <HoverButton
             variant="ghost"
             size="sm"
             onPress={props.onToggleCollapsed}
@@ -486,7 +486,7 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
-          </Button>
+          </HoverButton>
         }
       >
         <SidebarMenuItems
@@ -626,7 +626,7 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       }}
     >
       <If when={inSelection()}>
-        <Button
+        <HoverButton
           variant="ghost"
           size="icon-xs"
           testID={`thread-select-${item().domId}`}
@@ -650,7 +650,7 @@ export function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
               <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
             </If>
           </View>
-        </Button>
+        </HoverButton>
       </If>
       <View
         role="button"
@@ -1174,7 +1174,7 @@ export function ThreadRow(props: ThreadRowProps) {
         </If>
 
         <If when={inSelectionMode()}>
-          <Button
+          <HoverButton
             variant="ghost"
             size="icon-xs"
             testID={`thread-select-${threadDomId()}`}
@@ -1199,7 +1199,7 @@ export function ThreadRow(props: ThreadRowProps) {
                 <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
               </If>
             </View>
-          </Button>
+          </HoverButton>
         </If>
 
         <If when={!inSelectionMode() && unread()}>
@@ -1212,7 +1212,7 @@ export function ThreadRow(props: ThreadRowProps) {
         </If>
 
         <If when={hasChildren()}>
-          <View
+          <HoverView
             role="button"
             focusable
             testID={`thread-toggle-${thread().id}`}
@@ -1231,7 +1231,7 @@ export function ThreadRow(props: ThreadRowProps) {
               recycleKey={() => `${threadKey()}:toggle`}
               class="size-3 shrink-0 tint-muted-foreground"
             />
-          </View>
+          </HoverView>
         </If>
         <If when={!hasChildren() && isTopicInset() && depth() === 0}>
           <View class="size-4 shrink-0" />
@@ -1738,7 +1738,7 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Resume Topic auto-advance"
                       side="top"
                       trigger={
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="xs"
                           disabled={rowBusy()}
@@ -1760,7 +1760,7 @@ export function ThreadRow(props: ThreadRowProps) {
                           <Text class="shrink-0 text-[11px] font-medium text-amber-700 dark:text-amber-300">
                             Paused
                           </Text>
-                        </Button>
+                        </HoverButton>
                       }
                     />
                   </If>
@@ -1769,7 +1769,7 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Resume Topic auto-advance"
                       side="top"
                       trigger={
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
                           disabled={rowBusy()}
@@ -1788,7 +1788,7 @@ export function ThreadRow(props: ThreadRowProps) {
                             name="play"
                             class="size-2.5 shrink-0 tint-amber-600 dark:tint-amber-400"
                           />
-                        </Button>
+                        </HoverButton>
                       }
                     />
                   </If>
@@ -1797,7 +1797,7 @@ export function ThreadRow(props: ThreadRowProps) {
                       text="Pause Topic auto-advance"
                       side="top"
                       trigger={
-                        <Button
+                        <HoverButton
                           variant="ghost"
                           size="icon-xs"
                           disabled={rowBusy()}
@@ -1811,7 +1811,7 @@ export function ThreadRow(props: ThreadRowProps) {
                             name="pause"
                             class="size-3 shrink-0 tint-muted-foreground"
                           />
-                        </Button>
+                        </HoverButton>
                       }
                     />
                   </If>

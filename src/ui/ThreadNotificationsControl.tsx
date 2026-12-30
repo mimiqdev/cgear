@@ -18,7 +18,7 @@ import {
 
 import type { CGearChromePalette } from "./cgearTheme";
 import { CGearHexButton } from "./CGearHexButton";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverView } from "./icons";
 import { UiTooltip } from "./primitives";
 import {
   NOTIFICATION_MODE_DESCRIPTIONS,
@@ -143,7 +143,7 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
                 accessibilityState={{ selected: isActive(), expanded: open() }}
               />
             ) : (
-            <View
+            <HoverView
               role="button"
               focusable
               testID="sidebar-toggle-notifications"
@@ -171,7 +171,7 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
               class="absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 px-1 py-0 text-[9px] font-semibold leading-none tabular-nums"
             />
           </If>
-        </View>
+        </HoverView>
             )
       }
     >

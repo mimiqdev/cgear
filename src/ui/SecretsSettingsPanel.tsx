@@ -32,7 +32,7 @@ import {
 
 import type { EnvironmentId, SavedSecretSummary } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, HoverButton } from "./icons";
 import { describeError } from "./logic";
 import { deriveEnvVarFromName, isValidEnvVarName } from "./pastedSecretDetection";
 
@@ -217,7 +217,7 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
           <CardTitle title={`Saved Secrets (${secrets().length})`} />
           <CardDescription description="Encrypted at rest with AES-256-GCM using a server-local key (0600). Plaintext values are never returned to clients." />
           <CardAction>
-            <Button
+            <HoverButton
               size="sm"
               label="Add secret"
               leading={<UiIcon name="plus" class="size-3.5" />}
@@ -322,7 +322,7 @@ export function SecretsSettingsPanel(props: SecretsSettingsPanelProps) {
                           onPress={() => openEditDialog(item())}
                           testID={`saved-secret-edit-${item().id}`}
                         />
-                        <Button
+                        <HoverButton
                           size="xs"
                           variant="ghost"
                           label={deletingId() === item().id ? "Deleting…" : "Delete"}

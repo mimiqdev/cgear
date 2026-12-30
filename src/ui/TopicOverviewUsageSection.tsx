@@ -1,5 +1,5 @@
 import { computed, effect, signal, Text, untracked, View, type Accessor } from "nsh";
-import { Button as BaseButton, Toggle, ToggleGroup } from "nsh/base";
+import { Toggle, ToggleGroup } from "nsh/base";
 import { Spinner } from "nsh-shadcn";
 
 import type {
@@ -8,7 +8,7 @@ import type {
   TopicUsageSummaryResponse,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { HoverBaseButton, UiIcon } from "./icons";
 import { describeError } from "./logic";
 import {
   computeTopicUsageSummary,
@@ -264,7 +264,7 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
               }}
             </Each>
           </ToggleGroup>
-          <BaseButton
+          <HoverBaseButton
             disabled={loading()}
             accessibilityLabel="Refresh topic usage"
             testID="topic-usage-refresh-btn"
@@ -276,7 +276,7 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
               motion={loading() ? "spin" : undefined}
               class="size-3 tint-foreground"
             />
-          </BaseButton>
+          </HoverBaseButton>
         </View>
       </View>
 

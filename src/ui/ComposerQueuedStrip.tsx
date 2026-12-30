@@ -33,7 +33,7 @@ import type {
   QueuedRunEntry,
   QueuedSavedDraftEntry,
 } from "./composerQueueController";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, UiIconButton, HoverButton } from "./icons";
 import { decodeModelValue, resolveQueuedRunModelDisplay } from "./logic";
 import { CompactSelect, UiButton } from "./primitives";
 
@@ -175,7 +175,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
               <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
               <AlertTitle title="Queue paused" class="text-xs font-medium text-foreground" />
             </View>
-            <Button
+            <HoverButton
               variant="outline"
               size="xs"
               leading={<UiIcon name="play" class="size-3 shrink-0 tint-foreground" />}
@@ -396,7 +396,7 @@ export function ComposerQueuedStrip(props: ComposerQueuedStripProps) {
                         resultRecovery: entry().resultRecovery,
                       })}
                     >
-                      <Button
+                      <HoverButton
                         variant="secondary"
                         size="xs"
                         leading={

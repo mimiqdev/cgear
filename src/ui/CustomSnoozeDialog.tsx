@@ -26,7 +26,7 @@ import {
   toast,
 } from "nsh-shadcn";
 
-import { UiIcon } from "./icons";
+import { createIconHover, IconHoverScope, UiIcon } from "./icons";
 import {
   addLocalDays,
   extractDatePickerDate,
@@ -102,9 +102,11 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const datePickerOpen = signal(false);
 
   let dateTriggerRef: ViewRef | null = null;
+  const dateTriggerHover = createIconHover();
   let amountInputRef: InputRef | null = null;
   let firstPresetRef: ViewRef | null = null;
   let customToggleRef: ViewRef | null = null;
+  const customToggleHover = createIconHover();
   let focusTimer: ReturnType<typeof setTimeout> | null = null;
   let wasOpen = false;
   let mutatedInSession = false;
@@ -144,6 +146,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     view.set(props.initialView);
     mode.set("date");
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     dateText.set(localSnoozeDate(initialWake));
     timeText.set(localSnoozeTime(initialWake));
     amountText.set("2");
@@ -157,6 +161,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const finalizeClose = () => {
     if (!wasOpen) return;
     wasOpen = false;
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     if (focusTimer !== null) {
       clearTimeout(focusTimer);
       focusTimer = null;
@@ -242,6 +248,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const switchView = (nextView: SnoozeDialogInitialView) => {
     view.set(nextView);
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     error.set(null);
     errorField.set(null);
     if (nextView === "presets") {
@@ -253,6 +261,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const switchMode = (nextMode: "date" | "duration") => {
     mode.set(nextMode);
     datePickerOpen.set(false);
+    dateTriggerHover.reset();
+    customToggleHover.reset();
     error.set(null);
     errorField.set(null);
     focusActiveView("custom", nextMode);
@@ -375,16 +385,20 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                 }}
                 testID="snooze-open-custom"
                 accessibilityLabel="Choose custom snooze date, time, or duration"
+                onMouseEnter={customToggleHover.onMouseEnter}
+                onMouseLeave={customToggleHover.onMouseLeave}
                 onPress={() => switchView("custom")}
                 class="h-9 w-full flex-row items-center justify-between gap-2 rounded-md px-3 transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
-                <Text class="text-sm font-medium text-foreground">
-                  Custom date or duration…
-                </Text>
-                <UiIcon
-                  name="chevronRight"
-                  class="size-4 shrink-0 tint-muted-foreground"
-                />
+                <IconHoverScope hover={customToggleHover.hovered}>
+                  <Text class="text-sm font-medium text-foreground">
+                    Custom date or duration…
+                  </Text>
+                  <UiIcon
+                    name="chevronRight"
+                    class="size-4 shrink-0 tint-muted-foreground"
+                  />
+                </IconHoverScope>
               </BaseButton>
             </View>
           </If>
@@ -449,6 +463,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                             }}
                             role="button"
                             focusable
+                            onMouseEnter={dateTriggerHover.onMouseEnter}
+                            onMouseLeave={dateTriggerHover.onMouseLeave}
                             testID="snooze-date-input"
                             accessibilityLabel={`Snooze date, ${formatSnoozeDateTriggerLabel(dateText())}`}
                             class={`${SHADCN_INPUT_CLASS} flex-row items-center gap-2`}
@@ -456,13 +472,15 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                               "border-destructive ring-destructive/20": errorField() === "date",
                             }}
                           >
-                            <UiIcon
-                              name="calendar"
-                              class="size-4 shrink-0 tint-muted-foreground"
-                            />
-                            <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
-                              {formatSnoozeDateTriggerLabel(dateText())}
-                            </Text>
+                            <IconHoverScope hover={dateTriggerHover.hovered}>
+                              <UiIcon
+                                name="calendar"
+                                class="size-4 shrink-0 tint-muted-foreground"
+                              />
+                              <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
+                                {formatSnoozeDateTriggerLabel(dateText())}
+                              </Text>
+                            </IconHoverScope>
                           </View>
                         }
                       />
