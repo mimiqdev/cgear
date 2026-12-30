@@ -404,6 +404,18 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       (resolvedTargetPr() !== null || targetLoading() || targetError() !== null),
   );
   const isForeignLinkedPr = computed(() => resolvedTargetPr() !== null);
+  const isTopicPrimaryBoundPr = computed(
+    () =>
+      !needsBoundProject() &&
+      isTopicLead() &&
+      resolvedTargetPr() !== null &&
+      targetProjectId() !== null &&
+      targetProjectId() === effectiveProjectId(),
+  );
+  // Backend merge/review/respond operate on the thread's effective (primary) workspace root,
+  // so allow mutations on own-branch PRs and primary bound-project PRs on Topic Leads,
+  // while keeping non-primary bound-repo PRs and foreign linked PRs read-only.
+  const canMutatePr = computed(() => !isForeignLinkedPr() || isTopicPrimaryBoundPr());
   const readOnlyProjectId = computed(() =>
     !needsBoundProject() && isTopicLead() && viewingLinkedPr() ? targetProjectId() : null,
   );
@@ -648,8 +660,10 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     selectedTopicPr.set(null);
     resetUiState();
     untracked(() => {
-      if (env !== null && threadId !== null && !unbound && !topicLead) {
-        void refreshPullRequest(false);
+      if (env !== null && threadId !== null && !unbound) {
+        if (!topicLead) {
+          void refreshPullRequest(false);
+        }
         void loadLinkedPullRequests();
       }
     });
@@ -1021,7 +1035,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           const activeWatching = () => Boolean(activeLinkedPr()?.watch);
           const updatedLabel = () => formatRelativeTime(pr().updatedAt);
           const canMerge = () =>
-            !isForeignLinkedPr() && pr().state === "open" && !isArchived() && !mergeBusy();
+            canMutatePr() && pr().state === "open" && !isArchived() && !mergeBusy();
           const hasDiffStat = () =>
             pr().changedFiles !== undefined ||
             pr().additions !== undefined ||
@@ -1211,7 +1225,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         label="Open on host"
                         onSelect={() => openExternalUrl(pr().url)}
                       />
-                      <If when={!isForeignLinkedPr() && pr().state === "open"}>
+                      <If when={canMutatePr() && pr().state === "open"}>
                         <DropdownMenuSeparator />
                         <DropdownMenuLabel label="Merge method" />
                         <DropdownMenuRadioItem
@@ -1690,7 +1704,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               </View>
 
               {/* T3 Floating bottom-right Comment / Review composer */}
-              <If when={!isForeignLinkedPr() && !isArchived()}>
+              <If when={canMutatePr() && !isArchived()}>
                 <PullRequestComposer
                   registry={props.registry}
                   pr={pr()}

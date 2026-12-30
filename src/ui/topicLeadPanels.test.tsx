@@ -18,6 +18,7 @@ describe("Topic Lead PR and Issue panels", () => {
       await app.waitUntil(() => {
         const calls = app.texts("id:recorded-calls")[0] ?? "";
         return (
+          calls.includes("fetchThreadPullRequests:th-lead-panels") &&
           calls.includes("resolveProjectPullRequest:proj-user-primary:#198") &&
           calls.includes("fetchProjectPullRequestDiscussions:proj-user-primary") &&
           calls.includes("fetchProjectPullRequestActivity:proj-user-primary:comments")
@@ -26,10 +27,15 @@ describe("Topic Lead PR and Issue panels", () => {
       const prCalls = app.texts("id:recorded-calls")[0] ?? "";
       expect(prCalls.includes("proj-scratch-panels")).toBe(false);
 
-      // PR actions menu exposes Watch PR on bound Topic Lead threads.
+      // Primary bound-project PR exposes Merge, floating Review/Comment composer, and accurate Watch state.
+      expect(app.shows("id:pr-merge-submit")).toBe(true);
+      expect(app.shows("id:pr-floating-composer")).toBe(true);
+
+      // PR actions menu exposes Stop watching PR (loaded from fetchThreadPullRequests) and Merge method options.
       await app.press("id:pr-actions-menu");
       await app.waitUntil(() => app.texts().includes("Copy PR link"));
-      expect(app.texts()).toContain("Watch PR until merged");
+      expect(app.texts()).toContain("Stop watching PR");
+      expect(app.texts()).toContain("Merge method");
       await app.keyboard.press("escape");
 
       // Clicking Back to Pull Requests clears chat-linked targetPullRequest and reveals the Topic PR list.
@@ -62,7 +68,16 @@ describe("Topic Lead PR and Issue panels", () => {
       await app.press("id:topic-prs-state-open");
       await app.waitUntil(() => app.shows("id:topic-pr-row-proj-user-secondary-301"));
 
-      // Clicking a non-primary bound-repo PR loads its detail using that repo's projectId.
+      // Clicking a primary bound-repo PR from the Topic list also enables Merge & Review composer.
+      await app.press("id:topic-pr-row-proj-user-primary-198");
+      await app.waitUntil(() => app.texts().includes("Redesign TopicOverviewPage"));
+      expect(app.shows("id:pr-merge-submit")).toBe(true);
+      expect(app.shows("id:pr-floating-composer")).toBe(true);
+      await app.press("id:pr-back-to-list");
+      await app.waitFor("id:topic-prs-list");
+
+      // Clicking a non-primary bound-repo PR loads its detail using that repo's projectId
+      // and stays read-only (since backend merge/review endpoints run against the primary root).
       await app.press("id:topic-pr-row-proj-user-secondary-301");
       await app.waitUntil(() => app.texts().includes("Update architecture guide"));
       await app.waitUntil(() => {
@@ -73,6 +88,8 @@ describe("Topic Lead PR and Issue panels", () => {
           calls.includes("fetchProjectPullRequestActivity:proj-user-secondary:comments")
         );
       });
+      expect(app.shows("id:pr-merge-submit")).toBe(false);
+      expect(app.shows("id:pr-floating-composer")).toBe(false);
       await app.press("id:pr-back-to-list");
       await app.waitFor("id:topic-prs-list");
 

@@ -448,6 +448,34 @@ function TopicLeadPanelsFixture() {
   };
   registry.fetchThreadPullRequests = async (_env, threadId) => {
     record(`fetchThreadPullRequests:${threadId}`);
+    if (threadId === LEAD_THREAD_ID) {
+      return {
+        pullRequests: [
+          {
+            threadId: LEAD_THREAD_ID,
+            host: "github.com",
+            repository: SAMPLE_PR.repo,
+            number: SAMPLE_PR.number,
+            url: SAMPLE_PR.url,
+            source: "manual",
+            linkedAt: "2026-12-30T00:00:00Z",
+            snapshot: SAMPLE_PR,
+            watch: {
+              startedAt: "2026-12-30T00:00:00Z",
+              headSha: SAMPLE_PR.headSha ?? null,
+              failedChecks: [],
+              passed: false,
+              passedChecks: [],
+              remarksThrough: "2026-12-30T00:00:00Z",
+              remarkIds: [],
+              conflicting: false,
+              wakes: 0,
+              until: "merged",
+            },
+          },
+        ],
+      };
+    }
     return { pullRequests: [] };
   };
   registry.fetchPullRequestDiscussions = async (_env, threadId) => {
