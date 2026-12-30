@@ -36,6 +36,7 @@ export interface CGearFrameProps {
   registry: ClientRegistry;
   /** The window's title bar: the top row takes its place and keeps clear of the window controls. */
   titleBar: TitleBarArea;
+  onOpenHome: () => void;
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
@@ -117,6 +118,8 @@ export function CGearFrame(props: CGearFrameProps) {
               registry={props.registry}
               palette={palette()}
               titleBar={props.titleBar}
+              activePage={props.activePage}
+              onOpenHome={props.onOpenHome}
               onOpenNeedsYou={props.onOpenNeedsYou}
             />
           </If>
@@ -164,6 +167,8 @@ function CGearTopRow(props: {
   registry: ClientRegistry;
   palette: CGearChromePalette;
   titleBar: TitleBarArea;
+  activePage: WorkspacePage;
+  onOpenHome: () => void;
   onOpenNeedsYou: () => void;
 }) {
   const now = signal(new Date());
@@ -225,10 +230,34 @@ function CGearTopRow(props: {
         </View>
       </If>
       <View class="flex-1" />
-      <View class="flex-row items-center gap-2" accessible role="text" accessibilityLabel="C-Gear">
-        <CGearMark class="size-4 shrink-0" dark />
-        <Text style={{ color: p().chromeForeground, fontFamily: HUD_FONT_FAMILY, fontSize: 12, fontWeight: "700", letterSpacing: 3.6 }}>C-GEAR</Text>
-      </View>
+      <UiTooltip
+        text="Home — Command Radar"
+        side="bottom"
+        trigger={
+          <View
+            role="button"
+            focusable
+            testID="cgear-top-home"
+            accessibilityLabel="Home — Command Radar"
+            accessibilityState={{ selected: props.activePage === "home" }}
+            onPress={props.onOpenHome}
+            class="flex-row items-center gap-2 rounded-sm px-1.5 py-0.5 cursor-pointer hover:bg-white/10 active:opacity-80"
+          >
+            <CGearMark class="size-4 shrink-0" dark />
+            <Text
+              style={{
+                color: props.activePage === "home" ? p().lcd : p().chromeForeground,
+                fontFamily: HUD_FONT_FAMILY,
+                fontSize: 12,
+                fontWeight: "700",
+                letterSpacing: 3.6,
+              }}
+            >
+              C-GEAR
+            </Text>
+          </View>
+        }
+      />
       <View class="flex-1" />
       <View
         class="flex-row items-center gap-2"

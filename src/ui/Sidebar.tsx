@@ -1986,10 +1986,26 @@ export function Sidebar(props: SidebarProps) {
             class="h-11 shrink-0 px-3 flex-row items-center justify-between gap-2"
           >
             <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <CGearMark class="size-[18px] shrink-0" dark={theme() === "dark"} />
-              <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
-                C-Gear
-              </Text>
+              <UiTooltip
+                text="Home — Command Radar"
+                side="bottom"
+                trigger={
+                  <HoverView
+                    role="button"
+                    focusable
+                    testID="sidebar-cgear-home"
+                    accessibilityLabel="Home — Command Radar"
+                    accessibilityState={{ selected: props.activePage?.() === "home" }}
+                    onPress={() => props.onOpenPage?.("home")}
+                    class="min-w-0 flex-row items-center gap-2 rounded-sm px-1 py-0.5 cursor-pointer hover:bg-sidebar-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <CGearMark class="size-[18px] shrink-0" dark={theme() === "dark"} />
+                    <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
+                      C-Gear
+                    </Text>
+                  </HoverView>
+                }
+              />
               <View class="shrink-0 flex-row items-center gap-0.5">
                 <UiTooltip
                   text="Back"

@@ -52,6 +52,7 @@ import { CGearFrame } from "./CGearChrome";
 import { CGearEdgeFragment, CGearHexField } from "./CGearHexField";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
+import { NewTopicDialog } from "./NewTopicDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
 import { resolveTopicBoundProjectId } from "./topicUiLogic";
 import {
@@ -500,6 +501,7 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialSection = signal<string | undefined>(undefined);
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
+  const homeNewTopicOpen = signal(false);
   // One-shot jumps into the right panel and the Timeline. Each request belongs to
   // the thread that was active when it was sent and is dropped when that changes.
   const activeJumpScope = () => ({
@@ -713,7 +715,7 @@ export function Workspace(props: WorkspaceProps) {
   const handledChordsInTick = new Set<string>();
 
   const isAnyDialogOpen = () =>
-    commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen();
+    commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen() || homeNewTopicOpen();
 
   const clearSkippedNavTimer = () => {
     if (skippedNavTimer !== null) {
@@ -1672,6 +1674,7 @@ export function Workspace(props: WorkspaceProps) {
     <CGearFrame
       registry={registry}
       titleBar={rawTitleBar()}
+      onOpenHome={() => registry.navigate({ page: "home", needsYouTopic: null })}
       onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
       onOpenSettings={() => openGeneralSettings()}
       onOpenCommandPalette={openCommandPaletteDialog}
@@ -1805,6 +1808,17 @@ export function Workspace(props: WorkspaceProps) {
                   testID="workspace-show-sidebar"
                 />
               </View>
+            </If>
+
+            <If when={activeMainPage() === "home"}>
+              <CommandRadarHome
+                registry={registry}
+                onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
+                onOpenRunning={() => registry.navigate({ page: "all-topics", needsYouTopic: null })}
+                onOpenServers={openPairingDialog}
+                onNewTopic={() => homeNewTopicOpen.set(true)}
+                onAddProject={openAddProject}
+              />
             </If>
 
             <If when={activeMainPage() === "all-topics"}>
@@ -2184,6 +2198,8 @@ export function Workspace(props: WorkspaceProps) {
             <If when={registry.initialized() && activeThread() === null}>
               <WorkspaceEmpty
                 registry={registry}
+                onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
+                onOpenRunning={() => registry.navigate({ page: "all-topics", needsYouTopic: null })}
                 onOpenPairing={openPairingDialog}
               />
             </If>
@@ -2443,14 +2459,124 @@ export function Workspace(props: WorkspaceProps) {
           }}
         />
       </If>
+      <NewTopicDialog
+        registry={registry}
+        open={homeNewTopicOpen()}
+        environmentId={registry.activeEnvironmentId()}
+        initialProject={(() => {
+          const activeEnv = registry.activeEnvironmentId();
+          const activeProj = registry.activeProjectId();
+          if (activeEnv !== null && activeProj !== null) {
+            const match = registry
+              .getStore(activeEnv)
+              ?.projects()
+              .find((p) => p.id === activeProj);
+            if (match !== undefined) {
+              return { environmentId: activeEnv, projectId: activeProj };
+            }
+          }
+          return null;
+        })()}
+        onClose={() => homeNewTopicOpen.set(false)}
+        onCreated={() => {
+          registry.navigate({ page: "chat", needsYouTopic: null });
+        }}
+      />
       <VimModeOverlay vimMode={activeVimMode} />
     </View>
     </CGearFrame>
   );
 }
 
+interface CommandRadarHomeProps {
+  registry: ClientRegistry;
+  onOpenNeedsYou: () => void;
+  onOpenRunning: () => void;
+  onOpenServers: () => void;
+  onNewTopic: () => void;
+  onAddProject: () => void;
+}
+
+function CommandRadarHome(props: CommandRadarHomeProps) {
+  const environments = computed(() => props.registry.environments());
+  const store = computed(() => props.registry.activeStore());
+  const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
+  const shellHydrated = computed(() => store()?.shellHydrated() ?? false);
+  const isLoadingWorkspace = computed(() => connectionState() === "connected" && !shellHydrated());
+  const connectionStatus = computed(() => connectionMeta(connectionState()));
+  const projects = computed(() => store()?.projects() ?? []);
+  const hasEnvironment = computed(() => environments().length > 0);
+
+  return (
+    <View
+      testID="home-command-radar"
+      class="flex-1 min-h-0 flex-col items-center justify-center gap-6 bg-background p-8"
+    >
+      <CGearHexField
+        registry={props.registry}
+        onOpenNeedsYou={props.onOpenNeedsYou}
+        onOpenRunning={props.onOpenRunning}
+        onOpenServers={props.onOpenServers}
+      />
+      <If when={!hasEnvironment()}>
+        <View class="max-w-sm flex-col items-center gap-1.5">
+          <Text class="text-center text-sm font-medium text-foreground">Pair a cgear-server</Text>
+          <Text class="text-center text-xs text-muted-foreground">
+            Connect by direct IP and invite code, or use loopback 127.0.0.1:7319.
+          </Text>
+        </View>
+      </If>
+      <If when={hasEnvironment() && projects().length === 0}>
+        <View class="max-w-sm flex-col items-center gap-1.5">
+          <Text class="text-center text-sm font-medium text-foreground">
+            {isLoadingWorkspace()
+              ? "Loading workspace…"
+              : connectionState() === "connected"
+                ? "No projects yet"
+                : "Waiting for server…"}
+          </Text>
+          <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+        </View>
+      </If>
+      <View
+        testID="home-quick-launch"
+        class="flex-row flex-wrap items-center justify-center gap-2.5"
+      >
+        <UiButton
+          variant="primary"
+          size="sm"
+          label="New Topic"
+          leading={<UiIcon name="plus" class="size-3.5 shrink-0 text-current" />}
+          disabled={!hasEnvironment()}
+          onPress={props.onNewTopic}
+          testID="home-new-topic"
+        />
+        <UiButton
+          variant="secondary"
+          size="sm"
+          label="Add Project"
+          leading={<UiIcon name="folder" class="size-3.5 shrink-0 text-current" />}
+          disabled={!hasEnvironment()}
+          onPress={props.onAddProject}
+          testID="home-add-project"
+        />
+        <UiButton
+          variant="secondary"
+          size="sm"
+          label="Servers"
+          leading={<UiIcon name="server" class="size-3.5 shrink-0 text-current" />}
+          onPress={props.onOpenServers}
+          testID="home-open-servers"
+        />
+      </View>
+    </View>
+  );
+}
+
 interface WorkspaceEmptyProps {
   registry: ClientRegistry;
+  onOpenNeedsYou: () => void;
+  onOpenRunning: () => void;
   onOpenPairing: () => void;
 }
 
@@ -2473,7 +2599,9 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
       <If when={props.registry.themeStyle() === "cgear"}>
         <CGearHexField
           registry={props.registry}
-          onOpenNeedsYou={() => props.registry.navigate({ page: "needs-you", needsYouTopic: null })}
+          onOpenNeedsYou={props.onOpenNeedsYou}
+          onOpenRunning={props.onOpenRunning}
+          onOpenServers={props.onOpenPairing}
         />
       </If>
       <Empty class="w-full max-w-sm border-0">

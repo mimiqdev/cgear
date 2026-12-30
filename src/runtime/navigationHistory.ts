@@ -19,7 +19,7 @@ export type NavigationArea =
   | "header"
   | "empty";
 
-export type WorkspacePage = "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
+export type WorkspacePage = "home" | "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
 
 export type TopicViewMode = "chat" | "overview";
 

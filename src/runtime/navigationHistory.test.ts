@@ -91,3 +91,22 @@ test("history treats the same thread on different pages or views as separate ent
   history = pushNavigationEntry(history, { ...lead, page: "needs-you" });
   expect(history.entries.length).toBe(3);
 });
+
+test("home page stays reachable with a deleted thread and clears Needs You filters", () => {
+  const filtered = move(lead, {
+    page: "needs-you",
+    needsYouTopic: { environmentId: "env", topicId: "topic" },
+  });
+  const home = move(filtered, { page: "home" });
+  expect(home.page).toBe("home");
+  expect(home.needsYouTopic).toBe(null);
+
+  const deletedBehindHome: WorkspaceLocation = { ...home, threadId: "deleted" };
+  const resolved = resolveWorkspaceLocation(deletedBehindHome, snapshot);
+  expect(resolved.status).toBe("valid");
+  expect(resolved.target).toEqual({ ...deletedBehindHome, threadId: null });
+
+  const backToChat = move(home, { page: "chat" });
+  expect(backToChat.page).toBe("chat");
+  expect(backToChat.threadId).toBe(lead.threadId);
+});
