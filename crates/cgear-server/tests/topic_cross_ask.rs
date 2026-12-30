@@ -962,20 +962,17 @@ async fn incoming_ask_on_full_mode_target_forces_enforced_readonly_and_isolates_
     let lead_a = ThreadId::new("lead_src");
     let topic_b = TopicId::new("topic_full");
     let lead_b = ThreadId::new("lead_full");
-    let scratch_b = ProjectId::new("scratch_full");
 
-    for (tid, lid, sid, mode, projects) in [
+    for (tid, lid, mode, projects) in [
         (
             topic_a.clone(),
             lead_a.clone(),
-            ProjectId::new("scratch_src"),
             TopicLeadMode::ReadOnly,
             Vec::new(),
         ),
         (
             topic_b.clone(),
             lead_b.clone(),
-            scratch_b.clone(),
             TopicLeadMode::Full,
             vec![TopicProjectLinkInput {
                 project_id: proj_id.clone(),

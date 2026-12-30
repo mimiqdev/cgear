@@ -576,7 +576,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use cgear_contracts::{
-        IsoDateTime, LeadEnforcementLevel, ProjectId, ProviderAdapter, ProviderAdapterError,
+        IsoDateTime, LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
         ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind,
         ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionOutput,
         ProviderSessionCapabilities, ProviderSteerTurnInput, ProviderStreamingCapabilities,

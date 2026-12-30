@@ -474,7 +474,6 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
 
     let topic_id = TopicId::new("topic_perf");
     let lead_thread_id = ThreadId::new("thread_lead_perf");
-    let scratch_project_id = ProjectId::new("proj_scratch_perf");
 
     let create = orch
         .dispatch(OrchestrationCommand::TopicCreate {
@@ -1555,7 +1554,6 @@ async fn topic_lead_mode_defaults_to_read_only_and_toggles_with_optimistic_locki
 
     let topic_id = TopicId::new("topic_mode_toggle");
     let lead_thread_id = ThreadId::new("thread_lead_mode_toggle");
-    let scratch_project_id = ProjectId::new("proj_scratch_mode_toggle");
 
     // Deserializing TopicCreate without leadMode MUST default to ReadOnly.
     let create_json = serde_json::json!({

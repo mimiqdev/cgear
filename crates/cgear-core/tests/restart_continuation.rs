@@ -1385,7 +1385,6 @@ async fn setup_topic_worker_for_restart(
     let project_id = create_project(&orch).await;
     let topic_id = cgear_contracts::TopicId::new(format!("topic_{}", uuid::Uuid::new_v4()));
     let lead_thread_id = ThreadId::new(format!("lead_{}", uuid::Uuid::new_v4()));
-    let scratch_project_id = ProjectId::new(format!("scratch_{}", uuid::Uuid::new_v4()));
 
     let receipt = orch
         .dispatch(OrchestrationCommand::TopicCreate {
