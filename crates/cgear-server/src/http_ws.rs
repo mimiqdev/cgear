@@ -2623,6 +2623,15 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_project_branches),
         )
         .route(
+            "/api/projects/{project_id}/git/remote",
+            get(workspace_api::get_project_git_remote),
+        )
+        .route(
+            "/api/projects/{project_id}/scripts",
+            get(workspace_api::get_project_scripts_by_project)
+                .post(workspace_api::save_project_scripts_by_project),
+        )
+        .route(
             "/api/threads/{thread_id}/vcs/branches",
             get(workspace_api::get_vcs_branches),
         )

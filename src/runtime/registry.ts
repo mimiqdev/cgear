@@ -68,6 +68,7 @@ import type {
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
+  ProjectGitRemoteInfo,
   RunProjectScriptRequest,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
@@ -220,10 +221,13 @@ import {
   fetchMcpServers as fetchMcpServersHttp,
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
+  fetchProjectGitRemote as fetchProjectGitRemoteHttp,
+  fetchProjectScriptSettings as fetchProjectScriptSettingsHttp,
   fetchProjectScripts as fetchProjectScriptsHttp,
   fetchWorktreeSetup,
   runProjectScript as runProjectScriptHttp,
   retryWorktreeSetup as retryWorktreeSetupHttp,
+  saveProjectScriptSettings as saveProjectScriptSettingsHttp,
   saveProjectScripts as saveProjectScriptsHttp,
   fetchProviders,
   fetchPullRequestActivity as fetchPullRequestActivityHttp,
@@ -3197,6 +3201,48 @@ export class ClientRegistry {
     return cloneProjectHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
+      request,
+    );
+  }
+
+  async getProjectGitRemote(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ): Promise<ProjectGitRemoteInfo> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectGitRemoteHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      signal,
+    );
+  }
+
+  async getProjectScriptSettings(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ): Promise<ProjectScriptSettings> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectScriptSettingsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      signal,
+    );
+  }
+
+  async saveProjectScriptSettings(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    request: SaveProjectScriptsRequest,
+  ): Promise<ProjectScriptSettings> {
+    const connection = this.requireConnection(environmentId);
+    return saveProjectScriptSettingsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
       request,
     );
   }

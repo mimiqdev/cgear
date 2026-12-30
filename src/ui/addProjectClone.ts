@@ -1,11 +1,177 @@
 /**
- * Pure validation and inference helpers for the "Clone URL" mode in `AddProjectDialog`.
- * Mirrors `crates/cgear-workspace/src/clone.rs`.
+ * Pure validation, inference, and cross-server copy helpers for the "Clone URL"
+ * mode in `AddProjectDialog`. Mirrors `crates/cgear-workspace/src/clone.rs`.
  */
+
+import type {
+  EnvironmentId,
+  ProjectGitRemoteInfo,
+  ProjectId,
+  ProjectScript,
+  ProjectScriptSettings,
+  ProjectShell,
+  SaveProjectScriptsRequest,
+} from "../contracts";
+import type { ConnectionState, SavedEnvironment } from "../runtime";
+import { formatHostPort } from "./logic";
 
 export type CloneUrlValidation =
   | { readonly ok: true; readonly url: string }
   | { readonly ok: false; readonly error: string };
+
+export interface CrossServerEnvironmentLike {
+  readonly environmentId: EnvironmentId;
+  readonly saved: Pick<SavedEnvironment, "displayName" | "host" | "port" | "useTls">;
+  readonly store: {
+    readonly projects: () => readonly ProjectShell[];
+    readonly connectionState: () => ConnectionState;
+  };
+}
+
+export interface CrossServerProjectCandidate {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string;
+  readonly environmentEndpoint: string;
+  readonly sourceServerLabel: string;
+  readonly project: ProjectShell;
+  readonly alreadyOnTargetByTitle: boolean;
+}
+
+export type SourceProjectClonePrefill =
+  | {
+      readonly ok: true;
+      readonly url: string;
+      readonly name: string;
+      readonly branch: string;
+      readonly scripts: readonly ProjectScript[];
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly scripts: readonly ProjectScript[];
+    };
+
+export interface ProjectScriptSettingsClient {
+  getProjectScriptSettings(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ): Promise<ProjectScriptSettings>;
+  saveProjectScriptSettings(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    request: SaveProjectScriptsRequest,
+  ): Promise<ProjectScriptSettings>;
+}
+
+export interface CopyProjectScriptsResult {
+  readonly copiedCount: number;
+  readonly error: string | null;
+}
+
+export function formatSourceServerBadge(displayName: string, endpoint: string): string {
+  return `${displayName} (${endpoint})`;
+}
+
+export function formatMissingRemoteMessage(sourceServerLabel: string): string {
+  return `No Git remote URL found on ${sourceServerLabel} — enter a Git URL manually.`;
+}
+
+/**
+ * Lists active projects from other connected servers so users can clone them
+ * onto `targetEnvironmentId` in one click. Returns an empty list unless both
+ * `targetEnvironmentId` is non-null and at least one other server is connected.
+ */
+export function listCrossServerProjects(
+  entries: readonly CrossServerEnvironmentLike[],
+  targetEnvironmentId: EnvironmentId | null,
+): CrossServerProjectCandidate[] {
+  if (targetEnvironmentId === null) return [];
+  const targetEntry = entries.find((entry) => entry.environmentId === targetEnvironmentId);
+  const targetTitles = new Set(
+    (targetEntry?.store.projects() ?? [])
+      .filter((project) => project.archivedAt === null)
+      .map((project) => project.title.trim().toLowerCase()),
+  );
+
+  const candidates: CrossServerProjectCandidate[] = [];
+  for (const entry of entries) {
+    if (entry.environmentId === targetEnvironmentId) continue;
+    if (entry.store.connectionState() !== "connected") continue;
+    const environmentEndpoint = formatHostPort(entry.saved);
+    const sourceServerLabel = formatSourceServerBadge(entry.saved.displayName, environmentEndpoint);
+    for (const project of entry.store.projects()) {
+      if (project.archivedAt !== null) continue;
+      candidates.push({
+        key: `${entry.environmentId}:${project.id}`,
+        environmentId: entry.environmentId,
+        environmentName: entry.saved.displayName,
+        environmentEndpoint,
+        sourceServerLabel,
+        project,
+        alreadyOnTargetByTitle: targetTitles.has(project.title.trim().toLowerCase()),
+      });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.alreadyOnTargetByTitle !== b.alreadyOnTargetByTitle) {
+      return a.alreadyOnTargetByTitle ? 1 : -1;
+    }
+    const titleCmp = a.project.title.localeCompare(b.project.title);
+    if (titleCmp !== 0) return titleCmp;
+    const labelCmp = a.sourceServerLabel.localeCompare(b.sourceServerLabel);
+    if (labelCmp !== 0) return labelCmp;
+    return a.project.id.localeCompare(b.project.id);
+  });
+
+  return candidates;
+}
+
+export function resolveSourceProjectClonePrefill(
+  projectTitle: string,
+  sourceServerLabel: string,
+  remote: ProjectGitRemoteInfo,
+  scripts: readonly ProjectScript[],
+): SourceProjectClonePrefill {
+  const url = remote.remoteUrl?.trim() ?? "";
+  if (!remote.isGitRepo || url === "") {
+    return {
+      ok: false,
+      message: formatMissingRemoteMessage(sourceServerLabel),
+      scripts,
+    };
+  }
+  return {
+    ok: true,
+    url,
+    name: projectTitle.trim(),
+    branch: remote.defaultBranch?.trim() ?? "",
+    scripts,
+  };
+}
+
+export async function copyProjectScriptsToTarget(
+  client: ProjectScriptSettingsClient,
+  targetEnvironmentId: EnvironmentId,
+  targetProjectId: ProjectId,
+  scripts: readonly ProjectScript[],
+): Promise<CopyProjectScriptsResult> {
+  if (scripts.length === 0) {
+    return { copiedCount: 0, error: null };
+  }
+  try {
+    const existing = await client.getProjectScriptSettings(targetEnvironmentId, targetProjectId);
+    const saved = await client.saveProjectScriptSettings(targetEnvironmentId, targetProjectId, {
+      expectedRevision: existing.revision,
+      scripts: [...scripts],
+    });
+    return { copiedCount: saved.scripts.length, error: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { copiedCount: 0, error: message };
+  }
+}
 
 /**
  * Validates a Git clone URL against the backend allowlist:

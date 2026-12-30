@@ -102,7 +102,8 @@ pub fn validate_clone_url(raw: &str) -> Result<String> {
     bail!("unsupported clone URL scheme; expected https://, http://, ssh://, file://, or git@host:path")
 }
 
-/// Strips embedded credentials from HTTP(S) and passworded SSH URLs before returning or logging.
+/// Strips embedded credentials (and query/fragment parameters on HTTP(S) URLs)
+/// before returning or logging.
 pub fn redact_clone_url(url: &str) -> String {
     let lower = url.to_ascii_lowercase();
     for prefix in ["https://", "http://", "ssh://"] {
@@ -112,17 +113,21 @@ pub fn redact_clone_url(url: &str) -> String {
             let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let authority = &rest[..split_idx];
             let tail = &rest[split_idx..];
-            if let Some((userinfo, host)) = authority.rsplit_once('@') {
-                if prefix == "ssh://" {
+            if prefix == "ssh://" {
+                if let Some((userinfo, host)) = authority.rsplit_once('@') {
                     // Preserve username (e.g. git@) when no password is present.
                     if let Some((user, _pass)) = userinfo.split_once(':') {
                         return format!("{scheme}{user}@{host}{tail}");
                     }
-                    return url.to_owned();
                 }
-                return format!("{scheme}{host}{tail}");
+                return url.to_owned();
             }
-            return url.to_owned();
+            let host = match authority.rsplit_once('@') {
+                Some((_userinfo, h)) => h,
+                None => authority,
+            };
+            let tail_no_query = tail.split(['?', '#']).next().unwrap_or("");
+            return format!("{scheme}{host}{tail_no_query}");
         }
     }
     url.to_owned()
@@ -431,7 +436,23 @@ mod tests {
             "https://github.com/org/repo.git"
         );
         assert_eq!(
+            redact_clone_url("https://token@host/org/repo.git?private_token=secret"),
+            "https://host/org/repo.git"
+        );
+        assert_eq!(
+            redact_clone_url("https://host/org/repo.git?access_token=secret#section"),
+            "https://host/org/repo.git"
+        );
+        assert_eq!(
+            redact_clone_url("http://host/org/repo.git#fragment"),
+            "http://host/org/repo.git"
+        );
+        assert_eq!(
             redact_clone_url("ssh://git:secret@github.com/org/repo.git"),
+            "ssh://git@github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_clone_url("ssh://git@github.com/org/repo.git"),
             "ssh://git@github.com/org/repo.git"
         );
         assert_eq!(
