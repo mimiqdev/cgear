@@ -1739,3 +1739,253 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .collect();
     assert_eq!(used, vec![("hard-rule", 1), ("repo-uses-sqlite", 1)]);
 }
+
+#[tokio::test]
+async fn task_context_get_preserves_correction_after_agent_noise_and_reports_retention_cap() {
+    use cgear_contracts::{Actor, CreationSource, DelegatedNotification, TurnItem, TurnItemId};
+
+    let dir = TempDir::new("cgear-task-context-corr-limit");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_cwd_root(dir.path().join("scratch"));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(RecordingLeadAdapter::new(
+            "codex-enforced",
+            LeadEnforcementLevel::Enforced,
+            SessionOpenDisposition::Created,
+        )),
+        "Codex Enforced",
+        true,
+    );
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("codex-enforced"),
+        model: "default".into(),
+        options: vec![],
+    };
+    let project_id = ProjectId::new("proj_ctx_limit");
+    let root = dir.path().join(project_id.as_str());
+    std::fs::create_dir_all(&root).unwrap();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project_id.clone(),
+        title: "Limit".into(),
+        workspace_root: root.to_string_lossy().to_string(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+    let topic_id = TopicId::generate();
+    let lead = ThreadId::generate();
+    orch.dispatch(OrchestrationCommand::TopicCreate {
+        command_id: CommandId::generate(),
+        topic_id: topic_id.clone(),
+        slug: "ctx-limit".into(),
+        title: "Context Limit".into(),
+        brief_md: "Brief".into(),
+        lead_thread_id: lead.clone(),
+        provider_instance_id: ProviderInstanceId::new("codex-enforced"),
+        model_selection: model.clone(),
+        lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+        strict_enforcement: false,
+        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+        max_auto_turns_per_human_turn: Some(15),
+        projects: vec![TopicProjectLinkInput {
+            project_id: project_id.clone(),
+            is_primary: true,
+            note: String::new(),
+        }],
+    })
+    .await
+    .unwrap();
+
+    let lead_run = RunId::generate();
+    orch.dispatch_with_session(
+        OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead.clone(),
+            run_id: lead_run.clone(),
+            text: "Initial request.".into(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        },
+        RuntimeMode::FullAccess,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let insert_item = |id: &str, ordinal: i64, actor: Actor, notification: Option<DelegatedNotification>, text: &str| {
+        let now = IsoDateTime::now();
+        let item = TurnItem::UserMessage {
+            id: TurnItemId::new(id),
+            thread_id: lead.clone(),
+            run_id: None,
+            created_by: actor,
+            creation_source: if actor == Actor::User {
+                CreationSource::Client
+            } else {
+                CreationSource::Server
+            },
+            sender_thread_id: None,
+            notification,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            created_at: now.clone(),
+        };
+        let payload = serde_json::to_string(&item).unwrap();
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, NULL, ?3, 'user_message', ?4, ?5, ?5)",
+                rusqlite::params![id, lead.as_str(), ordinal, payload, now.as_str()],
+            )
+            .unwrap();
+    };
+
+    let mut ordinal = {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT MAX(ordinal) FROM turn_items WHERE thread_id = ?1",
+                [lead.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            + 1
+    };
+    insert_item("corr_1", ordinal, Actor::User, None, "Keep error codes stable.");
+    ordinal += 1;
+    for i in 0..100 {
+        insert_item(
+            &format!("wake_noise_{i}"),
+            ordinal,
+            Actor::Agent,
+            Some(DelegatedNotification::DelegatedTask {
+                task_ids: vec![DelegatedTaskId::new(format!("t_n_{i}"))],
+                title: "noise".into(),
+                status: RunStatus::Completed,
+                parent_run_id: lead_run.clone(),
+            }),
+            &format!("Noise {i}"),
+        );
+        ordinal += 1;
+    }
+
+    let scope = |thread: &ThreadId, run: &RunId| McpRunScope {
+        parent_thread_id: thread.clone(),
+        parent_run_id: run.clone(),
+        session_epoch: 1,
+        effective_runtime_mode: RuntimeMode::FullAccess,
+        active: true,
+    };
+
+    let (task1, child1, run1) = (DelegatedTaskId::generate(), ThreadId::generate(), RunId::generate());
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task1.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: child1.clone(),
+            child_run_id: run1.clone(),
+            title: "Task 1".into(),
+            task: "do work".into(),
+            role: None,
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: Some(ThreadContextPolicy::Normal),
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+
+    // Verify through a reopened database backing a fresh Orchestrator + MCP service.
+    let reopened_orch = Orchestrator::new(Database::open(&db_path).expect("reopen"), OrchestratorConfig::default());
+    let worker1_svc = OrchestratorMcpService::new(reopened_orch, registry.clone(), scope(&child1, &run1));
+    let index1 = worker1_svc
+        .call_tool("cgear_task_context_get", &json!({}))
+        .await
+        .expect("index after reopen");
+    assert_eq!(index1["omittedCorrectionCount"], 0);
+    assert_eq!(index1["sourcesTruncated"], false);
+    assert_eq!(index1["sources"].as_array().unwrap().len(), 2);
+    let page = worker1_svc
+        .call_tool("cgear_task_context_get", &json!({ "itemId": "corr_1" }))
+        .await
+        .expect("retrieve surviving correction");
+    assert_eq!(page["text"], "Keep error codes stable.");
+    assert_eq!(page["role"], "correction");
+
+    // Overflow with 104 more genuine human corrections (105 total).
+    for i in 2..=105 {
+        insert_item(&format!("corr_{i}"), ordinal, Actor::User, None, &format!("Correction {i}"));
+        ordinal += 1;
+    }
+    let (task2, child2, run2) = (DelegatedTaskId::generate(), ThreadId::generate(), RunId::generate());
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task2.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: child2.clone(),
+            child_run_id: run2.clone(),
+            title: "Task 2".into(),
+            task: "do more work".into(),
+            role: None,
+            model_selection: model,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: Some(ThreadContextPolicy::Normal),
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let worker2_svc = OrchestratorMcpService::new(orch, registry, scope(&child2, &run2));
+    let index2 = worker2_svc
+        .call_tool("cgear_task_context_get", &json!({}))
+        .await
+        .expect("overflow index");
+    assert_eq!(index2["omittedCorrectionCount"], 5);
+    assert_eq!(index2["sourcesTruncated"], true);
+    assert_eq!(index2["sources"].as_array().unwrap().len(), 101);
+    assert_eq!(index2["sources"][1]["itemId"], "corr_6");
+    assert_eq!(index2["sources"][100]["itemId"], "corr_105");
+    let dropped = worker2_svc
+        .call_tool("cgear_task_context_get", &json!({ "itemId": "corr_5" }))
+        .await
+        .expect_err("dropped correction not falsely present");
+    assert_eq!(dropped.code, "not_found");
+    let kept = worker2_svc
+        .call_tool("cgear_task_context_get", &json!({ "itemId": "corr_105" }))
+        .await
+        .expect("newest correction retained");
+    assert_eq!(kept["text"], "Correction 105");
+}

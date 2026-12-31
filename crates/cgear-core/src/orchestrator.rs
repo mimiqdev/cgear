@@ -14939,6 +14939,7 @@ fn prepare_delegated_acceptance(
                 )? {
                     Some(origin) => {
                         crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?
+                            .messages
                     }
                     None => Vec::new(),
                 };
@@ -15039,6 +15040,7 @@ fn prepare_delegated_acceptance(
                 )? {
                     Some(origin) => {
                         crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?
+                            .messages
                     }
                     None => Vec::new(),
                 }

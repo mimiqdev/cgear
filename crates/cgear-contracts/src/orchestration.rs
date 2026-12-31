@@ -961,6 +961,10 @@ pub struct DelegationContextRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_run_id: Option<RunId>,
     pub sources: Vec<DelegationSourceMessage>,
+    /// Number of older genuine human corrections excluded by the per-assembly retention cap.
+    /// Distinct from prompt byte truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_correction_count: Option<u64>,
     pub constraints: Vec<DelegationConstraint>,
     /// Omitted for blind Workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

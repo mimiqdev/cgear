@@ -1395,3 +1395,286 @@ async fn acceptance_quotes_bind_to_the_users_words_and_labeled_requirements_need
     let waive = orch.get_delegated_task(&task).unwrap().unwrap().acceptance.unwrap().policy.waive.unwrap();
     assert_eq!(waive.lines, vec!["imports finish under `10s`", "nothing is dropped"]);
 }
+
+#[tokio::test]
+async fn human_correction_survives_dense_automated_notices_and_overflow_is_explicit() {
+    use cgear_contracts::{
+        CreationSource, DelegatedNotification, DelegationSourceRole, TurnItem, TurnItemId,
+    };
+
+    let (orch, dir) = new_orchestrator();
+    let proj = create_user_project(&orch, "proj_corr_limit", dir.path()).await;
+    let (_, lead_tid, _) = create_topic(
+        &orch,
+        "topic_corr_limit",
+        "thread_lead_corr_limit",
+        "proj_scratch_corr_limit",
+        vec![TopicProjectLinkInput {
+            project_id: proj.clone(),
+            is_primary: true,
+            note: String::new(),
+        }],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+
+    let request = "Original human request: keep the CLI backwards compatible.";
+    let human_run =
+        send_human_turn(&orch, &lead_tid, request, RuntimeMode::FullAccess, Some("sess_corr")).await;
+    let lead_sid = seed_active_session(&orch, &lead_tid);
+
+    let insert_user_item = |id: &str,
+                            run_id: Option<&RunId>,
+                            ordinal: i64,
+                            created_by: Actor,
+                            notification: Option<DelegatedNotification>,
+                            text: &str| {
+        let now = IsoDateTime::now();
+        let item = TurnItem::UserMessage {
+            id: TurnItemId::new(id),
+            thread_id: lead_tid.clone(),
+            run_id: run_id.cloned(),
+            created_by,
+            creation_source: if created_by == Actor::User {
+                CreationSource::Client
+            } else {
+                CreationSource::Server
+            },
+            sender_thread_id: None,
+            notification,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            created_at: now.clone(),
+        };
+        let payload = serde_json::to_string(&item).unwrap();
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'user_message', ?5, ?6, ?6)",
+                rusqlite::params![
+                    id,
+                    lead_tid.as_str(),
+                    run_id.map(RunId::as_str),
+                    ordinal,
+                    payload,
+                    now.as_str(),
+                ],
+            )
+            .unwrap();
+    };
+
+    let correction_text = "Human correction #1: also bind IPv6 localhost.";
+    let mut ordinal = {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT MAX(ordinal) FROM turn_items WHERE thread_id = ?1",
+                [lead_tid.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            + 1
+    };
+
+    // 1 genuine human correction followed by noise covering every non-human / excluded shape.
+    insert_user_item("item_corr_1", None, ordinal, Actor::User, None, correction_text);
+    ordinal += 1;
+
+    // A rewound human run must remain excluded.
+    let rewound_run = RunId::new("run_rewound_corr");
+    {
+        let now = IsoDateTime::now();
+        let db = orch.db().lock().unwrap();
+        let model_json = serde_json::to_string(&test_model()).unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO runs (id, thread_id, ordinal, status, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, requested_at)
+                 VALUES (?1, ?2, 999, 'completed', 'fake', ?3, 'full-access', 'default', 'user', 'client', ?4)",
+                rusqlite::params![rewound_run.as_str(), lead_tid.as_str(), model_json, now.as_str()],
+            )
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO provider_turn_bindings (dispatch_order, run_id, session_id, native_turn_id, rewound_to)
+                 VALUES (999, ?1, ?2, 'native_rewound', 'turn_0')",
+                rusqlite::params![rewound_run.as_str(), lead_sid.as_str()],
+            )
+            .unwrap();
+    }
+    insert_user_item(
+        "item_rewound",
+        Some(&rewound_run),
+        ordinal,
+        Actor::User,
+        None,
+        "Rewound human message should be ignored.",
+    );
+    ordinal += 1;
+
+    // Human-authored message carrying a notification envelope must remain excluded.
+    insert_user_item(
+        "item_user_notified",
+        None,
+        ordinal,
+        Actor::User,
+        Some(DelegatedNotification::DelegatedTask {
+            task_ids: vec![DelegatedTaskId::new("task_noise_u")],
+            title: "noise".to_owned(),
+            status: RunStatus::Completed,
+            parent_run_id: human_run.clone(),
+        }),
+        "Notified message should be ignored.",
+    );
+    ordinal += 1;
+
+    // 105 Agent/System automated user_message rows (exceeds MAX_CORRECTIONS = 100).
+    for i in 0..105 {
+        let (actor, notif) = if i % 3 == 0 {
+            (Actor::Agent, None)
+        } else if i % 3 == 1 {
+            (
+                Actor::Agent,
+                Some(DelegatedNotification::DelegatedTask {
+                    task_ids: vec![DelegatedTaskId::new(format!("task_noise_{i}"))],
+                    title: format!("done {i}"),
+                    status: RunStatus::Completed,
+                    parent_run_id: human_run.clone(),
+                }),
+            )
+        } else {
+            (Actor::System, None)
+        };
+        insert_user_item(
+            &format!("item_noise_{i}"),
+            None,
+            ordinal,
+            actor,
+            notif,
+            &format!("Automated notice #{i}"),
+        );
+        ordinal += 1;
+    }
+
+    // Dispatch a task: origin request AND the single human correction must both be present.
+    let task_id = DelegatedTaskId::generate();
+    let child_tid = ThreadId::generate();
+    let child_run = RunId::generate();
+    let receipt = delegate(
+        &orch,
+        &lead_tid,
+        &human_run,
+        &task_id,
+        &child_tid,
+        &child_run,
+        "implement fix",
+        Some(proj.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let ctx = context_of(&orch, &task_id);
+    assert_eq!(ctx.omitted_correction_count, None);
+    assert_eq!(ctx.sources.len(), 2);
+    assert_eq!(ctx.sources[0].role, DelegationSourceRole::Request);
+    assert_eq!(ctx.sources[0].text, request);
+    assert_eq!(ctx.sources[1].role, DelegationSourceRole::Correction);
+    assert_eq!(ctx.sources[1].item_id.as_str(), "item_corr_1");
+    assert_eq!(ctx.sources[1].text, correction_text);
+
+    // Trigger a later rebuild after extra automated traffic and verify durability on reopen.
+    for i in 105..120 {
+        insert_user_item(
+            &format!("item_noise_{i}"),
+            None,
+            ordinal,
+            Actor::Agent,
+            None,
+            &format!("Later automated notice #{i}"),
+        );
+        ordinal += 1;
+    }
+    let rebuilt = {
+        let db = orch.db().lock().unwrap();
+        let target = cgear_core::delegation_context::ContextTarget {
+            task_id: &task_id,
+            parent_thread_id: &lead_tid,
+            parent_run_id: &human_run,
+            child_thread_id: &child_tid,
+            project_id: &proj,
+            context_policy: cgear_contracts::ThreadContextPolicy::Normal,
+            run_id: Some(&child_run),
+        };
+        match cgear_core::delegation_context::assemble(
+            db.connection(),
+            &target,
+            Some(&ctx),
+            &IsoDateTime::now(),
+        )
+        .unwrap()
+        .unwrap()
+        {
+            cgear_core::delegation_context::Assembly::Ready(record) => record,
+            cgear_core::delegation_context::Assembly::Overflow(msg) => panic!("{msg}"),
+        }
+    };
+    assert_eq!(rebuilt.sources, ctx.sources);
+    assert_eq!(rebuilt.omitted_correction_count, None);
+    let reopened = Database::open(&dir.path().join("cgear.db")).expect("reopen db");
+    let persisted = ProjectionStore::get_delegation_context(reopened.connection(), &task_id)
+        .unwrap()
+        .expect("persisted context");
+    assert_eq!(persisted.sources, ctx.sources);
+
+    // Real human-count overflow: add 104 more genuine human corrections (105 total)
+    // interspersed with automated noise.
+    for i in 2..=105 {
+        insert_user_item(
+            &format!("item_corr_{i}"),
+            None,
+            ordinal,
+            Actor::User,
+            None,
+            &format!("Human correction #{i}"),
+        );
+        ordinal += 1;
+        insert_user_item(
+            &format!("item_between_noise_{i}"),
+            None,
+            ordinal,
+            Actor::Agent,
+            None,
+            &format!("Interleaved noise #{i}"),
+        );
+        ordinal += 1;
+    }
+    let overflow_task = DelegatedTaskId::generate();
+    let receipt = delegate(
+        &orch,
+        &lead_tid,
+        &human_run,
+        &overflow_task,
+        &ThreadId::generate(),
+        &RunId::generate(),
+        "after many corrections",
+        Some(proj.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let overflow_ctx = context_of(&orch, &overflow_task);
+    assert_eq!(overflow_ctx.omitted_correction_count, Some(5));
+    assert_eq!(overflow_ctx.sources.len(), 101);
+    assert_eq!(overflow_ctx.sources[0].role, DelegationSourceRole::Request);
+    assert_eq!(overflow_ctx.sources[1].item_id.as_str(), "item_corr_6");
+    assert_eq!(overflow_ctx.sources[100].item_id.as_str(), "item_corr_105");
+    let rendered = cgear_core::delegation_context::render(&overflow_ctx, false);
+    assert!(
+        rendered.contains(
+            "5 older human message(s) omitted by the 100-message retention limit (not available via `cgear_task_context_get`); oldest retained item is item_corr_6"
+        ),
+        "{rendered}"
+    );
+}

@@ -1447,6 +1447,7 @@ export interface DelegationContextRecord {
   runId?: RunId;
   originRunId?: RunId;
   sources: DelegationSourceMessage[];
+  omittedCorrectionCount?: number;
   constraints: DelegationConstraint[];
   briefRevision?: number;
   brief?: string;

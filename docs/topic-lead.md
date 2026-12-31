@@ -285,7 +285,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 
 ### 4.3 Worker 委派上下文（#123，2026-12-28）
 Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件；验收条件如何引用这些原话见 §4.4）：
-* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中的人类消息作为 `correction`（按原文保存，排除唤醒通知与 `leadResummarize` 等服务端消息）。自动唤醒派发的任务因此保留原始请求。
+* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中最新的最多 100 条人类消息作为 `correction`（按原文保存，在计入上限前排除自动通知、非人类与已回退消息，避免后台协调消息挤掉人工纠正；若真实人工纠正超过 100 条，以 `omittedCorrectionCount` / `sourcesTruncated` 及提示文案单独标明保留上限截断，与字节截断区分）。自动唤醒派发的任务因此保留原始请求。
 * **约束选择**：必选为 Topic 内全部活跃 `locked` 条目；普通 Worker 另附活跃的未锁定 `constraint` / `decision`，不含 `fact` / `open_question`。`topic_memory_entries.project_id` 为空表示整个 Topic，否则只发给该项目的 Worker；Lead 经 `cgear_topic_memory_upsert(projectId)` 设定，`projectId` 必须是已绑定项目。
 * **预算与溢出**：`locked` 条目永不截断，目标项目内合计超过 32 KB 时拒绝派发并列出各条目大小；请求原文 8 KB、每条更正 4 KB、合计 16 KB，未锁定条目 6 KB，Brief 4 KB，超出部分以截断标记或省略 ID 标明，可用 `cgear_task_context_get` 读取全文。
 * **注入**：`EffectWorker` 在任务运行开始前按当前记录重建并保存上下文，以 `<delegation_context untrusted_data="true">` 段落置于 `[Current request]` 之前。同一 Worker 线程中的非委派运行仅在新建原生会话时重发最近一次上下文。
