@@ -8,7 +8,7 @@ import type {
   TextViewTable,
 } from "nsh/base";
 
-import { parseCssColorLiteral } from "./colorSwatchLogic";
+import { findBareHexColorMatches, parseCssColorLiteral } from "./colorSwatchLogic";
 
 export const COLOR_SWATCH_CUSTOM_NAME = "color-swatch";
 
@@ -1564,7 +1564,19 @@ export function resolveMarkdownImageTarget(
   return { kind: "workspace", path: resolvedPath, url };
 }
 
-function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewInline[] {
+function isMatchingColorSwatch(node: TextViewInline | undefined, color: string): boolean {
+  return (
+    node !== undefined &&
+    node.type === "custom" &&
+    node.name === COLOR_SWATCH_CUSTOM_NAME &&
+    node.attributes?.color === color
+  );
+}
+
+function injectSwatchesIntoInlines(
+  nodes: readonly TextViewInline[],
+  inLink = false,
+): TextViewInline[] {
   let changed = false;
   const out: TextViewInline[] = [];
 
@@ -1596,7 +1608,7 @@ function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewIn
       case "superscript":
       case "subscript":
       case "small": {
-        const content = injectSwatchesIntoInlines(node.content);
+        const content = injectSwatchesIntoInlines(node.content, inLink);
         if (content !== node.content) {
           changed = true;
           out.push({ ...node, content });
@@ -1606,9 +1618,18 @@ function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewIn
         break;
       }
       case "highlight":
-      case "textStyle":
+      case "textStyle": {
+        const content = injectSwatchesIntoInlines(node.content, inLink);
+        if (content !== node.content) {
+          changed = true;
+          out.push({ ...node, content });
+        } else {
+          out.push(node);
+        }
+        break;
+      }
       case "link": {
-        const content = injectSwatchesIntoInlines(node.content);
+        const content = injectSwatchesIntoInlines(node.content, true);
         if (content !== node.content) {
           changed = true;
           out.push({ ...node, content });
@@ -1619,7 +1640,9 @@ function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewIn
       }
       case "custom": {
         const nextContent =
-          node.content !== undefined ? injectSwatchesIntoInlines(node.content) : undefined;
+          node.content !== undefined
+            ? injectSwatchesIntoInlines(node.content, inLink)
+            : undefined;
         const nextChildren =
           node.children !== undefined ? injectSwatchesIntoBlocks(node.children) : undefined;
         if (nextContent !== node.content || nextChildren !== node.children) {
@@ -1634,7 +1657,42 @@ function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewIn
         }
         break;
       }
-      case "text":
+      case "text": {
+        if (inLink || !node.text.includes("#")) {
+          out.push(node);
+          break;
+        }
+        const matches = findBareHexColorMatches(node.text);
+        if (matches.length === 0) {
+          out.push(node);
+          break;
+        }
+        const next = nodes[i + 1];
+        let cursor = 0;
+        let nodeChanged = false;
+        for (const match of matches) {
+          const alreadySwatched =
+            match.end === node.text.length && isMatchingColorSwatch(next, match.color);
+          if (alreadySwatched) continue;
+          nodeChanged = true;
+          out.push({ type: "text", text: node.text.slice(cursor, match.end) });
+          out.push({
+            type: "custom",
+            name: COLOR_SWATCH_CUSTOM_NAME,
+            attributes: { color: match.color, raw: match.raw },
+          });
+          cursor = match.end;
+        }
+        if (!nodeChanged) {
+          out.push(node);
+          break;
+        }
+        if (cursor < node.text.length) {
+          out.push({ type: "text", text: node.text.slice(cursor) });
+        }
+        changed = true;
+        break;
+      }
       case "image":
       case "math":
       case "keyboard":
@@ -1743,8 +1801,9 @@ function injectSwatchesIntoBlocks(blocks: readonly TextViewBlock[]): TextViewBlo
 
 /**
  * Inserts an inline `{ type: "custom", name: "color-swatch", attributes: { color, raw } }`
- * node immediately after every inline code span whose content is a valid CSS color literal.
- * Fenced code blocks and plain text tokens (like `#414`) are never touched.
+ * node immediately after every inline code span whose content is a valid CSS color literal,
+ * and after every standalone 6/8-digit hex color literal in plain text nodes outside links.
+ * Fenced code blocks and short issue refs (like `#414`) are never touched.
  */
 export function injectInlineColorSwatches(doc: TextViewDocument): TextViewDocument {
   const blocks = injectSwatchesIntoBlocks(doc.blocks);

@@ -175,7 +175,11 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
   const md = [
     "## Accent `#E4D7F5`",
     "",
-    "Primary `#11131A` and issue #414 plus plain #143BC7 stay text, while **bold `rgb(20, 59, 199)`** works.",
+    "Primary `#11131A` and issue #414 plus plain #143BC7 and #11131A80 render, while **bold `rgb(20, 59, 199)`** works.",
+    "",
+    "CJK: #E4D7F5 测试一下我发消息，颜色：#ABCDEF、#123456FF。",
+    "",
+    "Links [#FEEDAC](https://example.com/#FEEDAC) and https://example.com/page#DEADBE stay plain, while `#fff` and #fff differ.",
     "",
     "- Bullet `hsl(220, 80%, 50%)` and `not-a-color`",
     "",
@@ -199,14 +203,22 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
   expect(collectCustomSwatches(withSwatches)).toEqual([
     { color: "#e4d7f5", raw: "#E4D7F5" },
     { color: "#11131a", raw: "#11131A" },
+    { color: "#143bc7", raw: "#143BC7" },
+    { color: "#11131a80", raw: "#11131A80" },
     { color: "#143bc7", raw: "rgb(20, 59, 199)" },
+    { color: "#e4d7f5", raw: "#E4D7F5" },
+    { color: "#abcdef", raw: "#ABCDEF" },
+    { color: "#123456", raw: "#123456FF" },
+    { color: "#ffffff", raw: "#fff" },
     { color: "#195ee6", raw: "hsl(220, 80%, 50%)" },
     { color: "#ffffff", raw: "#fff" },
     { color: "#143bc780", raw: "#143BC780" },
   ]);
 
-  // Idempotent if called twice.
-  expect(collectCustomSwatches(injectInlineColorSwatches(withSwatches))).toHaveLength(6);
+  // Idempotent if called twice: returns the exact same doc reference.
+  const secondPass = injectInlineColorSwatches(withSwatches);
+  expect(secondPass).toBe(withSwatches);
+  expect(collectCustomSwatches(secondPass)).toHaveLength(12);
 
   // Fenced code blocks are never touched.
   const codeBlock = withSwatches.blocks.find((block) => block.type === "codeBlock");
@@ -215,6 +227,19 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
 });
 
 test("injectInlineColorSwatches returns the original doc reference when no colors are present", () => {
-  const doc = TextView.parse("Plain text #414 and `src/ui/Sidebar.tsx` and `npm test`.");
+  const doc = TextView.parse(
+    "Plain text #414, #fff, #1234, foo#E4D7F5, #E4D7F5FF00, https://example.com/#E4D7F5, and `src/ui/Sidebar.tsx`.",
+  );
   expect(injectInlineColorSwatches(doc)).toBe(doc);
+});
+
+test("injectInlineColorSwatches skips bare hex inside links but keeps backtick color code inside links", () => {
+  const doc = TextView.parse(
+    "See [#E4D7F5](https://example.com/#E4D7F5) and [https://example.com/#11131A](https://example.com/#11131A) and [`#ABCDEF`](https://example.com).",
+  );
+  const withSwatches = injectInlineColorSwatches(doc);
+  expect(TextView.plainText(withSwatches)).toBe(TextView.plainText(doc));
+  expect(collectCustomSwatches(withSwatches)).toEqual([
+    { color: "#abcdef", raw: "#ABCDEF" },
+  ]);
 });
