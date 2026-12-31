@@ -2984,13 +2984,56 @@ impl OrchestratorMcpService {
             }
         };
 
-        let acceptance = match args.get("acceptance") {
+        let mut acceptance = match args.get("acceptance") {
             None | Some(Value::Null) => None,
             Some(raw) => Some(
                 serde_json::from_value::<cgear_contracts::DelegatedAcceptancePolicy>(raw.clone())
                     .map_err(|e| McpToolError::invalid(format!("Invalid acceptance: {e}")))?,
             ),
         };
+        let rework_of_task_id =
+            optional_str(args, &["reworkOfTaskId", "rework_of_task_id"])?.map(DelegatedTaskId::new);
+        if let Some(ref prior_id) = rework_of_task_id {
+            if let Some(ref mut policy) = acceptance {
+                if policy
+                    .rework_of_task_id
+                    .as_ref()
+                    .is_some_and(|existing| existing != prior_id)
+                {
+                    return Err(McpToolError::invalid(
+                        "reworkOfTaskId conflicts with acceptance.reworkOfTaskId.",
+                    ));
+                }
+                policy.rework_of_task_id = Some(prior_id.clone());
+            } else {
+                let prior = self
+                    .orchestrator
+                    .get_delegated_task(prior_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .filter(|t| t.parent_thread_id == self.scope.parent_thread_id)
+                    .ok_or_else(|| {
+                        McpToolError::not_found(format!(
+                            "reworkOfTaskId {prior_id} not found for this parent."
+                        ))
+                    })?;
+                let mut inherited = prior
+                    .acceptance
+                    .map(|a| a.policy)
+                    .ok_or_else(|| {
+                        McpToolError::invalid(format!(
+                            "reworkOfTaskId {prior_id} has no acceptance policy."
+                        ))
+                    })?;
+                inherited.rework_of_task_id = Some(prior_id.clone());
+                // Leave max_rework_attempts unset so the chain's cap is inherited unchanged, and
+                // clear request quotes so `inherit_request_criteria` preserves the original bound
+                // provenance instead of rebinding against the current human turn.
+                inherited.max_rework_attempts = None;
+                inherited.from_request = Vec::new();
+                inherited.waive = None;
+                acceptance = Some(inherited);
+            }
+        }
         let reviews_task_id =
             optional_str(args, &["reviewsTaskId", "reviews_task_id"])?.map(DelegatedTaskId::new);
 
@@ -3089,9 +3132,9 @@ impl OrchestratorMcpService {
                     "Cross-machine Peer delegation does not support reusing `targetThreadId`.",
                 ));
             }
-            if acceptance.is_some() || reviews_task_id.is_some() {
+            if acceptance.is_some() || reviews_task_id.is_some() || rework_of_task_id.is_some() {
                 return Err(McpToolError::invalid(
-                    "Cross-machine Peer delegation does not support `acceptance` or `reviewsTaskId`; delegate locally.",
+                    "Cross-machine Peer delegation does not support `acceptance`, `reworkOfTaskId`, or `reviewsTaskId`; delegate locally.",
                 ));
             }
             let mut remote_effective_mode = effective_mode;
@@ -5688,6 +5731,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." },
                     "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." },
                     "acceptance": delegate_acceptance_schema(),
+                    "reworkOfTaskId": { "type": "string", "description": "Prior task id in the same logical task chain. Inherits its acceptance policy, rework budget, and progress history (reuse `targetThreadId` where appropriate)." },
                     "reviewsTaskId": { "type": "string", "description": "With contextPolicy `blind`: review this task's checked result. The reviewer's submitted verdict becomes the task's acceptance decision." }
                 },
                 "required": ["task"],
@@ -6582,6 +6626,16 @@ fn delegate_acceptance_schema() -> Value {
                 "properties": { "reason": { "type": "string" } },
                 "required": ["reason"],
                 "additionalProperties": false
+            },
+            "maxReworkAttempts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Optional cap on rework attempts allowed for this logical task chain (excluding the initial attempt). Defaults from the Topic's max_auto_turns_per_human_turn limit when omitted."
+            },
+            "reworkOfTaskId": {
+                "type": "string",
+                "description": "Links this follow-up into an existing logical task's rework chain so its rework budget and no-progress history are inherited rather than reset."
             },
             "acceptor": { "type": "string", "enum": ["lead", "user", "reviewer"], "description": "Who decides (default lead). `reviewer` means a later blind task started with reviewsTaskId." }
         },

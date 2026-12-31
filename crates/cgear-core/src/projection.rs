@@ -682,19 +682,21 @@ impl ProjectionStore {
         // 4b. Pending cross-Topic ask approval requests.
         items.extend(crate::topic_asks::list_pending_approval_attention(conn)?);
 
-        // 4c. Completed delegated tasks with evidence awaiting a user acceptance decision.
+        // 4c. Delegated tasks awaiting a user acceptance decision, plus halted rework chains
+        // escalated for a single human decision per logical task. Group ALL acceptance-bearing
+        // tasks by logical chain and keep only the latest attempt before deciding whether to
+        // emit attention so superseded or cleared earlier attempts never stay actionable.
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT dt.task_id, dt.parent_thread_id, dt.child_thread_id, dt.child_run_id,
-                        dt.title, a.acceptance_json
+                        dt.title, dt.status, dt.summary, dt.updated_at,
+                        COALESCE(a.logical_task_id, json_extract(a.acceptance_json, '$.rework.logicalTaskId'), dt.task_id),
+                        a.acceptance_json,
+                        COALESCE(json_extract(a.acceptance_json, '$.rework.attempt'), 1)
                  FROM delegated_tasks dt
                  JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
-                 WHERE dt.status = 'completed'
-                   AND a.acceptance_json IS NOT NULL
-                   AND json_extract(a.acceptance_json, '$.state') = 'pending'
-                   AND json_extract(a.acceptance_json, '$.policy.acceptor') = 'user'
-                   AND json_extract(a.acceptance_json, '$.evidence') IS NOT NULL
-                 ORDER BY dt.updated_at ASC",
+                 WHERE a.acceptance_json IS NOT NULL
+                 ORDER BY dt.created_at ASC, dt.rowid ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -704,11 +706,40 @@ impl ProjectionStore {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
                 ))
             })?;
+            let mut latest_by_chain = std::collections::BTreeMap::new();
             for row in rows {
-                let (task_id, parent_thread_id, child_thread_id, child_run_id, title, raw_json) =
-                    row?;
+                let row = row?;
+                let chain_key = row.8.clone();
+                let attempt = row.10;
+                if latest_by_chain
+                    .get(&chain_key)
+                    .is_some_and(|(existing_attempt, _): &(i64, _)| *existing_attempt > attempt)
+                {
+                    continue;
+                }
+                latest_by_chain.insert(chain_key, (attempt, row));
+            }
+            for (_, row) in latest_by_chain.into_values() {
+                let (
+                    task_id,
+                    parent_thread_id,
+                    child_thread_id,
+                    child_run_id,
+                    title,
+                    status,
+                    task_summary,
+                    updated_at,
+                    _chain_key,
+                    raw_json,
+                    _attempt,
+                ) = row;
                 if !thread_meta.contains_key(&child_thread_id) {
                     continue;
                 }
@@ -727,39 +758,121 @@ impl ProjectionStore {
                 else {
                     continue;
                 };
-                if acceptance.state != cgear_contracts::DelegatedAcceptanceState::Pending
-                    || acceptance.policy.acceptor != cgear_contracts::DelegatedAcceptor::User
-                {
-                    continue;
-                }
-                let Some(evidence) = acceptance
+                let evidence = acceptance
                     .evidence
                     .as_ref()
-                    .filter(|e| e.child_run_id.as_str() == current_run_id)
-                else {
-                    continue;
-                };
-                let missing_count = evidence.missing.len();
+                    .filter(|e| e.child_run_id.as_str() == current_run_id);
+                let rework = acceptance.rework.as_ref();
+                let stop_reason = rework.and_then(|r| r.stop_reason);
+                let is_escalated = crate::acceptance::is_escalated_to_user(&acceptance);
+                if !is_escalated {
+                    if status != "completed"
+                        || acceptance.state != cgear_contracts::DelegatedAcceptanceState::Pending
+                        || acceptance.policy.acceptor != cgear_contracts::DelegatedAcceptor::User
+                        || evidence.is_none()
+                    {
+                        continue;
+                    }
+                }
+                let missing_count = evidence.map_or(0, |e| e.missing.len());
+                let unverified_count = evidence.map_or(0, |e| e.unverified.len());
+                let can_accept = status == "completed" && evidence.is_some() && missing_count == 0;
+                let mut prior_revisions: Vec<String> = Vec::new();
+                if let Some(r) = rework {
+                    for entry in &r.history {
+                        if let Some(rev) = entry.revision.as_deref().filter(|s| !s.is_empty())
+                            && !prior_revisions.iter().any(|existing| existing == rev)
+                        {
+                            prior_revisions.push(rev.to_owned());
+                        }
+                    }
+                }
                 let acceptance_decision = cgear_contracts::AcceptanceDecisionAttention {
-                    task_id: DelegatedTaskId::new(task_id),
-                    child_run_id: evidence.child_run_id.clone(),
-                    revision: evidence.revision.clone(),
-                    can_accept: missing_count == 0,
+                    task_id: DelegatedTaskId::new(task_id.clone()),
+                    child_run_id: evidence
+                        .map(|e| e.child_run_id.clone())
+                        .unwrap_or_else(|| RunId::new(current_run_id.to_owned())),
+                    revision: evidence.and_then(|e| e.revision.clone()),
+                    can_accept,
                     missing_count: missing_count as u32,
+                    attempt: rework.map(|r| r.attempt),
+                    rework_attempts_used: rework.map(|r| r.rework_attempts_used),
+                    max_rework_attempts: rework.map(|r| r.max_rework_attempts),
+                    no_progress_streak: rework.map(|r| r.no_progress_streak),
+                    stop_reason,
+                    prior_revisions: prior_revisions.clone(),
                 };
                 let request_id = acceptance_decision.request_id();
                 let trimmed_title = title.trim();
-                let display_title = if trimmed_title.is_empty() {
-                    "Review delegated result".to_owned()
+                let display_title = match (stop_reason, trimmed_title.is_empty()) {
+                    (Some(cgear_contracts::DelegatedReworkStopReason::BudgetExhausted), true) => {
+                        "Rework limit reached".to_owned()
+                    }
+                    (Some(cgear_contracts::DelegatedReworkStopReason::BudgetExhausted), false) => {
+                        format!("Rework limit reached: {trimmed_title}")
+                    }
+                    (Some(cgear_contracts::DelegatedReworkStopReason::NoProgress), true) => {
+                        "No progress detected".to_owned()
+                    }
+                    (Some(cgear_contracts::DelegatedReworkStopReason::NoProgress), false) => {
+                        format!("No progress detected: {trimmed_title}")
+                    }
+                    (None, true) => "Review delegated result".to_owned(),
+                    (None, false) => format!("Review result: {trimmed_title}"),
+                };
+                let summary = if let (Some(reason), Some(r)) = (stop_reason, rework) {
+                    let mut parts = Vec::new();
+                    match reason {
+                        cgear_contracts::DelegatedReworkStopReason::BudgetExhausted => {
+                            parts.push(format!(
+                                "Rework budget exhausted ({}/{} reworks used, {} attempts)",
+                                r.rework_attempts_used, r.max_rework_attempts, r.attempt
+                            ));
+                        }
+                        cgear_contracts::DelegatedReworkStopReason::NoProgress => {
+                            parts.push(format!(
+                                "No progress across {} consecutive attempts ({}/{} reworks used)",
+                                r.no_progress_streak + 1,
+                                r.rework_attempts_used,
+                                r.max_rework_attempts
+                            ));
+                        }
+                    }
+                    if missing_count > 0 {
+                        parts.push(format!(
+                            "{missing_count} missing {}",
+                            if missing_count == 1 { "requirement" } else { "requirements" }
+                        ));
+                    } else if status != "completed" {
+                        let detail = task_summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&status);
+                        parts.push(format!("worker {detail}"));
+                    }
+                    if unverified_count > 0 {
+                        parts.push(format!("{unverified_count} unverified"));
+                    }
+                    if !prior_revisions.is_empty() {
+                        let short_revs: Vec<String> = prior_revisions
+                            .iter()
+                            .map(|rev| rev.chars().take(8).collect())
+                            .collect();
+                        parts.push(format!("revs: {}", short_revs.join(", ")));
+                    }
+                    format!("{}.", parts.join(" — "))
                 } else {
-                    format!("Review result: {trimmed_title}")
+                    match missing_count {
+                        0 => "Evidence checked — ready for your decision.".to_owned(),
+                        1 => "1 missing requirement — review before deciding.".to_owned(),
+                        n => format!("{n} missing requirements — review before deciding."),
+                    }
                 };
-                let summary = match missing_count {
-                    0 => "Evidence checked — ready for your decision.".to_owned(),
-                    1 => "1 missing requirement — review before deciding.".to_owned(),
-                    n => format!("{n} missing requirements — review before deciding."),
-                };
-                items.push(PendingAttentionItem {
+                let created_at = evidence
+                    .map(|e| e.recorded_at.clone())
+                    .unwrap_or_else(|| IsoDateTime::new(updated_at));
+                let item = PendingAttentionItem {
                     topic_id,
                     target_environment_id: None,
                     thread_id: ThreadId::new(child_thread_id),
@@ -767,12 +880,13 @@ impl ProjectionStore {
                     request_id,
                     title: display_title,
                     summary: Some(summary),
-                    created_at: evidence.recorded_at.clone(),
+                    created_at,
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
                     acceptance_decision: Some(acceptance_decision),
-                });
+                };
+                items.push(item);
             }
         }
 
@@ -2598,6 +2712,62 @@ impl ProjectionStore {
         .context("failed to query delegated task")
     }
 
+    pub fn list_delegated_tasks_in_logical_chain(
+        conn: &Connection,
+        logical_task_id: &DelegatedTaskId,
+    ) -> Result<Vec<DelegatedTaskRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT dt.task_id, dt.parent_thread_id, dt.parent_run_id, dt.child_thread_id, dt.child_run_id,
+                    dt.title, dt.role, dt.model_selection_json, dt.runtime_mode, dt.interaction_mode,
+                    dt.work_state, dt.status, dt.summary, dt.has_pending_question, dt.has_pending_approval,
+                    dt.client_request_id, dt.wake_policy, dt.observed_by_parent_run_id,
+                    dt.created_at, dt.updated_at, dt.completed_at, dt.notification_disposed_at, dt.preset_json,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = dt.task_id),
+                    a.acceptance_json,
+                    a.review_target_json
+             FROM delegated_tasks dt
+             JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+             WHERE a.logical_task_id = ?1
+             ORDER BY dt.created_at ASC, dt.rowid ASC",
+        )?;
+        let rows = stmt.query_map([logical_task_id.as_str()], map_delegated_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_latest_acceptance_task_for_child_thread(
+        conn: &Connection,
+        parent_thread_id: &ThreadId,
+        child_thread_id: &ThreadId,
+    ) -> Result<Option<DelegatedTaskRecord>> {
+        conn.query_row(
+            "SELECT dt.task_id, dt.parent_thread_id, dt.parent_run_id, dt.child_thread_id, dt.child_run_id,
+                    dt.title, dt.role, dt.model_selection_json, dt.runtime_mode, dt.interaction_mode,
+                    dt.work_state, dt.status, dt.summary, dt.has_pending_question, dt.has_pending_approval,
+                    dt.client_request_id, dt.wake_policy, dt.observed_by_parent_run_id,
+                    dt.created_at, dt.updated_at, dt.completed_at, dt.notification_disposed_at, dt.preset_json,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = dt.task_id),
+                    a.acceptance_json,
+                    a.review_target_json
+             FROM delegated_tasks dt
+             JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+             WHERE dt.parent_thread_id = ?1
+               AND dt.child_thread_id = ?2
+               AND a.acceptance_json IS NOT NULL
+             ORDER BY dt.created_at DESC, dt.rowid DESC
+             LIMIT 1",
+            params![parent_thread_id.as_str(), child_thread_id.as_str()],
+            map_delegated_task_row,
+        )
+        .optional()
+        .context("failed to query latest acceptance task for child thread")
+    }
+
     pub fn find_delegated_task_by_child_thread(
         conn: &Connection,
         child_thread_id: &ThreadId,
@@ -2765,14 +2935,21 @@ impl ProjectionStore {
                 [task.task_id.as_str()])?;
         }
         if task.acceptance.is_some() || task.review_target.is_some() {
+            let logical_task_id = task
+                .acceptance
+                .as_ref()
+                .and_then(|a| a.rework.as_ref())
+                .map(|r| r.logical_task_id.as_str());
             tx.execute(
-                "INSERT INTO delegated_task_acceptance(task_id, acceptance_json, review_target_json)
-                 VALUES (?1, ?2, ?3)
+                "INSERT INTO delegated_task_acceptance(task_id, logical_task_id, acceptance_json, review_target_json)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(task_id) DO UPDATE SET
+                    logical_task_id = excluded.logical_task_id,
                     acceptance_json = excluded.acceptance_json,
                     review_target_json = excluded.review_target_json",
                 params![
                     task.task_id.as_str(),
+                    logical_task_id,
                     task.acceptance.as_ref().map(serde_json::to_string).transpose()?,
                     task.review_target.as_ref().map(serde_json::to_string).transpose()?,
                 ],

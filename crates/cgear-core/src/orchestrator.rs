@@ -3817,6 +3817,7 @@ impl Orchestrator {
                 &lookup,
                 &now,
             ));
+            crate::acceptance::record_evidence_progress(&mut task);
             task.updated_at = now.clone();
             Ok(InternalWrite {
                 events: vec![thread_event(
@@ -5448,18 +5449,22 @@ impl Orchestrator {
                         // Evidence is normally checked after the checkpoint capture below;
                         // a workspace without checkpoints records it now as unverifiable.
                         if skips_checkpoint
-                            && let Some(acc) = task.acceptance.as_mut()
-                            && acc.evidence.is_none()
+                            && task.acceptance.as_ref().is_some_and(|acc| acc.evidence.is_none())
                         {
-                            acc.evidence = Some(crate::acceptance::build_evidence(
-                                &acc.policy,
-                                &run_id,
-                                run.structured_output.as_ref(),
-                                &crate::acceptance::EvidenceLookup::Unavailable(
-                                    "the Topic Lead workspace has no checkpoint".to_owned(),
-                                ),
-                                &completed_at,
-                            ));
+                            let evidence = {
+                                let acc = task.acceptance.as_ref().expect("checked Some");
+                                crate::acceptance::build_evidence(
+                                    &acc.policy,
+                                    &run_id,
+                                    run.structured_output.as_ref(),
+                                    &crate::acceptance::EvidenceLookup::Unavailable(
+                                        "the Topic Lead workspace has no checkpoint".to_owned(),
+                                    ),
+                                    &completed_at,
+                                )
+                            };
+                            task.acceptance.as_mut().expect("checked Some").evidence = Some(evidence);
+                            crate::acceptance::record_evidence_progress(&mut task);
                         }
                         if let Some(target) = task.review_target.clone()
                             && let Some((verdict, note)) = crate::acceptance::parse_review_verdict(
@@ -5670,6 +5675,9 @@ impl Orchestrator {
                         task.has_pending_question = false;
                         task.updated_at = failed_at.clone();
                         task.completed_at = Some(failed_at.clone());
+                        if task.acceptance.is_some() {
+                            crate::acceptance::record_terminal_failure(&mut task, &message);
+                        }
                         cancel_queued_question_wakes(
                             tx,
                             &task.parent_thread_id,
@@ -11906,6 +11914,7 @@ fn build_command(
                 &parent_thread_id,
                 &parent_run_id,
                 &task_id,
+                target_thread_id.as_ref(),
                 acceptance,
                 reviews_task_id,
                 context_policy,
@@ -13997,12 +14006,14 @@ struct DelegatedAcceptanceSetup {
 
 /// Validates a delegation's acceptance arguments. `Err` holds a rejection message. Kept
 /// out of `build_command` so its locals do not grow that function's stack frame.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_delegated_acceptance(
     tx: &Transaction<'_>,
     parent_thread_id: &ThreadId,
     parent_run_id: &RunId,
     task_id: &DelegatedTaskId,
+    target_thread_id: Option<&ThreadId>,
     acceptance: Option<Box<cgear_contracts::DelegatedAcceptancePolicy>>,
     reviews_task_id: Option<DelegatedTaskId>,
     context_policy: Option<ThreadContextPolicy>,
@@ -14014,23 +14025,205 @@ fn prepare_delegated_acceptance(
         return Ok(Err(error));
     }
     let Some(reviewed_id) = reviews_task_id else {
-        // The same human messages the delegation context stores for this task.
-        let sources = if ProjectionStore::get_topic_by_lead_thread_id(tx, parent_thread_id)?.is_some()
-        {
-            match crate::delegation_context::origin_human_run(tx, parent_thread_id, parent_run_id)? {
-                Some(origin) => crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?,
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
+        let topic = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_thread_id)?;
+        let topic_max_auto_turns = topic.as_ref().map(|t| t.max_auto_turns_per_human_turn);
+        let logical_id_of = |t: &DelegatedTaskRecord| -> DelegatedTaskId {
+            t.acceptance
+                .as_ref()
+                .and_then(|a| a.rework.as_ref())
+                .map(|r| r.logical_task_id.clone())
+                .unwrap_or_else(|| t.task_id.clone())
         };
-        let acceptance = match crate::request_criteria::bind(acceptance.map(|p| *p), &sources) {
-            Ok(policy) => policy,
-            Err(error) => return Ok(Err(error)),
+        let explicit_prior_id = acceptance
+            .as_ref()
+            .and_then(|p| p.rework_of_task_id.clone());
+        let explicit_prior = if let Some(ref prior_id) = explicit_prior_id {
+            let Some(prior) = ProjectionStore::get_delegated_task(tx, prior_id)?
+                .filter(|t| &t.parent_thread_id == parent_thread_id)
+            else {
+                return Ok(Err(format!(
+                    "reworkOfTaskId {prior_id} not found for this parent"
+                )));
+            };
+            let Some(prior_acc) = prior.acceptance.as_ref() else {
+                return Ok(Err(format!(
+                    "reworkOfTaskId {prior_id} has no acceptance policy"
+                )));
+            };
+            if prior_acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted {
+                return Ok(Err(format!(
+                    "delegated task {prior_id} is already accepted and cannot be reworked"
+                )));
+            }
+            let logical_id = logical_id_of(&prior);
+            Some((prior, logical_id))
+        } else {
+            None
+        };
+        let thread_prior = if let Some(child_id) = target_thread_id {
+            ProjectionStore::find_latest_acceptance_task_for_child_thread(
+                tx,
+                parent_thread_id,
+                child_id,
+            )?
+            .filter(|t| {
+                t.acceptance
+                    .as_ref()
+                    .is_some_and(|a| a.state != cgear_contracts::DelegatedAcceptanceState::Accepted)
+            })
+            .map(|t| {
+                let logical_id = logical_id_of(&t);
+                (t, logical_id)
+            })
+        } else {
+            None
+        };
+        if let (Some((ep, ep_logical)), Some((_, tp_logical))) = (&explicit_prior, &thread_prior)
+            && ep_logical != tp_logical
+        {
+            return Ok(Err(format!(
+                "reworkOfTaskId {} belongs to logical task {ep_logical}, conflicting with targetThreadId's active acceptance chain {tp_logical}",
+                ep.task_id
+            )));
+        }
+        let prior_task = explicit_prior
+            .map(|(t, _)| t)
+            .or_else(|| thread_prior.map(|(t, _)| t));
+        let Some(policy) = acceptance.map(|p| *p).or_else(|| {
+            prior_task.as_ref().and_then(|prior| {
+                let mut inherited = prior.acceptance.as_ref()?.policy.clone();
+                inherited.rework_of_task_id = Some(prior.task_id.clone());
+                // Leave cap unset so the existing chain cap is inherited unchanged, and clear
+                // request quotes so `inherit_request_criteria` preserves the chain's bound set.
+                inherited.max_rework_attempts = None;
+                inherited.from_request = Vec::new();
+                inherited.waive = None;
+                Some(inherited)
+            })
+        }) else {
+            if topic.is_some() {
+                let sources = match crate::delegation_context::origin_human_run(
+                    tx,
+                    parent_thread_id,
+                    parent_run_id,
+                )? {
+                    Some(origin) => {
+                        crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?
+                    }
+                    None => Vec::new(),
+                };
+                if let Err(error) = crate::request_criteria::bind(None, &sources) {
+                    return Ok(Err(error));
+                }
+            }
+            return Ok(Ok(DelegatedAcceptanceSetup {
+                output_schema: None,
+                acceptance: None,
+                review_target: None,
+                reviewed_task: None,
+            }));
+        };
+        let (rework_state, prior_policy) = if let Some(prior) = prior_task {
+            let prior_acc = prior.acceptance.as_ref().expect("prior has acceptance");
+            let prior_rework = prior_acc.rework.clone().unwrap_or_else(|| {
+                crate::acceptance::initial_rework(
+                    &prior.task_id,
+                    &prior_acc.policy,
+                    topic_max_auto_turns,
+                )
+            });
+            // Always resolve the latest attempt across the entire logical chain so referencing
+            // an older attempt cannot fork the chain, reopen an accepted chain, bypass an
+            // in-flight/unverified attempt, or reset its rework budget.
+            let chain_tasks = ProjectionStore::list_delegated_tasks_in_logical_chain(
+                tx,
+                &prior_rework.logical_task_id,
+            )?;
+            let latest_task = chain_tasks
+                .iter()
+                .max_by_key(|t| {
+                    t.acceptance
+                        .as_ref()
+                        .and_then(|a| a.rework.as_ref())
+                        .map_or(0, |r| r.attempt)
+                })
+                .unwrap_or(&prior);
+            let latest_acc = latest_task.acceptance.as_ref().expect("chain task has acceptance");
+            if latest_acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted {
+                return Ok(Err(format!(
+                    "delegated task {} is already accepted and cannot be reworked",
+                    latest_task.task_id
+                )));
+            }
+            let latest_rework = latest_acc
+                .rework
+                .clone()
+                .unwrap_or_else(|| prior_rework.clone());
+            let latest_evidence_settled = latest_acc.evidence.is_some()
+                && latest_task
+                    .child_run_id
+                    .as_ref()
+                    .is_none_or(|rid| latest_rework.history.iter().any(|h| h.child_run_id == *rid));
+            let latest_failed_unrecorded = latest_task.status == RunStatus::Failed
+                && latest_task
+                    .child_run_id
+                    .as_ref()
+                    .is_some_and(|rid| !latest_rework.history.iter().any(|h| h.child_run_id == *rid));
+            if !latest_task.status.is_terminal()
+                || (latest_task.status == RunStatus::Completed && !latest_evidence_settled)
+                || latest_failed_unrecorded
+            {
+                return Ok(Err(format!(
+                    "cannot start rework while the latest attempt is still running or capturing verification evidence (task {})",
+                    latest_task.task_id
+                )));
+            }
+            let next = match crate::acceptance::next_rework(&latest_rework, &policy) {
+                Ok(next) => next,
+                Err(error) => return Ok(Err(error)),
+            };
+            (next, Some(prior_acc.policy.clone()))
+        } else {
+            (
+                crate::acceptance::initial_rework(task_id, &policy, topic_max_auto_turns),
+                None,
+            )
+        };
+        // On a rework, preserve the chain's already-bound request criteria when the follow-up
+        // did not re-specify them, so reworks in later turns stay tied to the original request.
+        let mut policy = policy;
+        let inherit_request_criteria = prior_policy.as_ref().is_some()
+            && policy.from_request.is_empty()
+            && policy.waive.is_none();
+        let acceptance = if inherit_request_criteria {
+            let prior_p = prior_policy.expect("checked Some");
+            policy.from_request = prior_p.from_request;
+            policy.waive = prior_p.waive;
+            Some(policy)
+        } else {
+            let sources = if topic.is_some() {
+                match crate::delegation_context::origin_human_run(
+                    tx,
+                    parent_thread_id,
+                    parent_run_id,
+                )? {
+                    Some(origin) => {
+                        crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            match crate::request_criteria::bind(Some(policy), &sources) {
+                Ok(bound) => bound,
+                Err(error) => return Ok(Err(error)),
+            }
         };
         return Ok(Ok(DelegatedAcceptanceSetup {
             output_schema: acceptance.as_ref().map(crate::acceptance::evidence_output_schema),
-            acceptance: acceptance.map(|policy| Box::new(crate::acceptance::pending(policy))),
+            acceptance: acceptance
+                .map(|p| Box::new(crate::acceptance::pending(p, Some(rework_state)))),
             review_target: None,
             reviewed_task: None,
         }));

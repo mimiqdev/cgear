@@ -323,5 +323,381 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
         assert_eq!(acceptance.state, DelegatedAcceptanceState::Accepted);
         assert_eq!(acceptance.decision.unwrap().actor, actor);
     }
+
+    // Rework via MCP `delegate_task` with top-level `reworkOfTaskId` (no `acceptance` object)
+    // inherits the prior task's acceptance policy and rework cap, and refuses once exhausted.
+    let (capped_task, capped_child, capped_run) =
+        (DelegatedTaskId::generate(), ThreadId::generate(), RunId::generate());
+    orchestrator
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: capped_task.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: capped_child.clone(),
+            child_run_id: capped_run.clone(),
+            title: "Capped report".to_owned(),
+            task: "write report.md".to_owned(),
+            role: None,
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::Silent,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            acceptance: Some(Box::new(DelegatedAcceptancePolicy {
+                required_artifacts: vec!["report.md".to_owned()],
+                max_rework_attempts: Some(0),
+                acceptor: DelegatedAcceptor::Lead,
+                ..Default::default()
+            })),
+            reviews_task_id: None,
+            preset: None,
+        })
+        .await
+        .expect("delegate capped");
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSubmitOutput {
+            command_id: CommandId::generate(),
+            thread_id: capped_child.clone(),
+            run_id: capped_run.clone(),
+            output: json!({ "evidence": {} }),
+        })
+        .await
+        .expect("submit capped");
+    orchestrator
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: capped_child,
+            run_id: capped_run.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle capped");
+    orchestrator
+        .record_delegated_evidence(
+            &capped_run,
+            EvidenceLookup::Checked {
+                revision: "tree_cap".to_owned(),
+                paths: vec![false],
+                commits: vec![],
+            },
+        )
+        .await
+        .expect("evidence capped");
+    let (_, rework_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "delegate_task", "arguments": {
+                "task": "retry report",
+                "reworkOfTaskId": capped_task
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(rework_refused["result"]["isError"], true, "{rework_refused}");
+    let refused_text = rework_refused["result"].to_string();
+    assert!(refused_text.contains("Rework budget exhausted"), "{refused_text}");
+    let (_, lead_escalation_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "cgear_task_accept", "arguments": {
+                "taskId": capped_task, "childRunId": capped_run, "revision": "tree_cap", "decision": "blocked"
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(lead_escalation_refused["result"]["isError"], true, "{lead_escalation_refused}");
+    // User records the escalation decision; Lead must still be unable to overwrite it afterwards.
+    let mut user_escalation = user_command(&capped_task, &capped_run, "user", None);
+    user_escalation["revision"] = json!("tree_cap");
+    user_escalation["state"] = json!("blocked");
+    let (_, user_escalation_ok) =
+        http_post_json(addr, "/api/rpc/dispatch", &operate_token, &user_escalation).await;
+    assert_eq!(user_escalation_ok["status"], "accepted", "{user_escalation_ok}");
+    let (_, lead_overwrite_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "cgear_task_accept", "arguments": {
+                "taskId": capped_task, "childRunId": capped_run, "revision": "tree_cap", "decision": "changes_requested"
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(lead_overwrite_refused["result"]["isError"], true, "{lead_overwrite_refused}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn mcp_top_level_rework_preserves_original_request_provenance() {
+    let dir = TempDir::new();
+    let orchestrator = Orchestrator::new(
+        Database::open(dir.path().join("cgear.db")).expect("open db"),
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "acceptance-provenance".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(PiProviderAdapter::new(
+            PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+                .with_binary_path("/bin/false".to_owned()),
+        )),
+        "Pi",
+        true,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        dir.path().join("wt"),
+    )
+    .with_data_dir(dir.path().to_path_buf());
+
+    let project_id = ProjectId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Provenance".to_owned(),
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("project");
+
+    let topic_id = cgear_contracts::TopicId::generate();
+    let lead = ThreadId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id,
+            slug: "provenance-topic".to_owned(),
+            title: "Provenance".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: lead.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model_selection(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: Some(3),
+            projects: vec![cgear_contracts::TopicProjectLinkInput {
+                project_id,
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .expect("topic");
+
+    // Turn 1: user message with a labeled requirement.
+    let lead_run_1 = RunId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead.clone(),
+            run_id: lead_run_1.clone(),
+            text: "Fix importer.\n\nDone: keep output deterministic".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("turn 1");
+
+    let grant_run = |run_id: &RunId| {
+        let mut db = orchestrator.db().lock().unwrap();
+        let mut run = cgear_core::ProjectionStore::get_run(db.connection(), run_id)
+            .unwrap()
+            .unwrap();
+        run.delegation_grant = Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: RuntimeMode::FullAccess,
+            granted_by_session_id: None,
+            peer_ceiling: None,
+            topic_revision: Some(1),
+        });
+        db.transaction(|tx| cgear_core::ProjectionStore::upsert_run(tx, &run))
+            .unwrap();
+    };
+    grant_run(&lead_run_1);
+
+    let (task_1, child_1, run_1) = (
+        DelegatedTaskId::generate(),
+        ThreadId::generate(),
+        RunId::generate(),
+    );
+    let receipt = orchestrator
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_1.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run_1.clone(),
+            child_thread_id: child_1.clone(),
+            child_run_id: run_1.clone(),
+            title: "Fix importer".to_owned(),
+            task: "fix importer".to_owned(),
+            role: None,
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::Silent,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            acceptance: Some(Box::new(DelegatedAcceptancePolicy {
+                from_request: vec![cgear_contracts::DelegatedRequestCriterion {
+                    quote: "keep output deterministic".to_owned(),
+                    source: None,
+                }],
+                acceptor: DelegatedAcceptor::Lead,
+                ..Default::default()
+            })),
+            reviews_task_id: None,
+            preset: None,
+        })
+        .await
+        .expect("delegate task 1");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let orig_from_request = orchestrator
+        .get_delegated_task(&task_1)
+        .unwrap()
+        .unwrap()
+        .acceptance
+        .unwrap()
+        .policy
+        .from_request;
+    assert_eq!(orig_from_request.len(), 1);
+    assert!(orig_from_request[0].source.is_some());
+
+    // Finish task 1 and record its verification evidence so the rework chain can advance.
+    orchestrator
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: child_1,
+            run_id: run_1.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle task 1");
+    orchestrator
+        .record_delegated_evidence(
+            &run_1,
+            EvidenceLookup::Checked {
+                revision: "tree_1".to_owned(),
+                paths: vec![],
+                commits: vec![],
+            },
+        )
+        .await
+        .expect("record task 1 evidence");
+
+    // Settle turn 1 and start turn 2 with unrelated text that does not repeat the quote.
+    orchestrator
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead.clone(),
+            run_id: lead_run_1,
+            native_turn_id: None,
+            summary: Some("delegated".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle turn 1");
+    let lead_run_2 = RunId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead.clone(),
+            run_id: lead_run_2.clone(),
+            text: "Please retry the task now.".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("turn 2");
+    grant_run(&lead_run_2);
+
+    let mcp_env = state
+        .mcp_registry
+        .prepare_run(&lead, &lead_run_2)
+        .await
+        .expect("mcp token");
+    let mcp_token = mcp_env
+        .env
+        .iter()
+        .find(|(k, _)| k.as_str() == CGEAR_MCP_BEARER_TOKEN_ENV)
+        .map(|(_, v)| v.clone())
+        .expect("mcp token env");
+
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let (_, rework_resp) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "delegate_task", "arguments": {
+                "task": "retry importer",
+                "reworkOfTaskId": task_1
+            }}}
+        }),
+    )
+    .await;
+    assert_ne!(rework_resp["result"]["isError"], true, "{rework_resp}");
+    let payload_text = rework_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool output text");
+    let payload: Value = serde_json::from_str(payload_text).expect("tool json");
+    let task_2_id = DelegatedTaskId::new(
+        payload["taskId"]
+            .as_str()
+            .expect("taskId in delegate_task response")
+            .to_owned(),
+    );
+    let task_2 = orchestrator
+        .get_delegated_task(&task_2_id)
+        .unwrap()
+        .expect("task 2 stored");
+    let inherited_from_request = task_2.acceptance.unwrap().policy.from_request;
+    assert_eq!(inherited_from_request, orig_from_request);
     server.abort();
 }
