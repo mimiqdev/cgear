@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -319,23 +319,127 @@ fn working_tree_tree_sha(root: &Path) -> Result<String> {
     with_working_tree_index(root, |index_path| write_index_tree(root, index_path))
 }
 
+const MAX_FAST_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const INDEX_FLAG_ASSUME_VALID: u16 = 0x8000;
+const INDEX_FLAG_EXTENDED: u16 = 0x4000;
+const INDEX_EXT_FLAG_SKIP_WORKTREE: u16 = 0x4000;
+const INDEX_FLAG_NAME_MASK: u16 = 0x0FFF;
+const SHA1_BYTES: usize = 20;
+
+/// Inspect a Git index file (v2/v3, SHA-1) without spawning `git`.
+/// Returns `Some(false)` only when every entry parses cleanly without
+/// `assume-unchanged` or `skip-worktree` flags and no split/sparse index
+/// extensions are present. Returns `None` on unsupported formats (v4, SHA-256,
+/// split-index `link`, sparse-index `sdir`, or unexpected layouts) so callers
+/// fall back to `git read-tree`.
+fn index_bytes_have_skip_flags(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 12 + SHA1_BYTES || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let body_end = bytes.len() - SHA1_BYTES;
+    let mut cursor = 12usize;
+
+    for _ in 0..entry_count {
+        let flags_end = cursor.checked_add(62)?;
+        if flags_end > body_end {
+            return None;
+        }
+        let flags = u16::from_be_bytes(bytes[cursor + 60..flags_end].try_into().ok()?);
+        if flags & INDEX_FLAG_ASSUME_VALID != 0 {
+            return Some(true);
+        }
+        let header_size = if flags & INDEX_FLAG_EXTENDED != 0 {
+            if version < 3 {
+                return None;
+            }
+            let ext_end = cursor.checked_add(64)?;
+            if ext_end > body_end {
+                return None;
+            }
+            let ext_flags = u16::from_be_bytes(bytes[cursor + 62..ext_end].try_into().ok()?);
+            if ext_flags & INDEX_EXT_FLAG_SKIP_WORKTREE != 0 {
+                return Some(true);
+            }
+            64usize
+        } else {
+            62usize
+        };
+        let name_start = cursor.checked_add(header_size)?;
+        let raw_name_len = (flags & INDEX_FLAG_NAME_MASK) as usize;
+        let name_len = if raw_name_len < INDEX_FLAG_NAME_MASK as usize {
+            let nul_pos = name_start.checked_add(raw_name_len)?;
+            if nul_pos >= body_end || bytes[nul_pos] != 0 {
+                return None;
+            }
+            raw_name_len
+        } else {
+            memchr::memchr(0, &bytes[name_start..body_end])?
+        };
+        let entry_size = (header_size.checked_add(name_len)?.checked_add(8)?) & !7;
+        cursor = cursor.checked_add(entry_size)?;
+    }
+
+    while cursor < body_end {
+        let ext_header_end = cursor.checked_add(8)?;
+        if ext_header_end > body_end {
+            return None;
+        }
+        let sig = &bytes[cursor..cursor + 4];
+        if !sig.iter().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_len =
+            u32::from_be_bytes(bytes[cursor + 4..ext_header_end].try_into().ok()?) as usize;
+        cursor = ext_header_end.checked_add(ext_len)?;
+        if cursor > body_end {
+            return None;
+        }
+    }
+
+    (cursor == body_end).then_some(false)
+}
+
 fn copy_real_index_to(root: &Path, dest: &Path) -> bool {
     let real_index = match fast_refs::discover_layout(root) {
         fast_refs::FastLookup::Value(Some(layout)) => layout.git_dir.join("index"),
         _ => {
-            let Ok(path) = run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]) else {
+            let Ok(path) = run_git_stdout(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            ) else {
                 return false;
             };
             PathBuf::from(path)
         }
     };
-    fs::copy(&real_index, dest).is_ok()
+    let Ok(meta) = fs::metadata(&real_index) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_FAST_INDEX_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&real_index) else {
+        return false;
+    };
+    if index_bytes_have_skip_flags(&bytes) != Some(false) {
+        return false;
+    }
+    fs::write(dest, &bytes).is_ok()
 }
 
 /// Capture the working tree into a throwaway index and run `action` against it.
 /// The real Git index, HEAD, and branch history are never modified.
 /// Seeds the throwaway index from the repository's real index when present so Git reuses its
-/// stat cache and avoids re-hashing unchanged tracked files.
+/// stat cache and avoids re-hashing unchanged tracked files, falling back to `read-tree`
+/// when the real index has `assume-unchanged` / `skip-worktree` flags or an unsupported layout.
 fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let unique = uuid::Uuid::new_v4();
     let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
@@ -520,16 +624,37 @@ fn batch_check_objects(repo: &Path, specs: &[String]) -> Vec<bool> {
     let Ok(mut child) = command.spawn() else {
         return vec![false; specs.len()];
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_buf.as_bytes());
-    }
-    let Ok(output) = child.wait_with_output() else {
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return vec![false; specs.len()];
     };
-    if !output.status.success() {
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![false; specs.len()];
+    };
+    let stdout_bytes = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(stdin_buf.as_bytes());
+            drop(stdin);
+        });
+        let mut buf = Vec::new();
+        let read_ok = stdout_pipe.read_to_end(&mut buf).is_ok();
+        let _ = writer.join();
+        read_ok.then_some(buf)
+    });
+    let Ok(status) = child.wait() else {
+        return vec![false; specs.len()];
+    };
+    let Some(stdout_bytes) = stdout_bytes else {
+        return vec![false; specs.len()];
+    };
+    if !status.success() {
         return vec![false; specs.len()];
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut results: Vec<bool> = stdout
         .lines()
         .take(specs.len())
@@ -1733,5 +1858,88 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(found_paths, vec![true, false, true, false]);
         assert_eq!(found_commits, vec![true, false, false]);
+    }
+
+    #[test]
+    fn checkpoint_captures_edits_on_assume_unchanged_and_skip_worktree_without_mutating_real_index() {
+        let root = std::env::temp_dir().join(format!(
+            "cgear-assume-unchanged-checkpoint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("clean.txt"), "clean\n").unwrap();
+        fs::write(root.join("assumed.txt"), "v1\n").unwrap();
+        fs::write(root.join("skipped.txt"), "s1\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        // Clean v2 index must take the stat-cache copy fast path.
+        let clean_index = fs::read(root.join(".git/index")).unwrap();
+        assert_eq!(index_bytes_have_skip_flags(&clean_index), Some(false));
+
+        // Mark assume-unchanged and verify parser detects it without mutating the real index.
+        git_ok(&root, &["update-index", "--assume-unchanged", "assumed.txt"]);
+        let assumed_index = fs::read(root.join(".git/index")).unwrap();
+        assert_eq!(index_bytes_have_skip_flags(&assumed_index), Some(true));
+
+        fs::write(root.join("assumed.txt"), "v2-edited\n").unwrap();
+        let (assumed_ref, _) =
+            capture_checkpoint(&root, &ThreadId::new("t-flags"), &RunId::new("r-assumed")).unwrap();
+        assert_eq!(
+            git_ok(&root, &["show", &format!("{assumed_ref}:assumed.txt")]),
+            "v2-edited"
+        );
+        assert!(
+            git_ok(&root, &["ls-files", "-v", "assumed.txt"]).starts_with("h "),
+            "real index must keep --assume-unchanged"
+        );
+
+        // Reset assume-unchanged, mark skip-worktree (upgrades index to v3), and verify parity.
+        git_ok(&root, &["update-index", "--no-assume-unchanged", "assumed.txt"]);
+        git_ok(&root, &["update-index", "--skip-worktree", "skipped.txt"]);
+        let skipped_index = fs::read(root.join(".git/index")).unwrap();
+        assert_eq!(index_bytes_have_skip_flags(&skipped_index), Some(true));
+
+        fs::write(root.join("skipped.txt"), "s2-edited\n").unwrap();
+        let (skipped_ref, _) =
+            capture_checkpoint(&root, &ThreadId::new("t-flags"), &RunId::new("r-skipped")).unwrap();
+        let show_skipped = git_ok(&root, &["show", &format!("{skipped_ref}:skipped.txt")]);
+        let ls_skipped = git_ok(&root, &["ls-files", "-v", "skipped.txt"]);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(show_skipped, "s2-edited");
+        assert!(
+            ls_skipped.starts_with("S "),
+            "real index must keep --skip-worktree, got: {ls_skipped}"
+        );
+    }
+
+    #[test]
+    fn batch_check_objects_handles_large_missing_batch_without_deadlock() {
+        let root = std::env::temp_dir().join(format!(
+            "cgear-batch-deadlock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("exists.txt"), "ok\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        let (git_ref, _) =
+            capture_checkpoint(&root, &ThreadId::new("t-big-batch"), &RunId::new("r-1")).unwrap();
+
+        let mut paths: Vec<String> = (0..2_500)
+            .map(|i| format!("missing/deep/directory/structure/item_{i:05}_padding.txt"))
+            .collect();
+        paths.push("exists.txt".to_owned());
+
+        let (found_paths, found_commits) =
+            inspect_checkpoint_evidence(&root, &git_ref, &paths, &[]).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found_paths.len(), 2_501);
+        assert!(found_paths[..2_500].iter().all(|found| !found));
+        assert!(found_paths[2_500]);
+        assert!(found_commits.is_empty());
     }
 }
