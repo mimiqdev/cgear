@@ -88,6 +88,32 @@ describe("AssistantCitationCommentEditor", () => {
     }
   });
 
+  test("focuses citation comment input automatically on open in popover and dialog modes", async () => {
+    const app = await open("./AssistantCitation.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 700,
+    });
+    try {
+      await app.waitFor("id:citation-comment-overlay");
+      await app.wait(25);
+      await app.keyboard.press("o");
+      await app.keyboard.press("k");
+      expect(app.value("id:citation-comment-input")).toBe("ok");
+
+      await app.press("id:citation-comment-save");
+      await app.waitFor("id:citation-comment-overlay", { state: "gone" });
+
+      await app.press("id:fixture-mode-dialog");
+      await app.waitFor("id:citation-comment-dialog");
+      await app.wait(25);
+      await app.keyboard.press("x");
+      expect(app.value("id:citation-comment-input")).toBe("Existing notex");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("fits cleanly at 390px and 320px across C-Gear and Clean Dark/Light themes with preserved Send/Save behavior", async () => {
     for (const width of [390, 320]) {
       const app = await open("./AssistantCitation.fixture.tsx", {

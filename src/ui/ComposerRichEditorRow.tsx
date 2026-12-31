@@ -523,8 +523,6 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
       nodes.push({ type: "text", text: " " });
       rowEditor.insertContent(nodes);
       syncFromEditor();
-      rowEditor.focus();
-      rowEditorRef?.focus();
 
       if (options?.openComment === true) {
         const liveCitation = citation;
@@ -551,6 +549,9 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
             });
           },
         });
+      } else {
+        rowEditor.focus();
+        rowEditorRef?.focus();
       }
     },
     replaceRangeWithContextChip: (rangeStart, rangeEnd, chip, trailingSpace = true) => {

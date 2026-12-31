@@ -166,4 +166,42 @@ describe("ChatComposer C-Gear and Clean theme geometry", () => {
       app.dispose();
     }
   });
+
+  test("does not focus composer when insertCitation opens the comment editor, focuses composer otherwise", async () => {
+    const app = await open("./chatComposerTheme.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 700,
+    });
+    try {
+      await app.waitFor("id:composer-frame");
+      const beforeOpen = Number(app.texts("id:composer-focus-count")[0] ?? "0");
+
+      await app.press("id:open-cite-popover");
+      await app.waitFor("id:citation-comment-overlay");
+      await app.wait(25);
+
+      const duringOpen = Number(app.texts("id:composer-focus-count")[0] ?? "0");
+      expect(duringOpen).toBe(beforeOpen);
+
+      await app.keyboard.press("h");
+      await app.keyboard.press("i");
+      expect(app.value("id:citation-comment-input")).toBe("hi");
+
+      await app.press("id:citation-comment-save");
+      await app.waitFor("id:citation-comment-overlay", { state: "gone" });
+      await app.waitUntil(
+        () => Number(app.texts("id:composer-focus-count")[0] ?? "0") > duringOpen,
+      );
+
+      const beforeNoComment = Number(app.texts("id:composer-focus-count")[0] ?? "0");
+      await app.press("id:open-cite-no-comment");
+      await app.waitUntil(
+        () => Number(app.texts("id:composer-focus-count")[0] ?? "0") > beforeNoComment,
+      );
+      expect(app.shows("id:citation-comment-overlay")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
 });

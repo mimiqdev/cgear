@@ -207,6 +207,7 @@ function ChatComposerThemeFixture() {
   const contextKey = composerContextKey(ENV_ID, THREAD_ID);
 
   const dispatched = signal<string[]>([]);
+  const composerFocusCount = signal(0);
   const citationRequest = signal<CitationInsertRequest | null>(null);
   let citationNonce = 0;
 
@@ -339,6 +340,15 @@ function ChatComposerThemeFixture() {
     });
   };
 
+  const openCiteNoComment = () => {
+    citationNonce += 1;
+    citationRequest.set({
+      citation: makeSampleCitation(),
+      openComment: false,
+      nonce: citationNonce,
+    });
+  };
+
   const btn = (testID: string, onPress: () => void) => (
     <View role="button" focusable testID={testID} onPress={onPress} class="px-1 py-0.5">
       <Text class="text-[10px]">{testID}</Text>
@@ -356,6 +366,10 @@ function ChatComposerThemeFixture() {
         {btn("mode-running", () => setRunningState(true))}
         {btn("mode-running-empty", () => setRunningState(true, true))}
         {btn("open-cite-popover", openCitePopover)}
+        {btn("open-cite-no-comment", openCiteNoComment)}
+        <Text testID="composer-focus-count" class="text-[10px]">
+          {() => String(composerFocusCount())}
+        </Text>
         <Text testID="dispatched-events" class="text-[10px]">
           {() => dispatched().join("|") || "NONE"}
         </Text>
@@ -364,6 +378,9 @@ function ChatComposerThemeFixture() {
       <ChatComposer
         registry={registry}
         citationInsertRequest={citationRequest()}
+        onEditorFocus={(handle) => {
+          if (handle !== null) composerFocusCount.update((n) => n + 1);
+        }}
         pendingQuote={{
           text: "Keep Clean theme untouched while giving C-Gear crisp cut corners.",
           author: "Lead",

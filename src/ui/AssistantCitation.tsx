@@ -1,4 +1,4 @@
-import type { Bounds, JSX, ViewRef } from "nsh";
+import type { Bounds, InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, computed, effect, Overlay, platform, signal, Text, View, windowSize } from "nsh";
 import { Dialog, Input, Popover, type Align, type Placement } from "nsh/base";
 import {
@@ -78,6 +78,34 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   const draft = signal(props.citation.comment ?? "");
   const confirmingDiscard = signal(false);
   let lastSessionKey: string | null = null;
+  let commentInputRef: InputRef | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const clearScheduledFocus = () => {
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+  };
+
+  const scheduleCommentInputFocus = (expectedKey: string) => {
+    clearScheduledFocus();
+    const applyFocus = () => {
+      if (disposed || lastSessionKey !== expectedKey) return;
+      commentInputRef?.focus();
+    };
+    queueMicrotask(applyFocus);
+    focusTimer = setTimeout(() => {
+      focusTimer = null;
+      applyFocus();
+    }, 0);
+  };
+
+  cleanup(() => {
+    disposed = true;
+    clearScheduledFocus();
+  });
 
   const themeStyle = computed<ThemeStyle>(() => props.themeStyle ?? "clean");
   const isCGear = computed(() => themeStyle() === "cgear");
@@ -93,6 +121,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
     const key = sessionKey();
     if (key === "") {
       lastSessionKey = null;
+      clearScheduledFocus();
       confirmingDiscard.set(false);
       return;
     }
@@ -100,6 +129,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
       lastSessionKey = key;
       draft.set(props.citation.comment ?? "");
       confirmingDiscard.set(false);
+      scheduleCommentInputFocus(key);
     }
   });
 
@@ -253,6 +283,9 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
         </View>
 
         <Input
+          ref={(el) => {
+            commentInputRef = el;
+          }}
           value={draft()}
           onChange={({ value }) => {
             confirmingDiscard.set(false);
