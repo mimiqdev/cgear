@@ -146,6 +146,14 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
             .await
     }
 
+    async fn prewarm_project_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        self.for_kind(backend)?.prewarm_project(repo_root).await
+    }
+
     async fn prepare_worktree(
         &self,
         repo_root: &str,

@@ -2110,6 +2110,50 @@ impl Orchestrator {
         } else {
             None
         };
+        let max_mode_pre_lock = narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
+        let pre_lock_fencing_origin = caller_link_origin.as_ref().filter(|o| o.fenced);
+        let layerfs_prewarm = if let Some(backend) = self.workspace_backend() {
+            let explicit_backend = match &command {
+                OrchestrationCommand::ThreadCreate { workspace_backend, .. }
+                | OrchestrationCommand::ThreadFork { workspace_backend, .. }
+                | OrchestrationCommand::DelegatedTaskCreate { workspace_backend, .. } => {
+                    *workspace_backend
+                }
+                _ => None,
+            };
+            let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
+            let skip_fenced_create = pre_lock_fencing_origin.is_some()
+                && matches!(command, OrchestrationCommand::ThreadCreate { .. });
+            if requested_backend == WorkspaceBackendKind::Layerfs && !skip_fenced_create {
+                let command_id = command.command_id();
+                if let Some(existing) = self.with_read_connection(|conn| {
+                    if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
+                        verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
+                        return Ok(Some(existing));
+                    }
+                    Ok(None)
+                })? {
+                    return Ok(existing);
+                }
+                if let Ok(Some((_target_thread_id, root))) = self.resolve_workspace_target(
+                    &command,
+                    pre_lock_fencing_origin,
+                    max_mode_pre_lock,
+                    caller_session_id.as_deref(),
+                ) {
+                    let result = backend
+                        .prewarm_project_for(WorkspaceBackendKind::Layerfs, &root)
+                        .await;
+                    Some((root, result))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let _guard = self.command_lock.lock().await;
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
@@ -2190,6 +2234,7 @@ impl Orchestrator {
                 &command,
                 fencing_origin,
                 pr_base,
+                layerfs_prewarm,
                 max_mode,
                 caller_session_id.as_deref(),
             )
@@ -2436,14 +2481,13 @@ impl Orchestrator {
         .unwrap_or(WorkspaceBackendKind::GitWorktree)
     }
 
-    async fn prepare_workspace_if_needed(
+    fn resolve_workspace_target(
         &self,
         command: &OrchestrationCommand,
         fencing_origin: Option<&LinkOrigin>,
-        pr_base: Option<(String, std::result::Result<String, cgear_contracts::WorkspaceBackendError>)>,
         max_mode: RuntimeMode,
         caller_session_id: Option<&str>,
-    ) -> std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)> {
+    ) -> std::result::Result<Option<(ThreadId, String)>, (String, String)> {
         let explicit_backend = match command {
             OrchestrationCommand::ThreadCreate {
                 workspace_backend, ..
@@ -2456,47 +2500,6 @@ impl Orchestrator {
             } => *workspace_backend,
             _ => None,
         };
-        if explicit_backend == Some(WorkspaceBackendKind::Layerfs) {
-            match command {
-                OrchestrationCommand::ThreadCreate {
-                    thread_id,
-                    workspace_mode: Some(WorkspaceMode::Shared),
-                    ..
-                } => {
-                    return Err((
-                        thread_id.to_string(),
-                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
-                    ));
-                }
-                OrchestrationCommand::ThreadFork {
-                    new_thread_id,
-                    workspace_mode,
-                    side_chat,
-                    ..
-                } if *side_chat || *workspace_mode == Some(WorkspaceMode::Shared) => {
-                    return Err((
-                        new_thread_id.to_string(),
-                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
-                    ));
-                }
-                OrchestrationCommand::DelegatedTaskCreate {
-                    parent_thread_id,
-                    isolation: Some(WorkspaceMode::Shared),
-                    ..
-                } => {
-                    return Err((
-                        parent_thread_id.to_string(),
-                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        let Some(backend) = self.workspace_backend() else {
-            return Ok(None);
-        };
-        let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
-
         let target = match command {
             OrchestrationCommand::ThreadCreate {
                 command_id,
@@ -2565,21 +2568,6 @@ impl Orchestrator {
                         return Ok(None);
                     };
                     if check_link_origin_for_thread(fencing_origin, &source).is_some() {
-                        return Ok(None);
-                    }
-                    if let OrchestrationCommand::ThreadFork { side_chat: true, .. } = &command
-                        && (source.side_chat
-                            || source.lineage.relationship_to_parent
-                                == Some(ThreadRelationship::Subagent)
-                            || (source.lineage.parent_thread_id.is_some()
-                                && ProjectionStore::find_delegated_task_by_child_thread(
-                                    conn,
-                                    source_thread_id,
-                                )
-                                .ok()
-                                .flatten()
-                                .is_some()))
-                    {
                         return Ok(None);
                     }
                     let Some(source_pid) = source.project_id.as_ref() else {
@@ -2667,7 +2655,6 @@ impl Orchestrator {
                         .ok()
                         .flatten()
                         {
-                            // Pre-check delegation grant, caller session, & live revocation before creating a git worktree.
                             let Some(ref grant) = parent_run.delegation_grant else {
                                 return Ok(None);
                             };
@@ -2709,14 +2696,91 @@ impl Orchestrator {
             }
             _ => return Ok(None),
         };
+        Ok(Some(target))
+    }
 
-        let (target_thread_id, repo_root) = target;
+    async fn prepare_workspace_if_needed(
+        &self,
+        command: &OrchestrationCommand,
+        fencing_origin: Option<&LinkOrigin>,
+        pr_base: Option<(String, std::result::Result<String, cgear_contracts::WorkspaceBackendError>)>,
+        layerfs_prewarm: Option<(String, std::result::Result<(), cgear_contracts::WorkspaceBackendError>)>,
+        max_mode: RuntimeMode,
+        caller_session_id: Option<&str>,
+    ) -> std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)> {
+        let explicit_backend = match command {
+            OrchestrationCommand::ThreadCreate {
+                workspace_backend, ..
+            }
+            | OrchestrationCommand::ThreadFork {
+                workspace_backend, ..
+            }
+            | OrchestrationCommand::DelegatedTaskCreate {
+                workspace_backend, ..
+            } => *workspace_backend,
+            _ => None,
+        };
+        if explicit_backend == Some(WorkspaceBackendKind::Layerfs) {
+            match command {
+                OrchestrationCommand::ThreadCreate {
+                    thread_id,
+                    workspace_mode: Some(WorkspaceMode::Shared),
+                    ..
+                } => {
+                    return Err((
+                        thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                OrchestrationCommand::ThreadFork {
+                    new_thread_id,
+                    workspace_mode,
+                    side_chat,
+                    ..
+                } if *side_chat || *workspace_mode == Some(WorkspaceMode::Shared) => {
+                    return Err((
+                        new_thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                OrchestrationCommand::DelegatedTaskCreate {
+                    parent_thread_id,
+                    isolation: Some(WorkspaceMode::Shared),
+                    ..
+                } => {
+                    return Err((
+                        parent_thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let Some(backend) = self.workspace_backend() else {
+            return Ok(None);
+        };
+        let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
+
+        let Some((target_thread_id, repo_root)) =
+            self.resolve_workspace_target(command, fencing_origin, max_mode, caller_session_id)?
+        else {
+            return Ok(None);
+        };
         let receipt_aggregate_id = match command {
             OrchestrationCommand::DelegatedTaskCreate {
                 parent_thread_id, ..
             } => parent_thread_id.to_string(),
             _ => target_thread_id.to_string(),
         };
+        if requested_backend == WorkspaceBackendKind::Layerfs
+            && let Some((prewarm_root, Err(err))) = layerfs_prewarm
+            && prewarm_root == repo_root
+        {
+            return Err((
+                receipt_aggregate_id,
+                format!("{}: failed to initialize LayerFS project: {err}", err.code()),
+            ));
+        }
         let pinned_revision;
         let base_ref = match command {
             OrchestrationCommand::ThreadCreate {
@@ -12626,11 +12690,21 @@ fn build_command(
                     });
                 }
                 if let Some(requested_backend) = workspace_backend {
-                    let existing_backend = existing_child
+                    let existing_ws = existing_child
                         .as_ref()
-                        .and_then(|t| t.workspace.as_ref())
-                        .map(|w| w.backend);
-                    if existing_backend != Some(requested_backend) {
+                        .and_then(|t| t.workspace.as_ref());
+                    let conflict = match (requested_backend, existing_ws) {
+                        (WorkspaceBackendKind::Layerfs, Some(ws)) => {
+                            ws.backend != WorkspaceBackendKind::Layerfs
+                        }
+                        (WorkspaceBackendKind::Layerfs, None) => true,
+                        (WorkspaceBackendKind::GitWorktree, Some(ws)) => {
+                            ws.backend != WorkspaceBackendKind::GitWorktree
+                        }
+                        (WorkspaceBackendKind::GitWorktree, None) => false,
+                    };
+                    if conflict {
+                        let existing_backend = existing_ws.map(|w| w.backend);
                         return Ok(CommandDecision::Reject {
                             aggregate_kind: AggregateKind::Thread,
                             aggregate_id: parent_thread_id.to_string(),

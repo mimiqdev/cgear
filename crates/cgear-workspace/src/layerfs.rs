@@ -726,7 +726,14 @@ impl LayerfsBackend {
                         if val.get("engine").is_some() {
                             self.validate_store_engine(&val)
                         } else {
-                            Ok(())
+                            let confirm = self
+                                .run_raw_cli(
+                                    &["store", "get", &self.config.store_name],
+                                    &sys_caller,
+                                    self.config.command_timeout,
+                                )
+                                .map_err(|e| e.into_workspace_error(None))?;
+                            self.validate_store_engine(&confirm)
                         }
                     }
                     Err(create_err) if create_err.is_already_exists() => {
@@ -1811,6 +1818,18 @@ impl WorkspaceBackend for LayerfsBackend {
         let sha = expected_sha.to_owned();
         tokio::task::spawn_blocking(move || {
             backend.checkout_existing_branch_blocking(&repo, &thread, &branch, &sha)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    async fn prewarm_project(&self, repo_root: &str) -> Result<(), WorkspaceBackendError> {
+        let backend = self.clone();
+        let repo_root = PathBuf::from(repo_root);
+        tokio::task::spawn_blocking(move || {
+            backend
+                .ensure_project_initialized_blocking(&repo_root)
+                .map(|_| ())
         })
         .await
         .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
@@ -3048,6 +3067,39 @@ else:
         assert!(
             matches!(err, WorkspaceBackendError::Unsupported { .. }),
             "create race expected Unsupported, got: {err}"
+        );
+
+        // If `store create` omits `engine`, confirm via `store get` and validate `engine`.
+        let create_no_engine_script = r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+state_flag = sys.argv[0] + ".seen"
+if args[:2] == ["home", "init"]:
+    print(json.dumps({"home": "/h", "unchanged": False}))
+elif args[:2] == ["store", "get"]:
+    if not os.path.exists(state_flag):
+        open(state_flag, "w").close()
+        print(json.dumps({"error": "NotFound", "message": "missing"}))
+        sys.exit(125)
+    print(json.dumps({"engine": "postgresql", "state": "ready"}))
+elif args[:2] == ["store", "create"]:
+    print(json.dumps({"ok": True, "outcome": "created"}))
+else:
+    print(json.dumps({"error": "InvalidInput", "message": "unexpected"}))
+    sys.exit(125)
+"#;
+        let no_eng_bin = write_script(&base, "layerfs-create-no-engine", create_no_engine_script);
+        let no_eng_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &no_eng_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let err = rt
+            .block_on(no_eng_backend.prepare_worktree(repo.to_str().unwrap(), &ThreadId::new("t_noeng"), None, None))
+            .unwrap_err();
+        assert!(
+            matches!(err, WorkspaceBackendError::Unsupported { .. }),
+            "create without engine expected Unsupported after confirming store get, got: {err}"
         );
 
         // Repeated cursor must return Err; exceeding MAX_PAGINATION_PAGES sets truncated=true.

@@ -1989,3 +1989,120 @@ async fn effect_worker_fails_closed_when_layerfs_workspace_is_unmounted() {
     );
     worker.shutdown().await;
 }
+
+struct BlockingPrewarmLayerfsBackend {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl WorkspaceBackend for BlockingPrewarmLayerfsBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    async fn prewarm_project(&self, _repo_root: &str) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/layerfs-prewarm/{thread_id}"),
+            branch: Some("feat".to_owned()),
+            base_commit: Some("deadbeef".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/proj".to_owned(),
+                branch: format!("thread-{thread_id}"),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: format!("host:cgear-{thread_id}"),
+                workspace_id: None,
+                caller: Some(format!("thread:{thread_id}")),
+                base_layerfs_commit: None,
+                last_commit_id: None,
+            }),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: path.to_owned(),
+            branch: None,
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn layerfs_prewarm_runs_outside_command_lock() {
+    let orch = make_orchestrator();
+    let backend = Arc::new(BlockingPrewarmLayerfsBackend {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    orch.set_workspace_backend(backend.clone());
+    let project_id = create_project(&orch, "proj_prewarm", "/repo/prewarm").await;
+
+    let cmd = OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: ThreadId::new("thr_prewarm_lfs"),
+        project_id: Some(project_id.clone()),
+        title: "Slow LayerFS init".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+        link_origin: None,
+        output_schema: None,
+    };
+
+    let (result, ()) = tokio::join!(orch.dispatch(cmd), async {
+        tokio::time::timeout(Duration::from_secs(2), backend.entered.notified())
+            .await
+            .expect("prewarm should start");
+        // An unrelated command must complete immediately without waiting for prewarm.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            create_project(&orch, "proj_concurrent", "/repo/concurrent"),
+        )
+        .await
+        .expect("unrelated command must not wait for LayerFS prewarm");
+        backend.release.notify_one();
+    });
+    let receipt = result.expect("dispatch should succeed");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+}
