@@ -32,7 +32,6 @@ import {
 import type {
   CommandId,
   EnvironmentId,
-  FsBrowseResult,
   ProjectId,
   ProjectScript,
   ProjectShell,
@@ -57,6 +56,8 @@ import {
 import { HoverTabsTrigger, UiIcon, UiIconButton } from "./icons";
 import { UiButton } from "./primitives";
 import { connectionMeta, describeError, formatHostPort } from "./logic";
+import { ServerDirectoryBrowser } from "./ServerDirectoryBrowser";
+import { ensureTrailingSeparator } from "./serverDirectoryBrowserLogic";
 
 export {
   inferCloneRepoName,
@@ -354,13 +355,15 @@ export function shouldReusePendingAttempt(error: unknown): boolean {
 export function AddProjectDialog(props: AddProjectDialogProps) {
   const mode = signal<AddProjectEntryMode>(props.initialMode ?? "path");
   const selectedEnvId = signal<EnvironmentId | null>(props.environmentId);
-  const title = signal("");
   const workspaceRoot = signal("");
   const scratchName = signal("");
   const cloneUrl = signal("");
   const cloneName = signal("");
   const cloneBranch = signal("");
   const cloneDestination = signal("");
+  const cloneBrowsing = signal(false);
+  const cloneBrowseDraft = signal("");
+  const cloneBrowseResolvedPath = signal<string | null>(null);
   const cloneBusy = signal(false);
   const cloneError = signal<string | null>(null);
   const selectedSourceKey = signal<string | null>(null);
@@ -375,13 +378,8 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   const scratchBusy = signal(false);
   const error = signal<string | null>(null);
   const scratchError = signal<string | null>(null);
-  const browserOpen = signal(false);
-  const browseResult = signal<FsBrowseResult | null>(null);
-  const browseLoading = signal(false);
-  const browseError = signal<string | null>(null);
 
   let sessionGeneration = 0;
-  let browseGeneration = 0;
   let sourceFetchGeneration = 0;
   let lastPropEnvId: EnvironmentId | null = null;
   let pendingAttempt: PendingCreateAttempt | null = null;
@@ -433,11 +431,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   const duplicatePathProject = computed(() =>
     findDuplicatePathProject(targetProjects(), workspaceRoot()),
   );
-  const effectiveTitle = computed(
-    () => title().trim() || basenameFromPath(workspaceRoot()) || "Project",
-  );
+  const effectiveTitle = computed(() => basenameFromPath(workspaceRoot()) || "Project");
   const sameTitlePeers = computed(() => {
-    if (workspaceRoot().trim() === "" && title().trim() === "") return [];
+    if (workspaceRoot().trim() === "") return [];
     const dup = duplicatePathProject();
     return findSameTitleProjects(targetProjects(), effectiveTitle(), dup?.id);
   });
@@ -463,10 +459,6 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     return Math.max(0, Math.min(len - 1, existingHighlight()));
   });
 
-  const browseDirs = computed(() =>
-    (browseResult()?.entries ?? []).filter((entry) => entry.isDir),
-  );
-
   const scheduleFocus = (target: () => InputRef | null) => {
     if (focusTimer !== null) {
       clearTimeout(focusTimer);
@@ -480,7 +472,6 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
   cleanup(() => {
     sessionGeneration += 1;
-    browseGeneration += 1;
     sourceFetchGeneration += 1;
     if (focusTimer !== null) {
       clearTimeout(focusTimer);
@@ -493,17 +484,16 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
   const focusActiveTabInput = (nextMode: AddProjectEntryMode = mode()) => {
     if (nextMode === "existing") scheduleFocus(() => existingSearchRef);
-    else if (nextMode === "clone") scheduleFocus(() => cloneUrlRef);
-    else if (nextMode === "scratch") scheduleFocus(() => scratchNameRef);
+    else if (nextMode === "clone") {
+      if (!cloneBrowsing()) scheduleFocus(() => cloneUrlRef);
+    } else if (nextMode === "scratch") scheduleFocus(() => scratchNameRef);
     else scheduleFocus(() => pathInputRef);
   };
 
-  const resetBrowseState = () => {
-    browseGeneration += 1;
-    browserOpen.set(false);
-    browseResult.set(null);
-    browseLoading.set(false);
-    browseError.set(null);
+  const resetCloneBrowseState = () => {
+    cloneBrowsing.set(false);
+    cloneBrowseDraft.set("");
+    cloneBrowseResolvedPath.set(null);
   };
 
   const resetSourceSelection = () => {
@@ -525,7 +515,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     cloneError.set(null);
     scratchError.set(null);
     resetSourceSelection();
-    resetBrowseState();
+    resetCloneBrowseState();
   };
 
   const selectSourceProject = async (candidate: CrossServerProjectCandidate) => {
@@ -584,7 +574,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     lastPropEnvId = incoming;
     sessionGeneration += 1;
     pendingAttempt = null;
-    resetBrowseState();
+    resetCloneBrowseState();
     resetSourceSelection();
     error.set(null);
     cloneError.set(null);
@@ -601,7 +591,6 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     if (wasClosed) {
       const nextMode = props.initialMode ?? "path";
       mode.set(nextMode);
-      title.set("");
       workspaceRoot.set("");
       cloneUrl.set("");
       cloneName.set("");
@@ -625,6 +614,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
 
   const selectMode = (nextMode: AddProjectEntryMode) => {
     if (anyBusy()) return;
+    if (nextMode !== "clone") resetCloneBrowseState();
     mode.set(nextMode);
     focusActiveTabInput(nextMode);
   };
@@ -708,46 +698,33 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     props.onClose();
   };
 
-  const loadDirectory = async (targetPath?: string) => {
-    const envId = effectiveEnvId();
-    if (envId === null) return;
-    const mine = ++browseGeneration;
-    browseLoading.set(true);
-    browseError.set(null);
-    try {
-      const result = await props.registry.browseFilesystem(envId, targetPath);
-      if (mine !== browseGeneration || !isOpen() || effectiveEnvId() !== envId) return;
-      browseResult.set(result);
-    } catch (err) {
-      if (mine !== browseGeneration || !isOpen() || effectiveEnvId() !== envId) return;
-      browseError.set(describeError(err));
-    } finally {
-      if (mine === browseGeneration) browseLoading.set(false);
-    }
+  const openCloneBrowser = () => {
+    if (cloneBusy() || effectiveEnvId() === null) return;
+    const current = cloneDestination().trim();
+    cloneBrowseDraft.set(current !== "" ? ensureTrailingSeparator(current) : "");
+    cloneBrowseResolvedPath.set(null);
+    cloneBrowsing.set(true);
   };
 
-  const toggleBrowser = () => {
-    const next = !browserOpen();
-    browserOpen.set(next);
-    if (next) {
-      const trimmed = workspaceRoot().trim();
-      void loadDirectory(trimmed !== "" ? trimmed : undefined);
-    } else {
-      browseGeneration += 1;
-      browseLoading.set(false);
-      browseError.set(null);
-    }
+  const closeCloneBrowser = () => {
+    cloneBrowsing.set(false);
   };
 
-  const useCurrentFolder = () => {
-    const current = browseResult()?.path;
-    if (current === undefined || current === "") return;
-    workspaceRoot.set(current);
-    pendingAttempt = null;
-    error.set(null);
-    browserOpen.set(false);
-    focusActiveTabInput("path");
+  const confirmCloneBrowse = () => {
+    const picked =
+      normalizeWorkspacePath(cloneBrowseDraft()) ||
+      normalizeWorkspacePath(cloneBrowseResolvedPath() ?? "");
+    if (picked === "") return;
+    cloneDestination.set(picked);
+    cloneError.set(null);
+    cloneBrowsing.set(false);
   };
+
+  const cloneBrowsePickedPath = computed(
+    () =>
+      normalizeWorkspacePath(cloneBrowseDraft()) ||
+      normalizeWorkspacePath(cloneBrowseResolvedPath() ?? ""),
+  );
 
   const createScratch = async (name?: string) => {
     const envId = effectiveEnvId();
@@ -784,7 +761,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
       scheduleFocus(() => pathInputRef);
       return;
     }
-    const titleValue = title().trim() || basenameFromPath(pathValue) || "Project";
+    const titleValue = basenameFromPath(pathValue) || "Project";
 
     // If an earlier ambiguous attempt already landed in the store via WS sync, open it.
     if (
@@ -870,9 +847,9 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     >
       <DialogContent
         showCloseButton={false}
-        class="sm:max-w-xl p-6 gap-0 overflow-hidden bg-popover"
+        class="sm:max-w-2xl p-6 gap-0 overflow-hidden bg-popover"
       >
-        <View testID="add-project-dialog" class="relative flex-col gap-4" style={{ height: 540 }}>
+        <View testID="add-project-dialog" class="relative flex-col gap-3" style={{ height: 580 }}>
           <View class="shrink-0">
             <DialogHeader class="pr-8">
               <DialogTitle text="Add or open project" />
@@ -995,140 +972,32 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
           </Tabs>
 
           <If when={mode() === "path"}>
-            <View class="flex-1 min-h-0 flex-col gap-4">
-              <FieldGroup class="gap-4 shrink-0">
-                <Field>
-                  <FieldLabel label="Workspace path" />
-                  <View class="flex-row items-center gap-2">
-                    <RefInput
-                      ref={(el) => {
-                        pathInputRef = el;
-                      }}
-                      autoFocus={isOpen() && mode() === "path"}
-                      testID="add-project-path"
-                      accessibilityLabel="Workspace path"
-                      value={workspaceRoot()}
-                      onChange={({ value }) => {
-                        workspaceRoot.set(value);
-                        pendingAttempt = null;
-                      }}
-                      onSubmit={() => void submit()}
-                      placeholder="/home/me/code/project"
-                      submitBehavior="submit"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      class={`${SHADCN_INPUT_CLASS} flex-1 font-mono`}
-                    />
-                    <UiButton
-                      variant="secondary"
-                      label={browserOpen() ? "Hide" : "Browse…"}
-                      disabled={busy() || scratchBusy() || effectiveEnvId() === null}
-                      onPress={toggleBrowser}
-                      testID="add-project-browse"
-                    />
-                  </View>
-                </Field>
-              </FieldGroup>
-
-              <If when={browserOpen()}>
-                <View class="flex-1 min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-background/60">
-                  <View class="shrink-0 border-b border-border px-3 py-2 flex-row items-center justify-between gap-2">
-                    <Text class="flex-1 min-w-0 truncate font-mono text-xs text-muted-foreground">
-                      {browseResult()?.path ?? (browseLoading() ? "Loading…" : "Select a directory")}
-                    </Text>
-                    <UiButton
-                      size="sm"
-                      variant="secondary"
-                      label="Use current folder"
-                      disabled={browseLoading() || browseResult() === null}
-                      onPress={useCurrentFolder}
-                      testID="add-project-use-dir"
-                    />
-                  </View>
-                  <If when={browseError() !== null}>
-                    <View class="shrink-0 p-3 gap-2">
-                      <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
-                        <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                        <AlertDescription description={browseError()} class="text-xs" />
-                      </Alert>
-                      <View class="flex-row justify-end">
-                        <UiButton
-                          size="sm"
-                          variant="secondary"
-                          label="Retry browse"
-                          onPress={() => {
-                            const trimmed = workspaceRoot().trim();
-                            void loadDirectory(trimmed !== "" ? trimmed : undefined);
-                          }}
-                          testID="add-project-browse-retry"
-                        />
-                      </View>
-                    </View>
-                  </If>
-                  <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-0.5">
-                    <If when={browseLoading() && browseResult() === null}>
-                      <Text class="px-2.5 py-2 text-xs text-muted-foreground">Loading folders…</Text>
-                    </If>
-                    <If when={browseResult()?.parentPath}>
-                      {(parentPath) => (
-                        <BaseButton
-                          accessibilityLabel="Open parent directory"
-                          onPress={() => void loadDirectory(parentPath())}
-                          class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent active:opacity-80"
-                        >
-                          <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                          <Text class="flex-1 min-w-0 truncate font-mono text-sm text-foreground">
-                            ..
-                          </Text>
-                        </BaseButton>
-                      )}
-                    </If>
-                    <Each of={browseDirs()} key={(entry) => entry.path}>
-                      {(entry) => (
-                        <BaseButton
-                          accessibilityLabel={`Open folder ${entry().name}`}
-                          onPress={() => void loadDirectory(entry().path)}
-                          class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent active:opacity-80"
-                        >
-                          <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                          <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
-                            {entry().name}
-                          </Text>
-                          <If when={entry().isGitRepo}>
-                            <Badge variant="secondary" label="git" class="font-mono" />
-                          </If>
-                        </BaseButton>
-                      )}
-                    </Each>
-                    <If
-                      when={
-                        !browseLoading() &&
-                        browseResult() !== null &&
-                        browseDirs().length === 0
-                      }
-                    >
-                      <Text class="px-2.5 py-2 text-xs text-muted-foreground">
-                        No subdirectories in this folder.
-                      </Text>
-                    </If>
-                  </Scroll>
-                </View>
-              </If>
-
-              <Field class="shrink-0">
-                <FieldLabel label="Title (optional)" />
-                <Input
-                  testID="add-project-title"
-                  accessibilityLabel="Project title"
-                  value={title()}
-                  onChange={({ value }) => {
-                    title.set(value);
+            <View class="flex-1 min-h-0 flex-col gap-3">
+              <View class="flex-1 min-h-0 flex-col gap-1.5">
+                <FieldLabel label="Workspace path" />
+                <ServerDirectoryBrowser
+                  registry={props.registry}
+                  environmentId={effectiveEnvId()}
+                  value={workspaceRoot()}
+                  onChange={(nextValue) => {
+                    workspaceRoot.set(nextValue);
                     pendingAttempt = null;
                   }}
                   onSubmit={() => void submit()}
-                  placeholder={basenameFromPath(workspaceRoot()) || "Auto-filled from folder name"}
+                  disabled={busy() || scratchBusy() || effectiveEnvId() === null}
+                  autoFocus={isOpen() && mode() === "path"}
+                  placeholder="/home/me/code/project/"
+                  inputTestID="add-project-path"
+                  listTestID="add-project-browse-list"
+                  homeButtonTestID="add-project-browse-home"
+                  refreshButtonTestID="add-project-browse-refresh"
+                  inputAccessibilityLabel="Workspace path"
+                  headerLabel="Directories"
+                  onInputRef={(el) => {
+                    pathInputRef = el;
+                  }}
                 />
-              </Field>
+              </View>
 
               <If when={duplicatePathProject()}>
                 {(dup) => (
@@ -1190,10 +1059,6 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                     </View>
                   </If>
                 </View>
-              </If>
-
-              <If when={!browserOpen()}>
-                <View class="flex-1" />
               </If>
 
               <DialogFooter class="shrink-0 sm:justify-between">
@@ -1386,8 +1251,11 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
           </If>
 
           <If when={mode() === "clone"}>
-            <View class="flex-1 min-h-0 flex-col gap-3">
-              <Scroll class="flex-1 min-h-0" contentClass="gap-3 pb-1">
+            <If
+              when={cloneBrowsing()}
+              else={
+                <View class="flex-1 min-h-0 flex-col gap-3">
+                  <Scroll class="flex-1 min-h-0" contentClass="gap-3 pb-1">
                 <If when={crossServerProjects().length > 0}>
                   <View
                     testID="add-project-clone-source-section"
@@ -1523,18 +1391,27 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   </View>
                   <Field>
                     <FieldLabel label="Destination directory (optional)" />
-                    <Input
-                      testID="add-project-clone-destination"
-                      accessibilityLabel="Clone destination directory"
-                      value={cloneDestination()}
-                      onChange={({ value }) => {
-                        cloneDestination.set(value);
-                        cloneError.set(null);
-                      }}
-                      onSubmit={() => void submitClone()}
-                      placeholder="Defaults to server projects directory"
-                      class="font-mono"
-                    />
+                    <View class="flex-row items-center gap-2">
+                      <Input
+                        testID="add-project-clone-destination"
+                        accessibilityLabel="Clone destination directory"
+                        value={cloneDestination()}
+                        onChange={({ value }) => {
+                          cloneDestination.set(value);
+                          cloneError.set(null);
+                        }}
+                        onSubmit={() => void submitClone()}
+                        placeholder="Defaults to server projects directory"
+                        class="flex-1 min-w-0 font-mono"
+                      />
+                      <UiButton
+                        variant="secondary"
+                        label="Browse…"
+                        disabled={cloneBusy() || effectiveEnvId() === null}
+                        onPress={openCloneBrowser}
+                        testID="add-project-clone-browse"
+                      />
+                    </View>
                     <FieldDescription label="Supports https://, http://, ssh://, file://, and git@host:owner/repo.git." />
                   </Field>
                 </FieldGroup>
@@ -1590,6 +1467,58 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                 />
               </DialogFooter>
             </View>
+              }
+            >
+              <View class="flex-1 min-h-0 flex-col gap-3">
+                <View class="shrink-0 flex-row items-center gap-2">
+                  <UiButton
+                    variant="ghost"
+                    size="sm"
+                    label="Back"
+                    leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 text-current" />}
+                    onPress={closeCloneBrowser}
+                    testID="add-project-clone-browse-back"
+                  />
+                  <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+                    Choose a destination directory on the target server.
+                  </Text>
+                </View>
+
+                <ServerDirectoryBrowser
+                  registry={props.registry}
+                  environmentId={effectiveEnvId()}
+                  value={cloneBrowseDraft()}
+                  onChange={cloneBrowseDraft.set}
+                  onResolvedPathChange={cloneBrowseResolvedPath.set}
+                  onSubmit={confirmCloneBrowse}
+                  disabled={cloneBusy() || effectiveEnvId() === null}
+                  autoFocus={isOpen() && mode() === "clone" && cloneBrowsing()}
+                  placeholder="/home/me/code/"
+                  headerLabel="Select where to clone"
+                  inputTestID="add-project-clone-browse-input"
+                  listTestID="add-project-clone-browse-list"
+                  homeButtonTestID="add-project-clone-browse-home"
+                  refreshButtonTestID="add-project-clone-browse-refresh"
+                  inputAccessibilityLabel="Clone destination path"
+                />
+
+                <DialogFooter class="shrink-0">
+                  <UiButton
+                    variant="secondary"
+                    label="Cancel"
+                    onPress={closeCloneBrowser}
+                    testID="add-project-clone-browse-cancel"
+                  />
+                  <UiButton
+                    variant="primary"
+                    label="Use this folder"
+                    disabled={cloneBrowsePickedPath() === ""}
+                    onPress={confirmCloneBrowse}
+                    testID="add-project-clone-browse-confirm"
+                  />
+                </DialogFooter>
+              </View>
+            </If>
           </If>
 
           <If when={mode() === "scratch"}>
