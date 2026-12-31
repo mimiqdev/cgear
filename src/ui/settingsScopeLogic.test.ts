@@ -6,7 +6,9 @@ import {
   ALL_MACHINES_SCOPE_VALUE,
   MIXED_SETTING_LABEL,
   allMachinesSelectLabel,
+  computeAllServersSettingsSyncStatus,
   computeMixedSettingKeys,
+  effectiveScopeToStorageScope,
   environmentAxisSelectValue,
   hasMixedSettingKey,
   initialSettingsScope,
@@ -19,7 +21,11 @@ import {
   storageScopeToSettingsScope,
   type SettingsScopeEnvironment,
 } from "./settingsScopeLogic";
-import { ALL_MACHINES_SCOPE } from "./storageSettingsLogic";
+import {
+  ALL_MACHINES_SCOPE,
+  resolveEffectiveStorageScope,
+  type MachineStorageState,
+} from "./storageSettingsLogic";
 
 const BASE_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
@@ -421,6 +427,144 @@ describe("settingsScopeLogic", () => {
     expect(storageScopeToSettingsScope("env-a")).toEqual({
       kind: "machine",
       environmentId: "env-a",
+    });
+  });
+
+  test("aligns displayed target and Storage cleanup target when active server is offline under All servers", () => {
+    const offlineA: SettingsScopeEnvironment = {
+      environmentId: "env-a",
+      displayName: "Studio Mac",
+      connected: false,
+    };
+    const onlineB: SettingsScopeEnvironment = {
+      environmentId: "env-b",
+      displayName: "Linux Box",
+      connected: true,
+    };
+
+    const effective = resolveEffectiveSettingsScope(
+      { kind: "all_machines" },
+      "storage",
+      [offlineA, onlineB],
+      "env-a",
+    );
+    expect(effective).toEqual({
+      effectiveKind: "machine",
+      environmentId: "env-b",
+      projectId: null,
+      fallbackNotice: null,
+      showAllMachinesOption: false,
+    });
+
+    const storageMachines: MachineStorageState[] = [
+      {
+        environmentId: "env-a",
+        displayName: "Studio Mac",
+        hostPort: "http://127.0.0.1:7319",
+        connected: false,
+        status: "offline",
+        summary: null,
+        error: null,
+      },
+      {
+        environmentId: "env-b",
+        displayName: "Linux Box",
+        hostPort: "http://127.0.0.1:7320",
+        connected: true,
+        status: "ready",
+        summary: null,
+        error: null,
+      },
+    ];
+    const scopePassedToStorage = effectiveScopeToStorageScope(effective);
+    expect(scopePassedToStorage).toBe("env-b");
+    expect(resolveEffectiveStorageScope(scopePassedToStorage, storageMachines)).toBe("env-b");
+    expect(resolveEffectiveStorageScope(ALL_MACHINES_SCOPE, storageMachines)).toBe("env-b");
+
+    // When two servers remain online and the active server is offline, All servers stays active
+    // and the representative online server is still preferred over the offline host.
+    const onlineC: SettingsScopeEnvironment = {
+      environmentId: "env-c",
+      displayName: "Build VPS",
+      connected: true,
+    };
+    const effectiveMulti = resolveEffectiveSettingsScope(
+      { kind: "all_machines" },
+      "storage",
+      [offlineA, onlineB, onlineC],
+      "env-a",
+    );
+    expect(effectiveMulti.effectiveKind).toBe("all_machines");
+    expect(effectiveMulti.environmentId).toBe("env-b");
+    expect(effectiveScopeToStorageScope(effectiveMulti)).toBe(ALL_MACHINES_SCOPE);
+  });
+
+  test("computes All servers sync status only across online succeeded reads", () => {
+    // Loading before both connected servers respond does not report synced.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: { "env-a": BASE_SETTINGS },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: true,
+      }),
+    ).toEqual({
+      state: "loading",
+      loadedCount: 1,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // A failed read is reported as partial instead of synced, even if a stale cache value exists.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS, autoTitleEnabled: false },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+        failedEnvironmentIds: new Set(["env-b"]),
+      }),
+    ).toEqual({
+      state: "partial",
+      loadedCount: 1,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // Stale offline entries do not trigger mixed status when connected servers match.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS },
+          "env-c": { ...BASE_SETTINGS, defaultRuntimeMode: "full-access" },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+      }),
+    ).toEqual({
+      state: "synced",
+      loadedCount: 2,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // Connected succeeded servers with differing values report mixed.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS, autoTitleEnabled: false },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+      }),
+    ).toEqual({
+      state: "mixed",
+      loadedCount: 2,
+      totalCount: 2,
+      mixedKeys: ["autoTitleEnabled"],
     });
   });
 });

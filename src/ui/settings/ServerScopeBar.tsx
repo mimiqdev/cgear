@@ -19,6 +19,8 @@ export interface ServerScopeBarProps {
   selectedEnvironmentValue: string | null;
   isAllServers: boolean;
   allServersCount: number;
+  syncState: "loading" | "partial" | "synced" | "mixed";
+  loadedServersCount: number;
   mixedCount: number;
   fallbackNotice: string | null;
   showProjectScope: boolean;
@@ -39,8 +41,14 @@ export function ServerScopeBar(props: ServerScopeBarProps) {
 
   const helperText = () => {
     if (props.isAllServers) {
-      if (props.mixedCount > 0) {
+      if (props.syncState === "mixed" || props.mixedCount > 0) {
         return `Editing applies to all ${props.allServersCount} connected servers.`;
+      }
+      if (props.syncState === "loading") {
+        return `Checking settings across ${props.allServersCount} connected servers…`;
+      }
+      if (props.syncState === "partial") {
+        return `Compared ${props.loadedServersCount} of ${props.allServersCount} connected servers.`;
       }
       return `All ${props.allServersCount} connected servers are in sync.`;
     }

@@ -42,6 +42,88 @@ export function createSettingsWriteQueue() {
   };
 }
 
+export interface SettingsEpochTracker {
+  readonly bumpEnv: (envId: EnvironmentId) => number;
+  readonly bumpMany: (envIds: readonly EnvironmentId[]) => number;
+  readonly capture: (envIds: readonly EnvironmentId[]) => Map<EnvironmentId, number>;
+  readonly epochOf: (envId: EnvironmentId) => number;
+  readonly canApplyRead: (envId: EnvironmentId, capturedEpoch: number) => boolean;
+}
+
+/**
+ * Tracks a monotonically increasing epoch per environment, bumped on every save
+ * start and completion so earlier in-flight reads cannot overwrite newer saves.
+ */
+export function createSettingsEpochTracker(): SettingsEpochTracker {
+  let counter = 0;
+  const envEpochs = new Map<EnvironmentId, number>();
+
+  return {
+    bumpEnv: (envId) => {
+      const next = ++counter;
+      envEpochs.set(envId, next);
+      return next;
+    },
+    bumpMany: (envIds) => {
+      const next = ++counter;
+      for (const envId of envIds) {
+        envEpochs.set(envId, next);
+      }
+      return next;
+    },
+    capture: (envIds) => {
+      const snapshot = new Map<EnvironmentId, number>();
+      for (const envId of envIds) {
+        snapshot.set(envId, envEpochs.get(envId) ?? 0);
+      }
+      return snapshot;
+    },
+    epochOf: (envId) => envEpochs.get(envId) ?? 0,
+    canApplyRead: (envId, capturedEpoch) => (envEpochs.get(envId) ?? 0) === capturedEpoch,
+  };
+}
+
+export interface BulkSettingsReadResult {
+  readonly applied: Readonly<Record<string, ServerSettings>>;
+  readonly succeededIds: readonly EnvironmentId[];
+  readonly failedIds: readonly EnvironmentId[];
+  readonly staleIds: readonly EnvironmentId[];
+}
+
+export async function loadSettingsAcrossMachines(params: {
+  registry: Pick<ClientRegistry, "getServerSettings">;
+  targets: readonly EnvironmentId[];
+  epochs: SettingsEpochTracker;
+}): Promise<BulkSettingsReadResult> {
+  const captured = params.epochs.capture(params.targets);
+  const settled = await Promise.allSettled(
+    params.targets.map(async (targetId) => ({
+      targetId,
+      settings: await params.registry.getServerSettings(targetId),
+    })),
+  );
+
+  const applied: Record<string, ServerSettings> = {};
+  const succeededIds: EnvironmentId[] = [];
+  const failedIds: EnvironmentId[] = [];
+  const staleIds: EnvironmentId[] = [];
+  for (let i = 0; i < settled.length; i++) {
+    const targetId = params.targets[i]!;
+    const result = settled[i]!;
+    if (!params.epochs.canApplyRead(targetId, captured.get(targetId) ?? 0)) {
+      staleIds.push(targetId);
+      continue;
+    }
+    if (result.status === "fulfilled") {
+      applied[targetId] = result.value.settings;
+      succeededIds.push(targetId);
+    } else {
+      failedIds.push(targetId);
+    }
+  }
+  return { applied, succeededIds, failedIds, staleIds };
+}
+
 export async function resolveEnvironmentSettingsBaseline(params: {
   registry: Pick<ClientRegistry, "getServerSettings">;
   environmentId: EnvironmentId;

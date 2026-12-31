@@ -112,11 +112,18 @@ function pickRepresentativeEnvironment(
 ): SettingsScopeEnvironment | null {
   if (environments.length === 0) return null;
   if (activeEnvironmentId !== null) {
+    const activeConnected = environments.find(
+      (env) => env.environmentId === activeEnvironmentId && env.connected !== false,
+    );
+    if (activeConnected) return activeConnected;
+  }
+  const connected = environments.find((env) => env.connected !== false);
+  if (connected) return connected;
+  if (activeEnvironmentId !== null) {
     const active = environments.find((env) => env.environmentId === activeEnvironmentId);
     if (active) return active;
   }
-  const connected = environments.find((env) => env.connected !== false);
-  return connected ?? environments[0] ?? null;
+  return environments[0] ?? null;
 }
 
 export function singleMachineFallbackNotice(displayName: string): string {
@@ -285,6 +292,13 @@ export function scopeToStorageScope(scope: SettingsScope): StorageScope {
   return scope.environmentId;
 }
 
+export function effectiveScopeToStorageScope(
+  effectiveScope: EffectiveSettingsScope,
+): StorageScope {
+  if (effectiveScope.effectiveKind === "all_machines") return ALL_MACHINES_SCOPE;
+  return effectiveScope.environmentId ?? ALL_MACHINES_SCOPE;
+}
+
 export function storageScopeToSettingsScope(scope: StorageScope): SettingsScope {
   if (scope === ALL_MACHINES_SCOPE) return { kind: "all_machines" };
   return { kind: "machine", environmentId: scope };
@@ -353,4 +367,51 @@ export function hasMixedSettingKey(
   key: keyof ServerSettings,
 ): boolean {
   return mixedKeys.includes(key);
+}
+
+export interface AllServersSettingsSyncStatus {
+  readonly state: "loading" | "partial" | "synced" | "mixed";
+  readonly loadedCount: number;
+  readonly totalCount: number;
+  readonly mixedKeys: (keyof ServerSettings)[];
+}
+
+/**
+ * Computes sync/mixed status strictly across currently connected environments
+ * whose latest read succeeded, ignoring offline and failed entries.
+ */
+export function computeAllServersSettingsSyncStatus(params: {
+  readonly settingsByEnv: Readonly<Record<string, ServerSettings | null | undefined>>;
+  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  readonly loading: boolean;
+  readonly failedEnvironmentIds?: ReadonlySet<EnvironmentId>;
+}): AllServersSettingsSyncStatus {
+  const connectedSettings: Record<string, ServerSettings> = {};
+  let loadedCount = 0;
+  let failedCount = 0;
+  for (const envId of params.connectedEnvironmentIds) {
+    if (params.failedEnvironmentIds?.has(envId)) {
+      failedCount += 1;
+      continue;
+    }
+    const entry = params.settingsByEnv[envId];
+    if (entry !== null && entry !== undefined) {
+      connectedSettings[envId] = entry;
+      loadedCount += 1;
+    }
+  }
+  const totalCount = params.connectedEnvironmentIds.length;
+  const mixedKeys = computeMixedSettingKeys(connectedSettings);
+  if (mixedKeys.length > 0) {
+    return { state: "mixed", loadedCount, totalCount, mixedKeys };
+  }
+  if (loadedCount < totalCount) {
+    return {
+      state: params.loading && failedCount === 0 ? "loading" : "partial",
+      loadedCount,
+      totalCount,
+      mixedKeys,
+    };
+  }
+  return { state: "synced", loadedCount, totalCount, mixedKeys };
 }
