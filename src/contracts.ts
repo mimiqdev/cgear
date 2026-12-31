@@ -23,6 +23,8 @@ export type TopicMemoryHistoryId = string;
 export type TopicMemoryCandidateId = string;
 export type TopicAskId = string;
 export type TopicAskGrantId = string;
+export type TopicHandoffId = string;
+export type TopicHandoffGrantId = string;
 export type TerminalId = string;
 export type PeerLinkId = string;
 export type HandoffId = string;
@@ -1574,6 +1576,78 @@ export interface TopicAskApprovalSummary {
   targetPaused?: boolean;
 }
 
+export type TopicHandoffGrantScope = "once" | "always";
+
+export interface TopicHandoffGrant {
+  id: TopicHandoffGrantId;
+  sourceTopicId: TopicId;
+  targetTopicId: TopicId;
+  scope: TopicHandoffGrantScope;
+  createdAt: IsoDateTime;
+  consumedAt?: IsoDateTime;
+  revokedAt?: IsoDateTime;
+}
+
+export type TopicHandoffStatus =
+  | "pending_approval"
+  | "dispatched"
+  | "replied"
+  | "rejected"
+  | "failed";
+
+export type TopicHandoffApprovalDecision = "allow_once" | "allow_always" | "deny";
+
+export interface TopicHandoffDeliverable {
+  label: string;
+  reference: string;
+  sourceTopicId?: TopicId;
+  sourceTopicTitle?: string;
+}
+
+export interface TopicHandoffRecord {
+  id: TopicHandoffId;
+  sourceTopicId: TopicId;
+  sourceTopicTitle: string;
+  sourceThreadId: ThreadId;
+  sourceRunId: RunId;
+  sourceCardItemId?: TurnItemId;
+  targetTopicId: TopicId;
+  targetTopicTitle: string;
+  targetThreadId: ThreadId;
+  targetRunId?: RunId;
+  senderAgent: string;
+  taskBrief: string;
+  expectedOutput: string;
+  hopDepth: number;
+  rootHandoffId: TopicHandoffId;
+  visitedTopicIds: TopicId[];
+  status: TopicHandoffStatus;
+  replySummary?: string;
+  deliverables: TopicHandoffDeliverable[];
+  replyTruncated: boolean;
+  replyTotalBytes?: number;
+  replyItemId?: TurnItemId;
+  error?: string;
+  grantId?: TopicHandoffGrantId;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  dispatchedAt?: IsoDateTime;
+  repliedAt?: IsoDateTime;
+}
+
+export interface TopicHandoffApprovalSummary {
+  handoffId: TopicHandoffId;
+  sourceTopicId: TopicId;
+  sourceTopicTitle: string;
+  targetTopicId: TopicId;
+  targetTopicTitle: string;
+  senderAgent: string;
+  taskBriefPreview: string;
+  expectedOutputPreview: string;
+  hopDepth: number;
+  targetPaused?: boolean;
+}
+
 export type TopicStarterSuggestionsSource = "generated" | "fallback";
 
 export interface TopicStarterSuggestionsResponse {
@@ -1763,7 +1837,10 @@ export type DelegatedNotification =
   | { kind: "delegated_question"; title: string; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind }
   | { kind: "result_recovery"; results: DelegatedResultRef[] }
   | { kind: "topic_ask"; askId: TopicAskId; sourceTopicId: TopicId; sourceTopicTitle: string; askedAt: IsoDateTime }
-  | { kind: "topic_ask_answer"; askId: TopicAskId; targetTopicId: TopicId; targetTopicTitle: string; answeredAt: IsoDateTime; truncated: boolean; totalBytes?: number; answerItemId?: TurnItemId };
+  | { kind: "topic_ask_answer"; askId: TopicAskId; targetTopicId: TopicId; targetTopicTitle: string; answeredAt: IsoDateTime; truncated: boolean; totalBytes?: number; answerItemId?: TurnItemId }
+  | { kind: "topic_handoff_outgoing"; handoffId: TopicHandoffId; sourceTopicId: TopicId; sourceTopicTitle: string; targetTopicId: TopicId; targetTopicTitle: string; senderAgent: string; taskBrief: string; expectedOutput: string; status: TopicHandoffStatus; hopDepth: number; rootHandoffId: TopicHandoffId; createdAt: IsoDateTime }
+  | { kind: "topic_handoff_incoming"; handoffId: TopicHandoffId; sourceTopicId: TopicId; sourceTopicTitle: string; targetTopicId: TopicId; targetTopicTitle: string; senderAgent: string; taskBrief: string; expectedOutput: string; hopDepth: number; rootHandoffId: TopicHandoffId; createdAt: IsoDateTime }
+  | { kind: "topic_handoff_reply"; handoffId: TopicHandoffId; sourceTopicId: TopicId; sourceTopicTitle: string; targetTopicId: TopicId; targetTopicTitle: string; replySummary: string; deliverables?: TopicHandoffDeliverable[]; truncated: boolean; totalBytes?: number; replyItemId?: TurnItemId; repliedAt: IsoDateTime; acceptanceRequired?: boolean };
 
 /** Identity of one delegated result: the task and the child run that produced it. */
 export interface DelegatedResultRef {
@@ -2549,6 +2626,7 @@ export type AttentionRequestKind =
   | "automation_paused"
   | "summary_interrupted"
   | "topic_ask_approval"
+  | "topic_handoff_approval"
   | "acceptance_decision";
 
 export interface AcceptanceDecisionAttention {
@@ -2586,6 +2664,8 @@ export interface PendingAttentionItem {
   pauseReason?: AutomationPauseReason;
   /** Set only for `topic_ask_approval`. */
   topicAsk?: TopicAskApprovalSummary;
+  /** Set only for `topic_handoff_approval`. */
+  topicHandoff?: TopicHandoffApprovalSummary;
   /** Set only for `acceptance_decision`; `requestId` identifies `(taskId, childRunId, revision)`. */
   acceptanceDecision?: AcceptanceDecisionAttention;
 }

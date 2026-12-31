@@ -2709,6 +2709,23 @@ fn build_inner_router(state: AppState) -> Router {
             post(crate::topic_ask_api::post_revoke_topic_ask_grant),
         )
         .route(
+            "/api/topics/{topic_id}/handoffs",
+            get(crate::topic_handoff_api::get_topic_handoffs),
+        )
+        .route(
+            "/api/topics/{topic_id}/handoffs/{handoff_id}/respond",
+            post(crate::topic_handoff_api::post_respond_topic_handoff),
+        )
+        .route(
+            "/api/topics/{topic_id}/handoff-grants",
+            get(crate::topic_handoff_api::get_topic_handoff_grants)
+                .post(crate::topic_handoff_api::post_create_topic_handoff_grant),
+        )
+        .route(
+            "/api/topics/{topic_id}/handoff-grants/{grant_id}/revoke",
+            post(crate::topic_handoff_api::post_revoke_topic_handoff_grant),
+        )
+        .route(
             "/api/projects/scratch",
             post(workspace_api::post_scratch_project),
         )

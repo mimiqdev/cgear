@@ -430,6 +430,7 @@ pub fn list_pending_approval_attention(conn: &Connection) -> Result<Vec<PendingA
                 question_preview: preview,
                 target_paused,
             }),
+            topic_handoff: None,
             acceptance_decision: None,
         });
     }

@@ -31,6 +31,7 @@ use crate::peer_store::PeerStore;
 use crate::persistence::{Database, ReadPool};
 use crate::result_reports;
 use crate::topic_asks;
+use crate::topic_handoffs;
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
@@ -80,6 +81,31 @@ pub enum TopicAskSubmitOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub enum TopicHandoffSubmitOutcome {
+    ApprovalRequired(cgear_contracts::TopicHandoffRecord),
+    Dispatched {
+        handoff: cgear_contracts::TopicHandoffRecord,
+        target_paused: bool,
+    },
+    Rejected {
+        code: &'static str,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmitTopicHandoffInput {
+    pub source_topic_id: TopicId,
+    pub source_thread_id: ThreadId,
+    pub source_run_id: RunId,
+    pub target_topic_id: TopicId,
+    pub sender_agent: Option<String>,
+    pub task_brief: String,
+    pub expected_output: String,
+    pub deliverables: Vec<cgear_contracts::TopicHandoffDeliverable>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateDelegatedTaskInput {
     pub command_id: Option<CommandId>,
     pub task_id: Option<DelegatedTaskId>,
@@ -113,7 +139,7 @@ struct ThreadLifecycleCleanup {
 
 type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
-type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
+pub(crate) type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 
 struct PendingSecretAnswer {
     value: zeroize::Zeroizing<String>,
@@ -968,6 +994,471 @@ impl Orchestrator {
                         ));
                     }
                     response = Some(Ok(ask));
+                }
+            }
+            Ok(InternalWrite {
+                events,
+                effects,
+                ..Default::default()
+            })
+        })?;
+        self.publish_attention_snapshot();
+        Ok(response.unwrap_or_else(|| Err((500, "No approval response produced.".to_owned()))))
+    }
+
+    pub fn list_topic_handoff_grants(
+        &self,
+        source_topic_id: &TopicId,
+    ) -> Result<Vec<cgear_contracts::TopicHandoffGrant>> {
+        self.with_read_connection(|conn| {
+            topic_handoffs::list_grants_for_topic(conn, source_topic_id)
+        })
+    }
+
+    pub fn list_topic_handoffs(
+        &self,
+        topic_id: &TopicId,
+        limit: usize,
+    ) -> Result<Vec<cgear_contracts::TopicHandoffRecord>> {
+        self.with_read_connection(|conn| {
+            topic_handoffs::list_handoffs_for_topic(conn, topic_id, limit)
+        })
+    }
+
+    pub fn get_topic_handoff(
+        &self,
+        handoff_id: &cgear_contracts::TopicHandoffId,
+    ) -> Result<Option<cgear_contracts::TopicHandoffRecord>> {
+        self.with_read_connection(|conn| topic_handoffs::get_handoff(conn, handoff_id))
+    }
+
+    pub fn create_topic_handoff_grant(
+        &self,
+        source_topic_id: &TopicId,
+        target_topic_id: &TopicId,
+        scope: cgear_contracts::TopicHandoffGrantScope,
+    ) -> Result<cgear_contracts::TopicHandoffGrant> {
+        let now = IsoDateTime::now();
+        let mut db = self.db.lock().expect("database mutex poisoned");
+        db.transaction(|tx| {
+            let source = ProjectionStore::get_topic_shell(tx, source_topic_id)?
+                .with_context(|| format!("Source Topic `{source_topic_id}` not found"))?;
+            let target = ProjectionStore::get_topic_shell(tx, target_topic_id)?
+                .with_context(|| format!("Target Topic `{target_topic_id}` not found"))?;
+            if source.id == target.id {
+                anyhow::bail!("A Topic cannot grant cross-Topic handoff access to itself.");
+            }
+            if target.status == cgear_contracts::TopicStatus::Archived {
+                anyhow::bail!(
+                    "Cannot grant handoff access to archived Topic `{target_topic_id}`."
+                );
+            }
+            topic_handoffs::create_grant(tx, &source.id, &target.id, scope, &now)
+        })
+    }
+
+    pub fn revoke_topic_handoff_grant(
+        &self,
+        source_topic_id: &TopicId,
+        grant_id: &cgear_contracts::TopicHandoffGrantId,
+    ) -> Result<Option<cgear_contracts::TopicHandoffGrant>> {
+        let now = IsoDateTime::now();
+        let mut db = self.db.lock().expect("database mutex poisoned");
+        db.transaction(|tx| topic_handoffs::revoke_grant(tx, source_topic_id, grant_id, &now))
+    }
+
+    pub async fn submit_topic_handoff(
+        &self,
+        input: SubmitTopicHandoffInput,
+    ) -> Result<TopicHandoffSubmitOutcome> {
+        let _guard = self.command_lock.lock().await;
+        let task_brief = input.task_brief.trim();
+        let expected_output = input.expected_output.trim();
+        if task_brief.is_empty() {
+            return Ok(TopicHandoffSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: "`taskBrief` must be non-empty.".to_owned(),
+            });
+        }
+        if task_brief.len() > topic_handoffs::MAX_TOPIC_HANDOFF_BRIEF_BYTES {
+            return Ok(TopicHandoffSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: format!(
+                    "`taskBrief` exceeds maximum allowed size ({} bytes).",
+                    topic_handoffs::MAX_TOPIC_HANDOFF_BRIEF_BYTES
+                ),
+            });
+        }
+        if expected_output.is_empty() {
+            return Ok(TopicHandoffSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: "`expectedOutput` must be non-empty.".to_owned(),
+            });
+        }
+        if expected_output.len() > topic_handoffs::MAX_TOPIC_HANDOFF_EXPECTED_OUTPUT_BYTES {
+            return Ok(TopicHandoffSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: format!(
+                    "`expectedOutput` exceeds maximum allowed size ({} bytes).",
+                    topic_handoffs::MAX_TOPIC_HANDOFF_EXPECTED_OUTPUT_BYTES
+                ),
+            });
+        }
+        if input.source_topic_id == input.target_topic_id {
+            return Ok(TopicHandoffSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: "A Topic Lead cannot hand off a task to its own Topic.".to_owned(),
+            });
+        }
+        let sender_agent_raw = input
+            .sender_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Lead");
+        let sender_agent_sanitized =
+            crate::topic_prompt::sanitize_inline_field(sender_agent_raw);
+        let (sender_slice, _) = crate::topic_prompt::utf8_safe_truncate(
+            &sender_agent_sanitized,
+            topic_handoffs::MAX_TOPIC_HANDOFF_SENDER_AGENT_BYTES,
+        );
+        let sender_agent = if sender_slice.is_empty() {
+            "Lead".to_owned()
+        } else {
+            sender_slice.to_owned()
+        };
+
+        let now = IsoDateTime::now();
+        let mut outcome: Option<TopicHandoffSubmitOutcome> = None;
+        self.sink.write_internal_with(|tx| {
+            if topic_asks::is_topic_ask_run(tx, &input.source_thread_id, &input.source_run_id)? {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "loop_prevented",
+                    message: "Cannot initiate a cross-Topic handoff while answering a read-only cross-Topic ask.".to_owned(),
+                });
+                return Ok(InternalWrite::default());
+            }
+            if topic_handoffs::is_topic_handoff_reply_run(
+                tx,
+                &input.source_thread_id,
+                &input.source_run_id,
+            )? {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "loop_prevented",
+                    message: "Cannot initiate another cross-Topic handoff while processing an automatic handoff reply.".to_owned(),
+                });
+                return Ok(InternalWrite::default());
+            }
+            let Some(source_topic) =
+                ProjectionStore::get_topic_shell(tx, &input.source_topic_id)?
+            else {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "not_found",
+                    message: format!("Source Topic `{}` not found.", input.source_topic_id),
+                });
+                return Ok(InternalWrite::default());
+            };
+            if source_topic.automation_paused {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "source_paused",
+                    message: format!(
+                        "Cannot hand off task while Topic `{}` ({}) automation is paused.",
+                        source_topic.title, source_topic.id
+                    ),
+                });
+                return Ok(InternalWrite::default());
+            }
+            let Some(target_topic) =
+                ProjectionStore::get_topic_shell(tx, &input.target_topic_id)?
+            else {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "not_found",
+                    message: format!("Target Topic `{}` not found.", input.target_topic_id),
+                });
+                return Ok(InternalWrite::default());
+            };
+            if target_topic.status == cgear_contracts::TopicStatus::Archived {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "target_archived",
+                    message: format!(
+                        "Target Topic `{}` ({}) is archived and cannot receive cross-Topic handoffs.",
+                        target_topic.title, target_topic.id
+                    ),
+                });
+                return Ok(InternalWrite::default());
+            }
+
+            let handoff_id = cgear_contracts::TopicHandoffId::generate();
+            let (hop_depth, root_handoff_id, mut visited_topic_ids) =
+                match topic_handoffs::active_incoming_handoff(
+                    tx,
+                    &input.source_thread_id,
+                    &input.source_run_id,
+                )? {
+                    Some(parent) => {
+                        let next_hop = parent.hop_depth.saturating_add(1);
+                        let mut visited = parent.visited_topic_ids;
+                        if !visited.contains(&source_topic.id) {
+                            visited.push(source_topic.id.clone());
+                        }
+                        if visited.contains(&target_topic.id) {
+                            outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                                code: "loop_prevented",
+                                message: format!(
+                                    "Cross-Topic handoff cycle detected: Topic `{}` ({}) is already in this handoff chain.",
+                                    target_topic.title, target_topic.id
+                                ),
+                            });
+                            return Ok(InternalWrite::default());
+                        }
+                        if next_hop > topic_handoffs::MAX_TOPIC_HANDOFF_HOPS {
+                            outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                                code: "loop_prevented",
+                                message: format!(
+                                    "Cross-Topic handoff hop limit exceeded ({} max hops).",
+                                    topic_handoffs::MAX_TOPIC_HANDOFF_HOPS
+                                ),
+                            });
+                            return Ok(InternalWrite::default());
+                        }
+                        (next_hop, parent.root_handoff_id, visited)
+                    }
+                    None => (1, handoff_id.clone(), vec![source_topic.id.clone()]),
+                };
+            visited_topic_ids.push(target_topic.id.clone());
+
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            if !try_consume_topic_auto_turn_budget(tx, &source_topic, &now, &mut events)? {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "auto_turn_budget_exhausted",
+                    message: format!(
+                        "Source Topic `{}` exhausted its max_auto_turns_per_human_turn budget ({}) and was paused.",
+                        source_topic.title, source_topic.max_auto_turns_per_human_turn
+                    ),
+                });
+                return Ok(InternalWrite {
+                    events,
+                    effects,
+                    ..Default::default()
+                });
+            }
+
+            let deliverables = topic_handoffs::sanitize_deliverables(
+                input.deliverables,
+                &source_topic.id,
+                &source_topic.title,
+            );
+            let mut handoff = cgear_contracts::TopicHandoffRecord {
+                id: handoff_id,
+                source_topic_id: source_topic.id.clone(),
+                source_topic_title: source_topic.title.clone(),
+                source_thread_id: input.source_thread_id.clone(),
+                source_run_id: input.source_run_id.clone(),
+                source_card_item_id: None,
+                target_topic_id: target_topic.id.clone(),
+                target_topic_title: target_topic.title.clone(),
+                target_thread_id: target_topic.lead_thread_id.clone(),
+                target_run_id: None,
+                sender_agent,
+                task_brief: task_brief.to_owned(),
+                expected_output: expected_output.to_owned(),
+                hop_depth,
+                root_handoff_id,
+                visited_topic_ids,
+                status: cgear_contracts::TopicHandoffStatus::PendingApproval,
+                reply_summary: None,
+                deliverables,
+                reply_truncated: false,
+                reply_total_bytes: None,
+                reply_item_id: None,
+                error: None,
+                grant_id: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                dispatched_at: None,
+                replied_at: None,
+            };
+
+            let active_grant =
+                topic_handoffs::find_active_grant(tx, &source_topic.id, &target_topic.id)?;
+            let Some(grant) = active_grant else {
+                topic_handoffs::insert_handoff(tx, &handoff)?;
+                topic_handoffs::upsert_source_outgoing_card_tx(tx, &mut handoff, &now, &mut events)?;
+                outcome = Some(TopicHandoffSubmitOutcome::ApprovalRequired(handoff));
+                return Ok(InternalWrite {
+                    events,
+                    effects,
+                    ..Default::default()
+                });
+            };
+
+            topic_handoffs::consume_grant_if_once(tx, &grant, &now)?;
+            handoff.grant_id = Some(grant.id);
+            handoff.status = cgear_contracts::TopicHandoffStatus::Dispatched;
+            topic_handoffs::insert_handoff(tx, &handoff)?;
+            let session_active = self.session_active_check();
+            topic_handoffs::dispatch_handoff_to_target_tx(
+                tx,
+                &mut handoff,
+                &target_topic,
+                self.config.host_max_runtime_mode,
+                session_active.as_deref(),
+                &now,
+                &mut events,
+                &mut effects,
+            )?;
+
+            outcome = Some(TopicHandoffSubmitOutcome::Dispatched {
+                handoff,
+                target_paused: target_topic.automation_paused,
+            });
+            Ok(InternalWrite {
+                events,
+                effects,
+                ..Default::default()
+            })
+        })?;
+
+        let result = outcome.unwrap_or_else(|| TopicHandoffSubmitOutcome::Rejected {
+            code: "internal",
+            message: "Cross-Topic handoff submission produced no outcome.".to_owned(),
+        });
+        if matches!(result, TopicHandoffSubmitOutcome::ApprovalRequired(_)) {
+            self.publish_attention_snapshot();
+        }
+        Ok(result)
+    }
+
+    pub async fn respond_topic_handoff_approval(
+        &self,
+        source_topic_id: &TopicId,
+        handoff_id: &cgear_contracts::TopicHandoffId,
+        decision: cgear_contracts::TopicHandoffApprovalDecision,
+    ) -> Result<Result<cgear_contracts::TopicHandoffRecord, (u16, String)>> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut response: Option<Result<cgear_contracts::TopicHandoffRecord, (u16, String)>> = None;
+        self.sink.write_internal_with(|tx| {
+            let Some(mut handoff) = topic_handoffs::get_handoff(tx, handoff_id)? else {
+                response = Some(Err((404, format!("Topic handoff `{handoff_id}` not found."))));
+                return Ok(InternalWrite::default());
+            };
+            if &handoff.source_topic_id != source_topic_id {
+                response = Some(Err((
+                    404,
+                    format!(
+                        "Topic handoff `{handoff_id}` does not belong to Topic `{source_topic_id}`."
+                    ),
+                )));
+                return Ok(InternalWrite::default());
+            }
+            if handoff.status != cgear_contracts::TopicHandoffStatus::PendingApproval {
+                response = Some(Err((
+                    409,
+                    format!(
+                        "Topic handoff `{handoff_id}` is no longer pending approval (status: {}).",
+                        handoff.status.as_str()
+                    ),
+                )));
+                return Ok(InternalWrite::default());
+            }
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            match decision {
+                cgear_contracts::TopicHandoffApprovalDecision::Deny => {
+                    tx.execute(
+                        "UPDATE topic_handoffs SET status = 'rejected', updated_at = ?1 WHERE id = ?2",
+                        params![now.as_str(), handoff.id.as_str()],
+                    )?;
+                    handoff.status = cgear_contracts::TopicHandoffStatus::Rejected;
+                    handoff.updated_at = now.clone();
+                    topic_handoffs::upsert_source_outgoing_card_tx(
+                        tx,
+                        &mut handoff,
+                        &now,
+                        &mut events,
+                    )?;
+                    response = Some(Ok(handoff));
+                }
+                cgear_contracts::TopicHandoffApprovalDecision::AllowOnce
+                | cgear_contracts::TopicHandoffApprovalDecision::AllowAlways => {
+                    let Some(target_topic) =
+                        ProjectionStore::get_topic_shell(tx, &handoff.target_topic_id)?
+                    else {
+                        let msg = "Target Topic not found.";
+                        tx.execute(
+                            "UPDATE topic_handoffs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![msg, now.as_str(), handoff.id.as_str()],
+                        )?;
+                        handoff.status = cgear_contracts::TopicHandoffStatus::Failed;
+                        handoff.error = Some(msg.to_owned());
+                        handoff.updated_at = now.clone();
+                        topic_handoffs::upsert_source_outgoing_card_tx(
+                            tx,
+                            &mut handoff,
+                            &now,
+                            &mut events,
+                        )?;
+                        response = Some(Err((404, msg.to_owned())));
+                        return Ok(InternalWrite {
+                            events,
+                            effects,
+                            ..Default::default()
+                        });
+                    };
+                    if target_topic.status == cgear_contracts::TopicStatus::Archived {
+                        let msg = "Target Topic is archived.";
+                        tx.execute(
+                            "UPDATE topic_handoffs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![msg, now.as_str(), handoff.id.as_str()],
+                        )?;
+                        handoff.status = cgear_contracts::TopicHandoffStatus::Failed;
+                        handoff.error = Some(msg.to_owned());
+                        handoff.updated_at = now.clone();
+                        topic_handoffs::upsert_source_outgoing_card_tx(
+                            tx,
+                            &mut handoff,
+                            &now,
+                            &mut events,
+                        )?;
+                        response = Some(Err((409, msg.to_owned())));
+                        return Ok(InternalWrite {
+                            events,
+                            effects,
+                            ..Default::default()
+                        });
+                    }
+                    let scope = match decision {
+                        cgear_contracts::TopicHandoffApprovalDecision::AllowOnce => {
+                            cgear_contracts::TopicHandoffGrantScope::Once
+                        }
+                        cgear_contracts::TopicHandoffApprovalDecision::AllowAlways => {
+                            cgear_contracts::TopicHandoffGrantScope::Always
+                        }
+                        cgear_contracts::TopicHandoffApprovalDecision::Deny => unreachable!(),
+                    };
+                    let grant = topic_handoffs::create_grant(
+                        tx,
+                        &handoff.source_topic_id,
+                        &handoff.target_topic_id,
+                        scope,
+                        &now,
+                    )?;
+                    topic_handoffs::consume_grant_if_once(tx, &grant, &now)?;
+                    handoff.grant_id = Some(grant.id);
+                    let session_active = self.session_active_check();
+                    topic_handoffs::dispatch_handoff_to_target_tx(
+                        tx,
+                        &mut handoff,
+                        &target_topic,
+                        self.config.host_max_runtime_mode,
+                        session_active.as_deref(),
+                        &now,
+                        &mut events,
+                        &mut effects,
+                    )?;
+                    response = Some(Ok(handoff));
                 }
             }
             Ok(InternalWrite {
@@ -3469,7 +3960,14 @@ impl Orchestrator {
                     g.topic_revision = Some(topic.revision);
                 }
                 run.delegation_grant = grant;
-                effective_queued_runtime_mode(tx, &thread, &run, max_mode)?
+                effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut run,
+                    max_mode,
+                    session_active.as_deref(),
+                    None,
+                )?
             } else {
                 if let Some(ref topic) = topic {
                     let mut grant = match interrupted_run_id.as_ref() {
@@ -3923,6 +4421,7 @@ impl Orchestrator {
             thread.updated_at = now.clone();
             topic_asks::mark_target_run_queued_tx(tx, run_id, &now)?;
             if !topic_asks::is_budget_exempt_topic_ask_run(tx, thread_id, run_id)?
+                && !topic_handoffs::is_budget_exempt_topic_handoff_run(tx, thread_id, run_id)?
                 && let Some(topic) = topic_for_thread(tx, &thread)?
                 && thread.id == topic.lead_thread_id
             {
@@ -5272,6 +5771,13 @@ impl Orchestrator {
                             candidate.completed_at = Some(completed_at.clone());
                             let _ = take_topic_broadcast_lead_run(tx, &cancelled_run_id)?;
                             ProjectionStore::upsert_run(tx, &candidate)?;
+                            topic_handoffs::settle_target_run_failed_tx(
+                                tx,
+                                &cancelled_run_id,
+                                topic_handoffs::TopicHandoffFailureKind::Cancelled,
+                                &completed_at,
+                                &mut events,
+                            )?;
                             events.push(thread_event(
                                 &thread_id,
                                 OrchestrationEvent::RunUpdated { run: candidate },
@@ -5324,6 +5830,11 @@ impl Orchestrator {
                         && let Some(ref topic) = topic_for_settled
                         && thread.id == topic.lead_thread_id
                         && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &next_run.id)?
+                        && !topic_handoffs::is_budget_exempt_topic_handoff_run(
+                            tx,
+                            &thread_id,
+                            &next_run.id,
+                        )?
                         && !try_consume_topic_auto_turn_budget(
                             tx,
                             topic,
@@ -5347,8 +5858,10 @@ impl Orchestrator {
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
                             &thread,
-                            &next_run,
+                            &mut next_run,
                             self.config.host_max_runtime_mode,
+                            session_active.as_deref(),
+                            None,
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -5366,7 +5879,15 @@ impl Orchestrator {
                         thread.latest_run_id = Some(next_run.id.clone());
                         thread.provider_instance_id = effective_selection.instance_id.clone();
                         thread.model_selection = effective_selection;
-                        thread.runtime_mode = effective_mode;
+                        if effective_mode == thread.runtime_mode
+                            || !topic_handoffs::is_topic_handoff_or_reply_run(
+                                tx,
+                                &thread_id,
+                                &next_run.id,
+                            )?
+                        {
+                            thread.runtime_mode = effective_mode;
+                        }
                         thread.status = ThreadStatus::Running;
                         let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
                             .unwrap_or_default();
@@ -5560,6 +6081,17 @@ impl Orchestrator {
                         &mut events,
                         &mut effects,
                     )?;
+                    topic_handoffs::settle_target_run_completed_tx(
+                        tx,
+                        &thread_id,
+                        &run_id,
+                        latest_assistant_text.as_deref().or(summary.as_deref()),
+                        self.config.host_max_runtime_mode,
+                        session_active.as_deref(),
+                        &completed_at,
+                        &mut events,
+                        &mut effects,
+                    )?;
 
                     Ok(InternalWrite {
                         events,
@@ -5739,6 +6271,13 @@ impl Orchestrator {
                         tx,
                         &run_id,
                         topic_asks::TopicAskFailureKind::Failed,
+                        &failed_at,
+                        &mut events,
+                    )?;
+                    topic_handoffs::settle_target_run_failed_tx(
+                        tx,
+                        &run_id,
+                        topic_handoffs::TopicHandoffFailureKind::Failed,
                         &failed_at,
                         &mut events,
                     )?;
@@ -6647,6 +7186,13 @@ fn archive_single_thread(
                 now,
                 events,
             )?;
+            topic_handoffs::settle_target_run_failed_tx(
+                tx,
+                &run.id,
+                topic_handoffs::TopicHandoffFailureKind::Cancelled,
+                now,
+                events,
+            )?;
             events.push(thread_event(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
@@ -6712,6 +7258,13 @@ fn unarchive_single_thread(
             tx,
             &run.id,
             topic_asks::TopicAskFailureKind::Archived,
+            now,
+            events,
+        )?;
+        topic_handoffs::settle_target_run_failed_tx(
+            tx,
+            &run.id,
+            topic_handoffs::TopicHandoffFailureKind::Archived,
             now,
             events,
         )?;
@@ -9404,6 +9957,13 @@ fn build_command(
                         &now,
                         &mut pre_events,
                     )?;
+                    topic_handoffs::settle_target_run_failed_tx(
+                        tx,
+                        &active_run.id,
+                        topic_handoffs::TopicHandoffFailureKind::Interrupted,
+                        &now,
+                        &mut pre_events,
+                    )?;
                     pre_events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: active_run },
@@ -9599,6 +10159,7 @@ fn build_command(
                 && let Some(ref topic) = topic_for_send
                 && thread.id == topic.lead_thread_id
                 && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &run_id)?
+                && !topic_handoffs::is_budget_exempt_topic_handoff_run(tx, &thread_id, &run_id)?
                 && !try_consume_topic_auto_turn_budget(tx, topic, &now, &mut events)?
             {
                 should_start_now = false;
@@ -9961,6 +10522,13 @@ fn build_command(
                     &now,
                     &mut events,
                 )?;
+                topic_handoffs::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_handoffs::TopicHandoffFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -10137,6 +10705,13 @@ fn build_command(
                     tx,
                     &run.id,
                     topic_asks::TopicAskFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
+                topic_handoffs::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_handoffs::TopicHandoffFailureKind::Interrupted,
                     &now,
                     &mut events,
                 )?;
@@ -10356,8 +10931,14 @@ fn build_command(
                         error: err,
                     });
                 }
-                let effective_mode =
-                    effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                let effective_mode = effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut next_run,
+                    max_mode,
+                    session_active_check,
+                    None,
+                )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &next_run, &now)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
                 next_run.model_selection = effective_selection.clone();
@@ -10374,7 +10955,15 @@ fn build_command(
                 thread.latest_run_id = Some(next_run.id.clone());
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
-                thread.runtime_mode = effective_mode;
+                if effective_mode == thread.runtime_mode
+                    || !topic_handoffs::is_topic_handoff_or_reply_run(
+                        tx,
+                        &thread_id,
+                        &next_run.id,
+                    )?
+                {
+                    thread.runtime_mode = effective_mode;
+                }
                 thread.status = ThreadStatus::Running;
                 thread.last_error = None;
                 effects.push(PendingEffect::new(
@@ -10512,8 +11101,14 @@ fn build_command(
                     error: err,
                 });
             }
-            let effective_mode =
-                effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            let effective_mode = effective_queued_runtime_mode(
+                tx,
+                &thread,
+                &mut queued_run,
+                max_mode,
+                session_active_check,
+                None,
+            )?;
             promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
             queued_run.provider_instance_id = effective_selection.instance_id.clone();
             queued_run.model_selection = effective_selection.clone();
@@ -10524,7 +11119,11 @@ fn build_command(
             thread.latest_run_id = Some(run_id.clone());
             thread.provider_instance_id = effective_selection.instance_id.clone();
             thread.model_selection = effective_selection;
-            thread.runtime_mode = effective_mode;
+            if effective_mode == thread.runtime_mode
+                || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread_id, &run_id)?
+            {
+                thread.runtime_mode = effective_mode;
+            }
             thread.status = ThreadStatus::Running;
             thread.last_error = None;
             thread.updated_at = now.clone();
@@ -10597,6 +11196,13 @@ fn build_command(
                 tx,
                 &run_id,
                 topic_asks::TopicAskFailureKind::Cancelled,
+                &now,
+                &mut events,
+            )?;
+            topic_handoffs::settle_target_run_failed_tx(
+                tx,
+                &run_id,
+                topic_handoffs::TopicHandoffFailureKind::Cancelled,
                 &now,
                 &mut events,
             )?;
@@ -10883,8 +11489,14 @@ fn build_command(
                         error: err,
                     });
                 }
-                let effective_mode =
-                    effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+                let effective_mode = effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut queued_run,
+                    max_mode,
+                    session_active_check,
+                    None,
+                )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
                 queued_run.queue_order = None;
                 queued_run.runtime_mode = effective_mode;
@@ -10893,7 +11505,11 @@ fn build_command(
                 thread.latest_run_id = Some(run_id.clone());
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
-                thread.runtime_mode = effective_mode;
+                if effective_mode == thread.runtime_mode
+                    || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread_id, &run_id)?
+                {
+                    thread.runtime_mode = effective_mode;
+                }
                 thread.latest_message_preview = Some(preview_text(&prompt_text));
                 thread.last_error = None;
                 thread.updated_at = now;
@@ -13102,6 +13718,8 @@ fn build_command(
                 tx,
                 cmd,
                 fencing_origin,
+                max_mode,
+                session_active_check,
                 now.clone(),
             )?;
             if let (Some((_tid, lead_thread_id)), CommandDecision::Commit(commit)) =
@@ -13184,6 +13802,11 @@ fn build_command(
                                     &cand_tid,
                                     &next_run.id,
                                 )?
+                                && !topic_handoffs::is_budget_exempt_topic_handoff_run(
+                                    tx,
+                                    &cand_tid,
+                                    &next_run.id,
+                                )?
                             {
                                 let _ = try_consume_topic_auto_turn_budget(
                                     tx,
@@ -13207,8 +13830,10 @@ fn build_command(
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
                             &cand_thread,
-                            &next_run,
+                            &mut next_run,
                             max_mode,
+                            session_active_check,
+                            Some(topic),
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -13219,7 +13844,15 @@ fn build_command(
                         cand_thread.provider_instance_id =
                             effective_selection.instance_id.clone();
                         cand_thread.model_selection = effective_selection;
-                        cand_thread.runtime_mode = effective_mode;
+                        if effective_mode == cand_thread.runtime_mode
+                            || !topic_handoffs::is_topic_handoff_or_reply_run(
+                                tx,
+                                &cand_tid,
+                                &next_run.id,
+                            )?
+                        {
+                            cand_thread.runtime_mode = effective_mode;
+                        }
                         cand_thread.status = ThreadStatus::Running;
                         cand_thread.last_error = None;
                         cand_thread.updated_at = now.clone();
@@ -13530,21 +14163,100 @@ fn queued_run_model_selection(thread: &ThreadShell, run: &RunRecord) -> ModelSel
 fn effective_queued_runtime_mode(
     tx: &Transaction<'_>,
     thread: &ThreadShell,
-    queued_run: &RunRecord,
+    queued_run: &mut RunRecord,
     max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
+    topic_override: Option<&cgear_contracts::TopicShell>,
 ) -> Result<RuntimeMode> {
     let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
+    let is_handoff = topic_handoffs::is_topic_handoff_run(tx, &thread.id, &queued_run.id)?;
+    let is_reply = !is_handoff
+        && topic_handoffs::is_topic_handoff_reply_run(tx, &thread.id, &queued_run.id)?;
     if let Some(ref parent_id) = thread.lineage.parent_thread_id {
-        if !thread.side_chat
-            && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
-        {
-            ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
-            if let Some(ref grant) = queued_run.delegation_grant {
-                ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
+        if !thread.side_chat {
+            let parent_topic = match topic_override {
+                Some(t) if &t.lead_thread_id == parent_id => Some(t.clone()),
+                _ => ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?,
+            };
+            if let Some(topic) = parent_topic {
+                ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+            } else if let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)? {
+                ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
             }
         } else if let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)? {
             ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
         }
+    }
+    if is_handoff || is_reply {
+        let resolved_topic = match topic_override {
+            Some(t)
+                if t.lead_thread_id == thread.id
+                    || (!thread.side_chat
+                        && thread.lineage.parent_thread_id.as_ref()
+                            == Some(&t.lead_thread_id)) =>
+            {
+                Some(t.clone())
+            }
+            _ => topic_for_thread(tx, thread)?,
+        };
+        if let Some(topic) = resolved_topic {
+            ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+            if is_reply {
+                let (reply_mode, reply_grant) = resolve_handoff_reply_authority_tx(
+                    tx,
+                    queued_run.parent_run_id.as_ref(),
+                    &topic,
+                    thread.runtime_mode,
+                    max_mode,
+                    session_active_check,
+                )?;
+                ceiling = narrow_runtime_mode(ceiling, reply_mode);
+                queued_run.delegation_grant =
+                    match (queued_run.delegation_grant.take(), reply_grant) {
+                        (Some(mut existing), Some(origin)) => {
+                            existing.runtime_ceiling = narrow_runtime_mode(
+                                existing.runtime_ceiling,
+                                origin.runtime_ceiling,
+                            );
+                            existing.runtime_ceiling = narrow_runtime_mode(
+                                existing.runtime_ceiling,
+                                topic.worker_runtime_ceiling,
+                            );
+                            existing.topic_revision = Some(topic.revision);
+                            if let Some(p) = origin.peer_ceiling {
+                                existing.peer_ceiling = Some(match existing.peer_ceiling {
+                                    Some(ep) => narrow_runtime_mode(ep, p),
+                                    None => p,
+                                });
+                            }
+                            Some(existing)
+                        }
+                        _ => None,
+                    };
+            } else if let Some(ref mut grant) = queued_run.delegation_grant {
+                if let Some(ref sid) = grant.granted_by_session_id
+                    && is_session_revoked_in_tx(tx, session_active_check, sid)?
+                {
+                    queued_run.delegation_grant = None;
+                    ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
+                } else {
+                    grant.runtime_ceiling = renarrow_grant_ceiling_in_tx(
+                        tx,
+                        grant,
+                        max_mode,
+                        topic.worker_runtime_ceiling,
+                        None,
+                    )?;
+                    grant.topic_revision = Some(topic.revision);
+                }
+            }
+        }
+        if queued_run.delegation_grant.is_none() {
+            ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
+        }
+    }
+    if let Some(ref grant) = queued_run.delegation_grant {
+        ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
     }
     Ok(narrow_runtime_mode(ceiling, queued_run.runtime_mode))
 }
@@ -13723,6 +14435,118 @@ fn renarrow_grant_ceiling_in_tx(
         ceiling = narrow_runtime_mode(ceiling, thread_mode);
     }
     Ok(ceiling)
+}
+
+/// Mints a bounded `DelegationGrant` for a target Topic Lead executing an incoming
+/// cross-Topic handoff run. Never escalates past host, session, peer, source Topic,
+/// or target Topic ceilings; fails closed (`Ok(None)`) if the source grant's session
+/// is revoked or if an ungranted agent run attempts to hand off.
+pub(crate) fn mint_handoff_delegation_grant_tx(
+    tx: &Transaction<'_>,
+    handoff: &cgear_contracts::TopicHandoffRecord,
+    target_topic: &cgear_contracts::TopicShell,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
+) -> Result<Option<cgear_contracts::DelegationGrant>> {
+    let Some(source_run) = ProjectionStore::get_run(tx, &handoff.source_run_id)? else {
+        return Ok(None);
+    };
+    let source_topic_ceiling = ProjectionStore::get_topic_shell(tx, &handoff.source_topic_id)?
+        .map(|t| t.worker_runtime_ceiling);
+    if let Some(ref source_grant) = source_run.delegation_grant {
+        if let Some(ref sid) = source_grant.granted_by_session_id
+            && is_session_revoked_in_tx(tx, session_active_check, sid)?
+        {
+            return Ok(None);
+        }
+        let ceiling = renarrow_grant_ceiling_in_tx(
+            tx,
+            source_grant,
+            max_mode,
+            target_topic.worker_runtime_ceiling,
+            source_topic_ceiling,
+        )?;
+        return Ok(Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: source_grant.granted_by_session_id.clone(),
+            peer_ceiling: source_grant.peer_ceiling,
+            topic_revision: Some(target_topic.revision),
+        }));
+    }
+    // Only mint a baseline grant when the source run is a direct human run.
+    if source_run.created_by != Actor::User {
+        return Ok(None);
+    }
+    let mut ceiling = narrow_runtime_mode(max_mode, target_topic.worker_runtime_ceiling);
+    if let Some(src_ceiling) = source_topic_ceiling {
+        ceiling = narrow_runtime_mode(ceiling, src_ceiling);
+    }
+    ceiling = narrow_runtime_mode(ceiling, source_run.runtime_mode);
+    Ok(Some(cgear_contracts::DelegationGrant {
+        runtime_ceiling: ceiling,
+        granted_by_session_id: None,
+        peer_ceiling: None,
+        topic_revision: Some(target_topic.revision),
+    }))
+}
+
+/// Resolves the effective `(runtime_mode, delegation_grant)` for an automatic
+/// `TopicHandoffReply` wake run on `source_topic`. Preserves the originating run's
+/// authorization ceiling across chained handoffs (`A -> B -> C`) and fails closed to
+/// `(ApprovalRequired, None)` when the originating run is missing, an ungranted agent
+/// run, or backed by a revoked/expired session.
+pub(crate) fn resolve_handoff_reply_authority_tx(
+    tx: &Transaction<'_>,
+    source_run_id: Option<&RunId>,
+    source_topic: &cgear_contracts::TopicShell,
+    source_lead_mode: RuntimeMode,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
+) -> Result<(RuntimeMode, Option<cgear_contracts::DelegationGrant>)> {
+    let Some(source_run_id) = source_run_id else {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    };
+    let Some(source_run) = ProjectionStore::get_run(tx, source_run_id)? else {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    };
+    let mode_cap = narrow_runtime_mode(source_lead_mode, source_run.runtime_mode);
+    if let Some(ref source_grant) = source_run.delegation_grant {
+        if let Some(ref sid) = source_grant.granted_by_session_id
+            && is_session_revoked_in_tx(tx, session_active_check, sid)?
+        {
+            return Ok((RuntimeMode::ApprovalRequired, None));
+        }
+        let ceiling = renarrow_grant_ceiling_in_tx(
+            tx,
+            source_grant,
+            max_mode,
+            source_topic.worker_runtime_ceiling,
+            Some(mode_cap),
+        )?;
+        let grant = cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: source_grant.granted_by_session_id.clone(),
+            peer_ceiling: source_grant.peer_ceiling,
+            topic_revision: Some(source_topic.revision),
+        };
+        return Ok((ceiling, Some(grant)));
+    }
+    if source_run.created_by != Actor::User {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    }
+    let ceiling = narrow_runtime_mode(
+        narrow_runtime_mode(max_mode, source_topic.worker_runtime_ceiling),
+        mode_cap,
+    );
+    Ok((
+        ceiling,
+        Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: None,
+            peer_ceiling: None,
+            topic_revision: Some(source_topic.revision),
+        }),
+    ))
 }
 
 fn session_max_runtime_mode_in_tx(
@@ -15237,7 +16061,8 @@ fn promote_pending_human_run(
     };
     promote_queued_run_topic_budget(tx, &thread.id, &run, now)?;
     let selection = queued_run_model_selection(thread, &run);
-    let mode = effective_queued_runtime_mode(tx, thread, &run, max_mode)?;
+    let mode =
+        effective_queued_runtime_mode(tx, thread, &mut run, max_mode, session_active, None)?;
     run.provider_instance_id = selection.instance_id.clone();
     run.model_selection = selection.clone();
     run.runtime_mode = mode;
@@ -15247,7 +16072,11 @@ fn promote_pending_human_run(
     thread.latest_run_id = Some(run.id.clone());
     thread.provider_instance_id = selection.instance_id.clone();
     thread.model_selection = selection;
-    thread.runtime_mode = mode;
+    if mode == thread.runtime_mode
+        || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread.id, &run.id)?
+    {
+        thread.runtime_mode = mode;
+    }
     thread.last_error = None;
     effects.push(PendingEffect::new(
         thread.id.clone(),

@@ -157,6 +157,12 @@ import type {
   TopicAskGrantScope,
   TopicAskId,
   TopicAskRecord,
+  TopicHandoffApprovalDecision,
+  TopicHandoffGrant,
+  TopicHandoffGrantId,
+  TopicHandoffGrantScope,
+  TopicHandoffId,
+  TopicHandoffRecord,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -1007,6 +1013,93 @@ export async function respondTopicAskApprovalHttp(
       method: "POST",
       headers: authJsonHeaders(token),
       body: JSON.stringify({ decision }),
+    },
+  );
+}
+
+export async function listTopicHandoffsHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  limit = 50,
+): Promise<TopicHandoffRecord[]> {
+  const payload = await requestJson<TopicHandoffRecord[]>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/handoffs?limit=${limit}`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  return Array.isArray(payload) ? payload : [];
+}
+
+export async function respondTopicHandoffApprovalHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  handoffId: TopicHandoffId,
+  decision: TopicHandoffApprovalDecision,
+): Promise<TopicHandoffRecord> {
+  return requestJson<TopicHandoffRecord>(
+    joinUrl(
+      baseUrl,
+      `/api/topics/${encodeURIComponent(topicId)}/handoffs/${encodeURIComponent(handoffId)}/respond`,
+    ),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({ decision }),
+    },
+  );
+}
+
+export async function listTopicHandoffGrantsHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+): Promise<TopicHandoffGrant[]> {
+  const payload = await requestJson<TopicHandoffGrant[]>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/handoff-grants`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  return Array.isArray(payload) ? payload : [];
+}
+
+export async function createTopicHandoffGrantHttp(
+  baseUrl: string,
+  token: string,
+  sourceTopicId: TopicId,
+  targetTopicId: TopicId,
+  scope: TopicHandoffGrantScope,
+): Promise<TopicHandoffGrant> {
+  return requestJson<TopicHandoffGrant>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(sourceTopicId)}/handoff-grants`),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({ targetTopicId, scope }),
+    },
+  );
+}
+
+export async function revokeTopicHandoffGrantHttp(
+  baseUrl: string,
+  token: string,
+  sourceTopicId: TopicId,
+  grantId: TopicHandoffGrantId,
+): Promise<TopicHandoffGrant> {
+  return requestJson<TopicHandoffGrant>(
+    joinUrl(
+      baseUrl,
+      `/api/topics/${encodeURIComponent(sourceTopicId)}/handoff-grants/${encodeURIComponent(grantId)}/revoke`,
+    ),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({}),
     },
   );
 }

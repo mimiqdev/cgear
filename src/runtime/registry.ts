@@ -134,6 +134,12 @@ import type {
   TopicAskGrantScope,
   TopicAskId,
   TopicAskRecord,
+  TopicHandoffApprovalDecision,
+  TopicHandoffGrant,
+  TopicHandoffGrantId,
+  TopicHandoffGrantScope,
+  TopicHandoffId,
+  TopicHandoffRecord,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -343,6 +349,11 @@ import {
   listTopicAskGrantsHttp,
   createTopicAskGrantHttp,
   revokeTopicAskGrantHttp,
+  listTopicHandoffsHttp,
+  respondTopicHandoffApprovalHttp,
+  listTopicHandoffGrantsHttp,
+  createTopicHandoffGrantHttp,
+  revokeTopicHandoffGrantHttp,
   type TopicMarkdownExportResponse,
   verifyAttachment as verifyAttachmentHttp,
   type AttachmentBytesResult,
@@ -5291,6 +5302,80 @@ export class ClientRegistry {
     );
     await this.refreshShell(environmentId);
     return result;
+  }
+
+  async listTopicHandoffs(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    limit = 50,
+  ): Promise<TopicHandoffRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    return listTopicHandoffsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      limit,
+    );
+  }
+
+  async respondTopicHandoffApproval(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    handoffId: TopicHandoffId,
+    decision: TopicHandoffApprovalDecision,
+  ): Promise<TopicHandoffRecord> {
+    const connection = this.requireConnection(environmentId);
+    const result = await respondTopicHandoffApprovalHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      handoffId,
+      decision,
+    );
+    await this.refreshShell(environmentId);
+    return result;
+  }
+
+  async listTopicHandoffGrants(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+  ): Promise<TopicHandoffGrant[]> {
+    const connection = this.requireConnection(environmentId);
+    return listTopicHandoffGrantsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+    );
+  }
+
+  async createTopicHandoffGrant(
+    environmentId: EnvironmentId,
+    sourceTopicId: TopicId,
+    targetTopicId: TopicId,
+    scope: TopicHandoffGrantScope,
+  ): Promise<TopicHandoffGrant> {
+    const connection = this.requireConnection(environmentId);
+    return createTopicHandoffGrantHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      sourceTopicId,
+      targetTopicId,
+      scope,
+    );
+  }
+
+  async revokeTopicHandoffGrant(
+    environmentId: EnvironmentId,
+    sourceTopicId: TopicId,
+    grantId: TopicHandoffGrantId,
+  ): Promise<TopicHandoffGrant> {
+    const connection = this.requireConnection(environmentId);
+    return revokeTopicHandoffGrantHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      sourceTopicId,
+      grantId,
+    );
   }
 
   async listTopicAskGrants(

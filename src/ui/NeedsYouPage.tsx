@@ -5,6 +5,7 @@ import type {
   DelegatedAcceptanceState,
   EnvironmentId,
   TopicAskApprovalDecision,
+  TopicHandoffApprovalDecision,
   TopicId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
@@ -22,7 +23,7 @@ import {
   resummarizeAction,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
-import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, SOFT_WARNING_BADGE_CLASS, UiButton } from "./primitives";
 
 export interface NeedsYouPageProps {
   registry: ClientRegistry;
@@ -54,6 +55,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
   const errorMessage = signal<string | null>(null);
   const resummarizingKey = signal<string | null>(null);
   const answeringAskKey = signal<string | null>(null);
+  const answeringHandoffKey = signal<string | null>(null);
   const decidingAcceptanceKey = signal<string | null>(null);
 
   const allItems = computed<ScopedAttentionItem[]>(() => props.registry.getAllPendingAttention());
@@ -120,6 +122,28 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
       errorMessage.set(err instanceof Error ? err.message : String(err));
     } finally {
       answeringAskKey.set(null);
+    }
+  }
+
+  async function handleTopicHandoffDecision(
+    entry: ScopedAttentionItem,
+    decision: TopicHandoffApprovalDecision,
+  ): Promise<void> {
+    const handoff = entry.item.topicHandoff;
+    if (!handoff || answeringHandoffKey() !== null) return;
+    answeringHandoffKey.set(entry.key);
+    errorMessage.set(null);
+    try {
+      await props.registry.respondTopicHandoffApproval(
+        entry.environmentId,
+        handoff.sourceTopicId,
+        handoff.handoffId,
+        decision,
+      );
+    } catch (err) {
+      errorMessage.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      answeringHandoffKey.set(null);
     }
   }
 
@@ -284,6 +308,37 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     </Text>
                   </If>
 
+                  <If
+                    when={
+                      entry().item.requestKind === "topic_handoff_approval" &&
+                      entry().item.topicHandoff !== undefined
+                    }
+                  >
+                    <View
+                      testID={`needs-you-handoff-details-${entry().item.requestId}`}
+                      class="flex-col gap-1 border-t border-border/50 pt-1.5"
+                    >
+                      <View class="flex-row flex-wrap items-center gap-1.5">
+                        <Badge
+                          variant="secondary"
+                          label={`From: ${entry().item.topicHandoff!.senderAgent}`}
+                        />
+                        <If when={entry().item.topicHandoff!.targetPaused === true}>
+                          <Badge
+                            variant="outline"
+                            class={SOFT_WARNING_BADGE_CLASS}
+                            label="Target paused — queues until resumed"
+                          />
+                        </If>
+                      </View>
+                      <If when={entry().item.topicHandoff!.expectedOutputPreview.trim() !== ""}>
+                        <Text class="text-[11px] text-muted-foreground">
+                          {`Expected output: ${entry().item.topicHandoff!.expectedOutputPreview}`}
+                        </Text>
+                      </If>
+                    </View>
+                  </If>
+
                   <View class="flex-row items-center justify-between gap-2">
                     <Text class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground/75">
                       {`${entry().threadTitle ?? entry().item.threadId} · ${entry().environmentName}`}
@@ -353,6 +408,40 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                       disabled={answeringAskKey() === entry().key}
                       testID={`needs-you-ask-deny-${entry().item.requestId}`}
                       onPress={() => void handleTopicAskDecision(entry(), "deny")}
+                    />
+                  </View>
+                </If>
+                <If
+                  when={
+                    entry().item.requestKind === "topic_handoff_approval" &&
+                    entry().item.topicHandoff !== undefined &&
+                    !entry().stale
+                  }
+                >
+                  <View class="shrink-0 flex-row items-center gap-1">
+                    <UiButton
+                      variant="primary"
+                      size="xs"
+                      label="Allow once"
+                      disabled={answeringHandoffKey() === entry().key}
+                      testID={`needs-you-handoff-allow-once-${entry().item.requestId}`}
+                      onPress={() => void handleTopicHandoffDecision(entry(), "allow_once")}
+                    />
+                    <UiButton
+                      variant="secondary"
+                      size="xs"
+                      label="Always allow"
+                      disabled={answeringHandoffKey() === entry().key}
+                      testID={`needs-you-handoff-allow-always-${entry().item.requestId}`}
+                      onPress={() => void handleTopicHandoffDecision(entry(), "allow_always")}
+                    />
+                    <UiButton
+                      variant="danger"
+                      size="xs"
+                      label="Deny"
+                      disabled={answeringHandoffKey() === entry().key}
+                      testID={`needs-you-handoff-deny-${entry().item.requestId}`}
+                      onPress={() => void handleTopicHandoffDecision(entry(), "deny")}
                     />
                   </View>
                 </If>

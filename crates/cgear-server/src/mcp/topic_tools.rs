@@ -221,6 +221,46 @@ pub(super) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cgear_topic_handoff",
+            "description": "Hand off an executable task with provenance and automatic reply to another Topic's Lead in the same environment. Requires separate write approval per target Topic (distinct from read-only cgear_topic_ask); enforces hop depth and cycle guards; counts against this Topic's auto-turn budget; auto-replies back to this Topic without bypassing human acceptance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targetTopicId": {
+                        "type": "string",
+                        "description": "ID of the target Topic in the same environment."
+                    },
+                    "taskBrief": {
+                        "type": "string",
+                        "description": "Trimmed, sanitized task context for the target Topic (max 8000 UTF-8 bytes)."
+                    },
+                    "expectedOutput": {
+                        "type": "string",
+                        "description": "Concrete expected deliverable or outcome (max 2000 UTF-8 bytes)."
+                    },
+                    "senderAgent": {
+                        "type": "string",
+                        "description": "Optional sender label/role shown in handoff cards (default: Lead)."
+                    },
+                    "deliverables": {
+                        "type": "array",
+                        "description": "Optional reference deliverables attached with source Topic provenance.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "reference": { "type": "string" }
+                            },
+                            "required": ["label", "reference"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["targetTopicId", "taskBrief", "expectedOutput"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "cgear_task_context_get",
             "description": "Read the delegation context C-Gear attached to this Worker's task: the user's messages behind it and the Topic constraints it must follow, at the revisions used. Without itemId, slug or brief it returns an index with byte sizes and any requirements that changed since (stale). With one of them it returns that text in full, paged by offset. Only reads this thread's own tasks.",
             "annotations": { "readOnlyHint": true },
@@ -671,6 +711,133 @@ impl OrchestratorMcpService {
                     "targetTopicTitle": ask.target_topic_title,
                     "targetPaused": target_paused,
                     "createdAt": ask.created_at,
+                    "message": message,
+                }))
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) async fn cgear_topic_handoff(
+        &self,
+        args: &Value,
+        access: &ResolvedToolAccess,
+    ) -> Result<Value, McpToolError> {
+        let source_topic_id = require_lead_topic_id(access)?;
+        let target_topic_id = args
+            .get("targetTopicId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                McpToolError::invalid("`targetTopicId` is required and must be non-empty")
+            })?;
+        let task_brief = args
+            .get("taskBrief")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                McpToolError::invalid("`taskBrief` is required and must be non-empty")
+            })?;
+        let expected_output = args
+            .get("expectedOutput")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                McpToolError::invalid("`expectedOutput` is required and must be non-empty")
+            })?;
+        let sender_agent = args
+            .get("senderAgent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let deliverables: Vec<cgear_contracts::TopicHandoffDeliverable> = match args
+            .get("deliverables")
+        {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| {
+                    let label = item.get("label")?.as_str()?.trim();
+                    let reference = item.get("reference")?.as_str()?.trim();
+                    if label.is_empty() || reference.is_empty() {
+                        return None;
+                    }
+                    Some(cgear_contracts::TopicHandoffDeliverable {
+                        label: label.to_owned(),
+                        reference: reference.to_owned(),
+                        source_topic_id: None,
+                        source_topic_title: None,
+                    })
+                })
+                .collect(),
+            Some(_) => {
+                return Err(McpToolError::invalid(
+                    "`deliverables` must be an array of { label, reference } objects",
+                ));
+            }
+        };
+
+        let input = cgear_core::orchestrator::SubmitTopicHandoffInput {
+            source_topic_id,
+            source_thread_id: self.scope.parent_thread_id.clone(),
+            source_run_id: self.scope.parent_run_id.clone(),
+            target_topic_id: TopicId::new(target_topic_id),
+            sender_agent,
+            task_brief: task_brief.to_owned(),
+            expected_output: expected_output.to_owned(),
+            deliverables,
+        };
+
+        match self
+            .orchestrator
+            .submit_topic_handoff(input)
+            .await
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        {
+            cgear_core::orchestrator::TopicHandoffSubmitOutcome::ApprovalRequired(handoff) => {
+                Err(McpToolError::new(
+                    "approval_required",
+                    format!(
+                        "Cross-Topic handoff `{}` to Topic `{}` ({}) requires explicit user write approval. A pending approval request is now shown in Needs You.",
+                        handoff.id, handoff.target_topic_title, handoff.target_topic_id
+                    ),
+                ))
+            }
+            cgear_core::orchestrator::TopicHandoffSubmitOutcome::Rejected { code, message } => {
+                Err(McpToolError::new(code, message))
+            }
+            cgear_core::orchestrator::TopicHandoffSubmitOutcome::Dispatched {
+                handoff,
+                target_paused,
+            } => {
+                let message = if target_paused {
+                    format!(
+                        "Target Topic `{}` is paused; handoff `{}` is queued and will run when the target Topic resumes. A reply card will be delivered back here automatically (human acceptance still required).",
+                        handoff.target_topic_title, handoff.id
+                    )
+                } else {
+                    format!(
+                        "Handoff `{}` dispatched to Topic `{}` ({}, hop {}/{}). A reply card will be delivered back here automatically when it completes (human acceptance still required).",
+                        handoff.id,
+                        handoff.target_topic_title,
+                        handoff.target_topic_id,
+                        handoff.hop_depth,
+                        cgear_core::topic_handoffs::MAX_TOPIC_HANDOFF_HOPS
+                    )
+                };
+                Ok(json!({
+                    "handoffId": handoff.id,
+                    "rootHandoffId": handoff.root_handoff_id,
+                    "hopDepth": handoff.hop_depth,
+                    "status": handoff.status.as_str(),
+                    "sourceTopicId": handoff.source_topic_id,
+                    "targetTopicId": handoff.target_topic_id,
+                    "targetTopicTitle": handoff.target_topic_title,
+                    "targetPaused": target_paused,
+                    "acceptanceRequired": true,
+                    "createdAt": handoff.created_at,
                     "message": message,
                 }))
             }
