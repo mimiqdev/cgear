@@ -195,16 +195,72 @@ export function colorSwatchTestId(raw: string): string {
   return `color-swatch-${slug || "color"}`;
 }
 
-export type InlineColorCodeSegment =
-  | { readonly kind: "text"; readonly text: string }
-  | { readonly kind: "colorCode"; readonly raw: string; readonly color: string };
+export interface BareHexColorMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly raw: string;
+  readonly color: string;
+}
+
+const BARE_HEX_PATTERN = /#([0-9a-f]{8}|[0-9a-f]{6})(?![0-9a-fA-F_A-Za-z])/gi;
+const DISALLOWED_PREV_CHAR = /[A-Za-z0-9_#\-&]/;
+const URL_TOKEN_STOP_CHAR = /[\s()[\]{}<>"'`、，。：；！？（）「」『』【】]/;
+const URL_SCHEME_PATTERN = /[a-z][a-z0-9+.-]*:\/\//i;
+const PROTOCOL_RELATIVE_URL_PATTERN = /^\/\/[^/\s]+\.[^/\s]+/;
+const WWW_URL_PATTERN = /^www\.[^/\s]+\.[^/\s]+/i;
+
+function isInsideUrlTokenBeforeHash(text: string, hashIndex: number): boolean {
+  let tokenStart = hashIndex;
+  while (tokenStart > 0 && !URL_TOKEN_STOP_CHAR.test(text[tokenStart - 1]!)) {
+    tokenStart -= 1;
+  }
+  if (tokenStart === hashIndex) return false;
+  const prefix = text.slice(tokenStart, hashIndex);
+  return (
+    URL_SCHEME_PATTERN.test(prefix) ||
+    PROTOCOL_RELATIVE_URL_PATTERN.test(prefix) ||
+    WWW_URL_PATTERN.test(prefix)
+  );
+}
 
 /**
- * Splits plain message text (such as a user message bubble) into text spans and
- * backtick-wrapped CSS color literals, while ignoring fenced code blocks.
+ * Finds standalone 6-digit or 8-digit hex color literals (`#RRGGBB` / `#RRGGBBAA`)
+ * in plain text while ignoring 3/4-digit hex (e.g. `#414`), identifiers (`foo#E4D7F5`),
+ * HTML numeric entities (`&#123456;`), and URL fragments (`https://example.com/#E4D7F5`).
+ */
+export function findBareHexColorMatches(text: string): BareHexColorMatch[] {
+  if (!text.includes("#")) return [];
+  const matches: BareHexColorMatch[] = [];
+  BARE_HEX_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BARE_HEX_PATTERN.exec(text)) !== null) {
+    const start = match.index;
+    const raw = match[0]!;
+    if (start > 0 && DISALLOWED_PREV_CHAR.test(text[start - 1]!)) {
+      continue;
+    }
+    if (isInsideUrlTokenBeforeHash(text, start)) {
+      continue;
+    }
+    const color = parseHexColor(raw);
+    if (color === null) continue;
+    matches.push({ start, end: start + raw.length, raw, color });
+  }
+  return matches;
+}
+
+export type InlineColorCodeSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "colorCode"; readonly raw: string; readonly color: string }
+  | { readonly kind: "bareHex"; readonly raw: string; readonly color: string };
+
+/**
+ * Splits plain message text (such as a user message bubble) into text spans,
+ * backtick-wrapped CSS color literals, and standalone 6/8-digit hex colors,
+ * while ignoring fenced code blocks and non-color inline code spans.
  */
 export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegment[] {
-  if (!text.includes("`")) {
+  if (!text.includes("`") && !text.includes("#")) {
     return text === "" ? [] : [{ kind: "text", text }];
   }
 
@@ -213,9 +269,8 @@ export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegm
   let inFence: { marker: "`" | "~"; len: number } | null = null;
   let i = 0;
 
-  const pushPlain = (end: number) => {
-    if (end <= plainStart) return;
-    const chunk = text.slice(plainStart, end);
+  const pushVerbatim = (chunk: string) => {
+    if (chunk === "") return;
     const prev = segments[segments.length - 1];
     if (prev !== undefined && prev.kind === "text") {
       segments[segments.length - 1] = { kind: "text", text: prev.text + chunk };
@@ -224,19 +279,53 @@ export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegm
     }
   };
 
+  const pushPlain = (end: number) => {
+    if (end <= plainStart) return;
+    const chunk = text.slice(plainStart, end);
+    if (!chunk.includes("#")) {
+      pushVerbatim(chunk);
+      return;
+    }
+    const matches = findBareHexColorMatches(chunk);
+    if (matches.length === 0) {
+      pushVerbatim(chunk);
+      return;
+    }
+    let cursor = 0;
+    for (const match of matches) {
+      if (match.start > cursor) {
+        pushVerbatim(chunk.slice(cursor, match.start));
+      }
+      segments.push({
+        kind: "bareHex",
+        raw: match.raw,
+        color: match.color,
+      });
+      cursor = match.end;
+    }
+    if (cursor < chunk.length) {
+      pushVerbatim(chunk.slice(cursor));
+    }
+  };
+
   while (i < text.length) {
     const atLineStart = i === 0 || text[i - 1] === "\n";
     if (atLineStart) {
       const lineEnd = text.indexOf("\n", i);
+      const currentLineEnd = lineEnd === -1 ? text.length : lineEnd;
       const nextLineStart = lineEnd === -1 ? text.length : lineEnd + 1;
-      const line = text.slice(i, lineEnd === -1 ? text.length : lineEnd);
+      const rawLine = text.slice(i, currentLineEnd);
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
       const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
       if (fenceMatch !== null) {
         const seq = fenceMatch[1]!;
         const marker = seq[0] as "`" | "~";
         if (inFence === null) {
+          pushPlain(i);
+          pushVerbatim(text.slice(i, nextLineStart));
           inFence = { marker, len: seq.length };
           i = nextLineStart;
+          plainStart = nextLineStart;
           continue;
         }
         if (
@@ -244,28 +333,34 @@ export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegm
           seq.length >= inFence.len &&
           /^[ \t]*$/.test(line.slice(fenceMatch[0].length))
         ) {
+          pushVerbatim(text.slice(i, nextLineStart));
           inFence = null;
           i = nextLineStart;
+          plainStart = nextLineStart;
           continue;
         }
       }
       if (inFence !== null) {
+        pushVerbatim(text.slice(i, nextLineStart));
         i = nextLineStart;
+        plainStart = nextLineStart;
         continue;
       }
     }
 
     if (text[i] === "`") {
+      const lineEnd = text.indexOf("\n", i);
+      const currentLineEnd = lineEnd === -1 ? text.length : lineEnd;
       let tickLen = 1;
-      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
-      // Search for a matching closing backtick run of exact length `tickLen`.
+      while (i + tickLen < currentLineEnd && text[i + tickLen] === "`") tickLen += 1;
+      // Search for a matching closing backtick run of exact length `tickLen` on the same line.
       let cursor = i + tickLen;
       let closeIdx = -1;
-      while (cursor < text.length) {
+      while (cursor < currentLineEnd) {
         const idx = text.indexOf("`", cursor);
-        if (idx === -1) break;
+        if (idx === -1 || idx >= currentLineEnd) break;
         let runLen = 1;
-        while (idx + runLen < text.length && text[idx + runLen] === "`") runLen += 1;
+        while (idx + runLen < currentLineEnd && text[idx + runLen] === "`") runLen += 1;
         if (runLen === tickLen) {
           closeIdx = idx;
           break;
@@ -274,22 +369,20 @@ export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegm
       }
       if (closeIdx !== -1) {
         const inner = text.slice(i + tickLen, closeIdx);
-        // CommonMark inline code spans cannot be empty; ignore newlines for safety.
-        if (!inner.includes("\n")) {
-          const normalized = parseCssColorLiteral(inner);
-          if (normalized !== null) {
-            pushPlain(i);
-            segments.push({
-              kind: "colorCode",
-              raw: inner.trim(),
-              color: normalized,
-            });
-            i = closeIdx + tickLen;
-            plainStart = i;
-            continue;
-          }
+        const normalized = parseCssColorLiteral(inner);
+        pushPlain(i);
+        if (normalized !== null) {
+          segments.push({
+            kind: "colorCode",
+            raw: inner.trim(),
+            color: normalized,
+          });
+        } else {
+          // Keep non-color inline code spans verbatim so bare hex inside them is ignored.
+          pushVerbatim(text.slice(i, closeIdx + tickLen));
         }
         i = closeIdx + tickLen;
+        plainStart = i;
         continue;
       }
       i += tickLen;
@@ -304,6 +397,6 @@ export function splitTextWithInlineColorCodes(text: string): InlineColorCodeSegm
 }
 
 export function hasInlineColorCode(text: string): boolean {
-  if (!text.includes("`")) return false;
-  return splitTextWithInlineColorCodes(text).some((seg) => seg.kind === "colorCode");
+  if (!text.includes("`") && !text.includes("#")) return false;
+  return splitTextWithInlineColorCodes(text).some((seg) => seg.kind !== "text");
 }

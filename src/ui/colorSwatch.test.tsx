@@ -8,9 +8,9 @@ describe("inline color swatch rendering", () => {
       height: 1200,
     });
     try {
-      await app.waitFor("id:color-swatch-e4d7f5");
+      await app.waitFor("id:color-swatch-d8b4fe");
       const assistantIds = [
-        "color-swatch-e4d7f5",
+        "color-swatch-d8b4fe",
         "color-swatch-11131a",
         "color-swatch-rgb-20-59-199",
         "color-swatch-hsl-220-80-50",
@@ -37,6 +37,17 @@ describe("inline color swatch rendering", () => {
         );
       }
 
+      // Bare 6/8-digit hex swatches in assistant Markdown render inline at 12x12.
+      for (const id of ["color-swatch-a855f7", "color-swatch-11131a80"] as const) {
+        const box = app.layout(`id:${id}`);
+        if (!box) throw new Error(`Missing assistant bare hex swatch layout for ${id}`);
+        expect({ id, width: box.width, height: box.height }).toEqual({
+          id,
+          width: 12,
+          height: 12,
+        });
+      }
+
       // User message bubble swatches render inline at 12x12.
       for (const id of ["color-swatch-2563eb", "color-swatch-ffffff80"] as const) {
         const box = app.layout(`id:timeline-user-bubble-user-colors >> id:${id}`);
@@ -48,9 +59,26 @@ describe("inline color swatch rendering", () => {
         });
       }
 
+      // Bare 6/8-digit hex in user bubble renders inline on the same line without breaking flow.
+      const bareUserBoxes = ["color-swatch-e4d7f5", "color-swatch-143bc7ff"].map((id) => {
+        const box = app.layout(`id:timeline-user-bubble-user-bare-hex >> id:${id}`);
+        if (!box) throw new Error(`Missing user bare hex swatch layout for ${id}`);
+        expect({ id, width: box.width, height: box.height }).toEqual({
+          id,
+          width: 12,
+          height: 12,
+        });
+        return box;
+      });
+      expect(Math.abs(bareUserBoxes[0]!.y - bareUserBoxes[1]!.y)).toBeLessThanOrEqual(4);
+      expect(bareUserBoxes[1]!.x).toBeGreaterThan(
+        bareUserBoxes[0]!.x + bareUserBoxes[0]!.width,
+      );
+
       // User bubble bottom must stay above MessageFooter and next item.
       for (const [id, nextText] of [
         ["user-colors", "AFTER_USER_COLORS"],
+        ["user-bare-hex", "AFTER_USER_BARE_HEX"],
         ["user-long-color", "AFTER_USER_LONG"],
       ] as const) {
         const msgBox = app.layout(`id:timeline-user-message-${id}`);
@@ -73,9 +101,11 @@ describe("inline color swatch rendering", () => {
       expect(longBubble.width).toBeLessThanOrEqual(Math.ceil((Math.min(780, 736) - 40) * 0.8) + 1);
       expect(longBubble.height).toBeGreaterThan(60);
 
-      // Non-color code span and plain #414 must never produce swatches.
+      // Non-color code span, plain #414, bare #fff, and URL fragment must never produce swatches.
       expect(app.layout("id:color-swatch-not-a-color")).toBeNull();
       expect(app.layout("id:color-swatch-414")).toBeNull();
+      expect(app.layout("id:color-swatch-fff")).toBeNull();
+      expect(app.layout("id:color-swatch-deadbe")).toBeNull();
     } finally {
       app.dispose();
     }

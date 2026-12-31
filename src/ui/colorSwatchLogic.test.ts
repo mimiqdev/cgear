@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 
 import {
   colorSwatchTestId,
+  findBareHexColorMatches,
   hasInlineColorCode,
   parseCssColorLiteral,
   splitTextWithInlineColorCodes,
@@ -90,23 +91,103 @@ test("parseCssColorLiteral rejects invalid, out-of-range, and non-color inputs",
   }
 });
 
-test("splitTextWithInlineColorCodes extracts backtick color literals and skips fenced blocks", () => {
-  expect(hasInlineColorCode("plain #E4D7F5 and issue #414")).toBe(false);
-  expect(hasInlineColorCode("use `#E4D7F5` here")).toBe(true);
-  expect(hasInlineColorCode("use `not-a-color` here")).toBe(false);
-
-  expect(splitTextWithInlineColorCodes("Try `#E4D7F5` and `rgb(20, 59, 199)` please.")).toEqual([
-    { kind: "text", text: "Try " },
-    { kind: "colorCode", raw: "#E4D7F5", color: "#e4d7f5" },
-    { kind: "text", text: " and " },
-    { kind: "colorCode", raw: "rgb(20, 59, 199)", color: "#143bc7" },
-    { kind: "text", text: " please." },
+test("findBareHexColorMatches matches standalone 6/8-digit hex and rejects false positives", () => {
+  expect(findBareHexColorMatches("#E4D7F5 测试一下我发消息")).toEqual([
+    { start: 0, end: 7, raw: "#E4D7F5", color: "#e4d7f5" },
   ]);
 
-  const withFence = "```css\n`#E4D7F5`\n```\nAfter `#11131A`";
+  expect(findBareHexColorMatches("颜色：#E4D7F5、#143BC7，透明 #11131A80 和 #143BC7FF。")).toEqual([
+    { start: 3, end: 10, raw: "#E4D7F5", color: "#e4d7f5" },
+    { start: 11, end: 18, raw: "#143BC7", color: "#143bc7" },
+    { start: 22, end: 31, raw: "#11131A80", color: "#11131a80" },
+    { start: 34, end: 43, raw: "#143BC7FF", color: "#143bc7" },
+  ]);
+
+  expect(findBareHexColorMatches("(#E4D7F5) [#11131A] {#143BC7} 「#ABCDEF」 #E4D7F5/#11131A")).toHaveLength(
+    6,
+  );
+
+  expect(findBareHexColorMatches("color:#E4D7F5")).toEqual([
+    { start: 6, end: 13, raw: "#E4D7F5", color: "#e4d7f5" },
+  ]);
+
+  const nonMatches = [
+    "#414",
+    "#fff",
+    "#1234",
+    "#12345",
+    "#1234567",
+    "#E4D7F5FF00",
+    "E4D7F5",
+    "rgb(20, 59, 199)",
+    "foo#E4D7F5",
+    "foo_#E4D7F5",
+    "foo-#E4D7F5",
+    "##E4D7F5",
+    "&#123456;",
+    "https://example.com#E4D7F5",
+    "https://example.com/page#E4D7F5",
+    "https://example.com/#E4D7F5",
+    "https://example.com/page?a=1&#E4D7F5",
+    "http://localhost:8080/#11131A",
+    "www.example.com/#E4D7F5",
+    "//example.com/#E4D7F5",
+    "(https://example.com/#E4D7F5)",
+    "参见：https://example.com/#E4D7F5",
+  ];
+  for (const input of nonMatches) {
+    expect({ input, matches: findBareHexColorMatches(input) }).toEqual({
+      input,
+      matches: [],
+    });
+  }
+});
+
+test("splitTextWithInlineColorCodes extracts backtick color literals and bare 6/8 hex while skipping fences", () => {
+  expect(hasInlineColorCode("plain issue #414 and #fff and #1234")).toBe(false);
+  expect(hasInlineColorCode("https://example.com/page#E4D7F5")).toBe(false);
+  expect(hasInlineColorCode("plain #E4D7F5")).toBe(true);
+  expect(hasInlineColorCode("use `#E4D7F5` here")).toBe(true);
+  expect(hasInlineColorCode("use `#414` here")).toBe(true);
+  expect(hasInlineColorCode("use `not-a-color` here")).toBe(false);
+  expect(hasInlineColorCode("use `color: #E4D7F5;` here")).toBe(false);
+
+  expect(splitTextWithInlineColorCodes("#E4D7F5 测试一下我发消息")).toEqual([
+    { kind: "bareHex", raw: "#E4D7F5", color: "#e4d7f5" },
+    { kind: "text", text: " 测试一下我发消息" },
+  ]);
+
+  expect(
+    splitTextWithInlineColorCodes("Try `#E4D7F5`, #11131A80, `rgb(20, 59, 199)`, and `bg-[#143BC7]`.")
+  ).toEqual([
+    { kind: "text", text: "Try " },
+    { kind: "colorCode", raw: "#E4D7F5", color: "#e4d7f5" },
+    { kind: "text", text: ", " },
+    { kind: "bareHex", raw: "#11131A80", color: "#11131a80" },
+    { kind: "text", text: ", " },
+    { kind: "colorCode", raw: "rgb(20, 59, 199)", color: "#143bc7" },
+    { kind: "text", text: ", and `bg-[#143BC7]`." },
+  ]);
+
+  const withFence = "```css\n`#E4D7F5`\n#143BC7\n```\nAfter `#11131A` and #143BC7";
   expect(splitTextWithInlineColorCodes(withFence)).toEqual([
-    { kind: "text", text: "```css\n`#E4D7F5`\n```\nAfter " },
+    { kind: "text", text: "```css\n`#E4D7F5`\n#143BC7\n```\nAfter " },
     { kind: "colorCode", raw: "#11131A", color: "#11131a" },
+    { kind: "text", text: " and " },
+    { kind: "bareHex", raw: "#143BC7", color: "#143bc7" },
+  ]);
+
+  const withCrlfFence = "```css\r\n#E4D7F5\r\n`#11131A`\r\n```\r\nAfter #143BC7";
+  expect(splitTextWithInlineColorCodes(withCrlfFence)).toEqual([
+    { kind: "text", text: "```css\r\n#E4D7F5\r\n`#11131A`\r\n```\r\nAfter " },
+    { kind: "bareHex", raw: "#143BC7", color: "#143bc7" },
+  ]);
+
+  // Unmatched backtick before a fenced block must not hide the fence opening marker.
+  const unmatchedBeforeFence = "Oops `unclosed\n```css\n#E4D7F5\n`#11131A`\n```\nAfter `done` #143BC7";
+  expect(splitTextWithInlineColorCodes(unmatchedBeforeFence)).toEqual([
+    { kind: "text", text: "Oops `unclosed\n```css\n#E4D7F5\n`#11131A`\n```\nAfter `done` " },
+    { kind: "bareHex", raw: "#143BC7", color: "#143bc7" },
   ]);
 
   expect(splitTextWithInlineColorCodes("Double ``#143BC7`` works, `foo` stays text.")).toEqual([

@@ -4039,7 +4039,16 @@ function buildUserColorCodeDocument(text: string): TextViewDocument {
       });
       continue;
     }
-    const lines = seg.text.split("\n");
+    if (seg.kind === "bareHex") {
+      content.push({ type: "text", text: seg.raw });
+      content.push({
+        type: "custom",
+        name: COLOR_SWATCH_CUSTOM_NAME,
+        attributes: { color: seg.color, raw: seg.raw },
+      });
+      continue;
+    }
+    const lines = seg.text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       if (i > 0) content.push({ type: "break" });
       if (lines[i] !== "") {

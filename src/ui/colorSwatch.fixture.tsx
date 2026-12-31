@@ -67,13 +67,15 @@ function Fixture() {
     assistantMsg(
       "assistant-colors",
       [
-        "Use `#E4D7F5` and `#11131A` and `rgb(20, 59, 199)` and `hsl(220, 80%, 50%)` inline.",
+        "Use `#D8B4FE` and `#11131A` and `rgb(20, 59, 199)` and `hsl(220, 80%, 50%)` inline.",
         "",
-        "Plain #414 and `not-a-color` should not render swatches.",
+        "Bare #A855F7 and #11131A80 also work while #414, #fff, https://example.com/page#DEADBE, and `not-a-color` stay plain.",
       ].join("\n"),
     ),
     userMsg("user-colors", "Please change accent to `#2563EB` and tint `#FFFFFF80`.\nAlso keep #414 plain."),
     assistantMsg("after-user-colors", "AFTER_USER_COLORS"),
+    userMsg("user-bare-hex", "#E4D7F5 测试一下我发消息，颜色：#143BC7FF"),
+    assistantMsg("after-user-bare-hex", "AFTER_USER_BARE_HEX"),
     userMsg("user-long-color", `Set \`#0EA5E9\` ${"NEVER".repeat(50)}`),
     assistantMsg("after-user-long-color", "AFTER_USER_LONG"),
   ];
