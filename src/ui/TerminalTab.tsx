@@ -401,7 +401,7 @@ export function TerminalTab(props: TerminalTabProps) {
       <If
         when={!needsBoundProject()}
         else={
-          <Empty testID="terminal-topic-unbound-empty" class="flex-1 p-6">
+          <Empty testID="terminal-topic-unbound-empty" class="flex-1 px-3 py-6">
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="Bind a project to this Topic" />
@@ -421,7 +421,7 @@ export function TerminalTab(props: TerminalTabProps) {
           </Empty>
         }
       >
-      <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
+      <View class="h-9 shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-3">
         <Scroll horizontal scrollbar={false} class="flex-1 min-w-0">
           <View class="flex-row items-center gap-1">
             {() =>
@@ -532,7 +532,7 @@ export function TerminalTab(props: TerminalTabProps) {
 
       {() =>
         error() !== null ? (
-          <View class="shrink-0 px-2.5 pt-2">
+          <View class="shrink-0 px-3 pt-2">
             <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-2">
               <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={error()} />
@@ -543,7 +543,7 @@ export function TerminalTab(props: TerminalTabProps) {
 
       {() =>
         activeSession() === null ? (
-          <Empty class="flex-1 p-6">
+          <Empty class="flex-1 px-3 py-6">
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="terminal" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No active terminal" />

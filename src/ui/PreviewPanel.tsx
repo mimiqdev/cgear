@@ -1078,7 +1078,7 @@ export function PreviewPanel(props: {
           }
           return (
             <View
-              class="flex-1 min-h-0 gap-2 p-2"
+              class="flex-1 min-h-0 flex-col"
               onFocusIn={() => panelFocused.set(true)}
               onFocusOut={() => panelFocused.set(false)}
               onLayout={({ bounds }) => {
@@ -1088,7 +1088,7 @@ export function PreviewPanel(props: {
                 panelWidth.set(width);
               }}
             >
-              <View class="flex-row items-center gap-1.5">
+              <View class="h-9 shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-3">
                 <Input
                   ref={(el) => { addressInputRef = el ?? null; }}
                   class="flex-1 min-w-0 h-7 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
@@ -1106,6 +1106,7 @@ export function PreviewPanel(props: {
                   onPress={() => open(address())}
                 />
               </View>
+              <View class="flex-1 min-h-0 gap-2 px-3 py-2">
               <If when={index() >= 0}>
                 <View class="flex-row flex-wrap items-center gap-1">
                   <Tooltip
@@ -1317,6 +1318,7 @@ export function PreviewPanel(props: {
                   );
                 }}
               </Each>
+              </View>
             </View>
           );
         }}

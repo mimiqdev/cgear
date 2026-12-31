@@ -1624,7 +1624,7 @@ export function RightPanel(props: RightPanelProps) {
       <If when={touchSelection() !== null}>
         <View
           testID="right-panel-selection-bar"
-          class="h-8 shrink-0 border-b border-border/60 bg-muted/40 px-2 flex-row items-center justify-between gap-2"
+          class="h-9 shrink-0 border-b border-border/60 bg-muted/40 px-3 flex-row items-center justify-between gap-2"
         >
           <Text
             testID="right-panel-selection-count"
@@ -1823,7 +1823,7 @@ function PeersPanel(props: { registry: ClientRegistry }) {
 
   return (
     <View class="h-full min-h-0 flex-col">
-      <View class="shrink-0 h-9 border-b border-border/60 px-2 flex-row items-center justify-between gap-2">
+      <View class="shrink-0 h-9 border-b border-border/60 px-3 flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-1.5">
           <UiIcon name="server" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="text-xs font-medium text-muted-foreground">
@@ -1847,7 +1847,7 @@ function PeersPanel(props: { registry: ClientRegistry }) {
         />
       </View>
 
-      <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-1">
+      <Scroll class="flex-1 min-h-0" contentClass="px-3 py-2 gap-1">
         <If when={error() !== null}>
           <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 px-2.5 py-1.5">
             <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
@@ -1863,7 +1863,7 @@ function PeersPanel(props: { registry: ClientRegistry }) {
         </If>
 
         <If when={!loading() && peers().length === 0}>
-          <Empty class="py-8 px-4 border-0">
+          <Empty class="py-8 px-3 border-0">
             <EmptyHeader>
               <EmptyMedia variant="icon">
                 <UiIcon name="server" class="size-5 shrink-0 tint-muted-foreground" />

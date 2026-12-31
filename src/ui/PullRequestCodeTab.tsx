@@ -702,7 +702,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="pr-code-tab">
       {/* T3 single-row Code toolbar */}
-      <View class="h-10 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-4">
+      <View class="h-9 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-3">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
             {diff() === null ? "Changed files" : fileCountLabel()}
@@ -871,7 +871,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           <Collapsible open={orphansOpen()} onOpenChange={({ open }) => orphansOpen.set(open)}>
             <HoverCollapsibleTrigger
               testID="pr-code-orphans-toggle"
-              class="w-full flex-row items-center gap-1.5 px-4 py-2 text-xs text-muted-foreground transition hover:bg-muted/30"
+              class="min-h-9 w-full flex-row items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground transition hover:bg-muted/30"
             >
               <Text class="text-xs text-muted-foreground">
                 Conversations not on the current diff
@@ -885,7 +885,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               </Text>
             </HoverCollapsibleTrigger>
             <CollapsibleContent>
-              <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 px-4 pb-3">
+              <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 px-3 pb-3">
                 <Each of={anchoredAndOrphanThreads().orphans} key={(thread) => thread.id}>
                   {(thread) => (
                     <Card class="gap-0 overflow-hidden rounded-lg border-border/60 bg-background py-0 shadow-none">
@@ -912,7 +912,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       </If>
 
       <If when={diff()?.truncated === true}>
-        <View class="shrink-0 border-b border-border/60 px-4 py-1.5">
+        <View class="shrink-0 border-b border-border/60 px-3 py-1.5">
           <Alert
             variant="default"
             class="grid-cols-[1rem_1fr] gap-x-3 border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5"
@@ -927,7 +927,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       </If>
 
       <If when={error() !== null}>
-        <View class="shrink-0 border-b border-border/60 px-4 py-2">
+        <View class="shrink-0 border-b border-border/60 px-3 py-2">
           <UiErrorBanner
             message={error()}
             actionLabel="Retry"
@@ -1041,7 +1041,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             visible={fileTreeOpen()}
             class="min-w-0 flex-col border-l border-border/60 bg-background"
           >
-            <View class="h-8 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-2.5">
+            <View class="h-9 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-3">
               <Text class="text-xs font-medium text-muted-foreground">Files</Text>
               <If when={builtTree().dirIds.length > 0}>
                 <UiTooltip
@@ -1061,7 +1061,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                 />
               </If>
             </View>
-            <View class="shrink-0 border-b border-border/50 px-2 py-1.5">
+            <View class="shrink-0 border-b border-border/50 px-3 py-1.5">
               <Input
                 testID="pr-code-filter"
                 value={filterQuery()}

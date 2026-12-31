@@ -388,7 +388,7 @@ function SubagentsListView(props: {
 
   return (
     <View class="h-full min-h-0 flex-col">
-      <View class="h-9 shrink-0 border-b border-border/60 px-2 flex-row items-center justify-between gap-2">
+      <View class="h-9 shrink-0 border-b border-border/60 px-3 flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-1.5 min-w-0">
           <UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="text-xs font-medium text-muted-foreground">
@@ -425,9 +425,9 @@ function SubagentsListView(props: {
         </View>
       </View>
 
-      <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-1">
+      <Scroll class="flex-1 min-h-0" contentClass="px-3 py-2 gap-1">
         <If when={actionError() !== null}>
-          <View class="px-1 pb-1" testID="subagents-action-error">
+          <View class="pb-1" testID="subagents-action-error">
             <UiErrorBanner
               message={actionError()}
               actionLabel="Dismiss"
@@ -437,7 +437,7 @@ function SubagentsListView(props: {
         </If>
 
         <If when={entries().length === 0}>
-          <Empty class="py-10 px-4 border-0">
+          <Empty class="py-10 px-3 border-0">
             <EmptyHeader>
               <EmptyMedia variant="icon"><UiIcon name="bot" class="size-6 shrink-0 text-foreground" /></EmptyMedia>
               <EmptyTitle title="No subagents yet" class="text-xs font-medium" />
@@ -685,7 +685,7 @@ function SubagentsListView(props: {
       <If when={entries().length > 0}>
         <View
           testID="subagents-summary-footer"
-          class="shrink-0 border-t border-border/60 px-2.5 py-1.5 flex-row items-center justify-between"
+          class="shrink-0 border-t border-border/60 px-3 py-1.5 flex-row items-center justify-between"
         >
           <Text class="min-w-0 truncate text-[11px] text-muted-foreground">
             {footerText()}
@@ -1098,7 +1098,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       <If when={isSideChat()}>
         <View
           testID="side-chat-pane-header"
-          class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-3 flex-row items-center gap-1.5"
+          class="h-9 shrink-0 border-b border-border/60 px-3 flex-row items-center gap-1.5"
         >
           <UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
@@ -1141,7 +1141,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       </If>
       <If when={!isSideChat()}>
         {/* SubagentPaneHeader (matching T3 Code SideThreadPane.tsx) */}
-        <View class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-2 flex-row items-center gap-1.5">
+        <View class="h-9 shrink-0 border-b border-border/60 px-3 flex-row items-center gap-1.5">
           <If when={props.onBackToSubagents !== undefined}>
             <Tooltip
               side="bottom"
@@ -1208,7 +1208,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       </If>
 
       <If when={isSideChat() && sideChatError() !== null}>
-        <View class="shrink-0 px-2.5 pt-2" testID="side-chat-pane-error">
+        <View class="shrink-0 px-3 pt-2" testID="side-chat-pane-error">
           <UiErrorBanner
             message={sideChatError()}
             actionLabel="Dismiss"
@@ -1218,7 +1218,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       </If>
 
       <If when={!isSideChat() && actionError() !== null}>
-        <View class="shrink-0 px-2.5 pt-2" testID="subagent-pane-error">
+        <View class="shrink-0 px-3 pt-2" testID="subagent-pane-error">
           <UiErrorBanner
             message={actionError()}
             actionLabel="Dismiss"

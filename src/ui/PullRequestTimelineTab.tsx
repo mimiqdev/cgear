@@ -189,7 +189,7 @@ export function PullRequestTimelineTab(props: PullRequestTimelineTabProps) {
   return (
     <Scroll
       class="flex-1 min-h-0"
-      contentClass="px-4 pt-3 pb-16 gap-3"
+      contentClass="px-3 pt-3 pb-16 gap-3"
       testID="pr-timeline-tab"
       onScroll={(ev) => props.onScrollTopChange?.(ev.offset.y)}
     >

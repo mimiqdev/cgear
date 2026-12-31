@@ -349,7 +349,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
   return (
     <View class="relative flex-1 min-h-0 flex-col bg-background" testID="issue-detail-panel">
       <If when={linkedIssues().length > 1}>
-        <View class="shrink-0 flex-row flex-wrap items-center gap-1 border-b border-border/60 px-2.5 py-1.5">
+        <View class="min-h-9 shrink-0 flex-row flex-wrap items-center gap-1 border-b border-border/60 px-3 py-1">
           <Each of={linkedIssues()} key={(item) => issueLinkKey(item)}>
             {(item) => {
               const active = computed(() => {
@@ -387,7 +387,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       </If>
 
       <If when={needsBoundProject()}>
-        <Empty class="flex-1 justify-center p-6" testID="issue-topic-unbound-empty">
+        <Empty class="flex-1 justify-center px-3 py-6" testID="issue-topic-unbound-empty">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <UiIcon name="circleDot" class="size-5 tint-muted-foreground" />
@@ -425,7 +425,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       </If>
 
       <If when={isTopicLead() && !needsBoundProject() && currentTarget() !== null}>
-        <View class="shrink-0 flex-row items-center justify-between border-b border-border/60 bg-muted/25 px-2.5 py-1.5">
+        <View class="h-9 shrink-0 flex-row items-center justify-between border-b border-border/60 bg-muted/25 px-3">
           <UiButton
             variant="ghost"
             size="xs"
@@ -440,7 +440,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       </If>
 
       <If when={!isTopicLead() && !needsBoundProject() && currentTarget() === null}>
-        <Empty class="flex-1 justify-center p-6">
+        <Empty class="flex-1 justify-center px-3 py-6">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <UiIcon name="circleDot" class="size-5 tint-muted-foreground" />
@@ -455,7 +455,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
       </If>
 
       <If when={!needsBoundProject() && currentTarget() !== null && loading() && detail() === null}>
-        <View class="flex-1 items-center justify-center gap-2 p-6">
+        <View class="flex-1 items-center justify-center gap-2 px-3 py-6">
           <Spinner class="size-4" accessibilityLabel="Loading issue" />
           <Text class="text-xs text-muted-foreground">Loading issue…</Text>
         </View>

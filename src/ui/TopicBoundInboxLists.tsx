@@ -279,7 +279,7 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
 
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="topic-issues-list">
-      <View class="shrink-0 gap-1.5 border-b border-border/60 px-2.5 py-2">
+      <View class="shrink-0 gap-1.5 border-b border-border/60 px-3 py-1.5">
         <View class="flex-row flex-wrap items-center justify-between gap-1.5">
           <View class="flex-row items-center gap-1.5">
             <ToggleGroup
@@ -387,7 +387,7 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
       </View>
 
       <If when={fetchError() !== null}>
-        <View class="shrink-0 px-2.5 pt-2">
+        <View class="shrink-0 px-3 pt-2">
           <Alert
             variant="destructive"
             testID="topic-issues-error"
@@ -400,7 +400,7 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
       </If>
 
       <If when={projectErrorsSummary() !== null}>
-        <View class="shrink-0 px-2.5 pt-2">
+        <View class="shrink-0 px-3 pt-2">
           <Alert
             testID="topic-issues-partial-errors"
             class="flex flex-row items-center gap-2 px-2.5 py-1.5"
@@ -415,14 +415,14 @@ export function TopicBoundIssuesList(props: TopicBoundIssuesListProps) {
       </If>
 
       <If when={loading() && entries().length === 0}>
-        <View class="flex-1 flex-row items-center justify-center gap-2 p-6">
+        <View class="flex-1 flex-row items-center justify-center gap-2 px-3 py-6">
           <Spinner class="size-4 text-muted-foreground" accessibilityLabel="Loading issues" />
           <Text class="text-xs text-muted-foreground">Loading issues…</Text>
         </View>
       </If>
 
       <If when={!(loading() && entries().length === 0) && visibleEntries().length === 0}>
-        <Empty class="flex-1 border-0 p-6" testID="topic-issues-empty">
+        <Empty class="flex-1 border-0 px-3 py-6" testID="topic-issues-empty">
           <EmptyHeader class="gap-2">
             <EmptyMedia variant="icon">
               <UiIcon name="circleDot" class="size-4 tint-muted-foreground" />
@@ -624,7 +624,7 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
 
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="topic-prs-list">
-      <View class="shrink-0 gap-1.5 border-b border-border/60 px-2.5 py-2">
+      <View class="shrink-0 gap-1.5 border-b border-border/60 px-3 py-1.5">
         <View class="flex-row flex-wrap items-center justify-between gap-1.5">
           <View class="flex-row items-center gap-1.5">
             <ToggleGroup
@@ -732,7 +732,7 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
       </View>
 
       <If when={fetchError() !== null}>
-        <View class="shrink-0 px-2.5 pt-2">
+        <View class="shrink-0 px-3 pt-2">
           <Alert
             variant="destructive"
             testID="topic-prs-error"
@@ -745,7 +745,7 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
       </If>
 
       <If when={projectErrorsSummary() !== null}>
-        <View class="shrink-0 px-2.5 pt-2">
+        <View class="shrink-0 px-3 pt-2">
           <Alert
             testID="topic-prs-partial-errors"
             class="flex flex-row items-center gap-2 px-2.5 py-1.5"
@@ -760,7 +760,7 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
       </If>
 
       <If when={loading() && entries().length === 0}>
-        <View class="flex-1 flex-row items-center justify-center gap-2 p-6">
+        <View class="flex-1 flex-row items-center justify-center gap-2 px-3 py-6">
           <Spinner
             class="size-4 text-muted-foreground"
             accessibilityLabel="Loading pull requests"
@@ -770,7 +770,7 @@ export function TopicBoundPullRequestsList(props: TopicBoundPullRequestsListProp
       </If>
 
       <If when={!(loading() && entries().length === 0) && visibleEntries().length === 0}>
-        <Empty class="flex-1 border-0 p-6" testID="topic-prs-empty">
+        <Empty class="flex-1 border-0 px-3 py-6" testID="topic-prs-empty">
           <EmptyHeader class="gap-2">
             <EmptyMedia variant="icon">
               <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
