@@ -5449,18 +5449,22 @@ impl Orchestrator {
                         // Evidence is normally checked after the checkpoint capture below;
                         // a workspace without checkpoints records it now as unverifiable.
                         if skips_checkpoint
-                            && let Some(acc) = task.acceptance.as_mut()
-                            && acc.evidence.is_none()
+                            && task.acceptance.as_ref().is_some_and(|acc| acc.evidence.is_none())
                         {
-                            acc.evidence = Some(crate::acceptance::build_evidence(
-                                &acc.policy,
-                                &run_id,
-                                run.structured_output.as_ref(),
-                                &crate::acceptance::EvidenceLookup::Unavailable(
-                                    "the Topic Lead workspace has no checkpoint".to_owned(),
-                                ),
-                                &completed_at,
-                            ));
+                            let evidence = {
+                                let acc = task.acceptance.as_ref().expect("checked Some");
+                                crate::acceptance::build_evidence(
+                                    &acc.policy,
+                                    &run_id,
+                                    run.structured_output.as_ref(),
+                                    &crate::acceptance::EvidenceLookup::Unavailable(
+                                        "the Topic Lead workspace has no checkpoint".to_owned(),
+                                    ),
+                                    &completed_at,
+                                )
+                            };
+                            task.acceptance.as_mut().expect("checked Some").evidence = Some(evidence);
+                            crate::acceptance::record_evidence_progress(&mut task);
                         }
                         if let Some(target) = task.review_target.clone()
                             && let Some((verdict, note)) = crate::acceptance::parse_review_verdict(
@@ -14129,17 +14133,51 @@ fn prepare_delegated_acceptance(
                 )
             });
             // Always resolve the latest attempt across the entire logical chain so referencing
-            // an older attempt cannot fork the chain or reset its rework budget.
+            // an older attempt cannot fork the chain, reopen an accepted chain, bypass an
+            // in-flight/unverified attempt, or reset its rework budget.
             let chain_tasks = ProjectionStore::list_delegated_tasks_in_logical_chain(
                 tx,
                 &prior_rework.logical_task_id,
             )?;
-            let latest_rework = chain_tasks
+            let latest_task = chain_tasks
                 .iter()
-                .filter_map(|t| t.acceptance.as_ref()?.rework.as_ref())
-                .max_by_key(|r| r.attempt)
-                .cloned()
-                .unwrap_or(prior_rework);
+                .max_by_key(|t| {
+                    t.acceptance
+                        .as_ref()
+                        .and_then(|a| a.rework.as_ref())
+                        .map_or(0, |r| r.attempt)
+                })
+                .unwrap_or(&prior);
+            let latest_acc = latest_task.acceptance.as_ref().expect("chain task has acceptance");
+            if latest_acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted {
+                return Ok(Err(format!(
+                    "delegated task {} is already accepted and cannot be reworked",
+                    latest_task.task_id
+                )));
+            }
+            let latest_rework = latest_acc
+                .rework
+                .clone()
+                .unwrap_or_else(|| prior_rework.clone());
+            let latest_evidence_settled = latest_acc.evidence.is_some()
+                && latest_task
+                    .child_run_id
+                    .as_ref()
+                    .is_none_or(|rid| latest_rework.history.iter().any(|h| h.child_run_id == *rid));
+            let latest_failed_unrecorded = latest_task.status == RunStatus::Failed
+                && latest_task
+                    .child_run_id
+                    .as_ref()
+                    .is_some_and(|rid| !latest_rework.history.iter().any(|h| h.child_run_id == *rid));
+            if !latest_task.status.is_terminal()
+                || (latest_task.status == RunStatus::Completed && !latest_evidence_settled)
+                || latest_failed_unrecorded
+            {
+                return Ok(Err(format!(
+                    "cannot start rework while the latest attempt is still running or capturing verification evidence (task {})",
+                    latest_task.task_id
+                )));
+            }
             let next = match crate::acceptance::next_rework(&latest_rework, &policy) {
                 Ok(next) => next,
                 Err(error) => return Ok(Err(error)),

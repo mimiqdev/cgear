@@ -596,6 +596,30 @@ async fn mcp_top_level_rework_preserves_original_request_provenance() {
     assert_eq!(orig_from_request.len(), 1);
     assert!(orig_from_request[0].source.is_some());
 
+    // Finish task 1 and record its verification evidence so the rework chain can advance.
+    orchestrator
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: child_1,
+            run_id: run_1.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle task 1");
+    orchestrator
+        .record_delegated_evidence(
+            &run_1,
+            EvidenceLookup::Checked {
+                revision: "tree_1".to_owned(),
+                paths: vec![],
+                commits: vec![],
+            },
+        )
+        .await
+        .expect("record task 1 evidence");
+
     // Settle turn 1 and start turn 2 with unrelated text that does not repeat the quote.
     orchestrator
         .ingest_provider_event(ProviderEvent::TurnSettled {

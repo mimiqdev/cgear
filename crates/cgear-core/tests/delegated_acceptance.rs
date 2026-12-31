@@ -1331,3 +1331,173 @@ async fn lead_blocked_before_evidence_halt_still_escalates_to_user() {
     assert_eq!(resolved.decision.as_ref().unwrap().actor, DelegatedAcceptor::User);
     assert!(pending_acceptance_items(&fx).is_empty());
 }
+
+#[tokio::test]
+async fn reopening_accepted_chain_via_older_attempt_is_rejected() {
+    let fx = Fixture::new().await;
+
+    // Attempt 1 fails verification (missing artifact).
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(3), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "attempt 1").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_1", vec![false])).await.unwrap();
+
+    // Attempt 2 on a new thread passes verification and is accepted.
+    let (_, t2, c2, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await;
+    accepted(Ok(fx.submit(&c2, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c2, &r2, "attempt 2").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_2", vec![true])).await.unwrap();
+    let accept_ok = fx
+        .lead_decides(&t2, &r2, Some("tree_2"), DelegatedAcceptanceState::Accepted)
+        .await;
+    assert_eq!(accept_ok.status, CommandReceiptStatus::Accepted, "{:?}", accept_ok.error);
+
+    // Passing older attempt t1 as reworkOfTaskId must not reopen the accepted chain.
+    let reopen_new_thread = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&reopen_new_thread, "already accepted");
+
+    let reopen_old_thread = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1))),
+            Some(c1),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&reopen_old_thread, "already accepted");
+}
+
+#[tokio::test]
+async fn rework_requires_latest_attempt_to_settle_evidence_before_advancing() {
+    let fx = Fixture::new().await;
+
+    // Attempt 1 is still running: rework must be rejected.
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(5), None)), None, None, None)
+        .await;
+    let while_running = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&while_running, "still running or capturing verification evidence");
+
+    // Attempt 1 completes, but asynchronous evidence capture has not recorded yet.
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "attempt 1").await;
+    let before_evidence_by_id = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&before_evidence_by_id, "still running or capturing verification evidence");
+
+    let before_evidence_by_thread = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, None)),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&before_evidence_by_thread, "still running or capturing verification evidence");
+
+    // Once evidence is recorded, attempt 2 proceeds with complete history.
+    fx.orch.record_delegated_evidence(&r1, checked("tree_same", vec![false])).await.unwrap();
+    let (r2_receipt, t2, _, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(r2_receipt.status, CommandReceiptStatus::Accepted, "{:?}", r2_receipt.error);
+    let rw2 = fx.task(&t2).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw2.attempt, 2);
+    assert!(rw2.history.iter().any(|h| h.child_run_id == r1));
+
+    // Attempt 2 completes without evidence recorded yet: referencing older attempt t1 is rejected.
+    accepted(Ok(fx.submit(&c1, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r2, "attempt 2").await;
+    let r3_early = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&r3_early, "still running or capturing verification evidence");
+
+    // Recording attempt 2's identical evidence yields streak 1; attempt 3 can then proceed.
+    fx.orch.record_delegated_evidence(&r2, checked("tree_same", vec![false])).await.unwrap();
+    assert_eq!(fx.task(&t2).acceptance.unwrap().rework.unwrap().no_progress_streak, 1);
+    let (r3_receipt, t3, _, r3) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(r3_receipt.status, CommandReceiptStatus::Accepted, "{:?}", r3_receipt.error);
+
+    // Attempt 3 completes without evidence yet -> blocked until evidence settles,
+    // which then triggers NoProgress halt instead of being bypassed.
+    accepted(Ok(fx.submit(&c1, &r3, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r3, "attempt 3").await;
+    let r4_early = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&r4_early, "still running or capturing verification evidence");
+
+    fx.orch.record_delegated_evidence(&r3, checked("tree_same", vec![false])).await.unwrap();
+    let acc3 = fx.task(&t3).acceptance.unwrap();
+    assert_eq!(acc3.rework.unwrap().stop_reason, Some(DelegatedReworkStopReason::NoProgress));
+    assert_eq!(pending_acceptance_items(&fx).len(), 1);
+    let r4_after_halt = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1))),
+            Some(c1),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&r4_after_halt, "repeated non-progress");
+}
