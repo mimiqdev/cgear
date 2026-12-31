@@ -57,23 +57,33 @@ function extractToolInputText(input: unknown): string {
   return safeFormatValue(input);
 }
 
+const searchTextCache = new WeakMap<TurnItem, string>();
+const normalizedTextCache = new WeakMap<TurnItem, { text: string; normalizedText: string }>();
+
 /**
  * Extracts searchable plain text from a visible `TurnItem` (user prompts, assistant replies,
  * reasoning, tool call titles/summaries/inputs/outputs, runtime requests, plans/notes, errors).
+ * Cached by `TurnItem` object reference so streaming updates never re-stringify unchanged items.
  */
 export function extractTurnItemSearchText(item: TurnItem): string {
+  const cached = searchTextCache.get(item);
+  if (cached !== undefined) return cached;
+  let text: string;
   switch (item.type) {
     case "user_message":
-      return [item.text, ...(item.attachments ?? []).map((att) => att.name)].join("\n");
+      text = [item.text, ...(item.attachments ?? []).map((att) => att.name)].join("\n");
+      break;
     case "assistant_message":
     case "reasoning":
-      return item.text;
+      text = item.text;
+      break;
     case "tool_call":
-      return [
+      text = [
         item.toolName,
         extractToolInputText(item.input),
         item.output === undefined ? "" : safeFormatValue(item.output),
       ].join("\n");
+      break;
     case "runtime_request": {
       const parts = [item.prompt ?? "", item.reason ?? ""];
       for (const question of item.questions ?? []) {
@@ -83,15 +93,21 @@ export function extractTurnItemSearchText(item: TurnItem): string {
         }
       }
       if (item.answers !== undefined) parts.push(safeFormatValue(item.answers));
-      return parts.join("\n");
+      text = parts.join("\n");
+      break;
     }
     case "error":
-      return [item.message, item.code ?? ""].join("\n");
+      text = [item.message, item.code ?? ""].join("\n");
+      break;
     case "system_note":
-      return item.message;
+      text = item.message;
+      break;
     case "secret_request":
-      return [item.label, item.reason, item.kind ?? ""].join("\n");
+      text = [item.label, item.reason, item.kind ?? ""].join("\n");
+      break;
   }
+  searchTextCache.set(item, text);
+  return text;
 }
 
 /** Maps each `TurnItemId` to the timeline `List` segment key that contains it. */
@@ -137,12 +153,17 @@ export function indexTurnItems(
   const entries: ThreadFindEntry[] = [];
   for (const item of items) {
     const text = getText(item);
+    let cached = normalizedTextCache.get(item);
+    if (cached === undefined || cached.text !== text) {
+      cached = { text, normalizedText: text.toLowerCase() };
+      normalizedTextCache.set(item, cached);
+    }
     entries.push({
       itemId: item.id,
       segmentKey: segmentKeys?.get(item.id) ?? item.id,
       role: item.type,
-      text,
-      normalizedText: text.toLowerCase(),
+      text: cached.text,
+      normalizedText: cached.normalizedText,
     });
   }
   return entries;

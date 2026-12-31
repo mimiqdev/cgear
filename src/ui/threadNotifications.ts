@@ -26,6 +26,7 @@ import type {
 import { attentionItemKey, type AttentionKey } from "./needsYouLogic";
 import type { ConnectionState } from "../runtime";
 import { threadIdentityKey } from "./sidebarOrganization";
+import { isThreadUnreadEffective } from "../runtime/environmentStore";
 import {
   isEffectivelySnoozedLocal,
   type AsyncStorageLike,
@@ -1181,7 +1182,7 @@ export interface NotificationObservedEnvironment {
   readonly connectionState: ConnectionState;
   readonly threads: readonly ThreadShell[];
   readonly getThreadDetail: (threadId: ThreadId) => ThreadDetail | null;
-  readonly isThreadUnread: (threadId: ThreadId) => boolean;
+  readonly isThreadUnread?: (threadId: ThreadId) => boolean;
   /** False until the first shell snapshot, so its items become the baseline instead of alerts. */
   readonly shellHydrated: boolean;
   readonly pendingAttention: readonly PendingAttentionItem[];
@@ -1557,16 +1558,19 @@ export function createThreadNotificationCoordinator(
         const key = threadIdentityKey(env.environmentId, thread.id);
         liveKeys.add(key);
         const detail = env.getThreadDetail(thread.id);
-        const unread = env.isThreadUnread(thread.id);
+        const isOpened =
+          snapshot.activeEnvironmentId === env.environmentId &&
+          snapshot.activeThreadId === thread.id;
+        const unread =
+          env.isThreadUnread !== undefined
+            ? env.isThreadUnread(thread.id)
+            : isThreadUnreadEffective(thread, isOpened);
         const obs = buildThreadNotificationObservation(thread, detail, unread);
         nextMap.set(thread.id, obs);
 
         // Close pending alerts when the thread is opened, read elsewhere, archived, or out of scope.
         const wasUnread = wasUnreadByKey.get(key) === true;
         wasUnreadByKey.set(key, unread);
-        const isOpened =
-          snapshot.activeEnvironmentId === env.environmentId &&
-          snapshot.activeThreadId === thread.id;
         const readTransition = wasUnread && !unread;
         const outOfScope = !inScope(env.environmentId, thread.projectId);
         if (isOpened || readTransition || obs.archived || outOfScope) {

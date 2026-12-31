@@ -498,7 +498,10 @@ export function TerminalTab(props: TerminalTabProps) {
                 variant="ghost"
                 size="xs"
                 label="Attach to chat"
-                disabled={busy() || (activeBuffer()?.output ?? "").trim() === ""}
+                disabled={
+                  busy() ||
+                  !(activeBuffer()?.chunks.some((chunk) => chunk.trim() !== "") ?? false)
+                }
                 accessibilityLabel="Attach terminal output to chat"
                 onPress={attachActiveOutputToChat}
                 testID="terminal-attach-to-chat"

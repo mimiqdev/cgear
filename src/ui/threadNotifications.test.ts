@@ -1,12 +1,14 @@
 import { describe, expect, test } from "nsh/test";
-import type {
-  NotificationPermission,
-  NotificationPress,
-  NotificationsEvent,
-  ShowNotificationOptions,
+import {
+  computed,
+  type NotificationPermission,
+  type NotificationPress,
+  type NotificationsEvent,
+  type ShowNotificationOptions,
 } from "nsh";
 
 import type { PendingAttentionItem, ThreadShell } from "../contracts";
+import { EnvironmentStore } from "../runtime/environmentStore";
 import { attentionItemKey } from "./needsYouLogic";
 import {
   applyNotificationModeChange,
@@ -659,6 +661,127 @@ describe("NSH native notifications", () => {
     } finally {
       host.Notification = prevNotification;
       host.isSecureContext = prevSecure;
+    }
+  });
+});
+
+describe("threadNotifications scaling & streaming isolation", () => {
+  test("omitting isThreadUnread uses O(1) thread unread evaluation and skips textDelta re-sweeps", () => {
+    const store = new EnvironmentStore(ENV);
+    const baseThread: ThreadShell = {
+      ...thread("t1", "running"),
+      lastActivityAt: "2026-12-28T00:00:05Z",
+    };
+    const otherThread: ThreadShell = {
+      ...thread("t2", "idle"),
+    };
+    store.applyShellMessage({
+      type: "snapshot",
+      seq: 1,
+      projects: [
+        {
+          id: "proj_1",
+          title: "Proj",
+          workspaceRoot: "/tmp/p",
+          defaultModelSelection: null,
+          createdAt: "2026-12-28T00:00:00Z",
+          updatedAt: "2026-12-28T00:00:00Z",
+          archivedAt: null,
+        },
+      ],
+      threads: [baseThread, otherThread],
+    });
+    store.applyThreadMessage("t1", {
+      type: "snapshot",
+      seq: 1,
+      detail: {
+        thread: baseThread,
+        runs: [],
+        items: [],
+        pendingRequests: [],
+        delegatedTasks: [],
+        checkpoints: [],
+        seq: 1,
+      },
+    });
+
+    const shown: Array<{ title: string; body: string }> = [];
+    const caps: NotificationCapabilities = {
+      getPermission: () => "granted",
+      requestPermission: async () => "granted",
+      showSystemNotification: (req) => {
+        shown.push({ title: req.title, body: req.body });
+        return { close: () => {}, onClick: () => {} };
+      },
+      unlockAudio: () => {},
+      playSound: () => false,
+      setBadge: () => {},
+      isWindowFocused: () => false,
+      focusWindow: () => {},
+      isWindows: () => false,
+    };
+    const coordinator = createThreadNotificationCoordinator({
+      capabilities: caps,
+      onOpen: () => {},
+    });
+
+    let sweeps = 0;
+    const sweep = computed(() => {
+      sweeps += 1;
+      coordinator.observe({
+        environments: [
+          {
+            environmentId: ENV,
+            connectionState: store.connectionState(),
+            threads: store.threads(),
+            getThreadDetail: (id) => store.getThreadDetailForLifecycle(id),
+            shellHydrated: store.shellHydrated(),
+            pendingAttention: store.pendingAttention(),
+            topicTitle: () => null,
+          },
+        ],
+        activeEnvironmentId: ENV,
+        activeThreadId: "other",
+        scopedProject: null,
+        snoozeEntries: {},
+        nowMs: Date.parse("2026-12-28T00:00:10Z"),
+        preferences: { mode: "notifications", inAppEnabled: false, onlyWhenNeeded: false },
+      });
+      return sweeps;
+    });
+
+    try {
+      store.connectionState.set("connected");
+      const baselineSweeps = sweep();
+
+      for (let i = 0; i < 50; i += 1) {
+        store.applyThreadMessage("t1", {
+          type: "textDelta",
+          seq: 1,
+          threadId: "t1",
+          runId: "r1",
+          itemId: "i1",
+          delta: `chunk-${i}`,
+          isReasoning: false,
+        });
+        sweep();
+      }
+
+      // Per-token textDeltas MUST NOT trigger any notification coordinator re-sweep.
+      expect(sweeps).toBe(baselineSweeps);
+
+      // Thread completing via shell update triggers a single sweep and notification.
+      store.applyShellMessage({
+        type: "threadUpserted",
+        seq: 2,
+        thread: { ...baseThread, status: "idle", updatedAt: "2026-12-28T00:00:12Z" },
+      });
+      sweep();
+      expect(sweeps).toBe(baselineSweeps + 1);
+      expect(shown.length).toBe(1);
+      expect(shown[0]?.title).toBe("Thread completed");
+    } finally {
+      coordinator.dispose();
     }
   });
 });

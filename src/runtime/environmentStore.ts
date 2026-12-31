@@ -1,7 +1,7 @@
 import { PullRequestStreams, VcsBranchStreams, VcsStatusStreams } from "./vcsStatus";
 import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
-import { batch, computed, signal, type Accessor, type Signal } from "nsh";
+import { batch, computed, signal, untracked, type Accessor, type Signal } from "nsh";
 
 import type {
   AuthScope,
@@ -78,7 +78,14 @@ function isPeerLinkActive(link: PeerLinkRecord): boolean {
 }
 
 const TERMINAL_HISTORY_BYTES = 256 * 1024;
+const MAX_TERMINAL_DELTAS = 1024;
 const terminalEncoder = new TextEncoder();
+
+export interface TerminalDeltaEntry {
+  readonly fromSequence: number;
+  readonly sequence: number;
+  readonly data: string;
+}
 
 export interface TerminalBuffer {
   ownerThreadId?: ThreadId;
@@ -93,13 +100,72 @@ export interface TerminalBuffer {
   retainedBytes: number;
   terminalId: TerminalId;
   chunks: string[];
-  output: string;
+  /** Contiguous recent visible deltas keyed by byte sequence for zero-reset incremental sync. */
+  deltas: readonly TerminalDeltaEntry[];
+  /** Total byte span currently stored in `deltas`. */
+  deltaBytes: number;
+  readonly output: string;
   exitCode: number | null;
   exited: boolean;
 }
 
+function createTerminalBuffer(fields: {
+  ownerThreadId?: ThreadId;
+  replay: object;
+  displayed: number;
+  continuation?: TerminalContinuation;
+  alternateScreen?: number;
+  privateModes?: string;
+  sequence: number;
+  sessionGeneration: string | null;
+  retainedBytes: number;
+  terminalId: TerminalId;
+  chunks: string[];
+  deltas: readonly TerminalDeltaEntry[];
+  deltaBytes: number;
+  exitCode: number | null;
+  exited: boolean;
+}): TerminalBuffer {
+  let cachedOutput: string | null = null;
+  return {
+    ownerThreadId: fields.ownerThreadId,
+    replay: fields.replay,
+    displayed: fields.displayed,
+    continuation: fields.continuation,
+    alternateScreen: fields.alternateScreen,
+    privateModes: fields.privateModes,
+    sequence: fields.sequence,
+    sessionGeneration: fields.sessionGeneration,
+    retainedBytes: fields.retainedBytes,
+    terminalId: fields.terminalId,
+    chunks: fields.chunks,
+    deltas: fields.deltas,
+    deltaBytes: fields.deltaBytes,
+    get output(): string {
+      if (cachedOutput === null) {
+        cachedOutput = this.chunks.join("");
+      }
+      return cachedOutput;
+    },
+    exitCode: fields.exitCode,
+    exited: fields.exited,
+  };
+}
+
 function emptyTerminalBuffer(terminalId: TerminalId): TerminalBuffer {
-  return { terminalId, replay: {}, displayed: 0, sequence: 0, sessionGeneration: null, retainedBytes: 0, chunks: [], output: "", exitCode: null, exited: false };
+  return createTerminalBuffer({
+    terminalId,
+    replay: {},
+    displayed: 0,
+    sequence: 0,
+    sessionGeneration: null,
+    retainedBytes: 0,
+    chunks: [],
+    deltas: [],
+    deltaBytes: 0,
+    exitCode: null,
+    exited: false,
+  });
 }
 
 function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string): T[] {
@@ -272,7 +338,23 @@ export class EnvironmentStore {
   /** Last committed peer thread stream sequence per `${linkId}:${remoteThreadId}`. */
   readonly peerThreadSeqMap = new Map<string, number>();
 
-  private readonly detailsRevision = signal<number>(0);
+  /** Per-thread detail signals so streaming textDelta on thread A never wakes thread B. */
+  private readonly threadDetailSignals = new Map<ThreadId, Signal<ThreadDetail | null>>();
+  /** Per-thread synchronization signals so catch-up state never wakes unrelated threads. */
+  private readonly threadSyncSignals = new Map<ThreadId, Signal<boolean>>();
+  /** Bumps ONLY on thread lifecycle updates (snapshot/run/thread/request/shell), never textDelta. */
+  private readonly lifecycleRevision = signal<number>(0);
+  /** Memoized O(1) lookup index over `this.threads()`, always consistent with direct `.set()`. */
+  private readonly threadsByIdMap: Accessor<ReadonlyMap<ThreadId, ThreadShell>>;
+  /** Buffered streaming `textDelta` frames coalesced per animation frame (~16ms). */
+  private readonly pendingTextDeltas = new Map<
+    ThreadId,
+    Extract<ThreadStreamMessage, { type: "textDelta" }>[]
+  >();
+  private textDeltaFlushHandle:
+    | { kind: "raf"; id: number }
+    | { kind: "timeout"; id: ReturnType<typeof setTimeout> }
+    | null = null;
   /** True once at least one shell snapshot has been applied for this environment. */
   readonly shellHydrated: Signal<boolean> = signal<boolean>(false);
   private hasShellSnapshot = false;
@@ -291,12 +373,86 @@ export class EnvironmentStore {
 
   constructor(environmentId: EnvironmentId) {
     this.environmentId = environmentId;
+    this.threadsByIdMap = computed(() => {
+      const map = new Map<ThreadId, ThreadShell>();
+      for (const thread of this.threads()) {
+        map.set(thread.id, thread);
+      }
+      return map;
+    });
     this.activeThreadDetail = computed(() => {
       const threadId = this.activeThreadId();
-      this.detailsRevision();
       if (threadId === null) return null;
-      return this.threadDetails.get(threadId) ?? null;
+      return this.getThreadDetail(threadId);
     });
+  }
+
+  private getOrCreateThreadDetailSignal(threadId: ThreadId): Signal<ThreadDetail | null> {
+    let sig = this.threadDetailSignals.get(threadId);
+    if (sig === undefined) {
+      sig = signal<ThreadDetail | null>(this.threadDetails.get(threadId) ?? null);
+      this.threadDetailSignals.set(threadId, sig);
+    }
+    return sig;
+  }
+
+  private publishThreadDetail(threadId: ThreadId, detail: ThreadDetail | null): void {
+    if (detail === null) {
+      this.threadDetails.delete(threadId);
+    } else {
+      this.threadDetails.set(threadId, detail);
+    }
+    const sig = this.threadDetailSignals.get(threadId);
+    if (sig !== undefined) {
+      sig.set(detail);
+    }
+  }
+
+  private getOrCreateThreadSyncSignal(threadId: ThreadId): Signal<boolean> {
+    let sig = this.threadSyncSignals.get(threadId);
+    if (sig === undefined) {
+      sig = signal<boolean>(this.synchronizedThreads.has(threadId));
+      this.threadSyncSignals.set(threadId, sig);
+    }
+    return sig;
+  }
+
+  private publishThreadSync(threadId: ThreadId, synced: boolean): void {
+    if (synced) {
+      this.synchronizedThreads.add(threadId);
+    } else {
+      this.synchronizedThreads.delete(threadId);
+    }
+    const sig = this.threadSyncSignals.get(threadId);
+    if (sig !== undefined && untracked(sig) !== synced) {
+      sig.set(synced);
+    }
+  }
+
+  private bumpLifecycleRevision(): void {
+    this.lifecycleRevision.update((revision) => revision + 1);
+  }
+
+  /** O(1) reactive lookup for a thread shell by id. */
+  getThreadById(threadId: ThreadId): ThreadShell | undefined {
+    return this.threadsByIdMap().get(threadId);
+  }
+
+  /**
+   * Lifecycle-scoped thread detail reader for background observers (such as
+   * `notificationCoordinator`). Subscribes only to lifecycle revisions
+   * (`snapshot`/`threadUpdated`/`runUpdated`/`requestUpdated`/shell changes),
+   * never to streaming `textDelta` updates.
+   */
+  getThreadDetailForLifecycle(threadId: ThreadId): ThreadDetail | null {
+    this.lifecycleRevision();
+    return this.threadDetails.get(threadId) ?? null;
+  }
+
+  /** Updates a cached thread detail and notifies only that thread's subscribers. */
+  setThreadDetail(threadId: ThreadId, detail: ThreadDetail | null): void {
+    this.publishThreadDetail(threadId, detail);
+    this.bumpLifecycleRevision();
   }
 
   // --- connection metadata -------------------------------------------------
@@ -422,27 +578,30 @@ export class EnvironmentStore {
         this.topicDetailsRevision.update((rev) => rev + 1);
       }
       let pruned = false;
-      for (const threadId of [...this.threadDetails.keys()]) {
-        if (!present.has(threadId)) {
-          this.recordRemovedThread(threadId, msg.seq);
-          this.threadDetails.delete(threadId);
-          this.threadSeqMap.delete(threadId);
-          this.threadSnapshotIds.delete(threadId);
-          this.synchronizedThreads.delete(threadId);
-          this.optimisticUserItems.delete(threadId);
-          pruned = true;
+      batch(() => {
+        for (const threadId of [...this.threadDetails.keys()]) {
+          if (!present.has(threadId)) {
+            this.recordRemovedThread(threadId, msg.seq);
+            this.pendingTextDeltas.delete(threadId);
+            this.publishThreadDetail(threadId, null);
+            this.threadSeqMap.delete(threadId);
+            this.threadSnapshotIds.delete(threadId);
+            this.publishThreadSync(threadId, false);
+            this.optimisticUserItems.delete(threadId);
+            pruned = true;
+          }
         }
-      }
-      const activeThread = this.activeThreadId();
-      if (activeThread !== null && !present.has(activeThread)) {
-        this.activeThreadId.set(null);
-        this.detailsRevision.update((revision) => revision + 1);
-      } else if (pruned) {
-        this.detailsRevision.update((revision) => revision + 1);
-      }
-      for (const thread of nextThreads) {
-        this.updateCachedThreadShell(thread);
-      }
+        const activeThread = this.activeThreadId();
+        if (activeThread !== null && !present.has(activeThread)) {
+          this.activeThreadId.set(null);
+          this.bumpLifecycleRevision();
+        } else if (pruned) {
+          this.bumpLifecycleRevision();
+        }
+        for (const thread of nextThreads) {
+          this.updateCachedThreadShell(thread);
+        }
+      });
       return;
     }
 
@@ -565,8 +724,8 @@ export class EnvironmentStore {
             upsertById(threads, msg.thread, (thread) => thread.id),
           );
           this.shellSeq.set(msg.seq);
+          this.updateCachedThreadShell(msg.thread);
         });
-        this.updateCachedThreadShell(msg.thread);
         this.noteActiveThreadShell(msg.thread);
         return;
       }
@@ -575,9 +734,9 @@ export class EnvironmentStore {
         batch(() => {
           this.threads.update((threads) => threads.filter((thread) => thread.id !== msg.threadId));
           this.shellSeq.set(msg.seq);
+          this.removeThreadFromCache(msg.threadId);
         });
         this.recordRemovedThread(msg.threadId, msg.seq);
-        this.removeThreadFromCache(msg.threadId);
         return;
 
       case "synchronized":
@@ -660,23 +819,28 @@ export class EnvironmentStore {
   }
 
   private removeThreadFromCache(threadId: ThreadId): void {
-    const hadDetail = this.threadDetails.delete(threadId);
+    this.pendingTextDeltas.delete(threadId);
+    const hadDetail = this.threadDetails.has(threadId);
     this.threadSeqMap.delete(threadId);
     this.threadSnapshotIds.delete(threadId);
-    this.synchronizedThreads.delete(threadId);
     this.observedRunningStartedAt.delete(threadId);
-    if (this.activeThreadId() === threadId) {
-      this.activeThreadId.set(null);
-      this.detailsRevision.update((revision) => revision + 1);
-    } else if (hadDetail) {
-      this.detailsRevision.update((revision) => revision + 1);
-    }
+    this.optimisticUserItems.delete(threadId);
+    batch(() => {
+      this.publishThreadDetail(threadId, null);
+      this.publishThreadSync(threadId, false);
+      if (this.activeThreadId() === threadId) {
+        this.activeThreadId.set(null);
+        this.bumpLifecycleRevision();
+      } else if (hadDetail) {
+        this.bumpLifecycleRevision();
+      }
+    });
   }
 
   /** Apply an HTTP response without advancing either WebSocket sequence. */
   reconcileThreadShell(updated: ThreadShell): void {
     if (this.removedThreadShellSeq.has(updated.id)) return;
-    const existingListThread = this.threads().find((entry) => entry.id === updated.id);
+    const existingListThread = this.getThreadById(updated.id);
     const prevDetail = this.threadDetails.get(updated.id);
     const applyToList = shouldApplyReconciledThread(existingListThread, updated);
     const applyToDetail =
@@ -782,8 +946,8 @@ export class EnvironmentStore {
     if (detail === undefined || detail.thread === thread) return;
     if (!shouldApplyReconciledThread(detail.thread, thread)) return;
     const items = reorderItemsOnThreadPromotion(detail, thread);
-    this.threadDetails.set(thread.id, { ...detail, thread, items });
-    this.detailsRevision.update((revision) => revision + 1);
+    this.publishThreadDetail(thread.id, { ...detail, thread, items });
+    this.bumpLifecycleRevision();
   }
 
   private noteActiveThreadShell(thread: ThreadShell): void {
@@ -794,7 +958,7 @@ export class EnvironmentStore {
 
   /** Whether the sidebar shows the thread as unread: marked by hand, or with activity not seen while it was open. */
   isThreadUnread(threadId: ThreadId): boolean {
-    const thread = this.threads().find((entry) => entry.id === threadId);
+    const thread = this.getThreadById(threadId);
     return thread !== undefined && isThreadUnreadEffective(thread, threadId === this.activeThreadId());
   }
 
@@ -817,12 +981,209 @@ export class EnvironmentStore {
     this.applyThreadMessageTo(threadId, message);
   }
 
+  private cancelTextDeltaFlush(): void {
+    const handle = this.textDeltaFlushHandle;
+    if (handle === null) return;
+    this.textDeltaFlushHandle = null;
+    if (handle.kind === "raf") {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(handle.id);
+      }
+    } else {
+      clearTimeout(handle.id);
+    }
+  }
+
+  private scheduleTextDeltaFlush(): void {
+    if (this.textDeltaFlushHandle !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => {
+        this.textDeltaFlushHandle = null;
+        this.flushPendingTextDeltas();
+      });
+      this.textDeltaFlushHandle = { kind: "raf", id };
+      return;
+    }
+    const id = setTimeout(() => {
+      this.textDeltaFlushHandle = null;
+      this.flushPendingTextDeltas();
+    }, 16);
+    this.textDeltaFlushHandle = { kind: "timeout", id };
+  }
+
+  /**
+   * Queues a thread stream message for high-frequency streaming delivery:
+   * - Rapid `textDelta` frames are coalesced per animation frame (~16ms) and
+   *   committed with at most one `items.slice()` copy per thread inside `batch()`.
+   * - Any non-delta event flushes that thread's queued deltas FIRST inside the
+   *   same `batch()`, guaranteeing exact event ordering.
+   */
+  enqueueThreadMessage(threadId: ThreadId, msg: ThreadStreamMessage): void {
+    if (this.removedThreadShellSeq.has(threadId)) return;
+    if (msg.type === "textDelta") {
+      const inferred = inferThreadId(msg);
+      if (inferred !== null && inferred !== threadId) return;
+      let queue = this.pendingTextDeltas.get(threadId);
+      if (queue === undefined) {
+        queue = [msg];
+        this.pendingTextDeltas.set(threadId, queue);
+      } else {
+        const prev = queue[queue.length - 1]!;
+        if (
+          prev.itemId === msg.itemId &&
+          prev.runId === msg.runId &&
+          prev.isReasoning === msg.isReasoning &&
+          prev.seq === msg.seq
+        ) {
+          queue[queue.length - 1] = { ...prev, delta: prev.delta + msg.delta };
+        } else {
+          queue.push(msg);
+        }
+      }
+      this.scheduleTextDeltaFlush();
+      return;
+    }
+    batch(() => {
+      this.flushPendingTextDeltas(threadId);
+      this.applyThreadMessageTo(threadId, msg);
+    });
+  }
+
+  /** Flushes coalesced `textDelta` frames for one thread (or all threads) immediately. */
+  flushPendingTextDeltas(targetThreadId?: ThreadId): void {
+    if (targetThreadId !== undefined) {
+      const queue = this.pendingTextDeltas.get(targetThreadId);
+      if (queue === undefined || queue.length === 0) return;
+      this.pendingTextDeltas.delete(targetThreadId);
+      if (this.pendingTextDeltas.size === 0) {
+        this.cancelTextDeltaFlush();
+      }
+      this.commitPendingTextDeltas(targetThreadId, queue);
+      return;
+    }
+    this.cancelTextDeltaFlush();
+    if (this.pendingTextDeltas.size === 0) return;
+    const entries = [...this.pendingTextDeltas.entries()];
+    this.pendingTextDeltas.clear();
+    batch(() => {
+      for (const [threadId, queue] of entries) {
+        if (queue.length > 0) {
+          this.commitPendingTextDeltas(threadId, queue);
+        }
+      }
+    });
+  }
+
+  private commitPendingTextDeltas(
+    threadId: ThreadId,
+    queue: readonly Extract<ThreadStreamMessage, { type: "textDelta" }>[],
+  ): void {
+    if (this.removedThreadShellSeq.has(threadId)) return;
+    let currentSeq = this.threadSeqMap.get(threadId) ?? 0;
+    const initialDetail = this.threadDetails.get(threadId);
+    let base: ThreadDetail | undefined = initialDetail;
+    let itemsCopy: TurnItem[] | null = null;
+    const indexByItemId = new Map<string, number>();
+    let mutated = false;
+    let nextSeq = currentSeq;
+
+    for (const msg of queue) {
+      if (msg.seq < nextSeq) continue;
+      if (base === undefined) {
+        const shell = this.getThreadById(threadId);
+        if (shell === undefined) continue;
+        base = {
+          thread: shell,
+          runs: [],
+          items: [],
+          pendingRequests: [],
+          delegatedTasks: [],
+          checkpoints: [],
+          seq: nextSeq,
+        };
+      }
+
+      const sourceItems = itemsCopy ?? base.items;
+      let index = indexByItemId.get(msg.itemId);
+      if (index === undefined) {
+        index = -1;
+        for (let i = sourceItems.length - 1; i >= 0; i -= 1) {
+          if (sourceItems[i]!.id === msg.itemId) {
+            index = i;
+            break;
+          }
+        }
+        if (index !== -1) indexByItemId.set(msg.itemId, index);
+      }
+
+      if (index !== -1) {
+        const current = sourceItems[index]!;
+        if (current.type === "assistant_message" || current.type === "reasoning") {
+          if (!current.streaming) continue;
+          if (itemsCopy === null) itemsCopy = base.items.slice();
+          const draft = itemsCopy[index] as Extract<
+            TurnItem,
+            { type: "assistant_message" | "reasoning" }
+          >;
+          const now = new Date().toISOString();
+          if (draft === base.items[index]) {
+            itemsCopy[index] = {
+              ...draft,
+              text: draft.text + msg.delta,
+              streaming: true,
+              updatedAt: now,
+            };
+          } else {
+            draft.text += msg.delta;
+            draft.updatedAt = now;
+          }
+          mutated = true;
+        }
+        nextSeq = msg.seq;
+      } else {
+        if (itemsCopy === null) itemsCopy = base.items.slice();
+        const now = new Date().toISOString();
+        const itemBase = {
+          id: msg.itemId,
+          threadId: msg.threadId,
+          runId: msg.runId,
+          text: msg.delta,
+          streaming: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const item: TurnItem = msg.isReasoning
+          ? { type: "reasoning", ...itemBase }
+          : { type: "assistant_message", ...itemBase };
+        indexByItemId.set(msg.itemId, itemsCopy.length);
+        itemsCopy.push(item);
+        nextSeq = msg.seq;
+        mutated = true;
+      }
+    }
+
+    if (base === undefined || (!mutated && nextSeq === currentSeq)) return;
+    this.threadSeqMap.set(threadId, nextSeq);
+    this.publishThreadDetail(threadId, {
+      ...base,
+      items: itemsCopy ?? base.items,
+      seq: nextSeq,
+    });
+  }
+
   private applyThreadMessageTo(threadId: ThreadId, msg: ThreadStreamMessage): void {
     if (this.removedThreadShellSeq.has(threadId)) return;
     const inferred = inferThreadId(msg);
     if (inferred !== null && inferred !== threadId) return;
     if (msg.type === "previewStateUpdated") {
       this.setThreadPreviewState(threadId, msg.state);
+      return;
+    }
+    if (msg.type !== "textDelta" && this.pendingTextDeltas.has(threadId)) {
+      batch(() => {
+        this.flushPendingTextDeltas(threadId);
+        this.applyThreadMessageTo(threadId, msg);
+      });
       return;
     }
     const currentSeq = this.threadSeqMap.get(threadId) ?? 0;
@@ -832,7 +1193,7 @@ export class EnvironmentStore {
       currentSeq,
       hasSnapshot,
       msg,
-      () => this.threads().find((thread) => thread.id === threadId),
+      () => this.getThreadById(threadId),
     );
     if (result === null) {
       if (
@@ -840,23 +1201,33 @@ export class EnvironmentStore {
         msg.seq >= currentSeq &&
         !this.synchronizedThreads.has(threadId)
       ) {
-        this.synchronizedThreads.add(threadId);
-        this.detailsRevision.update((revision) => revision + 1);
+        this.publishThreadSync(threadId, true);
       }
       return;
     }
-    this.threadDetails.set(threadId, result.detail);
     this.threadSeqMap.set(threadId, result.seq);
     if (msg.type === "snapshot") {
       this.threadSnapshotIds.add(threadId);
     }
-    if (msg.type === "synchronized") {
-      this.synchronizedThreads.add(threadId);
-    }
-    if (msg.type === "snapshot" || msg.type === "runUpdated" || msg.type === "threadUpdated") {
-      this.syncObservedRunningFromDetail(result.detail);
-    }
-    this.detailsRevision.update((revision) => revision + 1);
+    batch(() => {
+      this.publishThreadDetail(threadId, result.detail);
+      if (msg.type === "synchronized") {
+        this.publishThreadSync(threadId, true);
+      }
+      if (msg.type === "snapshot" || msg.type === "runUpdated" || msg.type === "threadUpdated") {
+        this.syncObservedRunningFromDetail(result.detail);
+      }
+      if (
+        msg.type === "snapshot" ||
+        msg.type === "threadUpdated" ||
+        msg.type === "runUpdated" ||
+        msg.type === "requestUpdated" ||
+        msg.type === "delegatedTaskUpdated" ||
+        msg.type === "delegationContextUpdated"
+      ) {
+        this.bumpLifecycleRevision();
+      }
+    });
   }
 
   /** Applies a peer thread stream message to the remote thread cache. */
@@ -1272,15 +1643,52 @@ export class EnvironmentStore {
       replace ? frame.alternateScreen : base.alternateScreen,
       replace ? frame.privateModes : base.privateModes,
     );
-    const next: TerminalBuffer = {
-      ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation, alternateScreen, privateModes,
+    const isContinuationBoundary = Boolean(base.continuation || frame.continuation);
+    let nextDeltas: TerminalDeltaEntry[] = [];
+    let nextDeltaBytes = 0;
+    if (!replace && !isContinuationBoundary) {
+      if (data.length === 0) {
+        nextDeltas = base.deltas as TerminalDeltaEntry[];
+        nextDeltaBytes = base.deltaBytes;
+      } else if (bytes <= TERMINAL_HISTORY_BYTES) {
+        nextDeltas = base.deltas.slice();
+        nextDeltas.push({ fromSequence: base.sequence, sequence, data });
+        nextDeltaBytes = base.deltaBytes + bytes;
+        let dropCount = 0;
+        while (
+          dropCount < nextDeltas.length &&
+          (nextDeltaBytes > TERMINAL_HISTORY_BYTES ||
+            nextDeltas.length - dropCount > MAX_TERMINAL_DELTAS)
+        ) {
+          const dropped = nextDeltas[dropCount]!;
+          nextDeltaBytes -= dropped.sequence - dropped.fromSequence;
+          dropCount += 1;
+        }
+        if (dropCount > 0) {
+          nextDeltas = nextDeltas.slice(dropCount);
+        }
+      }
+    }
+    const nextDisplayed =
+      base.displayed + (isContinuationBoundary ? chunks.join("").length : data.length);
+    const next = createTerminalBuffer({
+      ownerThreadId: ownerThreadId ?? existing?.ownerThreadId,
+      terminalId,
+      chunks,
+      retainedBytes,
+      sequence,
+      sessionGeneration,
+      continuation,
+      alternateScreen,
+      privateModes,
+      deltas: nextDeltas,
+      deltaBytes: nextDeltaBytes,
       // An incomplete control at the start of a replacement can finish in a delta.
       replay: base.continuation && alternateScreen !== base.alternateScreen ? {} : base.replay,
-      ownerThreadId: ownerThreadId ?? existing?.ownerThreadId,
-      displayed: base.displayed + (base.continuation || frame.continuation
-        ? chunks.join("").length : data.length),
-      output: retainedBytes === base.retainedBytes + bytes ? base.output + data : chunks.join(""),
-    };
+      displayed: nextDisplayed,
+      exitCode: base.exitCode,
+      exited: base.exited,
+    });
     this.terminalBuffers.set({ ...current, [terminalId]: next });
     return true;
   }
@@ -1290,7 +1698,23 @@ export class EnvironmentStore {
     const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
     this.terminalBuffers.set({
       ...current,
-      [terminalId]: { ...existing, ownerThreadId: ownerThreadId ?? existing.ownerThreadId, exitCode, exited: true },
+      [terminalId]: createTerminalBuffer({
+        ownerThreadId: ownerThreadId ?? existing.ownerThreadId,
+        replay: existing.replay,
+        displayed: existing.displayed,
+        continuation: existing.continuation,
+        alternateScreen: existing.alternateScreen,
+        privateModes: existing.privateModes,
+        sequence: existing.sequence,
+        sessionGeneration: existing.sessionGeneration,
+        retainedBytes: existing.retainedBytes,
+        terminalId: existing.terminalId,
+        chunks: existing.chunks,
+        deltas: existing.deltas,
+        deltaBytes: existing.deltaBytes,
+        exitCode,
+        exited: true,
+      }),
     });
   }
 
@@ -1336,11 +1760,11 @@ export class EnvironmentStore {
   }
 
   getThreadDetail(threadId: ThreadId): ThreadDetail | null {
-    this.detailsRevision();
-    return this.threadDetails.get(threadId) ?? null;
+    return this.getOrCreateThreadDetailSignal(threadId)();
   }
 
   prependEarlierItems(threadId: ThreadId, page: ThreadItemsPage): void {
+    this.flushPendingTextDeltas(threadId);
     const detail = this.threadDetails.get(threadId);
     if (detail === undefined) return;
     const existingIds = new Set(detail.items.map((item) => item.id));
@@ -1356,8 +1780,7 @@ export class EnvironmentStore {
     if (earliest !== undefined) {
       nextDetail.earliestLoadedItemId = earliest;
     }
-    this.threadDetails.set(threadId, nextDetail);
-    this.detailsRevision.update((revision) => revision + 1);
+    this.publishThreadDetail(threadId, nextDetail);
   }
 
   /** Inserts an optimistic user message bubble before the server echoes TurnItemUpserted. */
@@ -1367,8 +1790,9 @@ export class EnvironmentStore {
     text: string,
     attachments: readonly ChatAttachment[] = [],
   ): TurnItem | null {
+    this.flushPendingTextDeltas(threadId);
     const existing = this.threadDetails.get(threadId);
-    const shell = existing?.thread ?? this.threads().find((thread) => thread.id === threadId);
+    const shell = existing?.thread ?? this.getThreadById(threadId);
     if (shell === undefined) return null;
     if (
       existing?.items.some(
@@ -1404,11 +1828,10 @@ export class EnvironmentStore {
       checkpoints: [],
       seq: this.threadSeqMap.get(threadId) ?? 0,
     };
-    this.threadDetails.set(threadId, {
+    this.publishThreadDetail(threadId, {
       ...base,
       items: upsertById(base.items, optimisticItem, (entry) => entry.id),
     });
-    this.detailsRevision.update((revision) => revision + 1);
     return optimisticItem;
   }
 
@@ -1424,8 +1847,7 @@ export class EnvironmentStore {
     const targetId = optimisticUserItemId(runId);
     const filtered = detail.items.filter((item) => item.id !== targetId);
     if (filtered.length === detail.items.length) return removedPending;
-    this.threadDetails.set(threadId, { ...detail, items: filtered });
-    this.detailsRevision.update((revision) => revision + 1);
+    this.publishThreadDetail(threadId, { ...detail, items: filtered });
     return true;
   }
 
@@ -1495,8 +1917,7 @@ export class EnvironmentStore {
     if (index === -1) return false;
     const items = detail.items.slice();
     items[index] = item;
-    this.threadDetails.set(threadId, { ...detail, items });
-    this.detailsRevision.update((revision) => revision + 1);
+    this.publishThreadDetail(threadId, { ...detail, items });
     return true;
   }
 
@@ -1506,34 +1927,46 @@ export class EnvironmentStore {
 
   /** Marks a thread as catching up until the server emits `synchronized`. */
   markThreadSynchronizing(threadId: ThreadId): void {
-    if (this.synchronizedThreads.delete(threadId)) {
-      this.detailsRevision.update((revision) => revision + 1);
-    }
+    this.publishThreadSync(threadId, false);
   }
 
   /** Reactive check: true once the active subscription has finished catch-up (`synchronized`). */
   isThreadSynchronized(threadId: ThreadId): boolean {
-    this.detailsRevision();
-    return this.synchronizedThreads.has(threadId);
+    return this.getOrCreateThreadSyncSignal(threadId)();
   }
 
   clearThreadCache(threadId?: ThreadId): void {
-    if (threadId === undefined) {
-      this.threadDetails.clear();
-      this.threadSeqMap.clear();
-      this.threadSnapshotIds.clear();
-      this.synchronizedThreads.clear();
-    } else {
-      this.threadDetails.delete(threadId);
-      this.threadSeqMap.delete(threadId);
-      this.threadSnapshotIds.delete(threadId);
-      this.synchronizedThreads.delete(threadId);
-    }
-    this.detailsRevision.update((revision) => revision + 1);
+    batch(() => {
+      if (threadId === undefined) {
+        this.cancelTextDeltaFlush();
+        this.pendingTextDeltas.clear();
+        for (const [id, sig] of this.threadDetailSignals) {
+          sig.set(null);
+          this.threadDetails.delete(id);
+        }
+        this.threadDetails.clear();
+        this.threadSeqMap.clear();
+        this.threadSnapshotIds.clear();
+        for (const sig of this.threadSyncSignals.values()) {
+          sig.set(false);
+        }
+        this.synchronizedThreads.clear();
+      } else {
+        this.pendingTextDeltas.delete(threadId);
+        if (this.pendingTextDeltas.size === 0) this.cancelTextDeltaFlush();
+        this.publishThreadDetail(threadId, null);
+        this.threadSeqMap.delete(threadId);
+        this.threadSnapshotIds.delete(threadId);
+        this.publishThreadSync(threadId, false);
+      }
+      this.bumpLifecycleRevision();
+    });
   }
 
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
+    this.cancelTextDeltaFlush();
+    this.pendingTextDeltas.clear();
     this.gitActions.clear();
     this.vcsBranchStreams.reset();
     this.vcsStatusStreams.reset();
@@ -1556,7 +1989,13 @@ export class EnvironmentStore {
       this.peerThreadDetails.set({});
       this.terminalBuffers.set({});
       this.threadPreviewStates.set({});
-      this.detailsRevision.update((revision) => revision + 1);
+      for (const sig of this.threadDetailSignals.values()) {
+        sig.set(null);
+      }
+      for (const sig of this.threadSyncSignals.values()) {
+        sig.set(false);
+      }
+      this.bumpLifecycleRevision();
       this.topicDetailsRevision.update((revision) => revision + 1);
     });
     this.hasShellSnapshot = false;

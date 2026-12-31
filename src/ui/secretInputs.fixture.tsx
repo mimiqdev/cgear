@@ -148,10 +148,6 @@ function makeFixtureRegistry(
   dispatchMode: () => "ok" | "throw" | "reject-once",
 ): { registry: ClientRegistry; setRequests: (requests: RuntimeRequest[]) => void } {
   const store = new EnvironmentStore(ENV_ID);
-  const internals = store as unknown as {
-    threadDetails: Map<ThreadId, ThreadDetail>;
-    detailsRevision: { update(next: (revision: number) => number): void };
-  };
   const setRequests = (requests: RuntimeRequest[]) => {
     const detail: ThreadDetail = {
       thread: THREAD,
@@ -162,8 +158,7 @@ function makeFixtureRegistry(
       checkpoints: [],
       seq: 1,
     };
-    internals.threadDetails.set(THREAD_ID, detail);
-    internals.detailsRevision.update((r) => r + 1);
+    store.setThreadDetail(THREAD_ID, detail);
   };
   store.connectionState.set("connected");
   store.shellHydrated.set(true);

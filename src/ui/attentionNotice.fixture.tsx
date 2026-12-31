@@ -113,10 +113,6 @@ export default function AttentionNoticeFixture() {
     environments: { set(value: unknown[]): void };
     initialized: { set(value: boolean): void };
   };
-  const internals = store as unknown as {
-    threadDetails: Map<ThreadId, ThreadDetail>;
-    detailsRevision: { update(next: (revision: number) => number): void };
-  };
   const saved = {
     environmentId: ENV_ID,
     displayName: "Test Host",
@@ -152,7 +148,7 @@ export default function AttentionNoticeFixture() {
   const pending = signal("");
   function setPending(ids: string): void {
     for (const entry of THREADS) {
-      internals.threadDetails.set(entry.id, {
+      store.setThreadDetail(entry.id, {
         thread: entry,
         runs: [],
         items: [],
@@ -162,7 +158,6 @@ export default function AttentionNoticeFixture() {
         seq: 1,
       });
     }
-    internals.detailsRevision.update((revision) => revision + 1);
     store.pendingAttention.set([...ids].map(attention));
     pending.set(ids);
   }

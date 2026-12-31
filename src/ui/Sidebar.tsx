@@ -1107,19 +1107,19 @@ export function Sidebar(props: SidebarProps) {
     const currentSnoozeEntries = snoozeState().entries;
     const nowMs = currentNowMs();
     notificationCoordinator.observe({
-      environments: currentEntries.map((entry) => ({
-        environmentId: entry.environmentId,
-        connectionState: entry.store.connectionState(),
-        threads: entry.store.threads(),
-        getThreadDetail: (threadId) => entry.store.getThreadDetail(threadId),
-        isThreadUnread: (threadId) => entry.store.isThreadUnread(threadId),
-        shellHydrated: entry.store.shellHydrated(),
-        pendingAttention: entry.store.pendingAttention(),
-        topicTitle: (topicId) =>
-          topicId === undefined
-            ? null
-            : (entry.store.topics().find((topic) => topic.id === topicId)?.title ?? null),
-      })),
+      environments: currentEntries.map((entry) => {
+        const topicsById = new Map(entry.store.topics().map((topic) => [topic.id, topic.title]));
+        return {
+          environmentId: entry.environmentId,
+          connectionState: entry.store.connectionState(),
+          threads: entry.store.threads(),
+          getThreadDetail: (threadId) => entry.store.getThreadDetailForLifecycle(threadId),
+          shellHydrated: entry.store.shellHydrated(),
+          pendingAttention: entry.store.pendingAttention(),
+          topicTitle: (topicId) =>
+            topicId === undefined ? null : (topicsById.get(topicId) ?? null),
+        };
+      }),
       activeEnvironmentId,
       activeThreadId,
       scopedProject:
