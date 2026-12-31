@@ -683,37 +683,20 @@ impl ProjectionStore {
         items.extend(crate::topic_asks::list_pending_approval_attention(conn)?);
 
         // 4c. Delegated tasks awaiting a user acceptance decision, plus halted rework chains
-        // escalated for a single human decision per logical task.
+        // escalated for a single human decision per logical task. Group ALL acceptance-bearing
+        // tasks by logical chain and keep only the latest attempt before deciding whether to
+        // emit attention so superseded or cleared earlier attempts never stay actionable.
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT dt.task_id, dt.parent_thread_id, dt.child_thread_id, dt.child_run_id,
-                        dt.title, dt.status, dt.summary, dt.updated_at, a.acceptance_json
+                        dt.title, dt.status, dt.summary, dt.updated_at,
+                        COALESCE(a.logical_task_id, json_extract(a.acceptance_json, '$.rework.logicalTaskId'), dt.task_id),
+                        a.acceptance_json,
+                        COALESCE(json_extract(a.acceptance_json, '$.rework.attempt'), 1)
                  FROM delegated_tasks dt
                  JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
                  WHERE a.acceptance_json IS NOT NULL
-                   AND (
-                       (
-                           dt.status = 'completed'
-                           AND json_extract(a.acceptance_json, '$.state') = 'pending'
-                           AND json_extract(a.acceptance_json, '$.policy.acceptor') = 'user'
-                           AND json_extract(a.acceptance_json, '$.evidence') IS NOT NULL
-                       )
-                       OR (
-                           dt.status IN ('completed', 'failed', 'interrupted', 'cancelled')
-                           AND json_extract(a.acceptance_json, '$.rework.stopReason') IS NOT NULL
-                           AND (
-                               (
-                                   json_extract(a.acceptance_json, '$.state') = 'blocked'
-                                   AND json_extract(a.acceptance_json, '$.decision') IS NULL
-                               )
-                               OR (
-                                   json_extract(a.acceptance_json, '$.state') = 'changes_requested'
-                                   AND COALESCE(json_extract(a.acceptance_json, '$.decision.actor'), '') != 'user'
-                               )
-                           )
-                       )
-                   )
-                 ORDER BY dt.updated_at ASC, dt.rowid ASC",
+                 ORDER BY dt.created_at ASC, dt.rowid ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -726,12 +709,24 @@ impl ProjectionStore {
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
                 ))
             })?;
-            // Keep at most one escalated attention item per logical rework chain (latest attempt).
-            let mut escalated_by_chain: std::collections::BTreeMap<String, PendingAttentionItem> =
-                std::collections::BTreeMap::new();
+            let mut latest_by_chain = std::collections::BTreeMap::new();
             for row in rows {
+                let row = row?;
+                let chain_key = row.8.clone();
+                let attempt = row.10;
+                if latest_by_chain
+                    .get(&chain_key)
+                    .is_some_and(|(existing_attempt, _): &(i64, _)| *existing_attempt > attempt)
+                {
+                    continue;
+                }
+                latest_by_chain.insert(chain_key, (attempt, row));
+            }
+            for (_, row) in latest_by_chain.into_values() {
                 let (
                     task_id,
                     parent_thread_id,
@@ -741,8 +736,10 @@ impl ProjectionStore {
                     status,
                     task_summary,
                     updated_at,
+                    _chain_key,
                     raw_json,
-                ) = row?;
+                    _attempt,
+                ) = row;
                 if !thread_meta.contains_key(&child_thread_id) {
                     continue;
                 }
@@ -897,16 +894,8 @@ impl ProjectionStore {
                     topic_ask: None,
                     acceptance_decision: Some(acceptance_decision),
                 };
-                if is_escalated {
-                    let chain_key = rework
-                        .map(|r| r.logical_task_id.as_str().to_owned())
-                        .unwrap_or(task_id);
-                    escalated_by_chain.insert(chain_key, item);
-                } else {
-                    items.push(item);
-                }
+                items.push(item);
             }
-            items.extend(escalated_by_chain.into_values());
         }
 
         // 5. Synced pending attention items from active cross-machine Peer remote delegations.

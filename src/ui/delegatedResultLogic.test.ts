@@ -208,7 +208,9 @@ describe("resultCardView", () => {
     expect(budgetView.headline).toBe("Rework limit reached — needs your decision");
     expect(budgetView.tone).toBe("destructive");
     expect(budgetView.reworkLabel).toBe("attempt 3 · 2/2 reworks");
-    expect(budgetView.reworkReason).toContain("2/2 reworks used");
+    expect(budgetView.reworkReason).toBe(
+      "Rework budget exhausted (2/2 reworks used) — human decision required.",
+    );
     expect(budgetView.userDecision).toEqual({ canAccept: false });
 
     const noProgressView = resultCardView(
@@ -227,7 +229,61 @@ describe("resultCardView", () => {
     )!;
     expect(noProgressView.headline).toBe("No progress detected — needs your decision");
     expect(noProgressView.reworkLabel).toBe("attempt 3 · 2/5 reworks");
-    expect(noProgressView.reworkReason).toContain("3 consecutive attempts");
+    expect(noProgressView.reworkReason).toBe(
+      "Stopped after 3 consecutive attempts with no progress — human decision required.",
+    );
     expect(noProgressView.userDecision).toEqual({ canAccept: false });
+
+    const resolvedBudgetView = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "blocked",
+        decision: {
+          state: "blocked",
+          actor: "user",
+          childRunId: "run_2",
+          note: "Stopped after review.",
+          decidedAt: "2026-12-28T00:02:00Z",
+        },
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 2,
+          noProgressStreak: 0,
+          stopReason: "budget_exhausted",
+        },
+      }),
+    )!;
+    expect(resolvedBudgetView.headline).toBe("Blocked by you");
+    expect(resolvedBudgetView.userDecision).toBe(null);
+    expect(resolvedBudgetView.reworkReason).toBe("Rework budget exhausted (2/2 reworks used).");
+
+    const resolvedNoProgressView = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "changes_requested",
+        decision: {
+          state: "changes_requested",
+          actor: "user",
+          childRunId: "run_2",
+          note: "Try a different approach.",
+          decidedAt: "2026-12-28T00:02:00Z",
+        },
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 5,
+          noProgressStreak: 2,
+          stopReason: "no_progress",
+        },
+      }),
+    )!;
+    expect(resolvedNoProgressView.headline).toBe("Changes requested by you");
+    expect(resolvedNoProgressView.userDecision).toBe(null);
+    expect(resolvedNoProgressView.reworkReason).toBe(
+      "Stopped after 3 consecutive attempts with no progress.",
+    );
   });
 });

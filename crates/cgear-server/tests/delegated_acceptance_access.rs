@@ -419,5 +419,25 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
     )
     .await;
     assert_eq!(lead_escalation_refused["result"]["isError"], true, "{lead_escalation_refused}");
+    // User records the escalation decision; Lead must still be unable to overwrite it afterwards.
+    let mut user_escalation = user_command(&capped_task, &capped_run, "user", None);
+    user_escalation["revision"] = json!("tree_cap");
+    user_escalation["state"] = json!("blocked");
+    let (_, user_escalation_ok) =
+        http_post_json(addr, "/api/rpc/dispatch", &operate_token, &user_escalation).await;
+    assert_eq!(user_escalation_ok["status"], "accepted", "{user_escalation_ok}");
+    let (_, lead_overwrite_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "cgear_task_accept", "arguments": {
+                "taskId": capped_task, "childRunId": capped_run, "revision": "tree_cap", "decision": "changes_requested"
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(lead_overwrite_refused["result"]["isError"], true, "{lead_overwrite_refused}");
     server.abort();
 }

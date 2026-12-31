@@ -14023,7 +14023,80 @@ fn prepare_delegated_acceptance(
     let Some(reviewed_id) = reviews_task_id else {
         let topic = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_thread_id)?;
         let topic_max_auto_turns = topic.as_ref().map(|t| t.max_auto_turns_per_human_turn);
-        let Some(policy) = acceptance.map(|p| *p) else {
+        let logical_id_of = |t: &DelegatedTaskRecord| -> DelegatedTaskId {
+            t.acceptance
+                .as_ref()
+                .and_then(|a| a.rework.as_ref())
+                .map(|r| r.logical_task_id.clone())
+                .unwrap_or_else(|| t.task_id.clone())
+        };
+        let explicit_prior_id = acceptance
+            .as_ref()
+            .and_then(|p| p.rework_of_task_id.clone());
+        let explicit_prior = if let Some(ref prior_id) = explicit_prior_id {
+            let Some(prior) = ProjectionStore::get_delegated_task(tx, prior_id)?
+                .filter(|t| &t.parent_thread_id == parent_thread_id)
+            else {
+                return Ok(Err(format!(
+                    "reworkOfTaskId {prior_id} not found for this parent"
+                )));
+            };
+            let Some(prior_acc) = prior.acceptance.as_ref() else {
+                return Ok(Err(format!(
+                    "reworkOfTaskId {prior_id} has no acceptance policy"
+                )));
+            };
+            if prior_acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted {
+                return Ok(Err(format!(
+                    "delegated task {prior_id} is already accepted and cannot be reworked"
+                )));
+            }
+            let logical_id = logical_id_of(&prior);
+            Some((prior, logical_id))
+        } else {
+            None
+        };
+        let thread_prior = if let Some(child_id) = target_thread_id {
+            ProjectionStore::find_latest_acceptance_task_for_child_thread(
+                tx,
+                parent_thread_id,
+                child_id,
+            )?
+            .filter(|t| {
+                t.acceptance
+                    .as_ref()
+                    .is_some_and(|a| a.state != cgear_contracts::DelegatedAcceptanceState::Accepted)
+            })
+            .map(|t| {
+                let logical_id = logical_id_of(&t);
+                (t, logical_id)
+            })
+        } else {
+            None
+        };
+        if let (Some((ep, ep_logical)), Some((_, tp_logical))) = (&explicit_prior, &thread_prior)
+            && ep_logical != tp_logical
+        {
+            return Ok(Err(format!(
+                "reworkOfTaskId {} belongs to logical task {ep_logical}, conflicting with targetThreadId's active acceptance chain {tp_logical}",
+                ep.task_id
+            )));
+        }
+        let prior_task = explicit_prior
+            .map(|(t, _)| t)
+            .or_else(|| thread_prior.map(|(t, _)| t));
+        let Some(policy) = acceptance.map(|p| *p).or_else(|| {
+            prior_task.as_ref().and_then(|prior| {
+                let mut inherited = prior.acceptance.as_ref()?.policy.clone();
+                inherited.rework_of_task_id = Some(prior.task_id.clone());
+                // Leave cap unset so the existing chain cap is inherited unchanged, and clear
+                // request quotes so `inherit_request_criteria` preserves the chain's bound set.
+                inherited.max_rework_attempts = None;
+                inherited.from_request = Vec::new();
+                inherited.waive = None;
+                Some(inherited)
+            })
+        }) else {
             if topic.is_some() {
                 let sources = match crate::delegation_context::origin_human_run(
                     tx,
@@ -14045,40 +14118,6 @@ fn prepare_delegated_acceptance(
                 review_target: None,
                 reviewed_task: None,
             }));
-        };
-        let explicit_prior_id = policy.rework_of_task_id.clone();
-        let prior_task = if let Some(ref prior_id) = explicit_prior_id {
-            let Some(prior) = ProjectionStore::get_delegated_task(tx, prior_id)?
-                .filter(|t| &t.parent_thread_id == parent_thread_id)
-            else {
-                return Ok(Err(format!(
-                    "reworkOfTaskId {prior_id} not found for this parent"
-                )));
-            };
-            let Some(prior_acc) = prior.acceptance.as_ref() else {
-                return Ok(Err(format!(
-                    "reworkOfTaskId {prior_id} has no acceptance policy"
-                )));
-            };
-            if prior_acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted {
-                return Ok(Err(format!(
-                    "delegated task {prior_id} is already accepted and cannot be reworked"
-                )));
-            }
-            Some(prior)
-        } else if let Some(child_id) = target_thread_id {
-            ProjectionStore::find_latest_acceptance_task_for_child_thread(
-                tx,
-                parent_thread_id,
-                child_id,
-            )?
-            .filter(|t| {
-                t.acceptance
-                    .as_ref()
-                    .is_some_and(|a| a.state != cgear_contracts::DelegatedAcceptanceState::Accepted)
-            })
-        } else {
-            None
         };
         let (rework_state, prior_policy) = if let Some(prior) = prior_task {
             let prior_acc = prior.acceptance.as_ref().expect("prior has acceptance");

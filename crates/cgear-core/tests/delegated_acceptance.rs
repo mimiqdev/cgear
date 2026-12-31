@@ -953,6 +953,15 @@ async fn exhausted_rework_budget_reuses_topic_limit_and_surfaces_single_human_at
         .await;
     assert_eq!(user_ok.status, CommandReceiptStatus::Accepted, "{:?}", user_ok.error);
     assert!(pending_acceptance_items(&fx).is_empty());
+
+    // After the user decides on a halted chain, Lead still cannot overwrite the decision.
+    let lead_overwrite = fx
+        .lead_decides(&t2, &r2, Some("tree_rev2"), DelegatedAcceptanceState::ChangesRequested)
+        .await;
+    rejected_with(&lead_overwrite, "only the user");
+    let final_acc = fx.task(&t2).acceptance.unwrap();
+    assert_eq!(final_acc.state, DelegatedAcceptanceState::Blocked);
+    assert_eq!(final_acc.decision.unwrap().actor, DelegatedAcceptor::User);
 }
 
 #[tokio::test]
@@ -1121,4 +1130,127 @@ async fn repeated_terminal_failures_trigger_no_progress_and_escalate() {
     let items = pending_acceptance_items(&fx);
     assert_eq!(items.len(), 1);
     assert!(!items[0].acceptance_decision.as_ref().unwrap().can_accept);
+}
+
+#[tokio::test]
+async fn halted_worker_thread_cannot_be_bypassed_without_policy_or_with_conflicting_rework_chain() {
+    let fx = Fixture::new().await;
+
+    // Chain A: single-attempt budget exhausted on worker thread c_a.
+    let (_, t_a, c_a, r_a) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(0), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c_a, &r_a, json!({ "evidence": {} })).await));
+    fx.settle(&c_a, &r_a, "attempt 1").await;
+    fx.orch.record_delegated_evidence(&r_a, checked("tree_a", vec![false])).await.unwrap();
+    assert_eq!(
+        fx.task(&t_a).acceptance.unwrap().rework.unwrap().stop_reason,
+        Some(DelegatedReworkStopReason::BudgetExhausted)
+    );
+
+    // Chain B: separate unaccepted chain for the same parent.
+    let (_, t_b, c_b, r_b) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(3), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c_b, &r_b, json!({ "evidence": {} })).await));
+    fx.settle(&c_b, &r_b, "chain b attempt 1").await;
+    fx.orch.record_delegated_evidence(&r_b, checked("tree_b", vec![false])).await.unwrap();
+
+    // 1. Reusing halted targetThreadId without `acceptance` inherits its halted chain and rejects.
+    let bypass_no_policy = fx.delegate(None, Some(c_a.clone()), None, None).await.0;
+    rejected_with(&bypass_no_policy, "Rework budget exhausted");
+
+    // 2. Passing an unrelated reworkOfTaskId alongside the halted targetThreadId rejects.
+    let conflict = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t_b))),
+            Some(c_a),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&conflict, "conflicting with targetThreadId");
+
+    // 3. Policy-free follow-up on a policy-free thread still succeeds.
+    let (plain_r1, _, plain_thread, plain_run1) = fx.delegate(None, None, None, None).await;
+    accepted(Ok(plain_r1));
+    fx.settle(&plain_thread, &plain_run1, "done 1").await;
+    let (plain_r2, plain_t2, _, _) = fx.delegate(None, Some(plain_thread), None, None).await;
+    accepted(Ok(plain_r2));
+    assert!(fx.task(&plain_t2).acceptance.is_none());
+}
+
+#[tokio::test]
+async fn user_acceptance_attention_deduplicates_all_attempts_in_logical_chain() {
+    let fx = Fixture::new().await;
+
+    // Attempt 1: user-owned task with checked evidence -> visible in Needs You.
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::User, Some(3), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "attempt 1").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_1", vec![false])).await.unwrap();
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].acceptance_decision.as_ref().unwrap().task_id, t1);
+
+    // Attempt 2 (rework of t1): while still running, t1 is superseded so Needs You is empty.
+    let (_, t2, _, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::User, None, Some(t1))),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        pending_acceptance_items(&fx).is_empty(),
+        "earlier attempt must not remain actionable once a rework exists"
+    );
+
+    // Once attempt 2 finishes with checked evidence, only attempt 2 appears in Needs You.
+    accepted(Ok(fx.submit(&c1, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r2, "attempt 2").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_2", vec![true])).await.unwrap();
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].acceptance_decision.as_ref().unwrap().task_id, t2);
+    assert!(items[0].acceptance_decision.as_ref().unwrap().can_accept);
+
+    // Accepting attempt 2 clears the entire chain from Needs You.
+    let accept_ok = fx
+        .decide(
+            &t2,
+            &r2,
+            Some("tree_2"),
+            DelegatedAcceptanceState::Accepted,
+            DelegatedAcceptor::User,
+            None,
+        )
+        .await;
+    assert_eq!(accept_ok.status, CommandReceiptStatus::Accepted, "{:?}", accept_ok.error);
+    assert!(pending_acceptance_items(&fx).is_empty());
+}
+
+#[test]
+fn failure_fingerprint_normalizes_iso_timestamps_and_uuids() {
+    use cgear_contracts::RunStatus;
+    use cgear_core::acceptance::failure_fingerprint;
+
+    let a = failure_fingerprint(
+        RunStatus::Failed,
+        "2026-12-31T09:17:37.480Z run_e9c67716-d6dc-46cb-89e7-45368c196837 crashed with exit 101",
+    );
+    let b = failure_fingerprint(
+        RunStatus::Failed,
+        "2026-12-31T09:22:01+08:00 run_12345678-abcd-ef01-2345-6789abcdef01 crashed with exit 101",
+    );
+    let c = failure_fingerprint(
+        RunStatus::Failed,
+        "2026-12-31T09:22:01Z run_12345678-abcd-ef01-2345-6789abcdef01 crashed with exit 102",
+    );
+    assert_eq!(a, b);
+    assert_ne!(a, c);
 }

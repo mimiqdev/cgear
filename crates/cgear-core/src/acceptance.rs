@@ -330,8 +330,105 @@ fn sha256_hex(payload: &Value) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn match_iso_timestamp_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 19 {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| {
+        bytes[range].iter().all(u8::is_ascii_digit)
+    };
+    if !(digits(0..4)
+        && bytes[4] == b'-'
+        && digits(5..7)
+        && bytes[7] == b'-'
+        && digits(8..10)
+        && matches!(bytes[10], b'T' | b't' | b' ')
+        && digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16)
+        && bytes[16] == b':'
+        && digits(17..19))
+    {
+        return None;
+    }
+    let mut len = 19;
+    if bytes.get(len) == Some(&b'.') {
+        let frac_start = len + 1;
+        let mut frac_end = frac_start;
+        while bytes.get(frac_end).is_some_and(u8::is_ascii_digit) {
+            frac_end += 1;
+        }
+        if frac_end > frac_start {
+            len = frac_end;
+        }
+    }
+    if matches!(bytes.get(len), Some(b'Z' | b'z')) {
+        len += 1;
+    } else if matches!(bytes.get(len), Some(b'+' | b'-')) {
+        if bytes.len() >= len + 6
+            && digits(len + 1..len + 3)
+            && bytes[len + 3] == b':'
+            && digits(len + 4..len + 6)
+        {
+            len += 6;
+        } else if bytes.len() >= len + 5 && digits(len + 1..len + 5) {
+            len += 5;
+        }
+    }
+    if bytes.get(len).is_some_and(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some(len)
+}
+
+fn is_uuid_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() < 36 {
+        return false;
+    }
+    if bytes.get(36).is_some_and(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    for (idx, b) in bytes[..36].iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_volatile_tokens(message: &str) -> String {
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_byte = if i == 0 { None } else { bytes.get(i - 1) };
+        if !prev_byte.is_some_and(u8::is_ascii_digit)
+            && let Some(ts_len) = match_iso_timestamp_len(&bytes[i..])
+        {
+            out.push_str("<ts>");
+            i += ts_len;
+            continue;
+        }
+        if !prev_byte.is_some_and(u8::is_ascii_hexdigit) && is_uuid_prefix(&bytes[i..]) {
+            out.push_str("<uuid>");
+            i += 36;
+            continue;
+        }
+        let ch = message[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn normalize_failure_signature(status: RunStatus, message: &str) -> String {
-    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = normalize_volatile_tokens(message);
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = collapsed.chars().take(MAX_FAILURE_SIG_CHARS).collect();
     format!("{status:?}:{clipped}").to_ascii_lowercase()
 }
@@ -671,15 +768,11 @@ pub fn apply_decision(
     let Some(acceptance) = task.acceptance.as_mut() else {
         return Err(format!("Delegated task {task_id} has no acceptance policy."));
     };
-    let escalated_to_user = acceptance
+    let halted_for_user = acceptance
         .rework
         .as_ref()
-        .is_some_and(|r| r.stop_reason.is_some())
-        && acceptance
-            .decision
-            .as_ref()
-            .is_none_or(|d| d.actor != DelegatedAcceptor::User);
-    if escalated_to_user {
+        .is_some_and(|r| r.stop_reason.is_some());
+    if halted_for_user {
         if actor != DelegatedAcceptor::User {
             return Err(format!(
                 "Rework halted for delegated task {task_id}; only the user can record the escalation decision."

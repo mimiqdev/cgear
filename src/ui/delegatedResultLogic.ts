@@ -181,11 +181,12 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
     rework !== undefined && (rework.attempt > 1 || rework.stopReason !== undefined)
       ? `attempt ${rework.attempt} · ${rework.reworkAttemptsUsed}/${rework.maxReworkAttempts} reworks`
       : null;
+  const reworkReasonSuffix = escalatedToUser ? " — human decision required." : ".";
   const reworkReason =
     rework?.stopReason === "budget_exhausted"
-      ? `Rework budget exhausted (${rework.reworkAttemptsUsed}/${rework.maxReworkAttempts} reworks used) — human decision required.`
+      ? `Rework budget exhausted (${rework.reworkAttemptsUsed}/${rework.maxReworkAttempts} reworks used)${reworkReasonSuffix}`
       : rework?.stopReason === "no_progress"
-        ? `Stopped after ${(rework.noProgressStreak ?? 0) + 1} consecutive attempts with no progress — human decision required.`
+        ? `Stopped after ${(rework.noProgressStreak ?? 0) + 1} consecutive attempts with no progress${reworkReasonSuffix}`
         : null;
 
   return {
