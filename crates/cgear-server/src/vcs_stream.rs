@@ -244,7 +244,7 @@ impl Streams {
                     }
                     _ = feed.signals.completed.notified(), if !ready => {}
                     ev = thread_events.recv(), if thread_events_open => {
-                        match ev {
+                        match ev.as_deref() {
                             Ok(
                                 ThreadStreamMessage::RunUpdated { .. }
                                 | ThreadStreamMessage::ThreadUpdated { .. }
