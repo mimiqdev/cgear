@@ -87,24 +87,15 @@ export const WIREFRAME_PALETTES: Readonly<Record<ResolvedAppearance, WireframePa
   },
 };
 
-export type AppearanceSaveKind = "apply" | "undo" | "reset";
-export type AppearanceLastAction = "applied" | "undone" | "reset" | null;
-
 export interface AppearanceDraftState {
   /** Last persisted theme preference (device-local `Storage`). */
   readonly savedTheme: ThemePreference;
-  /** Previous persisted theme enabling single-step Undo after apply/reset. */
-  readonly undoTheme: ThemePreference | null;
-  /** Action label shown alongside Undo feedback. */
-  readonly lastAction: AppearanceLastAction;
   /** True while persisting `savedTheme` via `registry.setTheme`. */
   readonly saving: boolean;
   /** Last save error message, if persistence failed. */
   readonly error: string | null;
   /** Target theme for Retry after a failed persistence write. */
   readonly failedTheme: ThemePreference | null;
-  /** Kind of the failed persistence write so Retry preserves undo semantics. */
-  readonly failedKind: AppearanceSaveKind | null;
 }
 
 export function themeModeLabel(mode: ThemePreference): string {
@@ -128,12 +119,9 @@ export function resolveEffectiveAppearance(
 export function createAppearanceState(savedTheme: ThemePreference): AppearanceDraftState {
   return {
     savedTheme,
-    undoTheme: null,
-    lastAction: null,
     saving: false,
     error: null,
     failedTheme: null,
-    failedKind: null,
   };
 }
 
@@ -142,12 +130,9 @@ export function syncSavedTheme(
   nextSaved: ThemePreference,
 ): AppearanceDraftState {
   if (state.savedTheme === nextSaved) return state;
-  const undoTheme = state.undoTheme === nextSaved ? null : state.undoTheme;
   return {
     ...state,
     savedTheme: nextSaved,
-    undoTheme,
-    lastAction: undoTheme === null && state.lastAction !== "undone" ? null : state.lastAction,
   };
 }
 
@@ -164,36 +149,17 @@ export function markThemeSaving(state: AppearanceDraftState): AppearanceDraftSta
     saving: true,
     error: null,
     failedTheme: null,
-    failedKind: null,
   };
 }
 
 export function completeThemeSave(
-  state: AppearanceDraftState,
   appliedTheme: ThemePreference,
-  kind: AppearanceSaveKind,
 ): AppearanceDraftState {
-  const previousSaved = state.savedTheme;
-  if (kind === "undo") {
-    return {
-      savedTheme: appliedTheme,
-      undoTheme: null,
-      lastAction: "undone",
-      saving: false,
-      error: null,
-      failedTheme: null,
-      failedKind: null,
-    };
-  }
-  const changed = appliedTheme !== previousSaved;
   return {
     savedTheme: appliedTheme,
-    undoTheme: changed ? previousSaved : state.undoTheme,
-    lastAction: changed ? (kind === "reset" ? "reset" : "applied") : state.lastAction,
     saving: false,
     error: null,
     failedTheme: null,
-    failedKind: null,
   };
 }
 
@@ -201,27 +167,13 @@ export function failThemeSave(
   state: AppearanceDraftState,
   errorMessage: string,
   failedTheme: ThemePreference,
-  failedKind: AppearanceSaveKind,
 ): AppearanceDraftState {
   return {
     ...state,
     saving: false,
     error: errorMessage,
     failedTheme,
-    failedKind,
   };
-}
-
-export function canUndoTheme(state: AppearanceDraftState): boolean {
-  return (
-    state.undoTheme !== null &&
-    state.undoTheme !== state.savedTheme &&
-    !state.saving
-  );
-}
-
-export function shouldShowThemeReset(state: AppearanceDraftState): boolean {
-  return state.savedTheme !== "system";
 }
 
 export function shouldApplyThemeResult(currentSeq: number, capturedSeq: number): boolean {
@@ -249,42 +201,6 @@ export function nextThemeOption(
     default:
       return null;
   }
-}
-
-export function formatThemeDeviceScopeNote(
-  environmentName: string | null,
-  scopedProjectTitle: string | null,
-): string {
-  if (environmentName === null) {
-    return "Stored on this device only. Works offline without a server.";
-  }
-  if (scopedProjectTitle !== null) {
-    return `Stored on this device only — “${scopedProjectTitle}” and ${environmentName} do not override Theme.`;
-  }
-  return `Stored on this device only — switching environments or projects does not affect Theme.`;
-}
-
-export function formatThemeStatusSummary(
-  state: AppearanceDraftState,
-  systemScheme?: ResolvedAppearance,
-): string {
-  const savedLabel = themeModeLabel(state.savedTheme);
-  const savedResolved =
-    state.savedTheme === "system" && systemScheme !== undefined
-      ? ` (${themeModeLabel(systemScheme)})`
-      : "";
-  return `Saved: ${savedLabel}${savedResolved}`;
-}
-
-export function formatThemeUndoFeedback(state: AppearanceDraftState): string | null {
-  if (canUndoTheme(state) && state.undoTheme !== null) {
-    const verb = state.lastAction === "reset" ? "Reset to" : "Applied";
-    return `${verb} ${themeModeLabel(state.savedTheme)}. Previous: ${themeModeLabel(state.undoTheme)}.`;
-  }
-  if (state.lastAction === "undone") {
-    return `Reverted to ${themeModeLabel(state.savedTheme)}.`;
-  }
-  return null;
 }
 
 export function themeTileTestId(mode: ThemePreference): string {

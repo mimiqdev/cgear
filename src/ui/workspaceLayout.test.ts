@@ -8,8 +8,10 @@ import {
   readRightPanelSurfacesForContext,
   resolveDefaultRightPanelSurface,
   resolveRightPanelSyncAction,
+  resolveSettingsToggleAction,
   rightPanelContextKey,
   sanitizePersistedRightPanelSurfaces,
+  settingsToggleLabel,
   toPersistedRightPanelSurfacesState,
   writeRightPanelSurfacesForContext,
   type WebStorageLike,
@@ -235,5 +237,17 @@ describe("Right panel default surface", () => {
         isTopicLead: true,
       }),
     ).toEqual({ load: "none", shouldSave: true });
+  });
+});
+
+describe("Settings toggle helpers", () => {
+  test("toggles between opening and closing Settings", () => {
+    expect(resolveSettingsToggleAction(false)).toBe("open");
+    expect(resolveSettingsToggleAction(true)).toBe("close");
+  });
+
+  test("returns contextual accessibility label for Settings trigger", () => {
+    expect(settingsToggleLabel(false)).toBe("Settings");
+    expect(settingsToggleLabel(true)).toBe("Close settings");
   });
 });

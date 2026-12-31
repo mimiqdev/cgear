@@ -10,7 +10,7 @@ import {
   applyThemeStyle,
   isThemeStyle,
 } from "../ThemeStyleSettings";
-import type { AppearanceDraftState, ResolvedAppearance } from "../appearanceSettingsLogic";
+import type { AppearanceDraftState } from "../appearanceSettingsLogic";
 import { UiSelect } from "../primitives";
 import {
   SettingsGroup,
@@ -31,16 +31,11 @@ export interface AppearanceSectionProps {
   registry: ClientRegistry;
   appearanceState: AppearanceDraftState;
   currentTheme: ThemePreference;
-  systemScheme: ResolvedAppearance;
-  environmentName: string | null;
-  scopedProjectTitle: string | null;
   notifications: NotificationSettings;
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
   onSelectTheme: (mode: ThemePreference) => void;
-  onUndoTheme: () => void;
-  onResetTheme: () => void;
   onRetryTheme: () => void;
   onRegisterThemeFocus: (handle: { focus: () => void } | null) => void;
 }
@@ -79,12 +74,7 @@ export function AppearanceSection(props: AppearanceSectionProps) {
         >
           <AppearanceSettings
             state={props.appearanceState}
-            systemScheme={props.systemScheme}
-            environmentName={props.environmentName}
-            scopedProjectTitle={props.scopedProjectTitle}
             onApply={props.onSelectTheme}
-            onUndo={props.onUndoTheme}
-            onReset={props.onResetTheme}
             onRetry={props.onRetryTheme}
             onRegisterFocusActive={(handle) => {
               props.onRegisterThemeFocus(handle);

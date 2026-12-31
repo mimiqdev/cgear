@@ -174,6 +174,7 @@ import {
   type PersistedSnoozeState,
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
+import { settingsToggleLabel } from "./workspaceLayout";
 
 export interface SidebarVimController {
   moveCursor: (delta: number) => string | null;
@@ -189,6 +190,7 @@ export interface SidebarProps {
   onOpenPairing: () => void;
   onOpenCommandPalette?: () => void;
   onOpenSettings?: () => void;
+  settingsOpen?: Accessor<boolean>;
   onOpenProjectSettings?: (projectId: ProjectId) => void;
   onOpenSideChat?: (input: {
     environmentId: EnvironmentId;
@@ -3676,14 +3678,15 @@ export function Sidebar(props: SidebarProps) {
       >
         <View class="shrink-0 flex-row items-center gap-0.5">
           <UiTooltip
-            text="Settings"
+            text={props.settingsOpen?.() ? "Settings (click to close)" : "Settings"}
             side="top"
             align="start"
             trigger={
               <UiIconButton
                 icon="settings"
                 size="sm"
-                accessibilityLabel="Open settings"
+                active={props.settingsOpen?.() === true}
+                accessibilityLabel={settingsToggleLabel(props.settingsOpen?.() === true)}
                 disabled={props.onOpenSettings === undefined}
                 onPress={() => props.onOpenSettings?.()}
                 testID="open-settings"

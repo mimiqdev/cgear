@@ -1,7 +1,6 @@
 import type { Accessor, InputRef, ViewRef } from "nsh";
 import {
   cleanup,
-  colorScheme,
   computed,
   effect,
   keymap,
@@ -46,7 +45,6 @@ import {
   syncSavedTheme,
   themeModeLabel,
   type AppearanceDraftState,
-  type AppearanceSaveKind,
 } from "../appearanceSettingsLogic";
 import { UiIcon } from "../icons";
 import { ImportSessionsDialog } from "../ImportSessionsDialog";
@@ -284,21 +282,12 @@ export function SettingsPage(props: SettingsPageProps) {
   const appearanceState = signal<AppearanceDraftState>(
     createAppearanceState(props.registry.theme()),
   );
-  const resolvedSystemScheme = signal<"light" | "dark">("light");
   const currentTheme = computed(() => appearanceState().savedTheme);
 
   effect(() => {
     const persisted = props.registry.theme();
     if (appearanceState().saving) return;
     appearanceState.update((state) => syncSavedTheme(state, persisted));
-  });
-
-  effect(() => {
-    const active = appearanceState().savedTheme;
-    const current = colorScheme();
-    if (active === "system" && (current === "light" || current === "dark")) {
-      resolvedSystemScheme.set(current);
-    }
   });
 
   const providers = computed(() => activeStore()?.providers() ?? []);
@@ -927,7 +916,7 @@ export function SettingsPage(props: SettingsPageProps) {
     }, 0);
   };
 
-  const commitTheme = (theme: ThemePreference, kind: AppearanceSaveKind) => {
+  const commitTheme = (theme: ThemePreference) => {
     const seq = ++themeSeq;
     const previousSaved = appearanceState().savedTheme;
     clearSavedPill();
@@ -937,7 +926,7 @@ export function SettingsPage(props: SettingsPageProps) {
       .setTheme(theme)
       .then(() => {
         if (!shouldApplyThemeResult(themeSeq, seq)) return;
-        appearanceState.update((state) => completeThemeSave(state, theme, kind));
+        appearanceState.set(completeThemeSave(theme));
         flashSavedPill();
         toast.success(`Theme updated to ${themeModeLabel(theme)}`);
         focusThemeTileIfAppearance();
@@ -946,7 +935,7 @@ export function SettingsPage(props: SettingsPageProps) {
         if (!shouldApplyThemeResult(themeSeq, seq)) return;
         setColorScheme(previousSaved);
         appearanceState.update((state) =>
-          failThemeSave(state, describeError(error), theme, kind),
+          failThemeSave(state, describeError(error), theme),
         );
       });
   };
@@ -1366,27 +1355,19 @@ export function SettingsPage(props: SettingsPageProps) {
             registry={props.registry}
             appearanceState={appearanceState()}
             currentTheme={currentTheme()}
-            systemScheme={resolvedSystemScheme()}
-            environmentName={activeEnvironment()?.displayName ?? null}
-            scopedProjectTitle={scopedProject()?.title ?? null}
             notifications={notifications}
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}
             onControlRef={registerControlRef}
             onSelectTheme={(mode) => {
               if (shouldCommitThemeSelection(appearanceState(), mode)) {
-                commitTheme(mode, "apply");
+                commitTheme(mode);
               }
             }}
-            onUndoTheme={() => {
-              const undo = appearanceState().undoTheme;
-              if (undo !== null) commitTheme(undo, "undo");
-            }}
-            onResetTheme={() => commitTheme("system", "reset")}
             onRetryTheme={() => {
-              const state = appearanceState();
-              if (state.failedTheme !== null && state.failedKind !== null) {
-                commitTheme(state.failedTheme, state.failedKind);
+              const failedTheme = appearanceState().failedTheme;
+              if (failedTheme !== null) {
+                commitTheme(failedTheme);
               }
             }}
             onRegisterThemeFocus={(handle) => {

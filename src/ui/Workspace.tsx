@@ -117,6 +117,7 @@ import {
   resolveEffectiveViewportWidth,
   resolveEscapeOverlayAction,
   resolvePanelAnimation,
+  resolveSettingsToggleAction,
   restoreWorkspaceFocus,
   RIGHT_PANEL_DEFAULT_WIDTH,
   RIGHT_PANEL_MIN_WIDTH,
@@ -872,6 +873,11 @@ export function Workspace(props: WorkspaceProps) {
     settingsOpen.set(true);
   };
 
+  const toggleSettings = () => {
+    if (resolveSettingsToggleAction(settingsOpen()) === "close") closeSettings();
+    else openGeneralSettings();
+  };
+
   const openUpdatesSettings = () => {
     closeOverlaysForDialog();
     settingsInitialTarget.set("desktop-updates");
@@ -1140,7 +1146,7 @@ export function Workspace(props: WorkspaceProps) {
           openUpdatesSettings();
           void updater.checkForUpdates({ quiet: false });
         },
-        openSettings: () => openGeneralSettings(),
+        openSettings: toggleSettings,
         openPairing: () => openPairingDialog(),
         newThread: () => {
           void createNewThreadFromMenu();
@@ -1262,7 +1268,7 @@ export function Workspace(props: WorkspaceProps) {
         activeVimMode.activePane.set("right");
         return;
       case "openSettings":
-        openGeneralSettings();
+        toggleSettings();
         return;
       case "toggleSidebar":
         setSidebarOpen(!sidebarOpen());
@@ -1420,8 +1426,7 @@ export function Workspace(props: WorkspaceProps) {
         handled = true;
         break;
       case "settings.toggle":
-        if (settingsOpen()) closeSettings();
-        else openGeneralSettings();
+        toggleSettings();
         handled = true;
         break;
       case "sidebar.toggle":
@@ -1701,7 +1706,8 @@ export function Workspace(props: WorkspaceProps) {
       titleBar={rawTitleBar()}
       onOpenHome={() => registry.navigate({ page: "home", needsYouTopic: null })}
       onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
-      onOpenSettings={() => openGeneralSettings()}
+      onOpenSettings={toggleSettings}
+      settingsOpen={settingsOpen()}
       onOpenCommandPalette={openCommandPaletteDialog}
       onOpenServers={openServersOrPairing}
       activePage={activeMainPage()}
@@ -1777,7 +1783,8 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenPairing={openServersOrPairing}
                 onOpenCommandPalette={openCommandPaletteDialog}
-                onOpenSettings={openGeneralSettings}
+                onOpenSettings={toggleSettings}
+                settingsOpen={settingsOpen}
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
                 onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
@@ -2344,7 +2351,8 @@ export function Workspace(props: WorkspaceProps) {
               registry={registry}
               onOpenPairing={openServersOrPairing}
               onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenSettings={openGeneralSettings}
+              onOpenSettings={toggleSettings}
+              settingsOpen={settingsOpen}
               onOpenProjectSettings={openProjectSettings}
               activePage={activeMainPage}
               onOpenPage={(page) => {
