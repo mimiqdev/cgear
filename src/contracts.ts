@@ -20,6 +20,7 @@ export type SessionId = string;
 export type TopicId = string;
 export type TopicMemoryEntryId = string;
 export type TopicMemoryHistoryId = string;
+export type TopicMemoryCandidateId = string;
 export type TopicAskId = string;
 export type TopicAskGrantId = string;
 export type TerminalId = string;
@@ -1490,9 +1491,32 @@ export interface TopicShell {
   archivedAt?: IsoDateTime;
 }
 
+export type TopicMemoryCandidateStatus = "pending" | "confirmed" | "discarded";
+
+export interface TopicMemoryCandidate {
+  candidateId: TopicMemoryCandidateId;
+  topicId: TopicId;
+  sourceThreadId: ThreadId;
+  sourceMessageId: string;
+  slug: string;
+  kind: TopicMemoryKind;
+  content: string;
+  projectId?: ProjectId;
+  sourceAnchors?: TopicMemorySourceAnchor[];
+  existingEntryId?: TopicMemoryEntryId;
+  expectedRevision?: number;
+  existingContent?: string;
+  existingKind?: TopicMemoryKind;
+  existingLocked?: boolean;
+  status: TopicMemoryCandidateStatus;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
 export interface TopicDetail {
   topic: TopicShell;
   memoryEntries: TopicMemoryEntry[];
+  memoryCandidates?: TopicMemoryCandidate[];
 }
 
 export type TopicAskGrantScope = "once" | "always";
@@ -2381,6 +2405,33 @@ export type OrchestrationCommand =
       expectedRevision: number;
     }
   | {
+      type: "topicMemoryCandidatePropose";
+      commandId: CommandId;
+      candidateId: TopicMemoryCandidateId;
+      topicId: TopicId;
+      sourceThreadId: ThreadId;
+      sourceMessageId: TurnItemId;
+    }
+  | {
+      type: "topicMemoryCandidateConfirm";
+      commandId: CommandId;
+      topicId: TopicId;
+      candidateId: TopicMemoryCandidateId;
+      slug?: string;
+      kind?: TopicMemoryKind;
+      content?: string;
+      projectId?: ProjectId;
+      clearProjectId?: boolean;
+      locked?: boolean;
+      expectedRevision?: number;
+    }
+  | {
+      type: "topicMemoryCandidateDiscard";
+      commandId: CommandId;
+      topicId: TopicId;
+      candidateId: TopicMemoryCandidateId;
+    }
+  | {
       type: "topicAttachThread";
       commandId: CommandId;
       topicId: TopicId;
@@ -2579,6 +2630,11 @@ export type ShellStreamMessage =
       type: "topicUpserted";
       seq: number;
       topic: TopicShell;
+    }
+  | {
+      type: "topicMemoryCandidateUpdated";
+      seq: number;
+      candidate: TopicMemoryCandidate;
     }
   | {
       type: "attentionUpdated";

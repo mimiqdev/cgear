@@ -63,6 +63,7 @@ entity_id!(SessionId, "sess");
 entity_id!(TopicId, "topic");
 entity_id!(TopicMemoryEntryId, "tmem");
 entity_id!(TopicMemoryHistoryId, "tmemh");
+entity_id!(TopicMemoryCandidateId, "tmemc");
 entity_id!(TopicAskId, "tqa");
 entity_id!(TopicAskGrantId, "tqag");
 

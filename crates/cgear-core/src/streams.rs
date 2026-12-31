@@ -504,6 +504,7 @@ fn shell_msg_seq(msg: &ShellStreamMessage) -> u64 {
         | ShellStreamMessage::ThreadUpserted { seq, .. }
         | ShellStreamMessage::ThreadRemoved { seq, .. }
         | ShellStreamMessage::TopicUpserted { seq, .. }
+        | ShellStreamMessage::TopicMemoryCandidateUpdated { seq, .. }
         | ShellStreamMessage::AttentionUpdated { seq, .. }
         | ShellStreamMessage::Synchronized { seq } => *seq,
     }

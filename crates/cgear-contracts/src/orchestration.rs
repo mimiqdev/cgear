@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
-    SessionId, ThreadId, TopicAskGrantId, TopicAskId, TopicId, TopicMemoryEntryId,
-    TopicMemoryHistoryId, TurnItemId,
+    SessionId, ThreadId, TopicAskGrantId, TopicAskId, TopicId, TopicMemoryCandidateId,
+    TopicMemoryEntryId, TopicMemoryHistoryId, TurnItemId,
 };
 
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
@@ -1022,12 +1022,62 @@ pub struct TopicShell {
     pub archived_at: Option<IsoDateTime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicMemoryCandidateStatus {
+    #[default]
+    Pending,
+    Confirmed,
+    Discarded,
+}
+
+impl TopicMemoryCandidateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Discarded => "discarded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMemoryCandidate {
+    pub candidate_id: TopicMemoryCandidateId,
+    pub topic_id: TopicId,
+    pub source_thread_id: ThreadId,
+    pub source_message_id: String,
+    pub slug: String,
+    pub kind: TopicMemoryKind,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_anchors: Vec<TopicMemorySourceAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_entry_id: Option<TopicMemoryEntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_kind: Option<TopicMemoryKind>,
+    #[serde(default)]
+    pub existing_locked: bool,
+    pub status: TopicMemoryCandidateStatus,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicDetail {
     pub topic: TopicShell,
     #[serde(default)]
     pub memory_entries: Vec<TopicMemoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_candidates: Vec<TopicMemoryCandidate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2201,6 +2251,42 @@ pub enum OrchestrationCommand {
         expected_revision: u64,
     },
     #[serde(rename_all = "camelCase")]
+    TopicMemoryCandidatePropose {
+        command_id: CommandId,
+        candidate_id: TopicMemoryCandidateId,
+        topic_id: TopicId,
+        source_thread_id: ThreadId,
+        source_message_id: TurnItemId,
+    },
+    /// User-only confirmation writing a pending candidate into `topic_memory_entries`
+    /// with `author = User` and optimistic-lock enforcement.
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryCandidateConfirm {
+        command_id: CommandId,
+        topic_id: TopicId,
+        candidate_id: TopicMemoryCandidateId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<TopicMemoryKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        clear_project_id: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryCandidateDiscard {
+        command_id: CommandId,
+        topic_id: TopicId,
+        candidate_id: TopicMemoryCandidateId,
+    },
+    #[serde(rename_all = "camelCase")]
     TopicAttachThread {
         command_id: CommandId,
         topic_id: TopicId,
@@ -2293,6 +2379,9 @@ impl OrchestrationCommand {
             | Self::TopicMemoryUpsert { command_id, .. }
             | Self::TopicMemorySupersede { command_id, .. }
             | Self::TopicMemoryRestore { command_id, .. }
+            | Self::TopicMemoryCandidatePropose { command_id, .. }
+            | Self::TopicMemoryCandidateConfirm { command_id, .. }
+            | Self::TopicMemoryCandidateDiscard { command_id, .. }
             | Self::TopicAttachThread { command_id, .. }
             | Self::TopicDetachThread { command_id, .. }
             | Self::TopicLeadRolloverSession { command_id, .. }
@@ -2353,6 +2442,9 @@ impl OrchestrationCommand {
             Self::TopicMemoryUpsert { .. } => "topicMemoryUpsert",
             Self::TopicMemorySupersede { .. } => "topicMemorySupersede",
             Self::TopicMemoryRestore { .. } => "topicMemoryRestore",
+            Self::TopicMemoryCandidatePropose { .. } => "topicMemoryCandidatePropose",
+            Self::TopicMemoryCandidateConfirm { .. } => "topicMemoryCandidateConfirm",
+            Self::TopicMemoryCandidateDiscard { .. } => "topicMemoryCandidateDiscard",
             Self::TopicAttachThread { .. } => "topicAttachThread",
             Self::TopicDetachThread { .. } => "topicDetachThread",
             Self::TopicLeadRolloverSession { .. } => "topicLeadRolloverSession",
@@ -2402,6 +2494,11 @@ pub enum OrchestrationEvent {
         topic_revision: u64,
         entry: TopicMemoryEntry,
         history: TopicMemoryHistoryRecord,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryCandidateChanged {
+        topic_id: TopicId,
+        candidate: TopicMemoryCandidate,
     },
     #[serde(rename_all = "camelCase")]
     TopicThreadAttachmentChanged {
@@ -2622,6 +2719,11 @@ pub enum ShellStreamMessage {
     ThreadRemoved { seq: u64, thread_id: ThreadId },
     #[serde(rename_all = "camelCase")]
     TopicUpserted { seq: u64, topic: TopicShell },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryCandidateUpdated {
+        seq: u64,
+        candidate: TopicMemoryCandidate,
+    },
     #[serde(rename_all = "camelCase")]
     AttentionUpdated {
         seq: u64,

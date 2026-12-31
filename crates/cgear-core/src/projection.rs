@@ -11,7 +11,8 @@ use cgear_contracts::{
     RuntimeRequest, SessionId, ThreadContextPolicy, ThreadGroup, ThreadHandoffRecord, ThreadId,
     ThreadIssueLink, ThreadItemsPage, ThreadLineage, ThreadPullRequestLink, ThreadPullRequestWatch,
     ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus, TokenUsage, TopicDetail,
-    TopicId, TopicMemoryAuthor, TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction,
+    TopicId, TopicMemoryAuthor, TopicMemoryCandidate, TopicMemoryCandidateId,
+    TopicMemoryCandidateStatus, TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction,
     TopicMemoryHistoryId, TopicMemoryHistoryRecord, TopicMemoryKind, TopicMemorySourceAnchor,
     TopicMemoryStatus, TopicProjectBinding, TopicShell, TopicStatus, TopicUnknownUsageCounts,
     TopicUsageSummaryResponse, TurnItem, TurnItemId, UsageDailyBucket, UsageModelBucket,
@@ -3323,6 +3324,9 @@ impl ProjectionStore {
                 Self::upsert_topic_memory_entry(tx, entry)?;
                 Self::insert_topic_memory_history(tx, history)?;
             }
+            OrchestrationEvent::TopicMemoryCandidateChanged { candidate, .. } => {
+                Self::upsert_topic_memory_candidate(tx, candidate)?;
+            }
             OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
                 Self::upsert_thread(tx, thread)?;
             }
@@ -3617,9 +3621,11 @@ impl ProjectionStore {
             return Ok(None);
         };
         let memory_entries = Self::list_topic_memory_entries(conn, topic_id, true)?;
+        let memory_candidates = Self::list_topic_memory_candidates(conn, topic_id, true)?;
         Ok(Some(TopicDetail {
             topic,
             memory_entries,
+            memory_candidates,
         }))
     }
 
@@ -3909,6 +3915,101 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    pub fn list_topic_memory_candidates(
+        conn: &Connection,
+        topic_id: &TopicId,
+        pending_only: bool,
+    ) -> Result<Vec<TopicMemoryCandidate>> {
+        let sql = if pending_only {
+            "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
+                    project_id, source_anchors_json, existing_entry_id, expected_revision,
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+             FROM topic_memory_candidates
+             WHERE topic_id = ?1 AND status = 'pending'
+             ORDER BY created_at DESC"
+        } else {
+            "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
+                    project_id, source_anchors_json, existing_entry_id, expected_revision,
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+             FROM topic_memory_candidates
+             WHERE topic_id = ?1
+             ORDER BY created_at DESC"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([topic_id.as_str()], map_topic_memory_candidate_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_topic_memory_candidate(
+        conn: &Connection,
+        candidate_id: &TopicMemoryCandidateId,
+    ) -> Result<Option<TopicMemoryCandidate>> {
+        query_row_cached(
+            conn,
+            "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
+                    project_id, source_anchors_json, existing_entry_id, expected_revision,
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+             FROM topic_memory_candidates
+             WHERE candidate_id = ?1",
+            [candidate_id.as_str()],
+            map_topic_memory_candidate_row,
+        )
+        .optional()
+        .context("failed to query topic memory candidate")
+    }
+
+    pub fn upsert_topic_memory_candidate(
+        tx: &Transaction<'_>,
+        candidate: &TopicMemoryCandidate,
+    ) -> Result<()> {
+        let anchors_json = serde_json::to_string(&candidate.source_anchors)?;
+        execute_cached(
+            tx,
+            "INSERT INTO topic_memory_candidates (
+                candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
+                project_id, source_anchors_json, existing_entry_id, expected_revision,
+                existing_content, existing_kind, existing_locked, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(candidate_id) DO UPDATE SET
+                slug = excluded.slug,
+                kind = excluded.kind,
+                content = excluded.content,
+                project_id = excluded.project_id,
+                source_anchors_json = excluded.source_anchors_json,
+                existing_entry_id = excluded.existing_entry_id,
+                expected_revision = excluded.expected_revision,
+                existing_content = excluded.existing_content,
+                existing_kind = excluded.existing_kind,
+                existing_locked = excluded.existing_locked,
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![
+                candidate.candidate_id.as_str(),
+                candidate.topic_id.as_str(),
+                candidate.source_thread_id.as_str(),
+                candidate.source_message_id,
+                candidate.slug,
+                candidate.kind.as_str(),
+                candidate.content,
+                candidate.project_id.as_ref().map(ProjectId::as_str),
+                anchors_json,
+                candidate.existing_entry_id.as_ref().map(TopicMemoryEntryId::as_str),
+                candidate.expected_revision.map(|r| r as i64),
+                candidate.existing_content,
+                candidate.existing_kind.map(TopicMemoryKind::as_str),
+                if candidate.existing_locked { 1i64 } else { 0i64 },
+                candidate.status.as_str(),
+                candidate.created_at.as_str(),
+                candidate.updated_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn read_replay_stats(
         conn: &Connection,
         after_seq: u64,
@@ -3935,7 +4036,7 @@ impl ProjectionStore {
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
                  FROM events
                  WHERE sequence > ?1 AND sequence <= ?2
-                   AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged')",
+                   AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged', 'topicMemoryCandidateChanged')",
                 params![after_seq as i64, through_seq as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
@@ -3964,7 +4065,7 @@ impl ProjectionStore {
             "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
              FROM events
              WHERE sequence > ?1 AND sequence <= ?2
-               AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged')
+               AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged', 'topicMemoryCandidateChanged')
              ORDER BY sequence ASC",
         )?;
         let rows = stmt.query_map(
@@ -5483,6 +5584,43 @@ fn map_topic_memory_history_row(
     })
 }
 
+fn map_topic_memory_candidate_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TopicMemoryCandidate> {
+    let kind: TopicMemoryKind =
+        enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+    let anchors_json: String = row.get(8)?;
+    let source_anchors: Vec<TopicMemorySourceAnchor> = serde_json::from_str(&anchors_json)
+        .map_err(|e| from_sql_err(e.into()))?;
+    let existing_kind_raw: Option<String> = row.get(12)?;
+    let existing_kind: Option<TopicMemoryKind> = existing_kind_raw
+        .as_deref()
+        .map(enum_from_str)
+        .transpose()
+        .map_err(from_sql_err)?;
+    let status: TopicMemoryCandidateStatus =
+        enum_from_str(&row.get::<_, String>(14)?).map_err(from_sql_err)?;
+    Ok(TopicMemoryCandidate {
+        candidate_id: TopicMemoryCandidateId::new(row.get::<_, String>(0)?),
+        topic_id: TopicId::new(row.get::<_, String>(1)?),
+        source_thread_id: ThreadId::new(row.get::<_, String>(2)?),
+        source_message_id: row.get(3)?,
+        slug: row.get(4)?,
+        kind,
+        content: row.get(6)?,
+        project_id: row.get::<_, Option<String>>(7)?.map(ProjectId::new),
+        source_anchors,
+        existing_entry_id: row.get::<_, Option<String>>(9)?.map(TopicMemoryEntryId::new),
+        expected_revision: row.get::<_, Option<i64>>(10)?.map(|r| r.max(1) as u64),
+        existing_content: row.get(11)?,
+        existing_kind,
+        existing_locked: row.get::<_, i64>(13)? != 0,
+        status,
+        created_at: IsoDateTime::new(row.get::<_, String>(15)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(16)?),
+    })
+}
+
 fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let created_by: Actor =
         enum_from_str(&row.get::<_, String>(3)?).map_err(from_sql_err)?;
@@ -6215,6 +6353,7 @@ pub fn orchestration_event_type(event: &OrchestrationEvent) -> &'static str {
         OrchestrationEvent::TopicProjectLinked { .. } => "topicProjectLinked",
         OrchestrationEvent::TopicProjectUnlinked { .. } => "topicProjectUnlinked",
         OrchestrationEvent::TopicMemoryChanged { .. } => "topicMemoryChanged",
+        OrchestrationEvent::TopicMemoryCandidateChanged { .. } => "topicMemoryCandidateChanged",
         OrchestrationEvent::TopicThreadAttachmentChanged { .. } => "topicThreadAttachmentChanged",
         OrchestrationEvent::DelegationContextUpdated { .. } => "delegationContextUpdated",
     }
@@ -6270,6 +6409,12 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
             Some(cgear_contracts::ShellStreamMessage::TopicUpserted {
                 seq,
                 topic: topic.clone(),
+            })
+        }
+        OrchestrationEvent::TopicMemoryCandidateChanged { candidate, .. } => {
+            Some(cgear_contracts::ShellStreamMessage::TopicMemoryCandidateUpdated {
+                seq,
+                candidate: candidate.clone(),
             })
         }
         _ => None,
@@ -6517,6 +6662,7 @@ pub fn thread_message_from_event(
         | OrchestrationEvent::TopicProjectLinked { .. }
         | OrchestrationEvent::TopicProjectUnlinked { .. }
         | OrchestrationEvent::TopicMemoryChanged { .. }
+        | OrchestrationEvent::TopicMemoryCandidateChanged { .. }
         | OrchestrationEvent::TopicThreadAttachmentChanged { .. } => None,
     }
 }

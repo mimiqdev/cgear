@@ -104,6 +104,7 @@ import { openExternalUrl } from "./externalUrl";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
+import { resolveProposeTopicMemoryTopicId } from "./topicMemoryCandidateLogic";
 import {
   FileQuickPreviewDialog,
   type FileQuickPreviewTarget,
@@ -113,6 +114,7 @@ import { HoverBaseButton, UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
+  dispatchChecked,
   formatBytes,
   formatClock,
   formatPayload,
@@ -880,6 +882,45 @@ export function Timeline(props: TimelineProps) {
       topicByLeadThread: activeTopic(),
     }),
   );
+  const topicByParentLeadThread = computed(() => {
+    const parentId = thread()?.lineage.parentThreadId;
+    const currentStore = store();
+    if (!parentId || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(parentId);
+  });
+  const proposeTopicMemoryTopicId = computed(() =>
+    resolveProposeTopicMemoryTopicId({
+      readOnly: readOnly(),
+      thread: thread(),
+      topicByLeadThread: activeTopic(),
+      topicByParentLeadThread: topicByParentLeadThread(),
+      delegationContexts: detail()?.delegationContexts,
+    }),
+  );
+  const proposingMemoryItemId = signal<TurnItemId | null>(null);
+  const proposeTopicMemory = async (item: AssistantMessageItem) => {
+    const envId = actionEnvironmentId();
+    const tid = targetThreadId();
+    const topicId = proposeTopicMemoryTopicId();
+    if (envId === null || tid === null || topicId === null) return;
+    if (proposingMemoryItemId() !== null) return;
+    proposingMemoryItemId.set(item.id);
+    try {
+      const candidateId = `tmemc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await dispatchChecked(props.registry, envId, {
+        type: "topicMemoryCandidatePropose",
+        candidateId,
+        topicId,
+        sourceThreadId: tid,
+        sourceMessageId: item.id,
+      });
+      toast.success("Topic Memory candidate created — review in Topic Overview → Memory");
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      proposingMemoryItemId.set(null);
+    }
+  };
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: thread(),
@@ -3184,6 +3225,9 @@ export function Timeline(props: TimelineProps) {
                           delegationContextsByRun={delegationContextsByRun}
                           showFork={canForkItem(item())}
                           forking={item().runId !== null && forkingRunId() === item().runId}
+                          canProposeTopicMemory={() => proposeTopicMemoryTopicId() !== null}
+                          proposingTopicMemoryItemId={proposingMemoryItemId}
+                          onProposeTopicMemory={(msg) => void proposeTopicMemory(msg)}
                           isSynchronized={threadSynchronized}
                           consumeEntranceAnimation={consumeEntranceAnimation}
                           onFork={() => {
@@ -3734,6 +3778,9 @@ function NonWorkTimelineItem(props: {
   delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
   forking: boolean;
+  canProposeTopicMemory: Accessor<boolean>;
+  proposingTopicMemoryItemId: Accessor<TurnItemId | null>;
+  onProposeTopicMemory: (item: AssistantMessageItem) => void;
   isSynchronized: Accessor<boolean>;
   consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   onFork: () => void;
@@ -3817,6 +3864,11 @@ function NonWorkTimelineItem(props: {
           onPreviewMarkdownImage={props.onPreviewMarkdownImage}
           showFork={props.showFork}
           forking={props.forking}
+          canProposeTopicMemory={props.canProposeTopicMemory}
+          proposingTopicMemory={
+            () => props.proposingTopicMemoryItemId() === props.item().id
+          }
+          onProposeTopicMemory={props.onProposeTopicMemory}
           onFork={props.onFork}
         />
       </If>
@@ -4340,6 +4392,9 @@ function AssistantMessageRow(props: {
   onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
   showFork: boolean;
   forking: boolean;
+  canProposeTopicMemory: Accessor<boolean>;
+  proposingTopicMemory: Accessor<boolean>;
+  onProposeTopicMemory: (item: AssistantMessageItem) => void;
   onFork: () => void;
 }) {
   const targetText = computed(() => props.item().text);
@@ -4735,6 +4790,24 @@ function AssistantMessageRow(props: {
                   }
                 >
                   <TooltipContent text="Quote response" />
+                </Tooltip>
+              </If>
+              <If when={props.canProposeTopicMemory() && props.item().text.trim() !== ""}>
+                <Tooltip
+                  side="top"
+                  delayDuration={400}
+                  trigger={
+                    <UiIconButton
+                      icon="bookmark"
+                      size="xs"
+                      accessibilityLabel="Propose Topic Memory"
+                      disabled={props.proposingTopicMemory()}
+                      onPress={() => props.onProposeTopicMemory(props.item())}
+                      testID={`propose-memory-${props.item().id}`}
+                    />
+                  }
+                >
+                  <TooltipContent text="Propose Topic Memory" />
                 </Tooltip>
               </If>
               <If when={props.showFork}>
