@@ -105,13 +105,12 @@ fn nested_repo_stamps_valid(stamps: &[(PathBuf, Option<NestedRepoDirStamp>)]) ->
 
 /// Discover nested Git repositories inside `root_path` (excluding `root_path` itself).
 /// Returns `(canonical_repo_path, posix_relative_path)` sorted by `relative_path`.
-/// Respects `.gitignore` / `.git/info/exclude` rules and caches results per canonical root
-/// validated by directory/ignore-file metadata stamps.
+/// Does not apply parent `.gitignore` or `.git/info/exclude` rules so independent nested
+/// checkouts remain covered by checkpoints, diffs, evidence checks, and rollback.
+/// Caches results per canonical root validated by directory metadata stamps.
 pub fn discover_nested_git_repositories(
     root_path: impl AsRef<Path>,
 ) -> Result<Vec<(PathBuf, String)>> {
-    use crate::filesystem::{IgnoreLayer, IgnoreLayerKind, decide_ignored, read_ignore_rules};
-
     let root = fs::canonicalize(root_path.as_ref())?;
     if let Ok(mut cache) = nested_repos_cache().lock()
         && let Some(entry) = cache.get_mut(&root)
@@ -128,29 +127,10 @@ pub fn discover_nested_git_repositories(
     let mut found = Vec::new();
     let mut stamps: Vec<(PathBuf, Option<NestedRepoDirStamp>)> = Vec::new();
     let mut track_stamps = true;
-    let mut layers = Vec::new();
-
-    if let fast_refs::FastLookup::Value(Some(layout)) = fast_refs::discover_layout(&root) {
-        let exclude = layout.common_dir.join("info").join("exclude");
-        if track_stamps && stamps.len() < MAX_NESTED_REPO_STAT_DIRS {
-            stamps.push((exclude.clone(), dir_stamp(&exclude)));
-        }
-        if let Some(rules) = read_ignore_rules(&exclude)
-            && !rules.is_empty()
-        {
-            layers.push(IgnoreLayer::new(
-                String::new(),
-                IgnoreLayerKind::GitInfoExclude,
-                rules,
-            ));
-        }
-    }
 
     fn walk(
         dir: &Path,
         rel: &str,
-        depth: usize,
-        layers: &mut Vec<IgnoreLayer>,
         found: &mut Vec<(PathBuf, String)>,
         stamps: &mut Vec<(PathBuf, Option<NestedRepoDirStamp>)>,
         track_stamps: &mut bool,
@@ -164,68 +144,35 @@ pub fn discover_nested_git_repositories(
         }
         let entries = fs::read_dir(dir)
             .with_context(|| format!("scan repositories in {}", dir.display()))?;
-        let mut subdirs = Vec::new();
-        let mut has_gitignore = false;
         for entry in entries {
             let entry = entry?;
-            let fname = entry.file_name();
-            if fname == ".gitignore" {
-                has_gitignore = true;
-                continue;
-            }
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let name = fname
+            let name = entry
+                .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 directory under {}", dir.display()))?;
             if NESTED_REPO_SKIP_NAMES.contains(&name.as_str()) {
                 continue;
             }
-            subdirs.push(name);
-        }
-        let layer_count = layers.len();
-        if has_gitignore {
-            let gitignore_path = dir.join(".gitignore");
-            if *track_stamps {
-                if stamps.len() < MAX_NESTED_REPO_STAT_DIRS {
-                    stamps.push((gitignore_path.clone(), dir_stamp(&gitignore_path)));
-                } else {
-                    *track_stamps = false;
-                }
-            }
-            if let Some(rules) = read_ignore_rules(&gitignore_path)
-                && !rules.is_empty()
-            {
-                layers.push(IgnoreLayer::new(
-                    rel.to_owned(),
-                    IgnoreLayerKind::GitIgnore,
-                    rules,
-                ));
-            }
-        }
-        for name in subdirs {
+            let path = entry.path();
             let child_rel = if rel.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{rel}/{name}")
             };
-            if decide_ignored(&child_rel, true, layers) {
-                continue;
-            }
-            let path = dir.join(&name);
             if path.join(".git").try_exists()? {
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
                 found.push((canonical, child_rel));
             } else {
-                walk(&path, &child_rel, depth + 1, layers, found, stamps, track_stamps)?;
+                walk(&path, &child_rel, found, stamps, track_stamps)?;
             }
         }
-        layers.truncate(layer_count);
         Ok(())
     }
 
-    walk(&root, "", 0, &mut layers, &mut found, &mut stamps, &mut track_stamps)?;
+    walk(&root, "", &mut found, &mut stamps, &mut track_stamps)?;
     found.sort_by(|a, b| a.1.cmp(&b.1));
 
     if track_stamps
@@ -606,6 +553,10 @@ pub fn capture_checkpoint(
     Ok((git_ref, snapshots[0].1.clone()))
 }
 
+fn is_present_object_type(line: &str) -> bool {
+    matches!(line, "blob" | "tree" | "commit" | "tag")
+}
+
 fn batch_check_objects(repo: &Path, specs: &[String]) -> Vec<bool> {
     if specs.is_empty() {
         return Vec::new();
@@ -637,13 +588,14 @@ fn batch_check_objects(repo: &Path, specs: &[String]) -> Vec<bool> {
     };
     let stdout_bytes = std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
-            let _ = stdin.write_all(stdin_buf.as_bytes());
+            let write_res = stdin.write_all(stdin_buf.as_bytes());
             drop(stdin);
+            write_res
         });
         let mut buf = Vec::new();
         let read_ok = stdout_pipe.read_to_end(&mut buf).is_ok();
-        let _ = writer.join();
-        read_ok.then_some(buf)
+        let write_ok = matches!(writer.join(), Ok(Ok(())));
+        (read_ok && write_ok).then_some(buf)
     });
     let Ok(status) = child.wait() else {
         return vec![false; specs.len()];
@@ -658,7 +610,7 @@ fn batch_check_objects(repo: &Path, specs: &[String]) -> Vec<bool> {
     let mut results: Vec<bool> = stdout
         .lines()
         .take(specs.len())
-        .map(|line| !line.is_empty() && !line.ends_with(" missing"))
+        .map(is_present_object_type)
         .collect();
     results.resize(specs.len(), false);
     results
@@ -1802,28 +1754,46 @@ mod tests {
     }
 
     #[test]
-    fn nested_repo_discovery_respects_gitignore_and_refreshes_on_change() {
+    fn nested_repo_discovery_includes_gitignored_dirs_and_refreshes_on_change() {
         let root =
             std::env::temp_dir().join(format!("cgear-nested-discover-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("ignored_dir/sub")).unwrap();
         fs::create_dir_all(root.join("active")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         git_ok(&root, &["init", "-b", "main"]);
         fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
         git_ok(&root.join("ignored_dir/sub"), &["init", "-b", "main"]);
         git_ok(&root.join("active"), &["init", "-b", "main"]);
+        git_ok(&root.join("node_modules/pkg"), &["init", "-b", "main"]);
 
         let found = discover_nested_git_repositories(&root).unwrap();
         let rels: Vec<_> = found.iter().map(|(_, r)| r.as_str()).collect();
-        assert_eq!(rels, vec!["active"]);
+        assert_eq!(rels, vec!["active", "ignored_dir/sub"]);
 
-        // Adding another non-ignored nested repo must be observed immediately (stat invalidates cache).
+        // Adding another nested repo must be observed immediately (stat invalidates cache).
         std::thread::sleep(std::time::Duration::from_millis(10));
         fs::create_dir_all(root.join("second")).unwrap();
         git_ok(&root.join("second"), &["init", "-b", "main"]);
         let found2 = discover_nested_git_repositories(&root).unwrap();
         let rels2: Vec<_> = found2.iter().map(|(_, r)| r.as_str()).collect();
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(rels2, vec!["active", "second"]);
+        assert_eq!(rels2, vec!["active", "ignored_dir/sub", "second"]);
+    }
+
+    #[test]
+    fn present_object_type_accepts_only_valid_git_types() {
+        for ty in ["blob", "tree", "commit", "tag"] {
+            assert!(is_present_object_type(ty), "expected {ty} to be accepted");
+        }
+        for bad in [
+            "",
+            "deadbeef missing",
+            "deadbeef ambiguous",
+            "fatal: bad object",
+            "blob ",
+        ] {
+            assert!(!is_present_object_type(bad), "expected {bad:?} to be rejected");
+        }
     }
 
     #[test]

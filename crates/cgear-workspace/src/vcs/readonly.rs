@@ -176,34 +176,42 @@ fn resolve_subdir_prefix(root: &Path) -> Result<Option<String>> {
     }
 }
 
+fn fast_resolve_commit_oid(
+    snap: &fast_refs::RepoSnapshot,
+    clean: &str,
+) -> fast_refs::FastLookup<Option<String>> {
+    if clean == "HEAD" {
+        return match snap.read_head() {
+            fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { oid, .. }) => {
+                fast_refs::FastLookup::Value(oid)
+            }
+            _ => fast_refs::FastLookup::Fallback,
+        };
+    }
+    if clean.starts_with("refs/heads/") || clean.starts_with("refs/remotes/") {
+        return snap.resolve_ref_oid(clean);
+    }
+    // Git rev-parse resolves `refs/tags/<name>` ahead of `refs/heads/<name>`.
+    // Delegate to `git` whenever a tag shares the short name (or tag lookup falls back).
+    let tag_cand = format!("refs/tags/{clean}");
+    if !matches!(snap.ref_exists(&tag_cand), fast_refs::FastLookup::Value(false)) {
+        return fast_refs::FastLookup::Fallback;
+    }
+    let head_cand = format!("refs/heads/{clean}");
+    let remote_cand = format!("refs/remotes/{clean}");
+    match snap.resolve_ref_oid(&head_cand) {
+        fast_refs::FastLookup::Value(Some(oid)) => fast_refs::FastLookup::Value(Some(oid)),
+        fast_refs::FastLookup::Value(None) => snap.resolve_ref_oid(&remote_cand),
+        fast_refs::FastLookup::Fallback => fast_refs::FastLookup::Fallback,
+    }
+}
+
 fn resolve_verified_commit_sha(root: &Path, raw_ref: &str, label: &str) -> Result<(String, String)> {
     let clean = validate_readonly_git_ref(raw_ref, label)?;
-    if let fast_refs::FastLookup::Value(Some(snap)) = fast_refs::read_repo_snapshot(root) {
-        let fast_oid = if clean == "HEAD" {
-            match snap.read_head() {
-                fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { oid, .. }) => oid,
-                _ => None,
-            }
-        } else {
-            let mut candidates = vec![
-                format!("refs/heads/{clean}"),
-                format!("refs/remotes/{clean}"),
-            ];
-            if clean.starts_with("refs/heads/") || clean.starts_with("refs/remotes/") {
-                candidates.push(clean.clone());
-            }
-            let mut found = None;
-            for cand in candidates {
-                if let fast_refs::FastLookup::Value(Some(oid)) = snap.resolve_ref_oid(&cand) {
-                    found = Some(oid);
-                    break;
-                }
-            }
-            found
-        };
-        if let Some(sha) = fast_oid {
-            return Ok((clean, sha));
-        }
+    if let fast_refs::FastLookup::Value(Some(snap)) = fast_refs::read_repo_snapshot(root)
+        && let fast_refs::FastLookup::Value(Some(sha)) = fast_resolve_commit_oid(&snap, &clean)
+    {
+        return Ok((clean, sha));
     }
     let spec = format!("{clean}^{{commit}}");
     let output = run_git_output(root, &["rev-parse", "--verify", "--quiet", &spec])?;
@@ -846,5 +854,43 @@ mod tests {
         .unwrap();
         assert_eq!(log.commits.len(), 1);
         assert_eq!(log.commits[0].subject, "initial monorepo commit");
+    }
+
+    #[test]
+    fn ambiguous_branch_and_tag_short_name_falls_back_to_git_precedence() {
+        let repo = TempRepo::new();
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "user.name", "Test"]);
+        fs::write(repo.path().join("f.txt"), "v1\n").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "tagged commit"]);
+        let tag_sha = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["tag", "shared-ref"]);
+
+        repo.git(&["checkout", "-b", "shared-ref"]);
+        fs::write(repo.path().join("f.txt"), "v2\n").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "branch commit"]);
+        let branch_sha = repo.git(&["rev-parse", "HEAD"]);
+        assert_ne!(tag_sha, branch_sha);
+
+        let fast_refs::FastLookup::Value(Some(snap)) = fast_refs::read_repo_snapshot(repo.path())
+        else {
+            panic!("expected readable repo snapshot");
+        };
+        assert!(matches!(
+            fast_resolve_commit_oid(&snap, "shared-ref"),
+            fast_refs::FastLookup::Fallback
+        ));
+        assert!(matches!(
+            fast_resolve_commit_oid(&snap, "main"),
+            fast_refs::FastLookup::Value(Some(ref oid)) if oid == &tag_sha
+        ));
+
+        let (resolved_name, resolved_sha) =
+            resolve_verified_commit_sha(repo.path(), "shared-ref", "ref").unwrap();
+        assert_eq!(resolved_name, "shared-ref");
+        assert_eq!(resolved_sha, tag_sha);
     }
 }
