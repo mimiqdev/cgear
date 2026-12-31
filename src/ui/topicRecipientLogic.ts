@@ -27,7 +27,7 @@ export interface TopicRecipientWorkerOption {
 }
 
 export interface ResolveTopicRecipientsInput {
-  readonly topic: Pick<TopicShell, "leadThreadId"> | null;
+  readonly topic: Pick<TopicShell, "leadThreadId" | "projects"> | null;
   readonly threads: readonly ThreadShell[];
   readonly delegatedTasks: readonly DelegatedTaskRecord[];
 }
@@ -84,6 +84,7 @@ export function resolveEligibleTopicWorkers(
   const topic = input.topic;
   if (topic === null) return [];
 
+  const boundProjectIds = new Set((topic.projects ?? []).map((b) => b.projectId));
   const latestByChild = latestTasksByChildId(input.delegatedTasks);
   const candidates: Array<{ createdAt: string; option: TopicRecipientWorkerOption }> = [];
 
@@ -95,6 +96,7 @@ export function resolveEligibleTopicWorkers(
     if (thread.archivedAt !== null) continue;
     if (thread.settledAt !== undefined) continue;
     if (isHandoffLocked(thread)) continue;
+    if (thread.projectId !== null && !boundProjectIds.has(thread.projectId)) continue;
 
     const latestTask = latestByChild.get(thread.id);
     if (latestTask?.reviewTarget !== undefined) continue;
@@ -170,6 +172,7 @@ export function resolveTopicRecipientPlaceholder(
 export function resolveTopicRecipientPrimaryLabel(
   recipient: TopicRecipient,
   workers: readonly TopicRecipientWorkerOption[],
+  targetAction: "send" | "steer" | "queue" = "send",
 ): string | null {
   if (recipient.kind === "lead") return null;
   if (recipient.kind === "all") {
@@ -178,5 +181,7 @@ export function resolveTopicRecipientPrimaryLabel(
   }
   const target = workers.find((worker) => worker.threadId === recipient.threadId);
   if (target === undefined) return null;
+  if (targetAction === "steer") return `Steer @${target.label} (Enter)`;
+  if (targetAction === "queue") return `Queue for @${target.label} (Enter)`;
   return `Send to @${target.label} (Enter)`;
 }

@@ -2,8 +2,11 @@ import { describe, expect, test } from "nsh/test";
 
 import type {
   DelegatedTaskRecord,
+  ProjectId,
   ThreadId,
   ThreadShell,
+  TopicId,
+  TopicProjectBinding,
 } from "../contracts";
 import {
   DEFAULT_TOPIC_RECIPIENT,
@@ -15,11 +18,23 @@ import {
 } from "./topicRecipientLogic";
 
 const LEAD_ID = "th_lead" as ThreadId;
+const BOUND_PROJECTS: TopicProjectBinding[] = [
+  {
+    topicId: "topic_1" as TopicId,
+    projectId: "proj_1" as ProjectId,
+    note: "main",
+    isPrimary: true,
+    addedAt: "2026-12-31T10:00:00.000Z",
+  },
+];
 
 function makeThread(overrides: Partial<ThreadShell> & { id: string }): ThreadShell {
   return {
     id: overrides.id as ThreadId,
-    projectId: "proj_1" as ThreadShell["projectId"],
+    projectId:
+      "projectId" in overrides
+        ? (overrides.projectId ?? null)
+        : ("proj_1" as ThreadShell["projectId"]),
     title: overrides.title ?? overrides.id,
     modelSelection: {
       instanceId: "pi" as ThreadShell["modelSelection"]["instanceId"],
@@ -172,7 +187,7 @@ describe("topicRecipientLogic", () => {
     ];
 
     const workers = resolveEligibleTopicWorkers({
-      topic: { leadThreadId: LEAD_ID },
+      topic: { leadThreadId: LEAD_ID, projects: BOUND_PROJECTS },
       threads,
       delegatedTasks,
     });
@@ -196,7 +211,7 @@ describe("topicRecipientLogic", () => {
 
   test("defaults to lead and normalizes stale recipients back to lead", () => {
     const workers = resolveEligibleTopicWorkers({
-      topic: { leadThreadId: LEAD_ID },
+      topic: { leadThreadId: LEAD_ID, projects: BOUND_PROJECTS },
       threads: [makeThread({ id: "th_w1", title: "Researcher" })],
       delegatedTasks: [makeTask({ childThreadId: "th_w1", role: "researcher" })],
     });
@@ -219,7 +234,7 @@ describe("topicRecipientLogic", () => {
 
   test("produces clear placeholders and send labels for all and specific worker targets", () => {
     const workers = resolveEligibleTopicWorkers({
-      topic: { leadThreadId: LEAD_ID },
+      topic: { leadThreadId: LEAD_ID, projects: BOUND_PROJECTS },
       threads: [
         makeThread({ id: "th_w1", createdAt: "2026-12-31T10:01:00.000Z" }),
         makeThread({ id: "th_w2", createdAt: "2026-12-31T10:02:00.000Z" }),
@@ -245,5 +260,41 @@ describe("topicRecipientLogic", () => {
     expect(
       resolveTopicRecipientPrimaryLabel({ kind: "worker", threadId: "th_w2" as ThreadId }, workers),
     ).toBe("Send to @frontend (Enter)");
+    expect(
+      resolveTopicRecipientPrimaryLabel(
+        { kind: "worker", threadId: "th_w2" as ThreadId },
+        workers,
+        "steer",
+      ),
+    ).toBe("Steer @frontend (Enter)");
+    expect(
+      resolveTopicRecipientPrimaryLabel(
+        { kind: "worker", threadId: "th_w2" as ThreadId },
+        workers,
+        "queue",
+      ),
+    ).toBe("Queue for @frontend (Enter)");
+  });
+
+  test("excludes workers whose project is no longer bound to the Topic", () => {
+    const threads: ThreadShell[] = [
+      makeThread({ id: "th_bound", projectId: "proj_1" as ProjectId }),
+      makeThread({ id: "th_unbound", projectId: "proj_removed" as ProjectId }),
+      makeThread({ id: "th_standalone", projectId: null }),
+    ];
+
+    const workers = resolveEligibleTopicWorkers({
+      topic: { leadThreadId: LEAD_ID, projects: BOUND_PROJECTS },
+      threads,
+      delegatedTasks: [],
+    });
+    expect(workers.map((w) => w.threadId)).toEqual(["th_bound", "th_standalone"]);
+
+    const noProjects = resolveEligibleTopicWorkers({
+      topic: { leadThreadId: LEAD_ID, projects: undefined },
+      threads,
+      delegatedTasks: [],
+    });
+    expect(noProjects.map((w) => w.threadId)).toEqual(["th_standalone"]);
   });
 });

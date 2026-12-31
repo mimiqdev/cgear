@@ -5,10 +5,20 @@ import type { ChatAttachment, EnvironmentId, ThreadDetail, ThreadId, ThreadShell
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { composerContextKey } from "./composerDraftState";
 import { createComposerSendController } from "./composerSendController";
+import type { TopicRecipient, TopicRecipientWorkerOption } from "./topicRecipientLogic";
 
 function setup(options: {
   running?: boolean;
   effectiveRunningMode?: "steer" | "queue";
+  runningSendMode?: "steer" | "queue";
+  supportsActiveSteering?: boolean;
+  extraThreads?: ThreadShell[];
+  providers?: Array<{
+    instanceId: string;
+    capabilities?: { turns?: { supportsActiveSteering?: boolean } };
+  }>;
+  topicRecipient?: TopicRecipient;
+  topicWorkers?: TopicRecipientWorkerOption[];
   dispatch?: (env: string, command: Record<string, unknown>) => Promise<void>;
   onSideChat?: (input: { prompt: string }) => Promise<boolean>;
 } = {}) {
@@ -48,7 +58,8 @@ function setup(options: {
   } as unknown as ThreadDetail);
 
   const store = {
-    providers: () => [],
+    providers: () => options.providers ?? [],
+    threads: () => [thread(), ...(options.extraThreads ?? [])],
     addOptimisticUserMessage: (_tid: string, runId: string) => {
       optimisticAdded.push(runId);
       return runId;
@@ -87,8 +98,11 @@ function setup(options: {
     pendingImages,
     composerAttachmentBlockReason: () => null,
     effortState: () => null,
-    supportsActiveSteering: () => true,
+    supportsActiveSteering: () => options.supportsActiveSteering ?? true,
     effectiveRunningMode: () => options.effectiveRunningMode ?? "steer",
+    getRunningSendMode: options.runningSendMode
+      ? () => options.runningSendMode!
+      : undefined,
     queueHeld: () => false,
     queuedCount: () => 0,
     canPromoteHeadQueued: () => false,
@@ -99,6 +113,8 @@ function setup(options: {
     getPendingTerminalContexts: () => [],
     getOnSideChat: () => options.onSideChat,
     getSideChatDisabledReason: () => null,
+    getTopicRecipient: options.topicRecipient ? () => options.topicRecipient! : undefined,
+    getTopicWorkers: options.topicWorkers ? () => options.topicWorkers! : undefined,
     clearComposer: (_clearAtt, target) => {
       clearCount += 1;
       if (target?.clearDraftText !== false) draft.set("");
@@ -191,5 +207,116 @@ describe("createComposerSendController", () => {
     const ok = s.ctrl.handleRedactSecrets(secrets, () => "[REDACTED]");
     expect(ok).toBe(true);
     expect(s.draft()).toBe("key=[REDACTED]");
+  });
+
+  test("unifies Enter and toolbar submit routing for busy and idle worker recipients", async () => {
+    const workerId = "th-worker-busy" as ThreadId;
+    const workerThread = {
+      id: workerId,
+      title: "Backend Worker",
+      projectId: "proj-1",
+      archivedAt: null,
+      status: "running",
+      activeRunId: "run-worker-active",
+      queueHeld: false,
+      runtimeMode: "approval-required",
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "default" },
+    } as unknown as ThreadShell;
+    const workerOption: TopicRecipientWorkerOption = {
+      threadId: workerId,
+      label: "backend",
+      fullTitle: "Backend Worker",
+      role: "backend",
+      status: "running",
+      providerId: "codex",
+      isRunning: true,
+    };
+
+    // Lead does NOT support steering, worker DOES support steering and user mode is steer.
+    const steerCase = setup({
+      running: false,
+      supportsActiveSteering: false,
+      effectiveRunningMode: "queue",
+      runningSendMode: "steer",
+      extraThreads: [workerThread],
+      providers: [
+        { instanceId: "codex", capabilities: { turns: { supportsActiveSteering: true } } },
+      ],
+      topicRecipient: { kind: "worker", threadId: workerId },
+      topicWorkers: [workerOption],
+    });
+    steerCase.draft.set("check edge case");
+    expect(steerCase.ctrl.targetRunning()).toBe(true);
+    expect(steerCase.ctrl.targetSupportsActiveSteering()).toBe(true);
+    expect(steerCase.ctrl.targetRunningMode()).toBe("steer");
+    expect(steerCase.ctrl.resolveSubmitAction()).toBe("steer");
+    expect(steerCase.ctrl.sendHint().primaryLabel).toBe("Steer @backend (Enter)");
+
+    // Both keyboard Enter and toolbar action route to runSteer on the busy worker.
+    steerCase.ctrl.submitFromKeyboard();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(steerCase.dispatched.length).toBe(1);
+    expect(steerCase.dispatched[0]?.type).toBe("runSteer");
+    expect(steerCase.dispatched[0]?.threadId).toBe(workerId);
+    expect(steerCase.dispatched[0]?.targetRunId).toBe("run-worker-active");
+    expect(steerCase.optimisticAdded.length).toBe(0);
+
+    // Steering a busy worker with attachments surfaces an error instead of silently queueing.
+    steerCase.draft.set("see file");
+    steerCase.attachments.set([{ id: "att-1", name: "x.txt", mimeType: "text/plain" }]);
+    steerCase.attachmentStatuses.set({ "att-1": { status: "ready", source: "uploaded" } });
+    await steerCase.ctrl.runAction("steer");
+    expect(steerCase.error()).toBe(
+      "Steering only sends text. Queue the message to include attachments.",
+    );
+    expect(steerCase.dispatched.length).toBe(1);
+
+    // Worker provider does NOT support steering even though Lead does -> falls back to queue.
+    const queueCase = setup({
+      running: true,
+      supportsActiveSteering: true,
+      effectiveRunningMode: "steer",
+      runningSendMode: "steer",
+      extraThreads: [workerThread],
+      providers: [
+        { instanceId: "codex", capabilities: { turns: { supportsActiveSteering: false } } },
+      ],
+      topicRecipient: { kind: "worker", threadId: workerId },
+      topicWorkers: [workerOption],
+    });
+    queueCase.draft.set("queued for worker");
+    expect(queueCase.ctrl.targetRunning()).toBe(true);
+    expect(queueCase.ctrl.targetSupportsActiveSteering()).toBe(false);
+    expect(queueCase.ctrl.targetRunningMode()).toBe("queue");
+    expect(queueCase.ctrl.resolveSubmitAction()).toBe("queue");
+    expect(queueCase.ctrl.sendHint().primaryLabel).toBe("Queue for @backend (Enter)");
+    queueCase.ctrl.submitFromKeyboard();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(queueCase.dispatched.length).toBe(1);
+    expect(queueCase.dispatched[0]?.type).toBe("runSendMessage");
+    expect(queueCase.dispatched[0]?.threadId).toBe(workerId);
+    expect(queueCase.dispatched[0]?.queueIfRunning).toBe(true);
+
+    // Idle worker while Lead is busy -> targetRunning is false and submits as send.
+    const idleWorkerId = "th-worker-idle" as ThreadId;
+    const idleWorkerThread = {
+      ...workerThread,
+      id: idleWorkerId,
+      status: "idle",
+      activeRunId: null,
+    } as unknown as ThreadShell;
+    const idleCase = setup({
+      running: true,
+      supportsActiveSteering: true,
+      effectiveRunningMode: "steer",
+      extraThreads: [idleWorkerThread],
+      topicRecipient: { kind: "worker", threadId: idleWorkerId },
+      topicWorkers: [{ ...workerOption, threadId: idleWorkerId, isRunning: false, status: "idle" }],
+    });
+    idleCase.draft.set("ping idle worker");
+    expect(idleCase.ctrl.targetRunning()).toBe(false);
+    expect(idleCase.ctrl.resolveSubmitAction()).toBe("send");
+    expect(idleCase.ctrl.sendHint().primaryLabel).toBe("Send to @backend (Enter)");
   });
 });

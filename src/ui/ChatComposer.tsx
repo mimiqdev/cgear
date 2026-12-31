@@ -429,6 +429,7 @@ export function ChatComposer(props: ChatComposerProps) {
     effortState,
     supportsActiveSteering: queueCtrl.supportsActiveSteering,
     effectiveRunningMode: queueCtrl.effectiveRunningMode,
+    getRunningSendMode: () => queueCtrl.runningSendMode(),
     queueHeld: queueCtrl.queueHeld,
     queuedCount: () => queueCtrl.queuedEntries().length,
     canPromoteHeadQueued: queueCtrl.canPromoteHeadQueued,
@@ -756,12 +757,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (nonce <= lastHandledSendNonce) return;
     lastHandledSendNonce = nonce;
     if (!sendCtrl.canSend()) return;
-    if (sendCtrl.running()) {
-      const mode = queueCtrl.effectiveRunningMode();
-      void sendCtrl.runAction(mode === "steer" ? "steer" : "queue");
-    } else {
-      void sendCtrl.runAction("send");
-    }
+    void sendCtrl.runAction(sendCtrl.resolveSubmitAction());
   });
 
   const rowBindings: ComposerRowBindings = {

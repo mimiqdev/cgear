@@ -5337,6 +5337,7 @@ impl Orchestrator {
                         if next_run.created_by == Actor::User
                             && let Some(ref topic) = topic_for_settled
                             && thread.id == topic.lead_thread_id
+                            && !take_topic_broadcast_lead_run(tx, &next_run.id)?
                         {
                             set_topic_auto_turns_used(tx, &topic.id, 0, &completed_at)?;
                         }
@@ -6628,6 +6629,7 @@ fn archive_single_thread(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run.id)?;
             ProjectionStore::upsert_run(tx, &run)?;
             topic_asks::settle_target_run_failed_tx(
                 tx,
@@ -6747,6 +6749,7 @@ fn delete_single_thread(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run.id)?;
             ProjectionStore::upsert_run(tx, &run)?;
             events.push(thread_event(
                 &thread_id,
@@ -10571,6 +10574,7 @@ fn build_command(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run_id)?;
             let mut events = vec![thread_event(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
@@ -13167,7 +13171,9 @@ fn build_command(
                                     &now,
                                     &mut commit.events,
                                 )?;
-                            } else if next_run.created_by == Actor::User {
+                            } else if next_run.created_by == Actor::User
+                                && !take_topic_broadcast_lead_run(tx, &next_run.id)?
+                            {
                                 set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
                             }
                         }
@@ -14330,6 +14336,7 @@ fn push_delegation_context_event(
 
 fn is_eligible_broadcast_worker(
     worker: &ThreadShell,
+    topic: &TopicShell,
     latest_task: Option<&DelegatedTaskRecord>,
 ) -> bool {
     if worker.side_chat
@@ -14337,6 +14344,13 @@ fn is_eligible_broadcast_worker(
         || worker.archived_at.is_some()
         || worker.settled_at.is_some()
         || check_handoff_mutation_lock(worker).is_some()
+    {
+        return false;
+    }
+    if worker
+        .project_id
+        .as_ref()
+        .is_some_and(|pid| !topic.projects.iter().any(|b| &b.project_id == pid))
     {
         return false;
     }
@@ -14459,7 +14473,7 @@ fn plan_topic_broadcast_message(
         let Some(worker) = ProjectionStore::get_thread_shell(tx, &wid)? else {
             continue;
         };
-        if !is_eligible_broadcast_worker(&worker, latest_tasks.get(&wid)) {
+        if !is_eligible_broadcast_worker(&worker, &topic, latest_tasks.get(&wid)) {
             continue;
         }
         workers.push(worker);
@@ -14608,12 +14622,15 @@ fn plan_topic_broadcast_message(
     push_target_delivery(
         tx,
         &mut lead,
-        lead_run_id,
+        lead_run_id.clone(),
         lead_has_active,
         max_mode,
         &mut events,
         &mut effects,
     )?;
+    if lead_has_active {
+        mark_topic_broadcast_lead_run(tx, &lead_run_id, &now)?;
+    }
     for mut worker in workers {
         let has_active = worker.active_run_id.is_some()
             && matches!(
@@ -14640,6 +14657,32 @@ fn plan_topic_broadcast_message(
         effects,
         notifications: Vec::new(),
     }))
+}
+
+fn topic_broadcast_lead_run_key(run_id: &RunId) -> String {
+    format!("topic_broadcast_lead_run:{run_id}")
+}
+
+fn mark_topic_broadcast_lead_run(
+    tx: &Transaction<'_>,
+    run_id: &RunId,
+    now: &IsoDateTime,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO environment_meta (key, value, updated_at)
+         VALUES (?1, '1', ?2)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        params![topic_broadcast_lead_run_key(run_id), now.as_str()],
+    )?;
+    Ok(())
+}
+
+fn take_topic_broadcast_lead_run(tx: &Transaction<'_>, run_id: &RunId) -> Result<bool> {
+    let deleted = tx.execute(
+        "DELETE FROM environment_meta WHERE key = ?1",
+        [topic_broadcast_lead_run_key(run_id)],
+    )?;
+    Ok(deleted > 0)
 }
 
 fn read_topic_auto_turns_used(tx: &Transaction<'_>, topic_id: &TopicId) -> Result<u64> {
@@ -14946,7 +14989,9 @@ fn promote_pending_human_run(
     let Some(prompt) = latest_user_prompt_for_run(tx, &thread.id, &run.id)? else {
         return Ok(false);
     };
-    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)? {
+    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)?
+        && !take_topic_broadcast_lead_run(tx, &run.id)?
+    {
         set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
     }
     let selection = queued_run_model_selection(thread, &run);
