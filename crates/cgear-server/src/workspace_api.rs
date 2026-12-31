@@ -2493,7 +2493,7 @@ pub(crate) async fn run_project_script(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let (write, location) = terminal_location(&state, &tid)?;
+    let (write, location) = terminal_location(&state, &tid).await?;
     let script = request.script;
     let scripts = project_scripts::load_project_scripts(&state, &tid).await?;
     if !scripts.scripts.contains(&script) {
@@ -2643,7 +2643,7 @@ pub(crate) async fn save_project_scripts(
     Ok(Json(next))
 }
 
-fn terminal_location(
+async fn terminal_location(
     state: &AppState,
     tid: &ThreadId,
 ) -> Result<(WorkspaceWrite, PtyLocation), ApiError> {
@@ -2671,6 +2671,19 @@ fn terminal_location(
     if cwd.is_empty() {
         return Err(ApiError::bad_request("Terminal workspace is unavailable."));
     }
+    if let Some(ws) = thread.workspace.as_ref()
+        && ws.mode == cgear_contracts::WorkspaceMode::Worktree
+        && ws.backend == cgear_contracts::WorkspaceBackendKind::Layerfs
+    {
+        let router = state.workspace_router.clone();
+        let ws_clone = ws.clone();
+        tokio::task::spawn_blocking(move || {
+            cgear_contracts::WorkspaceBackend::ensure_ready(router.as_ref(), &ws_clone)
+        })
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map_err(map_workspace_backend_err)?;
+    }
     Ok((write, PtyLocation {
         cwd: PathBuf::from(cwd),
         project_root: PathBuf::from(project_root),
@@ -2687,7 +2700,7 @@ pub(crate) async fn post_terminal_create(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, location) = terminal_location(&state, &tid)?;
+    let (write, location) = terminal_location(&state, &tid).await?;
     let pty = state.pty_manager.clone();
     let orchestrator = state.orchestrator.clone();
     let info = write.spawn(move || {
@@ -2745,7 +2758,7 @@ pub(crate) async fn post_terminal_restart(
     Query(expected): Query<TerminalGeneration>,
 ) -> ApiResult<TerminalSessionInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let (write, location) = terminal_location(&state, &ThreadId::new(thread_id.clone()))?;
+    let (write, location) = terminal_location(&state, &ThreadId::new(thread_id.clone())).await?;
     let id = owned_terminal_id(&state, thread_id, terminal_id)?;
     let pty = state.pty_manager.clone();
     let info = write.spawn(move || {

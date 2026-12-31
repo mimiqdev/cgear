@@ -139,7 +139,7 @@ pub struct LayerfsFileHistoryEntry {
     pub message: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "created_at", alias = "createdAt")]
     pub created_at: Option<String>,
 }
 
@@ -1033,10 +1033,10 @@ impl LayerfsBackend {
         }
 
         let caller = LayerfsCaller::Thread(thread_id.clone()).as_caller_string()?;
-        let (mount_dir, meta) =
+        let (mount_dir, mut meta) =
             self.fork_and_mount(&project_ref, "main", None, thread_id, "thread", &caller)?;
 
-        let git_result = (|| -> Result<(String, String), WorkspaceBackendError> {
+        let git_result = (|| -> Result<(String, String, String), WorkspaceBackendError> {
             sync_host_commit_into_mount(&canonical, &mount_dir, &base_commit, named_ref)?;
             // Host namespace is authoritative; `-B` handles stale refs left in the imported snapshot.
             let out = run_git_output(
@@ -1051,19 +1051,28 @@ impl LayerfsBackend {
                 )));
             }
             verify_checked_out_branch_and_head(&mount_dir, &branch, &base_commit)?;
-            Ok((branch, base_commit))
+            let commit_id = self.persist_prepared_checkout(
+                &meta.workspace_handle,
+                &mount_dir,
+                &caller,
+            )?;
+            Ok((branch, base_commit, commit_id))
         })();
 
         match git_result {
-            Ok((branch, base_commit)) => Ok(WorkspaceBinding {
-                mode: WorkspaceMode::Worktree,
-                backend: WorkspaceBackendKind::Layerfs,
-                root_path: mount_dir.to_string_lossy().into_owned(),
-                branch: Some(branch),
-                base_commit: Some(base_commit),
-                repositories: Vec::new(),
-                layerfs: Some(meta),
-            }),
+            Ok((branch, base_commit, init_commit)) => {
+                meta.last_commit_id = Some(init_commit.clone());
+                meta.base_layerfs_commit = Some(init_commit);
+                Ok(WorkspaceBinding {
+                    mode: WorkspaceMode::Worktree,
+                    backend: WorkspaceBackendKind::Layerfs,
+                    root_path: mount_dir.to_string_lossy().into_owned(),
+                    branch: Some(branch),
+                    base_commit: Some(base_commit),
+                    repositories: Vec::new(),
+                    layerfs: Some(meta),
+                })
+            }
             Err(err) => {
                 self.cleanup_failed_prepare(
                     &project_ref,
@@ -1175,10 +1184,10 @@ impl LayerfsBackend {
         }
 
         let caller = LayerfsCaller::Thread(thread_id.clone()).as_caller_string()?;
-        let (mount_dir, meta) =
+        let (mount_dir, mut meta) =
             self.fork_and_mount(&project_ref, "main", None, thread_id, "thread", &caller)?;
 
-        let git_result = (|| -> Result<(String, String), WorkspaceBackendError> {
+        let git_result = (|| -> Result<(String, String, String), WorkspaceBackendError> {
             sync_host_commit_into_mount(&canonical, &mount_dir, &expected, Some(&branch_ref))?;
             // Use `-B <branch> <sha>` (never `checkout -- <branch>`, which is pathspec syntax).
             let out = run_git_output(&mount_dir, &["checkout", "-B", &branch, &expected])
@@ -1190,19 +1199,28 @@ impl LayerfsBackend {
                 )));
             }
             verify_checked_out_branch_and_head(&mount_dir, &branch, &expected)?;
-            Ok((branch, expected))
+            let commit_id = self.persist_prepared_checkout(
+                &meta.workspace_handle,
+                &mount_dir,
+                &caller,
+            )?;
+            Ok((branch, expected, commit_id))
         })();
 
         match git_result {
-            Ok((branch, expected)) => Ok(WorkspaceBinding {
-                mode: WorkspaceMode::Worktree,
-                backend: WorkspaceBackendKind::Layerfs,
-                root_path: mount_dir.to_string_lossy().into_owned(),
-                branch: Some(branch),
-                base_commit: Some(expected),
-                repositories: Vec::new(),
-                layerfs: Some(meta),
-            }),
+            Ok((branch, expected, init_commit)) => {
+                meta.last_commit_id = Some(init_commit.clone());
+                meta.base_layerfs_commit = Some(init_commit);
+                Ok(WorkspaceBinding {
+                    mode: WorkspaceMode::Worktree,
+                    backend: WorkspaceBackendKind::Layerfs,
+                    root_path: mount_dir.to_string_lossy().into_owned(),
+                    branch: Some(branch),
+                    base_commit: Some(expected),
+                    repositories: Vec::new(),
+                    layerfs: Some(meta),
+                })
+            }
             Err(err) => {
                 self.cleanup_failed_prepare(
                     &project_ref,
@@ -1213,6 +1231,35 @@ impl LayerfsBackend {
                 Err(err)
             }
         }
+    }
+
+    fn persist_prepared_checkout(
+        &self,
+        workspace_handle: &str,
+        mount_dir: &Path,
+        caller: &str,
+    ) -> Result<String, WorkspaceBackendError> {
+        let mount_str = mount_dir.to_string_lossy();
+        let val = self.run_json_command(
+            &[
+                "workspace",
+                "commit",
+                workspace_handle,
+                "-m",
+                "cgear: initialize workspace checkout",
+            ],
+            caller,
+            self.config.command_timeout,
+            Some(&mount_str),
+        )?;
+        val.get("commit")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                WorkspaceBackendError::CommandFailed(
+                    "layerfs workspace commit response missing `commit` field".to_owned(),
+                )
+            })
     }
 
     fn commit_workspace_blocking(
@@ -2610,6 +2657,10 @@ else:
         assert!(!history_page.truncated);
         assert_eq!(history_page.entries.len(), 2);
         assert_eq!(history_page.entries[0].commit, "c2");
+        assert!(
+            history_page.entries[0].created_at.is_some(),
+            "created_at must deserialize from snake_case JSON"
+        );
 
         // Error mapping tests via status wrapper scripts.
         for (mode, expected_code) in [
@@ -2715,6 +2766,8 @@ elif args[:2] == ["workspace", "list"]:
     print(json.dumps({{"items": ws_list}}))
 elif args[:2] == ["workspace", "status"]:
     print(json.dumps({{"changes": [], "branch_moved": False, "state": "ready", "branch": "b", "commit": "c1", "branch_head": "c1"}}))
+elif args[:2] == ["workspace", "commit"]:
+    print(json.dumps({{"commit": "c_init", "unchanged": False, "outcome": "committed", "branch": "b", "parent": "c1"}}))
 elif args[:2] == ["workspace", "unmount"]:
     print(json.dumps({{"ok": True, "outcome": "unmounted"}}))
 else:
@@ -2857,9 +2910,9 @@ elif args[:2] == ["workspace", "unmount"]:
     print(json.dumps({{"ok": True, "outcome": "unmounted"}}))
 elif args[:2] == ["file", "history"]:
     if "--cursor" not in args:
-        print(json.dumps({{"items": [{{"commit": "c2", "message": "p1"}}], "next_cursor": "cur2"}}))
+        print(json.dumps({{"items": [{{"commit": "c2", "message": "p1", "created_at": "2027-01-01T00:00:00Z"}}], "next_cursor": "cur2"}}))
     else:
-        print(json.dumps({{"items": [{{"commit": "c1", "message": "p2"}}]}}))
+        print(json.dumps({{"items": [{{"commit": "c1", "message": "p2", "created_at": "2027-01-01T00:00:01Z"}}]}}))
 elif args[:2] == ["workspace", "list"]:
     if "--cursor" not in args:
         print(json.dumps({{"items": [{{"workspace": "host:other", "path": "/nope", "project": "cgear/p", "branch": "b"}}], "next_cursor": "wcur2"}}))
@@ -2917,6 +2970,10 @@ else:
         assert!(!history_page.truncated);
         assert_eq!(history_page.entries.len(), 2);
         assert_eq!(history_page.entries[0].commit, "c2");
+        assert!(
+            history_page.entries[0].created_at.is_some(),
+            "created_at must deserialize from snake_case JSON"
+        );
         assert_eq!(history_page.entries[1].commit, "c1");
 
         let inspected = rt
@@ -3285,6 +3342,23 @@ print(json.dumps({"items": [{"commit": f"c{cur}"}], "next_cursor": nxt}))
         let commits: Vec<&str> = history_page.entries.iter().map(|h| h.commit.as_str()).collect();
         assert!(commits.contains(&lead_commit.commit.as_str()));
         assert!(commits.contains(&worker_commit.commit.as_str()));
+        assert!(
+            history_page
+                .entries
+                .iter()
+                .filter(|h| h.commit == lead_commit.commit || h.commit == worker_commit.commit)
+                .all(|h| h.created_at.is_some()),
+            "real layerfs commit history entries must populate created_at: {:?}",
+            history_page.entries
+        );
+        assert!(
+            lead_binding
+                .layerfs
+                .as_ref()
+                .and_then(|m| m.last_commit_id.as_ref())
+                .is_some(),
+            "lead binding should persist initial prepared checkout commit"
+        );
 
         // 6. ensure_ready and validate_managed_workspace succeed on both mounted workspaces.
         backend.ensure_ready(&lead_binding).expect("lead ensure_ready");

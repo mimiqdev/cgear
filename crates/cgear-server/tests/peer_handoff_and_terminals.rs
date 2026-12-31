@@ -2725,6 +2725,77 @@ async fn explicit_settlement_closes_marked_terminal_once_and_reopens() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_create_fails_closed_for_unmounted_layerfs_workspace() -> Result<()> {
+    let tmp = TempDir::new("cgear-lfs-terminal");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(&tmp.path().join("server"), "LfsTerm").await?;
+    let client = PeerHttpClient::default();
+    let project = create_project(&client, &srv, &repo, "LfsProj").await?;
+    let (tid, _) = create_worktree_thread(&client, &srv, &project, "LfsThread").await?;
+
+    // Rewrite the thread's workspace JSON directly to simulate a persisted LayerFS binding
+    // on a host where the LayerFS mount is unavailable / backend is unregistered.
+    let empty_mount = tmp.path().join("empty-mount");
+    std::fs::create_dir_all(&empty_mount)?;
+    let layerfs_binding = cgear_contracts::WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+        root_path: empty_mount.to_string_lossy().into_owned(),
+        branch: Some("feat".to_owned()),
+        base_commit: None,
+        repositories: Vec::new(),
+        layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+            project: "cgear/proj".to_owned(),
+            branch: "thread-lfs".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:cgear-lfs".to_owned(),
+            workspace_id: Some("ws-lfs-1".to_owned()),
+            caller: Some(format!("thread:{tid}")),
+            base_layerfs_commit: None,
+            last_commit_id: None,
+        }),
+    };
+    {
+        let db = srv.state.orchestrator.db().lock().expect("db lock");
+        let ws_json = serde_json::to_string(&layerfs_binding)?;
+        db.connection().execute(
+            "UPDATE threads SET workspace_json = ?1 WHERE id = ?2",
+            rusqlite::params![ws_json, tid.as_str()],
+        )?;
+    }
+
+    let resp = client
+        .post(&format!("{}/api/threads/{tid}/terminals", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh"}))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: Value = resp.json()?;
+    assert!(
+        status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            || status == axum::http::StatusCode::CONFLICT,
+        "expected 503/409 failing closed on unmounted/unavailable LayerFS terminal, got {status}: {body}"
+    );
+    let code = body["code"].as_str().unwrap_or("");
+    assert!(
+        code == "workspace_mount_unavailable"
+            || code == "workspace_mount_broken"
+            || code == "workspace_backend_unavailable",
+        "unexpected error code: {body}"
+    );
+    assert!(
+        srv.state.pty_manager.list_sessions(&ThreadId::new(tid)).is_empty(),
+        "no PTY session should be spawned for an unmounted LayerFS workspace"
+    );
+    srv.task.abort();
+    Ok(())
+}
+
 #[path = "support/settlement_scripts.rs"]
 mod settlement_scripts;
 #[path = "support/worktree_setup.rs"]
