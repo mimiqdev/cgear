@@ -2590,7 +2590,8 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             {
                 continue;
             }
-            if let Some(ref parent_id) = thread.lineage.parent_thread_id
+            if !thread.side_chat
+                && let Some(ref parent_id) = thread.lineage.parent_thread_id
                 && ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)?
                     .is_some_and(|t| t.automation_paused)
             {
@@ -3680,6 +3681,7 @@ async fn execute_effect(
                                 .is_some_and(|t| t.automation_paused);
                         let parent_paused = thread
                             .as_ref()
+                            .filter(|t| !t.side_chat)
                             .and_then(|t| t.lineage.parent_thread_id.as_ref())
                             .map(|pid| ProjectionStore::get_topic_by_lead_thread_id(conn, pid))
                             .transpose()?
@@ -3940,6 +3942,7 @@ async fn execute_effect(
                     let target_run = ProjectionStore::get_run(conn, run_id)?;
                     let is_topic_worker = thread
                         .as_ref()
+                        .filter(|t| !t.side_chat)
                         .and_then(|t| t.lineage.parent_thread_id.as_ref())
                         .and_then(|pid| {
                             ProjectionStore::get_topic_by_lead_thread_id(conn, pid)

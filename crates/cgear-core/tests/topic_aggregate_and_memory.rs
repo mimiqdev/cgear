@@ -925,6 +925,15 @@ async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(bad_fork.status, CommandReceiptStatus::Rejected);
+    assert!(
+        bad_fork
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("cannot fork topic lead thread"),
+        "unexpected error: {:?}",
+        bad_fork.error
+    );
 
     // DelegatedTaskCreate reusing an existing Lead Thread ID as child_thread_id is rejected.
     let parent_tid = ThreadId::new("thread_normal_parent");
@@ -1644,4 +1653,246 @@ async fn topic_lead_mode_defaults_to_read_only_and_toggles_with_optimistic_locki
     let ro_topic = orch.get_topic_shell(&topic_id).unwrap().unwrap();
     assert_eq!(ro_topic.lead_mode, TopicLeadMode::ReadOnly);
     assert_eq!(ro_topic.revision, full_topic.revision + 1);
+}
+
+#[tokio::test]
+async fn topic_lead_allows_side_chat_without_and_with_bound_project_and_rejects_full_fork() {
+    let (orch, tmp) = setup_orchestrator();
+    let repo_dir = tmp.path().join("bound-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let bound_project = create_user_project(
+        &orch,
+        "proj_side_chat_topic",
+        "Bound Repo",
+        repo_dir.to_str().unwrap(),
+    )
+    .await;
+
+    // 1. Topic Lead WITHOUT any bound project.
+    let unbound_topic_id = TopicId::new("topic_side_chat_unbound");
+    let unbound_lead_id = ThreadId::new("thread_side_chat_unbound_lead");
+    let create_unbound = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: unbound_topic_id.clone(),
+            slug: "side-chat-unbound".to_owned(),
+            title: "Unbound Topic".to_owned(),
+            brief_md: "No bound projects".to_owned(),
+            lead_thread_id: unbound_lead_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_unbound.status, CommandReceiptStatus::Accepted);
+
+    // Full fork (side_chat: false) stays rejected.
+    let full_fork = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: unbound_lead_id.clone(),
+            new_thread_id: ThreadId::generate(),
+            up_to_run_id: None,
+            title: Some("Full Fork".to_owned()),
+            workspace_mode: None,
+            side_chat: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(full_fork.status, CommandReceiptStatus::Rejected);
+    assert!(
+        full_fork
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("cannot fork topic lead thread"),
+        "unexpected error: {:?}",
+        full_fork.error
+    );
+
+    // Side chat on unbound Topic Lead succeeds.
+    let unbound_side_id = ThreadId::new("thread_side_chat_unbound_side");
+    let unbound_side_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: unbound_lead_id.clone(),
+            new_thread_id: unbound_side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat".to_owned()),
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        unbound_side_receipt.status,
+        CommandReceiptStatus::Accepted,
+        "error: {:?}",
+        unbound_side_receipt.error
+    );
+    let unbound_side = orch
+        .get_thread_shell(&unbound_side_id)
+        .unwrap()
+        .expect("unbound side chat shell");
+    assert!(unbound_side.side_chat);
+    assert_eq!(unbound_side.project_id, None);
+    assert_eq!(unbound_side.attached_topic_id, None);
+    assert_eq!(
+        unbound_side.lineage.parent_thread_id.as_ref(),
+        Some(&unbound_lead_id)
+    );
+    assert_eq!(
+        unbound_side.lineage.relationship_to_parent,
+        Some(cgear_contracts::ThreadRelationship::Fork)
+    );
+    assert_eq!(
+        orch.list_delegated_tasks(&unbound_lead_id).unwrap().len(),
+        0,
+        "side chat must not show up as a delegated worker"
+    );
+
+    // Sending a message in the unbound Topic Lead's side chat must NOT be rejected
+    // as an unbound Topic Worker run or attach a Topic delegation_grant.
+    let unbound_side_run = RunId::generate();
+    let send_unbound = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: unbound_side_id.clone(),
+            run_id: unbound_side_run.clone(),
+            text: "Quick side question".to_owned(),
+            attachments: Vec::new(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            model_selection: None,
+            sender_thread_id: None,
+            queue_if_running: false,
+            restart_active: false,
+            fresh_context: false,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        send_unbound.status,
+        CommandReceiptStatus::Accepted,
+        "error: {:?}",
+        send_unbound.error
+    );
+    let stored_run = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_run(db.connection(), &unbound_side_run)
+            .unwrap()
+            .expect("side chat run")
+    };
+    assert!(
+        stored_run.delegation_grant.is_none(),
+        "side chat run must not carry a topic delegation grant"
+    );
+
+    // Deleting the side chat is allowed even though its parent is a Topic Lead.
+    let del_unbound = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: unbound_side_id.clone(),
+            only_if_unused: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_unbound.status, CommandReceiptStatus::Accepted);
+
+    // 2. Topic Lead WITH a bound project.
+    let bound_topic_id = TopicId::new("topic_side_chat_bound");
+    let bound_lead_id = ThreadId::new("thread_side_chat_bound_lead");
+    let create_bound = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: bound_topic_id.clone(),
+            slug: "side-chat-bound".to_owned(),
+            title: "Bound Topic".to_owned(),
+            brief_md: "Has a bound project".to_owned(),
+            lead_thread_id: bound_lead_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: vec![TopicProjectLinkInput {
+                project_id: bound_project.clone(),
+                is_primary: true,
+                note: "Primary repo".to_owned(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_bound.status, CommandReceiptStatus::Accepted);
+
+    let bound_side_id = ThreadId::new("thread_side_chat_bound_side");
+    let bound_side_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: bound_lead_id.clone(),
+            new_thread_id: bound_side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat".to_owned()),
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        bound_side_receipt.status,
+        CommandReceiptStatus::Accepted,
+        "error: {:?}",
+        bound_side_receipt.error
+    );
+    let bound_side = orch
+        .get_thread_shell(&bound_side_id)
+        .unwrap()
+        .expect("bound side chat shell");
+    assert!(bound_side.side_chat);
+    assert_eq!(bound_side.attached_topic_id, None);
+    assert_eq!(
+        bound_side.lineage.parent_thread_id.as_ref(),
+        Some(&bound_lead_id)
+    );
+    assert_eq!(
+        orch.list_delegated_tasks(&bound_lead_id).unwrap().len(),
+        0,
+        "side chat must not show up as a delegated worker"
+    );
+
+    // Also verify plan_thread_fork directly when source has project_id: Some(...) vs None.
+    let mut lead_with_project = orch
+        .get_thread_shell(&bound_lead_id)
+        .unwrap()
+        .expect("lead shell");
+    lead_with_project.project_id = Some(bound_project.clone());
+    let plan = cgear_core::plan_thread_fork(cgear_core::ThreadForkPlanInput {
+        source: &lead_with_project,
+        source_runs: &[],
+        source_items: &[],
+        project_workspace_root: None,
+        new_thread_id: ThreadId::generate(),
+        up_to_run_id: None,
+        title: Some("Side chat".to_owned()),
+        workspace_mode: None,
+        prepared_workspace: None,
+        side_chat: true,
+        is_delegated_child: false,
+        max_runtime_mode: RuntimeMode::FullAccess,
+        link_origin: None,
+        now: IsoDateTime::now(),
+    })
+    .expect("plan side chat for lead with project_id");
+    assert!(plan.target_thread.side_chat);
+    assert_eq!(plan.target_thread.project_id, Some(bound_project));
+    assert_eq!(plan.target_thread.attached_topic_id, None);
+    assert!(plan.cloned_runs.is_empty());
+    assert!(plan.cloned_items.is_empty());
 }

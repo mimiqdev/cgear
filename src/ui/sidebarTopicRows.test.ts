@@ -838,14 +838,16 @@ test("collapsedThreadKeys hides child rows uniformly in project, grouped, and vi
   expect(ordered.map((e) => e.thread.id)).toEqual(["parent-1"]);
 });
 
-test("buildTopicLeadMenuEntries exposes Topic actions and omits Fork, Settle, Snooze, and Group", () => {
+test("buildTopicLeadMenuEntries exposes Topic actions and Side Chat while omitting Fork, Settle, Snooze, and Group", () => {
   const activeMenu = buildTopicLeadMenuEntries({
     pinned: false,
     archived: false,
     unread: false,
+    canForkSideChat: true,
     onOpenOverview: () => {},
     onTogglePin: () => {},
     onMarkUnread: () => {},
+    onForkSideChat: () => {},
     onToggleArchive: () => {},
     onCopyThreadId: () => {},
   });
@@ -853,10 +855,10 @@ test("buildTopicLeadMenuEntries exposes Topic actions and omits Fork, Settle, Sn
   expect(activeIds).toContain("topic-open-overview");
   expect(activeIds).toContain("thread-pin");
   expect(activeIds).toContain("thread-mark-unread");
+  expect(activeIds).toContain("thread-fork-side-chat");
   expect(activeIds).toContain("topic-archive");
   expect(activeIds).toContain("thread-copy-id");
   expect(activeIds).not.toContain("thread-fork");
-  expect(activeIds).not.toContain("thread-fork-side-chat");
   expect(activeIds).not.toContain("thread-settle");
   expect(activeIds).not.toContain("thread-snooze");
   expect(activeIds).not.toContain("thread-group");
@@ -865,8 +867,10 @@ test("buildTopicLeadMenuEntries exposes Topic actions and omits Fork, Settle, Sn
     pinned: true,
     archived: true,
     unread: true,
+    canForkSideChat: false,
     onOpenOverview: () => {},
     onTogglePin: () => {},
+    onForkSideChat: () => {},
     onToggleArchive: () => {},
     onCopyThreadId: () => {},
   });
@@ -874,6 +878,64 @@ test("buildTopicLeadMenuEntries exposes Topic actions and omits Fork, Settle, Sn
   expect(archivedIds).toContain("thread-unpin");
   expect(archivedIds).toContain("topic-restore");
   expect(archivedIds).not.toContain("thread-mark-unread");
+  expect(archivedIds).not.toContain("thread-fork-side-chat");
+});
+
+test("buildTopicTreeRows excludes side chats opened from a Topic Lead", () => {
+  const envId = "env1" as EnvironmentId;
+  const topic = makeTopic({ id: "top1", leadThreadId: "lead-1", title: "Alpha" });
+  const lead = makeThread("lead-1", "scratch-1", { title: "Alpha — Lead" });
+  const sideChat = makeThread("side-1", "scratch-1", {
+    title: "Side chat",
+    sideChat: true,
+    status: "running",
+    lineage: {
+      parentThreadId: "lead-1",
+      relationshipToParent: "fork",
+      rootThreadId: "lead-1",
+    },
+  });
+  const archivedSideChat = makeThread("side-arc", "scratch-1", {
+    title: "Archived side chat",
+    sideChat: true,
+    archivedAt: "2026-01-04T00:00:00Z",
+    lineage: {
+      parentThreadId: "lead-1",
+      relationshipToParent: "fork",
+      rootThreadId: "lead-1",
+    },
+  });
+  const worker = makeThread("worker-1", "p1", {
+    title: "Worker 1",
+    status: "running",
+    lineage: {
+      parentThreadId: "lead-1",
+      relationshipToParent: "subagent",
+      rootThreadId: "lead-1",
+    },
+  });
+
+  const rows = buildTopicTreeRows({
+    entry: {
+      environmentId: envId,
+      environmentName: "Local",
+      connectionState: "connected",
+      topic,
+      threads: [lead, sideChat, archivedSideChat, worker],
+      attentionCount: 0,
+    },
+    showArchived: true,
+    searchQuery: "",
+    threadFilter: "all",
+  });
+  expect(rows.map((r) => r.row.thread.id)).toEqual(["lead-1", "worker-1"]);
+  expect(rows[0]!.row.childCount).toBe(1);
+
+  const archivedChildIds = collectActiveTopicArchivedChildIdsByEnv(
+    new Map([[envId, [topic]]]),
+    new Map([[envId, [lead, sideChat, archivedSideChat, worker]]]),
+  ).get(envId);
+  expect(archivedChildIds).toBeUndefined();
 });
 
 test("buildTopicTreeRows hides completed children by default, shows selected completed child temporarily, and keeps search working", () => {

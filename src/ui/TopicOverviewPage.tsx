@@ -277,6 +277,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       .filter(
         (t) =>
           (t.archivedAt === undefined || t.archivedAt === null) &&
+          t.sideChat !== true &&
           t.id !== leadId &&
           t.lineage.parentThreadId === leadId,
       )

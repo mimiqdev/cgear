@@ -1754,6 +1754,7 @@ impl OrchestratorMcpService {
                     None => {
                         if let Some(parent_id) = thread
                             .as_ref()
+                            .filter(|t| !t.side_chat)
                             .and_then(|t| t.lineage.parent_thread_id.as_ref())
                             && let Some(parent_topic) =
                                 ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)
@@ -4607,16 +4608,17 @@ impl OrchestratorMcpService {
         }
 
         if let Some(ref t_topic_id) = target_topic_id {
-            let caller_is_same_topic_worker = parent
-                .lineage
-                .parent_thread_id
-                .as_ref()
-                .and_then(|pid| {
-                    ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|t| &t.id == t_topic_id);
+            let caller_is_same_topic_worker = !parent.side_chat
+                && parent
+                    .lineage
+                    .parent_thread_id
+                    .as_ref()
+                    .and_then(|pid| {
+                        ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|t| &t.id == t_topic_id);
             if !caller_is_same_topic_worker && target.id != self.scope.parent_thread_id {
                 return Ok(false);
             }
@@ -6661,6 +6663,223 @@ mod tests {
         let bytes = utf8_json_bytes(&json!({ "tools": deferred }));
         // Informational sanity bound: ensures the deferred catalog stays reasonably sized.
         assert!(bytes > 0 && bytes < 81_920, "unexpected deferred size: {bytes}");
+    }
+
+    #[tokio::test]
+    async fn topic_lead_side_chat_cannot_see_topic_lead_or_worker_via_mcp() {
+        let db = cgear_core::Database::open_in_memory().expect("in-memory db");
+        let orch = Orchestrator::new(db, cgear_core::OrchestratorConfig::default());
+        let tmp_root =
+            std::env::temp_dir().join(format!("cgear-mcp-side-chat-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp_root.join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create temp repo dir");
+        orch.set_topic_cwd_root(tmp_root.join("topic-cwd"));
+
+        let project_id = cgear_contracts::ProjectId::new("proj_mcp_side_chat");
+        let proj_receipt = orch
+            .dispatch(OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+                title: "Repo".to_owned(),
+                workspace_root: repo_dir.to_str().unwrap().to_owned(),
+                default_model_selection: None,
+            })
+            .await
+            .expect("create project");
+        assert_eq!(proj_receipt.status, CommandReceiptStatus::Accepted);
+
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("pi"),
+            model: "test-model".to_owned(),
+            options: Vec::new(),
+        };
+        let topic_id = cgear_contracts::TopicId::new("topic_mcp_side_chat");
+        let lead_id = ThreadId::new("thread_mcp_lead");
+        let topic_receipt = orch
+            .dispatch(OrchestrationCommand::TopicCreate {
+                command_id: CommandId::generate(),
+                topic_id,
+                slug: "mcp-side-chat".to_owned(),
+                title: "MCP Side Chat".to_owned(),
+                brief_md: "Brief".to_owned(),
+                lead_thread_id: lead_id.clone(),
+                provider_instance_id: ProviderInstanceId::new("pi"),
+                model_selection: model.clone(),
+                lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+                strict_enforcement: false,
+                worker_runtime_ceiling: None,
+                max_auto_turns_per_human_turn: None,
+                projects: vec![cgear_contracts::TopicProjectLinkInput {
+                    project_id: project_id.clone(),
+                    is_primary: true,
+                    note: "Primary".to_owned(),
+                }],
+            })
+            .await
+            .expect("create topic");
+        assert_eq!(topic_receipt.status, CommandReceiptStatus::Accepted);
+
+        let side_chat_id = ThreadId::new("thread_mcp_lead_side_chat");
+        let fork_receipt = orch
+            .dispatch(OrchestrationCommand::ThreadFork {
+                command_id: CommandId::generate(),
+                source_thread_id: lead_id.clone(),
+                new_thread_id: side_chat_id.clone(),
+                up_to_run_id: None,
+                title: Some("Side chat".to_owned()),
+                workspace_mode: None,
+                side_chat: true,
+            })
+            .await
+            .expect("fork side chat");
+        assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted);
+
+        let lead_run_id = RunId::generate();
+        let lead_msg = orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_id.clone(),
+                run_id: lead_run_id.clone(),
+                text: "Lead task".to_owned(),
+                attachments: Vec::new(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                model_selection: None,
+                sender_thread_id: None,
+                queue_if_running: false,
+                restart_active: false,
+                fresh_context: false,
+                output_schema: None,
+            })
+            .await
+            .expect("lead message");
+        assert_eq!(lead_msg.status, CommandReceiptStatus::Accepted);
+
+        let worker_id = ThreadId::new("thread_mcp_worker");
+        let worker_receipt = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: lead_id.clone(),
+                parent_run_id: lead_run_id.clone(),
+                child_thread_id: worker_id.clone(),
+                child_run_id: RunId::generate(),
+                title: "Worker".to_owned(),
+                task: "Do work".to_owned(),
+                role: None,
+                model_selection: model.clone(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: Some(project_id.clone()),
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            })
+            .await
+            .expect("create worker");
+        assert_eq!(worker_receipt.status, CommandReceiptStatus::Accepted);
+
+        let sibling_worker_id = ThreadId::new("thread_mcp_sibling_worker");
+        let sibling_receipt = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: lead_id.clone(),
+                parent_run_id: lead_run_id.clone(),
+                child_thread_id: sibling_worker_id.clone(),
+                child_run_id: RunId::generate(),
+                title: "Sibling Worker".to_owned(),
+                task: "Compare".to_owned(),
+                role: None,
+                model_selection: model.clone(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: Some(project_id.clone()),
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            })
+            .await
+            .expect("create sibling worker");
+        assert_eq!(sibling_receipt.status, CommandReceiptStatus::Accepted);
+
+        let lead_shell = orch.get_thread_shell(&lead_id).unwrap().expect("lead shell");
+        let side_shell = orch
+            .get_thread_shell(&side_chat_id)
+            .unwrap()
+            .expect("side shell");
+        let worker_shell = orch
+            .get_thread_shell(&worker_id)
+            .unwrap()
+            .expect("worker shell");
+        let sibling_shell = orch
+            .get_thread_shell(&sibling_worker_id)
+            .unwrap()
+            .expect("sibling worker shell");
+
+        let side_service = OrchestratorMcpService::new(
+            orch.clone(),
+            ProviderRegistry::default(),
+            McpRunScope {
+                parent_thread_id: side_chat_id.clone(),
+                parent_run_id: RunId::generate(),
+                session_epoch: 1,
+                effective_runtime_mode: RuntimeMode::ApprovalRequired,
+                active: true,
+            },
+        );
+        let worker_service = OrchestratorMcpService::new(
+            orch.clone(),
+            ProviderRegistry::default(),
+            McpRunScope {
+                parent_thread_id: worker_id.clone(),
+                parent_run_id: RunId::generate(),
+                session_epoch: 1,
+                effective_runtime_mode: RuntimeMode::ApprovalRequired,
+                active: true,
+            },
+        );
+
+        {
+            let db = orch.db().lock().unwrap();
+            let conn = db.connection();
+            assert!(
+                !side_service
+                    .is_thread_visible_to_caller(conn, &side_shell, &lead_shell)
+                    .expect("visibility check"),
+                "lead side chat must not see Topic Lead via same-Topic Worker rule"
+            );
+            assert!(
+                !side_service
+                    .is_thread_visible_to_caller(conn, &side_shell, &worker_shell)
+                    .expect("visibility check"),
+                "lead side chat must not see Topic Worker via same-Topic Worker rule"
+            );
+            assert!(
+                side_service
+                    .is_thread_visible_to_caller(conn, &side_shell, &side_shell)
+                    .expect("visibility check"),
+                "side chat should still see itself"
+            );
+            assert!(
+                worker_service
+                    .is_thread_visible_to_caller(conn, &worker_shell, &sibling_shell)
+                    .expect("visibility check"),
+                "real Topic Worker must still see same-Topic same-project sibling Worker"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
 
