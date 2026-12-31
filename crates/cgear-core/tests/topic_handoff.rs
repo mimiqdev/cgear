@@ -2271,3 +2271,171 @@ async fn queued_handoff_reapplies_lowered_target_topic_worker_runtime_ceiling_on
         assert_eq!(shell_b.runtime_mode, RuntimeMode::FullAccess);
     }
 }
+
+#[tokio::test]
+async fn resume_and_lower_ceiling_in_single_topic_update_applies_to_promoted_handoff() {
+    let db = Database::open_in_memory().unwrap();
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+
+    let (topic_a, lead_a) = create_topic(&orch, "Full Source", "resume-lower-src", 10).await;
+    let topic_b = TopicId::generate();
+    let lead_b = ThreadId::generate();
+    let create_b = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            slug: "resume-lower-target".to_owned(),
+            title: "Resume Lower Target".to_owned(),
+            brief_md: "# Resume Lower Target\nBrief".to_owned(),
+            lead_thread_id: lead_b.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::Full,
+            strict_enforcement: true,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(10),
+            projects: Vec::<TopicProjectLinkInput>::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_b.status, CommandReceiptStatus::Accepted);
+
+    let run_a = seed_human_run(&orch, &lead_a);
+    let busy_run_b = seed_human_run(&orch, &lead_b);
+    {
+        let now = IsoDateTime::now();
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            let mut shell_b = ProjectionStore::get_thread_shell(tx, &lead_b)?.unwrap();
+            shell_b.runtime_mode = RuntimeMode::FullAccess;
+            shell_b.status = cgear_contracts::ThreadStatus::Running;
+            shell_b.active_run_id = Some(busy_run_b.clone());
+            shell_b.latest_run_id = Some(busy_run_b.clone());
+            shell_b.updated_at = now;
+            ProjectionStore::upsert_thread(tx, &shell_b)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    orch.create_topic_handoff_grant(&topic_a, &topic_b, TopicHandoffGrantScope::Always)
+        .unwrap();
+
+    // Queue a FullAccess handoff while target Topic B Lead is busy.
+    let queued_handoff = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a,
+            source_thread_id: lead_a,
+            source_run_id: run_a,
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Full Source".to_owned()),
+            task_brief: "FullAccess handoff queued before pause and ceiling drop".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched (queued), got {other:?}"),
+    };
+    let queued_run_id = queued_handoff.target_run_id.clone().expect("queued run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &queued_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+        assert_eq!(run.runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(
+            run.delegation_grant.unwrap().runtime_ceiling,
+            RuntimeMode::FullAccess
+        );
+    }
+
+    // Pause target Topic B before its busy Lead run settles.
+    let pause = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+
+    // Finish the busy Lead run while paused; the handoff remains queued.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: busy_run_b,
+        native_turn_id: None,
+        summary: Some("Busy turn done while paused".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &queued_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+    }
+
+    // Single combined TopicUpdate: resume automation AND lower worker_runtime_ceiling.
+    let resume_and_lower = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: Some(RuntimeMode::ApprovalRequired),
+            automation_paused: Some(false),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resume_and_lower.status, CommandReceiptStatus::Accepted);
+
+    let updated_topic = orch.get_topic_shell(&topic_b).unwrap().expect("topic B");
+    assert!(!updated_topic.automation_paused);
+    assert_eq!(
+        updated_topic.worker_runtime_ceiling,
+        RuntimeMode::ApprovalRequired
+    );
+
+    // The promoted handoff run MUST use the updated ceiling and revision from that same TopicUpdate.
+    let db = orch.db();
+    let db = db.lock().unwrap();
+    let promoted = ProjectionStore::get_run(db.connection(), &queued_run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(promoted.runtime_mode, RuntimeMode::ApprovalRequired);
+    let grant = promoted.delegation_grant.expect("delegation grant");
+    assert_eq!(grant.runtime_ceiling, RuntimeMode::ApprovalRequired);
+    assert_eq!(grant.topic_revision, Some(updated_topic.revision));
+    let shell_b = ProjectionStore::get_thread_shell(db.connection(), &lead_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shell_b.active_run_id.as_ref(), Some(&queued_run_id));
+    assert_eq!(shell_b.status, cgear_contracts::ThreadStatus::Running);
+    assert_eq!(shell_b.runtime_mode, RuntimeMode::FullAccess);
+}

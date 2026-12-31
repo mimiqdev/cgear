@@ -3966,6 +3966,7 @@ impl Orchestrator {
                     &mut run,
                     max_mode,
                     session_active.as_deref(),
+                    None,
                 )?
             } else {
                 if let Some(ref topic) = topic {
@@ -5860,6 +5861,7 @@ impl Orchestrator {
                             &mut next_run,
                             self.config.host_max_runtime_mode,
                             session_active.as_deref(),
+                            None,
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -10935,6 +10937,7 @@ fn build_command(
                     &mut next_run,
                     max_mode,
                     session_active_check,
+                    None,
                 )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &next_run, &now)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
@@ -11104,6 +11107,7 @@ fn build_command(
                 &mut queued_run,
                 max_mode,
                 session_active_check,
+                None,
             )?;
             promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
             queued_run.provider_instance_id = effective_selection.instance_id.clone();
@@ -11491,6 +11495,7 @@ fn build_command(
                     &mut queued_run,
                     max_mode,
                     session_active_check,
+                    None,
                 )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
                 queued_run.queue_order = None;
@@ -13828,6 +13833,7 @@ fn build_command(
                             &mut next_run,
                             max_mode,
                             session_active_check,
+                            Some(topic),
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -14160,22 +14166,40 @@ fn effective_queued_runtime_mode(
     queued_run: &mut RunRecord,
     max_mode: RuntimeMode,
     session_active_check: Option<&SessionActiveCheck>,
+    topic_override: Option<&cgear_contracts::TopicShell>,
 ) -> Result<RuntimeMode> {
     let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
     let is_handoff = topic_handoffs::is_topic_handoff_run(tx, &thread.id, &queued_run.id)?;
     let is_reply = !is_handoff
         && topic_handoffs::is_topic_handoff_reply_run(tx, &thread.id, &queued_run.id)?;
     if let Some(ref parent_id) = thread.lineage.parent_thread_id {
-        if !thread.side_chat
-            && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
-        {
-            ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+        if !thread.side_chat {
+            let parent_topic = match topic_override {
+                Some(t) if &t.lead_thread_id == parent_id => Some(t.clone()),
+                _ => ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?,
+            };
+            if let Some(topic) = parent_topic {
+                ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+            } else if let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)? {
+                ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
+            }
         } else if let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)? {
             ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
         }
     }
     if is_handoff || is_reply {
-        if let Some(topic) = topic_for_thread(tx, thread)? {
+        let resolved_topic = match topic_override {
+            Some(t)
+                if t.lead_thread_id == thread.id
+                    || (!thread.side_chat
+                        && thread.lineage.parent_thread_id.as_ref()
+                            == Some(&t.lead_thread_id)) =>
+            {
+                Some(t.clone())
+            }
+            _ => topic_for_thread(tx, thread)?,
+        };
+        if let Some(topic) = resolved_topic {
             ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
             if is_reply {
                 let (reply_mode, reply_grant) = resolve_handoff_reply_authority_tx(
@@ -16038,7 +16062,7 @@ fn promote_pending_human_run(
     promote_queued_run_topic_budget(tx, &thread.id, &run, now)?;
     let selection = queued_run_model_selection(thread, &run);
     let mode =
-        effective_queued_runtime_mode(tx, thread, &mut run, max_mode, session_active)?;
+        effective_queued_runtime_mode(tx, thread, &mut run, max_mode, session_active, None)?;
     run.provider_instance_id = selection.instance_id.clone();
     run.model_selection = selection.clone();
     run.runtime_mode = mode;
