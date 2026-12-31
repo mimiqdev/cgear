@@ -1502,6 +1502,7 @@ export function SettingsPage(props: SettingsPageProps) {
 
         <If when={section() === "providers"}>
           <ProvidersSection
+            registry={props.registry}
             activeEnvironmentId={activeEnvironmentId()}
             providers={providers()}
             providersRefreshingAll={providersRefreshingAll()}

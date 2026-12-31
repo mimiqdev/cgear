@@ -1,15 +1,29 @@
 import type { ViewRef } from "nsh";
-import { Text, View } from "nsh";
-import { CardContent, Separator, Spinner } from "nsh-shadcn";
+import { computed, signal, Text, View } from "nsh";
+import {
+  CardContent,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Separator,
+  Spinner,
+} from "nsh-shadcn";
 
 import type {
   EnvironmentId,
   ProviderInstanceDescriptor,
   ProviderStatus,
 } from "../../contracts";
+import type { ClientRegistry } from "../../runtime";
+import { normalizeWorkspacePath } from "../AddProjectDialog";
 import { UiIcon } from "../icons";
 import type { StatusMeta } from "../logic";
 import { UiBadge, UiButton } from "../primitives";
+import { ServerDirectoryBrowser } from "../ServerDirectoryBrowser";
+import { ensureTrailingSeparator } from "../serverDirectoryBrowserLogic";
 import {
   NoServerNotice,
   SettingsGroup,
@@ -41,6 +55,7 @@ function providerStatusDetail(status: ProviderStatus): string | null {
 }
 
 export interface ProvidersSectionProps {
+  registry?: ClientRegistry;
   activeEnvironmentId: EnvironmentId | null;
   providers: readonly ProviderInstanceDescriptor[];
   providersRefreshingAll: boolean;
@@ -70,6 +85,45 @@ export interface ProvidersSectionProps {
 }
 
 export function ProvidersSection(props: ProvidersSectionProps) {
+  const browseOpen = signal(false);
+  const browseDraft = signal("");
+  const browseResolvedPath = signal<string | null>(null);
+
+  const canBrowseServerDir = computed(() => {
+    const registry = props.registry;
+    const envId = props.activeEnvironmentId;
+    if (!registry || envId === null) return false;
+    const entry = registry
+      .allEnvironmentEntries()
+      .find((candidate) => candidate.environmentId === envId);
+    return entry?.store.connectionState() === "connected";
+  });
+
+  const pickedProfileDir = computed(
+    () =>
+      normalizeWorkspacePath(browseDraft()) ||
+      normalizeWorkspacePath(browseResolvedPath() ?? ""),
+  );
+
+  const openProfileDirBrowser = () => {
+    if (!canBrowseServerDir()) return;
+    const current = props.agyGeminiDir.trim();
+    browseDraft.set(current !== "" ? ensureTrailingSeparator(current) : "");
+    browseResolvedPath.set(null);
+    browseOpen.set(true);
+  };
+
+  const closeProfileDirBrowser = () => {
+    browseOpen.set(false);
+  };
+
+  const confirmProfileDirBrowser = () => {
+    const picked = pickedProfileDir();
+    if (picked === "") return;
+    props.onChangeAgyGeminiDir(picked);
+    browseOpen.set(false);
+  };
+
   return (
     <View class="gap-5" testID="settings-section-providers">
       <SettingsSectionHeading
@@ -249,14 +303,23 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               title="Antigravity Gemini dir"
               description="Profile directory for Antigravity."
               control={
-                <SettingsShortInput
-                  onInputRef={(el) => props.onControlRef("path-agy-gemini", el)}
-                  value={props.agyGeminiDir}
-                  onChange={props.onChangeAgyGeminiDir}
-                  placeholder="~/.gemini"
-                  testID="settings-path-agy-gemini"
-                  mono
-                />
+                <View class="flex-row items-center gap-2">
+                  <SettingsShortInput
+                    onInputRef={(el) => props.onControlRef("path-agy-gemini", el)}
+                    value={props.agyGeminiDir}
+                    onChange={props.onChangeAgyGeminiDir}
+                    placeholder="~/.gemini"
+                    testID="settings-path-agy-gemini"
+                    mono
+                  />
+                  <UiButton
+                    variant="secondary"
+                    label="Browse…"
+                    disabled={!canBrowseServerDir()}
+                    onPress={openProfileDirBrowser}
+                    testID="settings-path-agy-gemini-browse"
+                  />
+                </View>
               }
             />
             <View class="flex-row items-center justify-between gap-3 px-6 py-4">
@@ -276,6 +339,67 @@ export function ProvidersSection(props: ProvidersSectionProps) {
             </View>
           </SettingsGroup>
         </View>
+      </If>
+
+      <If when={props.registry}>
+        {(registry) => (
+          <Dialog
+            open={browseOpen()}
+            onOpenChange={({ open }) => {
+              if (!open) closeProfileDirBrowser();
+            }}
+          >
+            <DialogContent
+              showCloseButton={true}
+              class="sm:max-w-xl p-6 gap-0 overflow-hidden bg-popover"
+            >
+              <View
+                testID="settings-agy-gemini-browse-dialog"
+                class="flex-col gap-3"
+                style={{ height: 500 }}
+              >
+                <DialogHeader class="shrink-0">
+                  <DialogTitle text="Antigravity profile directory" />
+                  <DialogDescription text="Select the profile directory on the active server." />
+                </DialogHeader>
+
+                <ServerDirectoryBrowser
+                  registry={registry()}
+                  environmentId={props.activeEnvironmentId}
+                  value={browseDraft()}
+                  onChange={browseDraft.set}
+                  onResolvedPathChange={browseResolvedPath.set}
+                  onSubmit={confirmProfileDirBrowser}
+                  autoFocus={browseOpen()}
+                  placeholder="~/.gemini/"
+                  headerLabel="Directories"
+                  showGitBadge={false}
+                  inputTestID="settings-agy-gemini-browse-input"
+                  listTestID="settings-agy-gemini-browse-list"
+                  homeButtonTestID="settings-agy-gemini-browse-home"
+                  refreshButtonTestID="settings-agy-gemini-browse-refresh"
+                  inputAccessibilityLabel="Antigravity profile directory"
+                />
+
+                <DialogFooter class="shrink-0">
+                  <UiButton
+                    variant="secondary"
+                    label="Cancel"
+                    onPress={closeProfileDirBrowser}
+                    testID="settings-agy-gemini-browse-cancel"
+                  />
+                  <UiButton
+                    variant="primary"
+                    label="Select folder"
+                    disabled={pickedProfileDir() === ""}
+                    onPress={confirmProfileDirBrowser}
+                    testID="settings-agy-gemini-browse-confirm"
+                  />
+                </DialogFooter>
+              </View>
+            </DialogContent>
+          </Dialog>
+        )}
       </If>
     </View>
   );
