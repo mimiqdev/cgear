@@ -1447,6 +1447,7 @@ export function createFilesEditorController(
 
   const closeFile = (force = false) => {
     if (!force) {
+      if (saving()) return;
       if (floatingSelection() !== null) {
         dismissFloatingSelection();
         return;
@@ -1470,7 +1471,7 @@ export function createFilesEditorController(
   };
 
   const cancelClose = () => {
-    if (!closeConfirmOpen()) return;
+    if (saving() || !closeConfirmOpen()) return;
     closeConfirmOpen.set(false);
     restoreEditorFocusAndSelection();
   };
@@ -1495,6 +1496,7 @@ export function createFilesEditorController(
   };
 
   const discardDraftAndClose = () => {
+    if (saving()) return;
     const file = openedFile();
     if (file !== null && sessionEnv !== "" && sessionTid !== "") {
       const existing = sessionState.files[file.path];

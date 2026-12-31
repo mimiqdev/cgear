@@ -354,4 +354,33 @@ test("closeFile closes clean and error states immediately and guards unsaved dra
   expect(editor.hasEditorPane()).toBe(false);
   expect(editor.draftDirty()).toBe(false);
   expect(editor.conflict()).toBeNull();
+
+  await editor.openFile("src/app.ts");
+  editor.handleEditorChange("line 1\nsaving");
+  let resolveWrite!: (result: FileWriteResult) => void;
+  setNextWrite(
+    () =>
+      new Promise<FileWriteResult>((resolve) => {
+        resolveWrite = resolve;
+      }),
+  );
+  editor.closeFile();
+  expect(editor.closeConfirmOpen()).toBe(true);
+  const savePromise = editor.saveAndClose();
+  expect(editor.saving()).toBe(true);
+  editor.closeFile();
+  editor.cancelClose();
+  editor.discardDraftAndClose();
+  expect(editor.hasEditorPane()).toBe(true);
+  expect(editor.closeConfirmOpen()).toBe(true);
+  resolveWrite({
+    path: "src/app.ts",
+    sha256: "sha-saved",
+    conflict: false,
+    missing: false,
+  });
+  await savePromise;
+  expect(editor.saving()).toBe(false);
+  expect(editor.hasEditorPane()).toBe(false);
+  expect(editor.closeConfirmOpen()).toBe(false);
 });

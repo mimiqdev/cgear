@@ -181,6 +181,7 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
               icon="x"
               size="xs"
               accessibilityLabel="Close file preview"
+              disabled={editor.saving()}
               onPress={() => editor.closeFile()}
               testID="files-close"
             />
@@ -242,6 +243,7 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
                 size="xs"
                 variant="secondary"
                 label="Keep editing"
+                disabled={editor.saving()}
                 onPress={editor.cancelClose}
                 testID="files-close-cancel"
               />
