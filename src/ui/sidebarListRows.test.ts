@@ -544,3 +544,161 @@ test("buildSidebarListRows keeps standalone project-free threads visible with ze
     separateRows.some((r) => r.kind === "tree_thread" && r.row.thread.id === "t-standalone"),
   ).toBe(true);
 });
+
+test("grouped by path mode shows General section for standalone threads with zero projects", () => {
+  const standalone: ThreadShell = {
+    ...makeThread("t-standalone-path", "proj-unused", { title: "Standalone path chat" }),
+    projectId: null,
+  };
+  const env0 = makeEnvInput("env-0", "Local", [], { shellHydrated: true });
+  const orgPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "repository_path",
+  };
+
+  const rows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: false,
+      orgPrefs,
+      threadsByEnv: new Map([[env0.environmentId, [standalone]]]),
+      visibleProjectGroups: [],
+      visibleGroupKeyRows: [],
+    }),
+  );
+
+  assertUniqueKeys(rows);
+  expect(rows.some((r) => r.kind === "empty_state" && r.variant === "grouped_no_projects")).toBe(
+    false,
+  );
+  expect(rows.map((r) => r.kind)).toEqual(["section_header", "tree_thread"]);
+  expect(rows[0]).toMatchObject({
+    kind: "section_header",
+    label: "General",
+    testID: "sidebar-general-section",
+    topPadding: false,
+  });
+  expect(rows[1]).toMatchObject({
+    kind: "tree_thread",
+    environmentId: env0.environmentId,
+    scopeKey: `standalone:${env0.environmentId}`,
+  });
+  expect(
+    rows[1]?.kind === "tree_thread" ? rows[1].row.thread.id : null,
+  ).toBe("t-standalone-path");
+});
+
+test("grouped by path mode shows both project groups and General section for standalone threads", () => {
+  const p1 = makeProject("p1", "Studio", "/shared/studio");
+  const p2 = makeProject("p2", "Studio", "/shared/studio");
+  const env1 = makeEnvInput("env1", "Laptop", [p1], { isActiveEnvironment: true });
+  const env2 = makeEnvInput("env2", "Server", [p2], { isActiveEnvironment: false });
+  const t1 = makeThread("t1", "p1", { title: "Project thread 1" });
+  const t2 = makeThread("t2", "p2", { title: "Project thread 2" });
+  const standalone1: ThreadShell = {
+    ...makeThread("s1", "proj-unused", { title: "Laptop standalone" }),
+    projectId: null,
+  };
+  const standalone2: ThreadShell = {
+    ...makeThread("s2", "proj-unused", { title: "Server standalone" }),
+    projectId: null,
+  };
+  const threadsByEnv = new Map<EnvironmentId, readonly ThreadShell[]>([
+    [env1.environmentId, [t1, standalone1]],
+    [env2.environmentId, [t2, standalone2]],
+  ]);
+  const orgPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "repository_path",
+  };
+  const projectEntries = [
+    makeSidebarProjectEntry(env1.environmentId, env1.displayName, "connected", p1),
+    makeSidebarProjectEntry(env2.environmentId, env2.displayName, "connected", p2),
+  ];
+  const groups = buildSidebarProjectGroups({
+    entries: projectEntries,
+    threadsByEnv,
+    preferences: orgPrefs,
+    activeEnvironmentId: env1.environmentId,
+  });
+
+  const rows = buildSidebarListRows(
+    baseInput({
+      environments: [env1, env2],
+      visibleEnvironments: [env1, env2],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      threadsByEnv,
+      visibleProjectGroups: groups,
+      visibleGroupKeyRows: groups.map((g) => g.members.map((m) => m.identityKey)),
+    }),
+  );
+
+  assertUniqueKeys(rows);
+  expect(rows.map((r) => r.kind)).toEqual([
+    "group_header",
+    "group_member_chips",
+    "tree_thread",
+    "tree_thread",
+    "section_header",
+    "tree_thread",
+    "tree_thread",
+  ]);
+  const generalHeader = rows[4];
+  expect(generalHeader).toMatchObject({
+    kind: "section_header",
+    label: "General",
+    testID: "sidebar-general-section",
+    topPadding: true,
+  });
+  const standaloneRows = rows.slice(5);
+  expect(
+    standaloneRows.map((r) => (r.kind === "tree_thread" ? r.row.thread.id : null)),
+  ).toEqual(["s1", "s2"]);
+  expect(
+    standaloneRows.map((r) => (r.kind === "tree_thread" ? r.environmentLabel : null)),
+  ).toEqual(["Laptop", "Server"]);
+
+  // Search matching only standalone threads should still display General, not grouped_no_matches.
+  const searchRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1, env2],
+      visibleEnvironments: [env1, env2],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      searchQuery: "Laptop standalone",
+      threadsByEnv,
+      visibleProjectGroups: [],
+      visibleGroupKeyRows: [],
+    }),
+  );
+  assertUniqueKeys(searchRows);
+  expect(searchRows.some((r) => r.kind === "empty_state")).toBe(false);
+  expect(searchRows.map((r) => r.kind)).toEqual(["section_header", "tree_thread"]);
+  expect(
+    searchRows[1]?.kind === "tree_thread" ? searchRows[1].row.thread.id : null,
+  ).toBe("s1");
+
+  // Scoping to a project should hide standalone threads.
+  const scopedRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      scopedProject: { environmentId: env1.environmentId, projectId: p1.id },
+      threadsByEnv,
+      visibleProjectGroups: groups,
+      visibleGroupKeyRows: groups.map((g) => g.members.map((m) => m.identityKey)),
+    }),
+  );
+  assertUniqueKeys(scopedRows);
+  expect(scopedRows.some((r) => r.kind === "section_header" && r.label === "General")).toBe(false);
+});
