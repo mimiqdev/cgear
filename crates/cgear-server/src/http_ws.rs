@@ -118,9 +118,12 @@ impl AppState {
         registry: ProviderRegistry,
         listen_addr: SocketAddr,
     ) -> Self {
+        static INSTANCE_NONCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let nonce = INSTANCE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let default_worktrees = std::env::temp_dir()
             .join(format!(
-                "cgear-server-{}-{}",
+                "cgear-server-{}-{}-{nonce}",
                 std::process::id(),
                 listen_addr.port()
             ))

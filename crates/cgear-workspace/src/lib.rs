@@ -59,7 +59,7 @@ pub use forge::{
 pub use layerfs::{
     DEFAULT_LAYERFS_COMMAND_TIMEOUT, DEFAULT_LAYERFS_INIT_TIMEOUT, DEFAULT_LAYERFS_STORE_NAME,
     IGNORED_ONLY_LWW_RULES, LayerfsBackend, LayerfsBackendConfig, LayerfsCaller,
-    LayerfsCommitResult, LayerfsFileHistoryEntry, LayerfsWorkspaceHealth,
+    LayerfsCommitResult, LayerfsFileHistoryEntry, LayerfsFileHistoryPage, LayerfsWorkspaceHealth,
     build_ignored_only_lww_rules, classify_workspace_status, derive_project_slug,
     validate_ignored_only_lww_policy,
 };

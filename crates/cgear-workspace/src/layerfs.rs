@@ -143,6 +143,14 @@ pub struct LayerfsFileHistoryEntry {
     pub created_at: Option<String>,
 }
 
+/// Paginated provenance history result returned by [`LayerfsBackend::file_history_provenance`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsFileHistoryPage {
+    pub entries: Vec<LayerfsFileHistoryEntry>,
+    pub truncated: bool,
+}
+
 /// Explicit runtime health classification distinguishing normal idle exit, broken mounts, and capacity limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerfsWorkspaceHealth {
@@ -370,7 +378,7 @@ pub fn classify_workspace_status(
                             }),
                     }
                 }
-                _ => {
+                Some("ready") => {
                     let changes_count = value
                         .get("changes_count")
                         .and_then(|v| v.as_u64())
@@ -396,6 +404,15 @@ pub fn classify_workspace_status(
                         changes_count,
                     }
                 }
+                other => LayerfsWorkspaceHealth::IdleOrUnmounted {
+                    reason: format!(
+                        "unexpected or missing workspace status state: {}",
+                        other.unwrap_or("<missing>")
+                    ),
+                    remediation: Some(
+                        "inspect the workspace with `layerfs workspace doctor`".to_owned(),
+                    ),
+                },
             }
         }
         Err(WorkspaceBackendError::CapacityExceeded {
@@ -528,7 +545,7 @@ impl LayerfsBackend {
         binding: &WorkspaceBinding,
         rel_path: &str,
         caller: &str,
-    ) -> Result<Vec<LayerfsFileHistoryEntry>, WorkspaceBackendError> {
+    ) -> Result<LayerfsFileHistoryPage, WorkspaceBackendError> {
         let backend = self.clone();
         let binding = binding.clone();
         let rel_path = rel_path.to_owned();
@@ -1094,13 +1111,31 @@ impl LayerfsBackend {
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
         verify_pinned_commit(&canonical, &expected)
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        let branch_ref = format!("refs/heads/{branch}");
+        let host_branch_spec = format!("{branch_ref}^{{commit}}");
+        let host_branch_sha = run_git_stdout(
+            &canonical,
+            &["rev-parse", "--verify", "--quiet", &host_branch_spec],
+        )
+        .map_err(|_| {
+            WorkspaceBackendError::CommandFailed(format!(
+                "local branch '{branch}' does not exist in {}",
+                canonical.display()
+            ))
+        })?
+        .to_ascii_lowercase();
+        if host_branch_sha != expected {
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "local branch '{branch}' moved in {}: expected {expected}, found {host_branch_sha}",
+                canonical.display()
+            )));
+        }
 
         let caller = LayerfsCaller::Thread(thread_id.clone()).as_caller_string()?;
         let (mount_dir, meta) =
             self.fork_and_mount(&project_ref, "main", None, thread_id, "thread", &caller)?;
 
         let git_result = (|| -> Result<(String, String), WorkspaceBackendError> {
-            let branch_ref = format!("refs/heads/{branch}");
             sync_host_commit_into_mount(&canonical, &mount_dir, &expected, Some(&branch_ref))?;
             // Use `-B <branch> <sha>` (never `checkout -- <branch>`, which is pathspec syntax).
             let out = run_git_output(&mount_dir, &["checkout", "-B", &branch, &expected])
@@ -1243,13 +1278,15 @@ impl LayerfsBackend {
         binding: &WorkspaceBinding,
         rel_path: &str,
         caller: &str,
-    ) -> Result<Vec<LayerfsFileHistoryEntry>, WorkspaceBackendError> {
+    ) -> Result<LayerfsFileHistoryPage, WorkspaceBackendError> {
         self.ensure_supported_store_kind()?;
         let meta = require_layerfs_meta(binding)?;
         let project_path = normalize_project_path(rel_path)?;
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
-        for _page in 0..MAX_PAGINATION_PAGES {
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut truncated = false;
+        for page_idx in 0..MAX_PAGINATION_PAGES {
             let mut args = vec![
                 "file",
                 "history",
@@ -1292,13 +1329,22 @@ impl LayerfsBackend {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match next {
-                Some(next_cursor) if cursor.as_deref() != Some(next_cursor) => {
+                Some(next_cursor) => {
+                    if !seen_cursors.insert(next_cursor.to_owned()) {
+                        return Err(WorkspaceBackendError::CommandFailed(format!(
+                            "layerfs file history returned repeated pagination cursor '{next_cursor}'"
+                        )));
+                    }
+                    if page_idx + 1 >= MAX_PAGINATION_PAGES {
+                        truncated = true;
+                        break;
+                    }
                     cursor = Some(next_cursor.to_owned());
                 }
-                _ => break,
+                None => break,
             }
         }
-        Ok(entries)
+        Ok(LayerfsFileHistoryPage { entries, truncated })
     }
 
     fn remove_worktree_blocking(
@@ -1449,6 +1495,130 @@ impl LayerfsBackend {
             remediation: Some("remount the LayerFS workspace".to_owned()),
         })
     }
+    fn verify_live_workspace_binding(
+        &self,
+        meta: &LayerfsBindingMeta,
+        root_path: &str,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        let expected_path = normalize_mount_parent_lexical(Path::new(root_path));
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for page_idx in 0..MAX_PAGINATION_PAGES {
+            let mut args = vec!["workspace", "list", "--project", &meta.project, "--limit", "1000"];
+            if let Some(ref c) = cursor {
+                args.push("--cursor");
+                args.push(c);
+            }
+            let val = self.run_json_command(
+                &args,
+                caller,
+                self.config.command_timeout,
+                Some(root_path),
+            )?;
+            let items = val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| WorkspaceBackendError::MountUnavailable {
+                    path: root_path.to_owned(),
+                    reason: "layerfs workspace list response missing `items` array".to_owned(),
+                    remediation: Some("remount the LayerFS workspace".to_owned()),
+                })?;
+            for item in items {
+                let handle = item.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                if handle != meta.workspace_handle {
+                    continue;
+                }
+                let live_path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let actual_path = normalize_mount_parent_lexical(Path::new(live_path));
+                if actual_path != expected_path {
+                    return Err(WorkspaceBackendError::MountUnavailable {
+                        path: root_path.to_owned(),
+                        reason: format!(
+                            "live LayerFS workspace '{}' is mounted at '{live_path}', expected '{root_path}'",
+                            meta.workspace_handle
+                        ),
+                        remediation: Some(
+                            "remount the LayerFS workspace at its managed path".to_owned(),
+                        ),
+                    });
+                }
+                let live_project = item.get("project").and_then(|v| v.as_str()).unwrap_or("");
+                if live_project != meta.project {
+                    return Err(WorkspaceBackendError::MountUnavailable {
+                        path: root_path.to_owned(),
+                        reason: format!(
+                            "live LayerFS workspace '{}' belongs to project '{live_project}', expected '{}'",
+                            meta.workspace_handle, meta.project
+                        ),
+                        remediation: Some("remount the LayerFS workspace".to_owned()),
+                    });
+                }
+                let live_branch = item.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+                if live_branch != meta.branch {
+                    return Err(WorkspaceBackendError::MountUnavailable {
+                        path: root_path.to_owned(),
+                        reason: format!(
+                            "live LayerFS workspace '{}' serves branch '{live_branch}', expected '{}'",
+                            meta.workspace_handle, meta.branch
+                        ),
+                        remediation: Some("remount the LayerFS workspace".to_owned()),
+                    });
+                }
+                if let (Some(expected_id), Some(live_id)) = (
+                    meta.workspace_id.as_deref(),
+                    item.get("id").and_then(|v| v.as_str()),
+                ) && live_id != expected_id
+                {
+                    return Err(WorkspaceBackendError::MountUnavailable {
+                        path: root_path.to_owned(),
+                        reason: format!(
+                            "live LayerFS workspace '{}' has id '{live_id}', expected '{expected_id}'",
+                            meta.workspace_handle
+                        ),
+                        remediation: Some("remount the LayerFS workspace".to_owned()),
+                    });
+                }
+                return Ok(());
+            }
+            let next = val
+                .get("next_cursor")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match next {
+                Some(next_cursor) => {
+                    if !seen_cursors.insert(next_cursor.to_owned()) {
+                        return Err(WorkspaceBackendError::CommandFailed(format!(
+                            "layerfs workspace list returned repeated pagination cursor '{next_cursor}'"
+                        )));
+                    }
+                    if page_idx + 1 >= MAX_PAGINATION_PAGES {
+                        return Err(WorkspaceBackendError::MountUnavailable {
+                            path: root_path.to_owned(),
+                            reason: format!(
+                                "workspace '{}' not found within {MAX_PAGINATION_PAGES} pages of `workspace list`",
+                                meta.workspace_handle
+                            ),
+                            remediation: Some(
+                                "inspect mounted workspaces with `layerfs workspace list`".to_owned(),
+                            ),
+                        });
+                    }
+                    cursor = Some(next_cursor.to_owned());
+                }
+                None => break,
+            }
+        }
+        Err(WorkspaceBackendError::MountUnavailable {
+            path: root_path.to_owned(),
+            reason: format!(
+                "workspace '{}' is not listed as mounted for project '{}'",
+                meta.workspace_handle, meta.project
+            ),
+            remediation: Some("remount the LayerFS workspace".to_owned()),
+        })
+    }
 }
 
 #[async_trait]
@@ -1464,7 +1634,9 @@ impl WorkspaceBackend for LayerfsBackend {
             .clone()
             .unwrap_or_else(|| "system:cgear".to_owned());
         match self.check_workspace_health(meta, &binding.root_path, &caller) {
-            LayerfsWorkspaceHealth::Ready { .. } => Ok(()),
+            LayerfsWorkspaceHealth::Ready { .. } => {
+                self.verify_live_workspace_binding(meta, &binding.root_path, &caller)
+            }
             LayerfsWorkspaceHealth::IdleOrUnmounted {
                 reason,
                 remediation,
@@ -1892,6 +2064,14 @@ fn normalize_project_path(rel_path: &str) -> Result<String, WorkspaceBackendErro
     Ok(format!("/{trimmed}"))
 }
 
+fn normalize_mount_parent_lexical(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        return lexical_normalize(&canon_parent.join(name));
+    }
+    lexical_normalize(path)
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1971,17 +2151,17 @@ fn verify_checked_out_branch_and_head(
     expected_branch: &str,
     expected_sha: &str,
 ) -> Result<(), WorkspaceBackendError> {
-    let actual_branch =
-        run_git_stdout(mount_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(
-            |err| {
-                WorkspaceBackendError::CommandFailed(format!(
-                    "expected branch '{expected_branch}' checked out in LayerFS mount, but HEAD is detached or unreadable: {err}"
-                ))
-            },
-        )?;
-    if actual_branch != expected_branch {
+    let actual_ref = run_git_stdout(mount_dir, &["symbolic-ref", "--quiet", "HEAD"]).map_err(
+        |err| {
+            WorkspaceBackendError::CommandFailed(format!(
+                "expected branch '{expected_branch}' checked out in LayerFS mount, but HEAD is detached or unreadable: {err}"
+            ))
+        },
+    )?;
+    let expected_ref = format!("refs/heads/{expected_branch}");
+    if actual_ref != expected_ref {
         return Err(WorkspaceBackendError::CommandFailed(format!(
-            "branch mismatch in LayerFS mount: expected '{expected_branch}', found '{actual_branch}'"
+            "branch mismatch in LayerFS mount: expected '{expected_ref}', found '{actual_ref}'"
         )));
     }
     let actual_head = run_git_stdout(mount_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
@@ -2290,7 +2470,15 @@ elif args[:2] == ["workspace", "mount"]:
             shutil.copytree(s, d)
         else:
             shutil.copy2(s, d)
+    ws_file = os.path.join(state_dir, "workspaces.json")
+    ws_list = json.load(open(ws_file)) if os.path.exists(ws_file) else []
+    ws_list.append({{"workspace": f"host:{{ws_name}}", "path": mount_path, "project": args[2], "branch": args[3], "id": "ws1", "caller": caller}})
+    json.dump(ws_list, open(ws_file, "w"))
     print(json.dumps({{"workspace": f"host:{{ws_name}}", "path": mount_path, "outcome": "mounted", "branch": args[3], "commit": "c1", "base_layer": "b1", "root": "r1", "id": "ws1", "namespace": 1}}))
+elif args[:2] == ["workspace", "list"]:
+    ws_file = os.path.join(state_dir, "workspaces.json")
+    ws_list = json.load(open(ws_file)) if os.path.exists(ws_file) else []
+    print(json.dumps({{"items": ws_list}}))
 elif args[:2] == ["workspace", "status"]:
     if mode == "broken":
         print(json.dumps({{"state": "broken", "reason": "transport endpoint not connected", "fix": "unmount"}}))
@@ -2358,15 +2546,16 @@ else:
             Some(lead_binding.layerfs.as_ref().unwrap().branch.as_str())
         );
 
-        let history = rt
+        let history_page = rt
             .block_on(backend.file_history_provenance(
                 &worker_binding,
                 "README.md",
                 "topic:t1:worker:w1",
             ))
             .expect("history");
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].commit, "c2");
+        assert!(!history_page.truncated);
+        assert_eq!(history_page.entries.len(), 2);
+        assert_eq!(history_page.entries[0].commit, "c2");
 
         // Error mapping tests via status wrapper scripts.
         for (mode, expected_code) in [
@@ -2461,7 +2650,15 @@ elif args[:2] == ["workspace", "mount"]:
             shutil.copytree(s, d)
         else:
             shutil.copy2(s, d)
+    ws_file = os.path.join(state_dir, "workspaces.json")
+    ws_list = json.load(open(ws_file)) if os.path.exists(ws_file) else []
+    ws_list.append({{"workspace": f"host:{{ws_name}}", "path": mount_path, "project": args[2], "branch": args[3], "id": "ws1"}})
+    json.dump(ws_list, open(ws_file, "w"))
     print(json.dumps({{"workspace": f"host:{{ws_name}}", "path": mount_path, "outcome": "mounted", "branch": args[3], "commit": "c1", "id": "ws1"}}))
+elif args[:2] == ["workspace", "list"]:
+    ws_file = os.path.join(state_dir, "workspaces.json")
+    ws_list = json.load(open(ws_file)) if os.path.exists(ws_file) else []
+    print(json.dumps({{"items": ws_list}}))
 elif args[:2] == ["workspace", "status"]:
     print(json.dumps({{"changes": [], "branch_moved": False, "state": "ready", "branch": "b", "commit": "c1", "branch_head": "c1"}}))
 elif args[:2] == ["workspace", "unmount"]:
@@ -2523,6 +2720,23 @@ else:
             run_git_stdout(Path::new(&b3.root_path), &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(actual_branch, "feature");
         assert_eq!(actual_head, c2);
+
+        // 4b. checkout_existing_branch rejects when host refs/heads/<branch> moved or was deleted,
+        //     even when the old commit object still exists in the repository.
+        let moved_err = rt
+            .block_on(backend.checkout_existing_branch(repo.to_str().unwrap(), &ThreadId::new("thread_sync_moved"), "feature", &c1))
+            .unwrap_err();
+        assert!(
+            moved_err.to_string().contains("moved"),
+            "expected moved-branch rejection, got: {moved_err}"
+        );
+        let deleted_err = rt
+            .block_on(backend.checkout_existing_branch(repo.to_str().unwrap(), &ThreadId::new("thread_sync_del"), "no-such-branch", &c2))
+            .unwrap_err();
+        assert!(
+            deleted_err.to_string().contains("does not exist"),
+            "expected missing-branch rejection, got: {deleted_err}"
+        );
 
         // 5. validate_managed_workspace rejects wrong project and wrong thread_id.
         let wrong_project = base.join("other-repo");
@@ -2643,17 +2857,126 @@ else:
             }),
         };
 
-        let history = rt
+        let history_page = rt
             .block_on(backend.file_history_provenance(&dummy_binding, "README.md", "thread:t"))
             .expect("paginated file history");
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].commit, "c2");
-        assert_eq!(history[1].commit, "c1");
+        assert!(!history_page.truncated);
+        assert_eq!(history_page.entries.len(), 2);
+        assert_eq!(history_page.entries[0].commit, "c2");
+        assert_eq!(history_page.entries[1].commit, "c1");
 
         let inspected = rt
             .block_on(backend.inspect_workspace("/target/ws"))
             .expect("paginated workspace list");
         assert_eq!(inspected.layerfs.unwrap().workspace_handle, "host:target");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_ensure_ready_rejects_mismatched_identity_missing_state_and_truncated_history() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-id-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: base.join("expected-mount").to_string_lossy().into_owned(),
+            branch: Some("feat".to_owned()),
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: "thread-b1".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: "host:ws-1".to_owned(),
+                workspace_id: Some("id-1".to_owned()),
+                caller: Some("thread:t1".to_owned()),
+                base_layerfs_commit: None,
+                last_commit_id: None,
+            }),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        for (case, expected_code) in [
+            ("missing_state", "workspace_mount_unavailable"),
+            ("wrong_path", "workspace_mount_unavailable"),
+            ("wrong_branch", "workspace_mount_unavailable"),
+            ("wrong_id", "workspace_mount_unavailable"),
+        ] {
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+case = {case:?}
+if args[:2] == ["workspace", "status"]:
+    if case == "missing_state":
+        print(json.dumps({{"changes": []}}))
+    else:
+        print(json.dumps({{"state": "ready", "changes": []}}))
+elif args[:2] == ["workspace", "list"]:
+    item = {{
+        "workspace": "host:ws-1",
+        "path": {wrong_path:?} if case == "wrong_path" else {expected_path:?},
+        "project": "cgear/p1",
+        "branch": "other-branch" if case == "wrong_branch" else "thread-b1",
+        "id": "id-other" if case == "wrong_id" else "id-1",
+    }}
+    print(json.dumps({{"items": [item]}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": "unexpected"}}))
+    sys.exit(125)
+"#,
+                case = case,
+                wrong_path = base.join("other-mount").to_string_lossy().into_owned(),
+                expected_path = binding.root_path,
+            );
+            let bin = write_script(&base, &format!("layerfs-{case}"), &script);
+            let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+                &bin,
+                base.join("lfs"),
+                base.join("mnt"),
+            ));
+            let err = backend.ensure_ready(&binding).unwrap_err();
+            assert_eq!(err.code(), expected_code, "case={case} err={err}");
+        }
+
+        // Repeated cursor must return Err; exceeding MAX_PAGINATION_PAGES sets truncated=true.
+        let repeat_script = r#"#!/usr/bin/env python3
+import json
+print(json.dumps({"items": [{"commit": "c1"}], "next_cursor": "same"}))
+"#;
+        let repeat_bin = write_script(&base, "layerfs-repeat", repeat_script);
+        let repeat_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &repeat_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let err = rt
+            .block_on(repeat_backend.file_history_provenance(&binding, "README.md", "thread:t1"))
+            .unwrap_err();
+        assert!(err.to_string().contains("repeated pagination cursor"), "got: {err}");
+
+        let endless_script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+cur = args[args.index("--cursor") + 1] if "--cursor" in args else "0"
+nxt = str(int(cur) + 1)
+print(json.dumps({"items": [{"commit": f"c{cur}"}], "next_cursor": nxt}))
+"#;
+        let endless_bin = write_script(&base, "layerfs-endless", endless_script);
+        let endless_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &endless_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let page = rt
+            .block_on(endless_backend.file_history_provenance(&binding, "README.md", "thread:t1"))
+            .expect("truncated page");
+        assert!(page.truncated);
+        assert_eq!(page.entries.len(), MAX_PAGINATION_PAGES);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2787,15 +3110,20 @@ else:
         assert_ne!(worker_commit.commit, lead_commit.commit);
 
         // 5. Provenance history spans worker -> lead -> base.
-        let history = rt
+        let history_page = rt
             .block_on(backend.file_history_provenance(
                 &worker_binding,
                 "README.md",
                 "topic:e2e:worker:worker1",
             ))
             .expect("file history failed");
-        assert!(history.len() >= 2, "expected multi-step provenance, got {history:?}");
-        let commits: Vec<&str> = history.iter().map(|h| h.commit.as_str()).collect();
+        assert!(!history_page.truncated);
+        assert!(
+            history_page.entries.len() >= 2,
+            "expected multi-step provenance, got {:?}",
+            history_page.entries
+        );
+        let commits: Vec<&str> = history_page.entries.iter().map(|h| h.commit.as_str()).collect();
         assert!(commits.contains(&lead_commit.commit.as_str()));
         assert!(commits.contains(&worker_commit.commit.as_str()));
 
