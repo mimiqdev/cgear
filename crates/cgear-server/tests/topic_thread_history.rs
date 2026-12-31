@@ -855,3 +855,278 @@ async fn reading_a_finished_worker_result_does_not_acknowledge_it() {
 
     assert_eq!(state(), before);
 }
+
+#[tokio::test]
+async fn queued_message_promotion_preserves_history_cursor_coverage_and_display_order() {
+    let fx = fixture().await;
+    // Start the worker run so the next user message queues rather than starting immediately.
+    fx.orch
+        .ingest_provider_event(ProviderEvent::TurnStarted {
+            thread_id: fx.worker.clone(),
+            run_id: fx.worker_run.clone(),
+            native_turn_id: Some("nt_worker".to_owned()),
+            started_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    // Item 1 (ordinal 1, history_seq 1): opening message of the active run.
+    fx.seed([fx.user("m0001", "initial task")]);
+
+    // Item 2 (ordinal 2, history_seq 2): user message belonging to a queued run.
+    let queued_run = RunId::generate();
+    let accepted = fx
+        .orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: fx.worker.clone(),
+                run_id: queued_run.clone(),
+                text: "queued human correction".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status;
+    assert_eq!(accepted, CommandReceiptStatus::Accepted);
+
+    let (queued_item_id, queued_initial_ord, queued_initial_seq): (String, i64, i64) = {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT id, ordinal, history_seq FROM turn_items
+                 WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'",
+                rusqlite::params![fx.worker.as_str(), queued_run.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!((queued_initial_ord, queued_initial_seq), (2, 2));
+
+    // Items 3..=502: 500 filler messages matching the exact 502-item reproduction from #235.
+    fx.seed((3..=502).map(|n| {
+        let id = format!("m{n:04}");
+        if n % 2 == 0 {
+            fx.assistant(&id, Some(fx.worker_run.clone()), format!("message {n}"))
+        } else {
+            fx.user(&id, format!("message {n}"))
+        }
+    }));
+
+    // 1. Empty first query page establishes snapshot 502 with continuation boundary 3.
+    let first_query = fx.read(json!({ "query": "queued human correction" })).await;
+    assert_eq!(first_query["items"], json!([]));
+    assert_eq!(first_query["hasMore"], json!(true));
+    assert_eq!(first_query["snapshotPosition"], json!(502));
+    assert_eq!(
+        first_query["scanned"],
+        json!({ "itemCount": 500, "oldestPosition": 3, "newestPosition": 502 })
+    );
+    let query_cursor = first_query["nextCursor"].clone();
+    assert!(query_cursor.is_string());
+
+    // Capture an older-direction browse cursor and an exact-item neighbor window before promotion.
+    let older_page1 = fx.read(json!({ "maxBytes": 1200 })).await;
+    assert_eq!(older_page1["snapshotPosition"], json!(502));
+    let older_cursor = older_page1["nextCursor"].clone();
+    assert!(older_cursor.is_string());
+
+    let window_before_promo = fx.read(json!({ "itemId": "m0003" })).await;
+    assert_eq!(window_before_promo["snapshotPosition"], json!(502));
+    let window_older_cursor = window_before_promo["olderCursor"].clone();
+    let window_newer_cursor = window_before_promo["newerCursor"].clone();
+    assert!(window_older_cursor.is_string() && window_newer_cursor.is_string());
+
+    // 2. Promote the queued run by settling the active run (#219 moves ordinal -> 503).
+    fx.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: fx.worker.clone(),
+            run_id: fx.worker_run.clone(),
+            native_turn_id: Some("nt_worker".to_owned()),
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    let (promoted_ord, promoted_seq): (i64, i64) = {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT ordinal, history_seq FROM turn_items WHERE id = ?1",
+                [queued_item_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert!(
+        promoted_ord > 502,
+        "display ordinal must move to end on promotion (#219), got {promoted_ord}"
+    );
+    assert_eq!(
+        promoted_seq, 2,
+        "immutable history_seq must not move on promotion (#235)"
+    );
+
+    // Persisted display ordering (#219) still places the promoted user message at the end.
+    {
+        let db = fx.orch.db().lock().unwrap();
+        let display_items = ProjectionStore::list_turn_items(db.connection(), &fx.worker).unwrap();
+        let last_id = match display_items.last().unwrap() {
+            TurnItem::UserMessage { id, .. } => id.as_str(),
+            other => panic!("expected promoted user message last, got {other:?}"),
+        };
+        assert_eq!(last_id, queued_item_id);
+    }
+
+    // Also append a new message after promotion to confirm snapshot upper bounds stay enforced.
+    fx.seed([fx.user("m_post_promo", "queued human correction appended later")]);
+
+    // 3. Continuing the empty query cursor MUST find the promoted correction exactly once.
+    let second_query = fx
+        .read(json!({ "query": "queued human correction", "cursor": query_cursor }))
+        .await;
+    assert_eq!(ids(&second_query), [queued_item_id.clone()]);
+    assert_eq!(second_query["items"][0]["position"], json!(2));
+    assert_eq!(second_query["hasMore"], json!(false));
+    assert_eq!(second_query["snapshotPosition"], json!(502));
+    assert_eq!(second_query["scanned"]["itemCount"], json!(2));
+
+    // 4. Continuing the pre-promotion older browse cursor covers all 502 snapshot items once.
+    let mut expected_snapshot: Vec<String> = Vec::with_capacity(502);
+    expected_snapshot.push("m0001".to_owned());
+    expected_snapshot.push(queued_item_id.clone());
+    expected_snapshot.extend((3..=502).map(|n| format!("m{n:04}")));
+
+    let mut older_pages = vec![older_page1];
+    let mut next_older = older_cursor;
+    while !next_older.is_null() {
+        let page = fx
+            .read(json!({ "cursor": next_older, "maxBytes": 24_000 }))
+            .await;
+        assert_eq!(page["snapshotPosition"], json!(502));
+        next_older = page["nextCursor"].clone();
+        older_pages.push(page);
+    }
+    assert_eq!(chronological_ids(&older_pages), expected_snapshot);
+
+    // 5. Continuing both cursors from the pre-promotion exact-item window covers every snapshot
+    // item exactly once (promoted item appears in olderCursor, not duplicated in newerCursor,
+    // and post-promotion append stays outside snapshot 502).
+    let older_from_window = fx
+        .pages(json!({ "cursor": window_older_cursor, "maxBytes": 24_000 }))
+        .await;
+    assert_eq!(
+        chronological_ids(&older_from_window),
+        ["m0001", queued_item_id.as_str()]
+    );
+    let newer_from_window = fx
+        .pages(json!({ "cursor": window_newer_cursor, "maxBytes": 24_000 }))
+        .await;
+    let newer_ids: Vec<String> = newer_from_window.iter().flat_map(ids).collect();
+    assert_eq!(newer_ids, expected_snapshot[3..]);
+
+    // 6. Verify newer pagination when a second queued run is promoted mid-pagination.
+    let second_queued_run = RunId::generate();
+    assert_eq!(
+        fx.orch
+            .dispatch_with_session(
+                OrchestrationCommand::RunSendMessage {
+                    command_id: CommandId::generate(),
+                    thread_id: fx.worker.clone(),
+                    run_id: second_queued_run.clone(),
+                    text: "second queued correction".to_owned(),
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    model_selection: None,
+                    queue_if_running: true,
+                    fresh_context: false,
+                    restart_active: false,
+                    attachments: Vec::new(),
+                    output_schema: None,
+                },
+                RuntimeMode::FullAccess,
+                None,
+            )
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let second_queued_item_id: String = {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT id FROM turn_items
+                 WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'",
+                rusqlite::params![fx.worker.as_str(), second_queued_run.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    fx.seed((1..=4).map(|n| fx.assistant(&format!("tail{n}"), Some(queued_run.clone()), "tail")));
+
+    // Window around m_post_promo gives a newerCursor that includes second_queued_item_id and tail1..4.
+    let anchor_post = fx.read(json!({ "itemId": "m_post_promo" })).await;
+    let snap2 = anchor_post["snapshotPosition"].as_i64().unwrap();
+    let first_newer = fx
+        .read(json!({ "cursor": anchor_post["newerCursor"], "maxBytes": 256 }))
+        .await;
+    assert_eq!(first_newer["direction"], json!("newer"));
+    assert_eq!(first_newer["snapshotPosition"], json!(snap2));
+    assert_eq!(ids(&first_newer), [second_queued_item_id.clone()]);
+
+    // Promote second_queued_run mid-newer-pagination; rest of the snapshot continues cleanly.
+    fx.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: fx.worker.clone(),
+            run_id: queued_run.clone(),
+            native_turn_id: None,
+            summary: Some("queued done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    let mut rest_newer = ids(&first_newer);
+    let mut cur = first_newer["nextCursor"].clone();
+    while !cur.is_null() {
+        let page = fx.read(json!({ "cursor": cur, "maxBytes": 24_000 })).await;
+        assert_eq!(page["direction"], json!("newer"));
+        assert_eq!(page["snapshotPosition"], json!(snap2));
+        rest_newer.extend(ids(&page));
+        cur = page["nextCursor"].clone();
+    }
+    assert_eq!(
+        rest_newer,
+        [
+            second_queued_item_id.as_str(),
+            "tail1",
+            "tail2",
+            "tail3",
+            "tail4"
+        ]
+    );
+
+    // Exact lookup of the promoted item still works and neighbors follow immutable history_seq.
+    let exact_promoted = fx
+        .read(json!({ "itemId": queued_item_id, "before": 1, "after": 1 }))
+        .await;
+    assert_eq!(
+        ids(&exact_promoted),
+        ["m0001", queued_item_id.as_str(), "m0003"]
+    );
+}

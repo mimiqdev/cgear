@@ -2372,15 +2372,22 @@ impl ProjectionStore {
                 [thread_id.as_str()],
                 |row| row.get(0),
             )?;
+            let next_history_seq: i64 = query_row_cached(
+                tx,
+                "SELECT COALESCE(MAX(history_seq), 0) + 1 FROM turn_items WHERE thread_id = ?1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )?;
             execute_cached(
                 tx,
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id.as_str(),
                     thread_id.as_str(),
                     run_id.as_ref().map(RunId::as_str),
                     next_ordinal,
+                    next_history_seq,
                     item_type,
                     payload_json,
                     created_at.as_str(),

@@ -152,11 +152,13 @@ CREATE TABLE IF NOT EXISTS turn_items (
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
     ordinal INTEGER NOT NULL,
+    history_seq INTEGER NOT NULL,
     item_type TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (thread_id, ordinal)
+    UNIQUE (thread_id, ordinal),
+    UNIQUE (thread_id, history_seq)
 );
 
 -- Bind imported history to the attempted start, consuming only on successful settlement.
@@ -180,6 +182,9 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_type_thread_ordinal
 
 CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_ordinal
     ON turn_items(thread_id, item_type, ordinal DESC);
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_history_seq
+    ON turn_items(thread_id, item_type, history_seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_turn_items_compaction_note
     ON turn_items(thread_id, item_type, substr(json_extract(payload_json, '$.message'), 1, 17), ordinal DESC)

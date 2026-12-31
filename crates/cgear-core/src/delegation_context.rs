@@ -68,9 +68,12 @@ pub fn assemble(
     let blind = target.context_policy == ThreadContextPolicy::Blind;
 
     let origin_run_id = origin_human_run(conn, target.parent_thread_id, target.parent_run_id)?;
-    let sources = match &origin_run_id {
-        Some(run_id) => human_sources(conn, target.parent_thread_id, run_id)?,
-        None => Vec::new(),
+    let (sources, omitted_correction_count) = match &origin_run_id {
+        Some(run_id) => {
+            let loaded = human_sources(conn, target.parent_thread_id, run_id)?;
+            (loaded.messages, loaded.omitted_correction_count)
+        }
+        None => (Vec::new(), None),
     };
 
     let mut entries: Vec<TopicMemoryEntry> =
@@ -125,6 +128,7 @@ pub fn assemble(
         run_id: target.run_id.cloned(),
         origin_run_id,
         sources,
+        omitted_correction_count,
         constraints,
         brief_revision: (!blind).then_some(topic.brief_revision),
         brief: (!blind).then(|| topic.brief_md.clone()),
@@ -224,12 +228,31 @@ fn source_from(item: TurnItem, role: DelegationSourceRole) -> Option<DelegationS
     }
 }
 
-/// The request message of `origin_run_id` plus the latest later human messages, oldest first.
+pub(crate) struct HumanSources {
+    pub messages: Vec<DelegationSourceMessage>,
+    pub omitted_correction_count: Option<u64>,
+}
+
+macro_rules! human_correction_where {
+    () => {
+        "i.thread_id = ?1 \
+         AND i.item_type = 'user_message' \
+         AND i.ordinal > ?2 \
+         AND b.rewound_to IS NULL \
+         AND json_valid(i.payload_json) \
+         AND json_extract(i.payload_json, '$.createdBy') = 'user' \
+         AND json_extract(i.payload_json, '$.notification') IS NULL"
+    };
+}
+
+/// The request message of `origin_run_id` plus the latest later genuine human messages,
+/// oldest first. Non-human, notified, and rewound rows are filtered before `LIMIT` so
+/// automated traffic cannot evict human corrections.
 pub(crate) fn human_sources(
     conn: &Connection,
     lead_thread_id: &ThreadId,
     origin_run_id: &RunId,
-) -> Result<Vec<DelegationSourceMessage>> {
+) -> Result<HumanSources> {
     let origin: Option<(i64, String)> = conn
         .query_row(
             "SELECT ordinal, payload_json FROM turn_items
@@ -240,7 +263,10 @@ pub(crate) fn human_sources(
         )
         .optional()?;
     let Some((origin_ordinal, origin_json)) = origin else {
-        return Ok(Vec::new());
+        return Ok(HumanSources {
+            messages: Vec::new(),
+            omitted_correction_count: None,
+        });
     };
     let mut out = Vec::new();
     if let Some((item, _)) = serde_json::from_str::<TurnItem>(&origin_json)
@@ -250,36 +276,69 @@ pub(crate) fn human_sources(
     {
         out.push(source);
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT i.payload_json FROM turn_items i
+    let mut stmt = conn.prepare_cached(concat!(
+        "SELECT i.ordinal, i.payload_json FROM turn_items i
          LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
-         WHERE i.thread_id = ?1 AND i.item_type = 'user_message' AND i.ordinal > ?2
-           AND b.rewound_to IS NULL
-         ORDER BY i.ordinal DESC
-         LIMIT ?3",
-    )?;
+         WHERE ",
+        human_correction_where!(),
+        " ORDER BY i.ordinal DESC
+         LIMIT ?3"
+    ))?;
     let rows = stmt.query_map(
-        params![lead_thread_id.as_str(), origin_ordinal, MAX_CORRECTIONS as i64],
-        |row| row.get::<_, String>(0),
+        params![
+            lead_thread_id.as_str(),
+            origin_ordinal,
+            (MAX_CORRECTIONS + 1) as i64
+        ],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
     let mut later = Vec::new();
+    let mut oldest_kept_ordinal: Option<i64> = None;
+    let mut has_more = false;
     for row in rows {
-        if let Some((item, _)) = serde_json::from_str::<TurnItem>(&row?)
+        let (ordinal, payload) = row?;
+        if let Some((item, _)) = serde_json::from_str::<TurnItem>(&payload)
             .ok()
             .and_then(human_message)
             && let Some(source) = source_from(item, DelegationSourceRole::Correction)
         {
+            if later.len() == MAX_CORRECTIONS {
+                has_more = true;
+                break;
+            }
+            oldest_kept_ordinal = Some(ordinal);
             later.push(source);
         }
     }
+    let omitted_correction_count = if has_more {
+        let before = oldest_kept_ordinal.unwrap_or(origin_ordinal);
+        let mut count_stmt = conn.prepare_cached(concat!(
+            "SELECT COUNT(*) FROM turn_items i
+             LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
+             WHERE ",
+            human_correction_where!(),
+            " AND i.ordinal < ?3"
+        ))?;
+        let count: i64 = count_stmt.query_row(
+            params![lead_thread_id.as_str(), origin_ordinal, before],
+            |row| row.get(0),
+        )?;
+        (count > 0).then_some(count as u64)
+    } else {
+        None
+    };
     later.reverse();
     out.extend(later);
-    Ok(out)
+    Ok(HumanSources {
+        messages: out,
+        omitted_correction_count,
+    })
 }
 
 fn same_content(a: &DelegationContextRecord, b: &DelegationContextRecord) -> bool {
     a.origin_run_id == b.origin_run_id
         && a.sources == b.sources
+        && a.omitted_correction_count == b.omitted_correction_count
         && a.constraints == b.constraints
         && a.brief_revision == b.brief_revision
         && a.context_policy == b.context_policy
@@ -611,7 +670,8 @@ pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
         .iter()
         .filter(|s| s.role == DelegationSourceRole::Correction)
         .collect();
-    if !corrections.is_empty() {
+    let omitted_by_cap = ctx.omitted_correction_count.unwrap_or(0);
+    if !corrections.is_empty() || omitted_by_cap > 0 {
         out.push_str(
             "\n[Later user messages to the Lead] These may correct or narrow the request; the newest wins where they conflict.\n",
         );
@@ -625,6 +685,19 @@ pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
             budget -= cost;
             shown.push(*source);
         }
+        if omitted_by_cap > 0 {
+            let earliest_retained = corrections
+                .first()
+                .map(|s| sanitize_inline_field(s.item_id.as_str()));
+            match earliest_retained {
+                Some(id) => out.push_str(&format!(
+                    "[{omitted_by_cap} older human message(s) omitted by the {MAX_CORRECTIONS}-message retention limit (not available via `{RETRIEVAL_TOOL}`); oldest retained item is {id}]\n"
+                )),
+                None => out.push_str(&format!(
+                    "[{omitted_by_cap} older human message(s) omitted by the {MAX_CORRECTIONS}-message retention limit (not available via `{RETRIEVAL_TOOL}`)]\n"
+                )),
+            }
+        }
         let omitted = corrections.len() - shown.len();
         if omitted > 0 {
             let ids = corrections[..omitted]
@@ -632,9 +705,15 @@ pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
                 .map(|s| sanitize_inline_field(s.item_id.as_str()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!(
-                "[{omitted} older message(s) omitted for length: {ids}; read them with `{RETRIEVAL_TOOL}`]\n"
-            ));
+            if omitted_by_cap > 0 {
+                out.push_str(&format!(
+                    "[{omitted} retained older message(s) omitted for length: {ids}; read those retained messages with `{RETRIEVAL_TOOL}`]\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "[{omitted} older message(s) omitted for length: {ids}; read them with `{RETRIEVAL_TOOL}`]\n"
+                ));
+            }
         }
         for source in shown.into_iter().rev() {
             out.push_str(&format!(
@@ -757,6 +836,7 @@ mod tests {
             run_id: None,
             origin_run_id: None,
             sources,
+            omitted_correction_count: None,
             constraints,
             brief_revision: Some(1),
             brief: Some("Brief".to_owned()),
@@ -810,6 +890,51 @@ mod tests {
         let text = render(&ctx, false);
         assert_eq!(text.matches("</delegation_context>").count(), 1);
         assert!(text.ends_with("</delegation_context>"));
+    }
+
+    #[test]
+    fn render_distinguishes_retention_cap_omission_from_byte_truncation() {
+        let mut cap_only = record(
+            vec![
+                source("req", DelegationSourceRole::Request, "original request"),
+                source("c6", DelegationSourceRole::Correction, "sixth correction"),
+                source("c7", DelegationSourceRole::Correction, "seventh correction"),
+            ],
+            Vec::new(),
+        );
+        cap_only.omitted_correction_count = Some(5);
+        let rendered = render(&cap_only, false);
+        assert!(
+            rendered.contains(&format!(
+                "5 older human message(s) omitted by the {MAX_CORRECTIONS}-message retention limit (not available via `{RETRIEVAL_TOOL}`); oldest retained item is c6"
+            )),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("omitted for length"), "{rendered}");
+
+        let mut cap_and_bytes = record(
+            vec![
+                source("req", DelegationSourceRole::Request, &"r".repeat(REQUEST_MAX_BYTES)),
+                source("c6", DelegationSourceRole::Correction, &"a".repeat(CORRECTION_MAX_BYTES)),
+                source("c7", DelegationSourceRole::Correction, &"b".repeat(CORRECTION_MAX_BYTES)),
+                source("c8", DelegationSourceRole::Correction, "newest"),
+            ],
+            Vec::new(),
+        );
+        cap_and_bytes.omitted_correction_count = Some(5);
+        let rendered_both = render(&cap_and_bytes, false);
+        assert!(
+            rendered_both.contains(&format!(
+                "5 older human message(s) omitted by the {MAX_CORRECTIONS}-message retention limit (not available via `{RETRIEVAL_TOOL}`); oldest retained item is c6"
+            )),
+            "{rendered_both}"
+        );
+        assert!(
+            rendered_both.contains(&format!(
+                "1 retained older message(s) omitted for length: c6; read those retained messages with `{RETRIEVAL_TOOL}`"
+            )),
+            "{rendered_both}"
+        );
     }
 
     #[test]

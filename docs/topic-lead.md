@@ -285,7 +285,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 
 ### 4.3 Worker 委派上下文（#123，2026-12-28）
 Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件；验收条件如何引用这些原话见 §4.4）：
-* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中的人类消息作为 `correction`（按原文保存，排除唤醒通知与 `leadResummarize` 等服务端消息）。自动唤醒派发的任务因此保留原始请求。
+* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中最新的最多 100 条人类消息作为 `correction`（按原文保存，在计入上限前排除自动通知、非人类与已回退消息，避免后台协调消息挤掉人工纠正；若真实人工纠正超过 100 条，以 `omittedCorrectionCount` / `sourcesTruncated` 及提示文案单独标明保留上限截断，与字节截断区分）。自动唤醒派发的任务因此保留原始请求。
 * **约束选择**：必选为 Topic 内全部活跃 `locked` 条目；普通 Worker 另附活跃的未锁定 `constraint` / `decision`，不含 `fact` / `open_question`。`topic_memory_entries.project_id` 为空表示整个 Topic，否则只发给该项目的 Worker；Lead 经 `cgear_topic_memory_upsert(projectId)` 设定，`projectId` 必须是已绑定项目。
 * **预算与溢出**：`locked` 条目永不截断，目标项目内合计超过 32 KB 时拒绝派发并列出各条目大小；请求原文 8 KB、每条更正 4 KB、合计 16 KB，未锁定条目 6 KB，Brief 4 KB，超出部分以截断标记或省略 ID 标明，可用 `cgear_task_context_get` 读取全文。
 * **注入**：`EffectWorker` 在任务运行开始前按当前记录重建并保存上下文，以 `<delegation_context untrusted_data="true">` 段落置于 `[Current request]` 之前。同一 Worker 线程中的非委派运行仅在新建原生会话时重发最近一次上下文。
@@ -382,9 +382,9 @@ Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。
 **`cgear_topic_thread_read` 读取语义（2026-12-27，#122）**：
 
 * **范围**：仅返回用户/助手消息、错误和密钥请求元数据；工具调用、推理、系统记录以及已回退轮次一律不返回。可见性沿用线程可见性检查（解绑项目后立即失效）。读取不写库，不触发结果 ACK。
-* **分页**：按 `turn_items.ordinal`（响应中的 `position`）从新到旧翻页，页内按时间正序。单次最多检查 500 条可读消息；载入前先取载荷大小，下一条会使累计超过 2 MiB 时停止。首条总是处理，因此超过 2 MiB 的单条消息独占一次调用，不会卡住游标。工具调用不占扫描额度。
+* **分页**：按不可变的 `turn_items.history_seq`（响应中的 `position`）从新到旧翻页，页内按插入顺序正序；排队消息提升时仅调整展示用 `turn_items.ordinal`（移至末尾），不影响历史游标与快照。单次最多检查 500 条可读消息；载入前先取载荷大小，下一条会使累计超过 2 MiB 时停止。首条总是处理，因此超过 2 MiB 的单条消息独占一次调用，不会卡住游标。工具调用不占扫描额度。
 * **续查**：响应不含全局命中总数。`hasMore: true` 表示仍有未检索的历史，即使本页为空也须携带 `nextCursor` 继续；`scanned` 给出本次检查的条数与位置范围。
-* **游标与快照**：`cursor` 为字符串，绑定线程、方向、边界位置和首次读取时的最大位置（`snapshotPosition`）。翻页期间追加的消息不会造成重复或遗漏；回退过滤按每次调用的当前状态执行；流式中的消息按读到时的文本匹配。
+* **游标与快照**：`cursor` 为字符串，绑定线程、方向、边界位置和首次读取时的最大位置（`snapshotPosition`）。翻页期间追加消息或提升排队消息均不会造成重复或遗漏；回退过滤按每次调用的当前状态执行；流式中的消息按读到时的文本匹配。
 * **相邻读取**：`itemId` 配合 `before`/`after`（各最多 10 条）返回原文及前后消息，预算内优先纳入后一条（提案与紧随的否定同时返回），长文本截断并标记 `truncated`。邻居载荷合计上限 2 MiB（锚点不计入，始终返回）；超出的邻居（含单条超过 2 MiB 者）不进入窗口。窗口外内容用 `olderCursor`/`newerCursor` 续读。`itemId` 不可与 `query`/`cursor` 同用。
 * **预算**：`maxBytes`（256–24000，默认 16000）限定返回的 `items` 数组序列化后的 UTF-8 字节数，含 JSON 转义。截断按转义后的实际成本保留开头（约三分之一）和结尾；返回的条目总带有原文内容，放不下的邻居留给游标；首条或锚点连一个字符都放不下时报错。
 * **参数校验**：类型错误、超出范围（含 `before`/`after` 大于 10）、空白字符串、`null`、未声明字段和未通过校验的游标一律拒绝，不做钳制或忽略；仅放行 Antigravity 附带的 `toolSummary`。游标只校验格式（规范写法）、所属线程、位置关系（`1 ≤` 边界 `≤` 快照）以及快照不超过该线程当前最大位置；不校验签发真实性，手工构造但满足这些条件的游标会被接受，调用方应原样使用返回值。
