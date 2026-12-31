@@ -2372,6 +2372,15 @@ export type OrchestrationCommand =
       topicId: TopicId;
       modelSelection?: ModelSelection;
       reason?: string;
+    }
+  | {
+      type: "topicBroadcastMessage";
+      commandId: CommandId;
+      topicId: TopicId;
+      runId: RunId;
+      text: string;
+      queueIfRunning?: boolean;
+      attachments?: ChatAttachment[];
     };
 
 export type OrchestrationEvent =

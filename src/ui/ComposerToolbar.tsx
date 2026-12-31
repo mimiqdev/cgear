@@ -11,10 +11,6 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import {
-  deserializeDraftToComposerDoc,
-  hasComposerDocContent,
-} from "./composerRichEditor";
 import type { ComposerAttachmentsController } from "./composerAttachmentsController";
 import type { ComposerQueueController } from "./composerQueueController";
 import type { ComposerSendController } from "./composerSendController";
@@ -22,7 +18,6 @@ import type { ComposerStashController } from "./composerStashController";
 import { UiIcon, UiIconButton } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import { UiButton } from "./primitives";
-import { parseSideChatCommand } from "./sideChat";
 
 export interface ComposerToolbarProps {
   registry: ClientRegistry;
@@ -51,13 +46,9 @@ export interface ComposerToolbarProps {
 }
 
 export function ComposerToolbar(props: ComposerToolbarProps) {
-  const steerSubmitDisabled = () =>
-    props.send.busyAction() !== null ||
-    props.attachments.pendingImages() > 0 ||
-    props.send.promptLengthValidation().level === "error" ||
-    (props.queue.effectiveRunningMode() === "steer"
-      ? !hasComposerDocContent(deserializeDraftToComposerDoc(props.draft))
-      : !props.send.hasContent());
+  const submitAction = () => props.send.resolveSubmitAction();
+  const isSteerAction = () => submitAction() === "steer";
+  const steerSubmitDisabled = () => !props.send.canSend();
 
   return (
     <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-2" testID="composer-toolbar">
@@ -165,9 +156,10 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
         onSelectRuntimeMode={(mode) => props.onSelectRuntimeMode(mode)}
       />
 
-      <If when={props.send.running() && props.send.hasContent()}>
+      <If when={props.send.targetRunning() && props.send.hasContent()}>
         <If
           when={
+            props.send.isLeadRecipient() &&
             props.queue.activeRunningRunId() !== null &&
             props.queue.stopRequestedForRunId() === props.queue.activeRunningRunId()
           }
@@ -194,11 +186,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                 disabled={steerSubmitDisabled()}
                 leading={
                   <UiIcon
-                    name={
-                      props.queue.effectiveRunningMode() === "steer"
-                        ? "cornerUpRight"
-                        : "listPlus"
-                    }
+                    name={isSteerAction() ? "cornerUpRight" : "listPlus"}
                     class={
                       steerSubmitDisabled()
                         ? "size-3.5 shrink-0 tint-muted-foreground"
@@ -206,32 +194,17 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                     }
                   />
                 }
-                label={props.queue.effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
+                label={isSteerAction() ? "Steer" : "Queue"}
                 accessibilityLabel={props.send.sendHint().primaryLabel}
-                onPress={() => {
-                  if (
-                    props.attachments.attachments().length === 0 &&
-                    parseSideChatCommand(props.draft.trim()) !== null
-                  ) {
-                    void props.send.runAction("send");
-                    return;
-                  }
-                  void props.send.runAction(
-                    props.queue.effectiveRunningMode() === "steer" ? "steer" : "queue",
-                  );
-                }}
-                testID={
-                  props.queue.effectiveRunningMode() === "steer"
-                    ? "composer-steer"
-                    : "composer-queue"
-                }
+                onPress={() => void props.send.runAction(submitAction())}
+                testID={isSteerAction() ? "composer-steer" : "composer-queue"}
                 class="px-2.5"
               />
             }
           >
             <TooltipContent text={props.send.sendHint().primaryLabel} />
           </Tooltip>
-          <If when={props.queue.supportsActiveSteering()}>
+          <If when={props.send.targetSupportsActiveSteering()}>
             <Tooltip
               side="top"
               delayDuration={400}
@@ -240,7 +213,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                   variant="secondary"
                   size="sm"
                   accessibilityLabel={
-                    props.queue.effectiveRunningMode() === "steer"
+                    props.send.targetRunningMode() === "steer"
                       ? "Switch to queue mode"
                       : "Switch to steer mode"
                   }
@@ -259,7 +232,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
             >
               <TooltipContent
                 text={
-                  props.queue.effectiveRunningMode() === "steer"
+                  props.send.targetRunningMode() === "steer"
                     ? "Switch to queue mode"
                     : "Switch to steer mode"
                 }
@@ -269,7 +242,13 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
         </View>
       </If>
 
-      <If when={props.send.running() && !props.send.hasContent()}>
+      <If
+        when={
+          props.send.isLeadRecipient() &&
+          props.send.running() &&
+          !props.send.hasContent()
+        }
+      >
         <If
           when={
             props.queue.activeRunningRunId() !== null &&
@@ -308,7 +287,12 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
         </Tooltip>
       </If>
 
-      <If when={!props.send.running()}>
+      <If
+        when={
+          !props.send.targetRunning() ||
+          (!props.send.isLeadRecipient() && !props.send.hasContent())
+        }
+      >
         <Tooltip
           side="top"
           delayDuration={400}

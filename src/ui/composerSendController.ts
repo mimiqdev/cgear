@@ -2,6 +2,7 @@
 // secret redaction, and thread model/runtime update controller for ChatComposer.
 
 import { computed, signal, type Accessor, type Signal } from "nsh";
+import { toast } from "nsh-shadcn";
 
 import type {
   ChatAttachment,
@@ -12,6 +13,7 @@ import type {
   ThreadDetail,
   ThreadId,
   ThreadShell,
+  TopicId,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import type { AssistantCitation } from "./assistantCitations";
@@ -54,6 +56,13 @@ import {
   formatTerminalContextsForPrompt,
   type TerminalContextChip,
 } from "./terminalContextChips";
+import {
+  DEFAULT_TOPIC_RECIPIENT,
+  resolveTopicRecipientPlaceholder,
+  resolveTopicRecipientPrimaryLabel,
+  type TopicRecipient,
+  type TopicRecipientWorkerOption,
+} from "./topicRecipientLogic";
 
 export interface ClearComposerTarget {
   environmentId: EnvironmentId;
@@ -81,6 +90,7 @@ export interface CreateComposerSendControllerOptions {
   effortState: Accessor<{ optionId: string; values: string[]; value: string | null } | null>;
   supportsActiveSteering: Accessor<boolean>;
   effectiveRunningMode: Accessor<"steer" | "queue">;
+  getRunningSendMode?: () => "steer" | "queue";
   queueHeld: Accessor<boolean>;
   queuedCount: Accessor<number>;
   canPromoteHeadQueued: Accessor<boolean>;
@@ -97,6 +107,9 @@ export interface CreateComposerSendControllerOptions {
     | undefined;
   getSideChatDisabledReason: () => string | null | undefined;
   onUserInputActivity?: (environmentId: EnvironmentId, threadId: ThreadId) => void;
+  getTopicId?: () => TopicId | null;
+  getTopicRecipient?: () => TopicRecipient;
+  getTopicWorkers?: () => readonly TopicRecipientWorkerOption[];
   clearComposer: (clearAttachments: boolean, target?: ClearComposerTarget) => void;
   recordSentHistoryForContext: (contextKey: string, text: string) => void;
   setRowDraft: (value: string) => void;
@@ -109,6 +122,11 @@ export interface ComposerSendController {
   preparingWorktree: Accessor<boolean>;
   detectedSecrets: Accessor<DetectedPastedSecret[]>;
   running: Accessor<boolean>;
+  isLeadRecipient: Accessor<boolean>;
+  targetRunning: Accessor<boolean>;
+  targetSupportsActiveSteering: Accessor<boolean>;
+  targetRunningMode: Accessor<"steer" | "queue">;
+  resolveSubmitAction: () => "send" | "steer" | "queue";
   hasContent: Accessor<boolean>;
   promptLengthValidation: Accessor<ReturnType<typeof getPromptLengthValidation>>;
   canSend: Accessor<boolean>;
@@ -151,6 +169,7 @@ export function createComposerSendController(
     effortState,
     supportsActiveSteering,
     effectiveRunningMode,
+    getRunningSendMode,
     queueHeld,
     queuedCount,
     canPromoteHeadQueued,
@@ -162,6 +181,9 @@ export function createComposerSendController(
     getOnSideChat,
     getSideChatDisabledReason,
     onUserInputActivity,
+    getTopicId,
+    getTopicRecipient,
+    getTopicWorkers,
     clearComposer,
     recordSentHistoryForContext,
     setRowDraft,
@@ -228,6 +250,85 @@ export function createComposerSendController(
     return thread.status === "running" || thread.status === "waiting_approval";
   });
 
+  const isLeadRecipient = computed(
+    () => (getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT).kind === "lead",
+  );
+
+  const selectedWorkerThread = computed<ThreadShell | null>(() => {
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind !== "worker") return null;
+    return store()?.threads().find((t) => t.id === recipient.threadId) ?? null;
+  });
+
+  const selectedWorkerOption = computed<TopicRecipientWorkerOption | null>(() => {
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind !== "worker") return null;
+    return (getTopicWorkers?.() ?? []).find((w) => w.threadId === recipient.threadId) ?? null;
+  });
+
+  const targetRunning = computed(() => {
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind === "lead") return running();
+    if (recipient.kind === "all") return false;
+    const workerThread = selectedWorkerThread();
+    if (workerThread !== null) {
+      return (
+        workerThread.activeRunId !== null ||
+        workerThread.status === "running" ||
+        workerThread.status === "waiting_approval"
+      );
+    }
+    return selectedWorkerOption()?.isRunning === true;
+  });
+
+  const targetSupportsActiveSteering = computed(() => {
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind === "lead") return supportsActiveSteering();
+    if (recipient.kind === "all") return false;
+    const workerThread = selectedWorkerThread();
+    if (workerThread === null || workerThread.activeRunId === null) return false;
+    const providerId =
+      workerThread.modelSelection?.instanceId ??
+      workerThread.providerInstanceId ??
+      selectedWorkerOption()?.providerId ??
+      null;
+    if (providerId === null) return false;
+    const provider = (store()?.providers() ?? []).find(
+      (entry) => entry.instanceId === providerId,
+    );
+    return provider?.capabilities?.turns?.supportsActiveSteering === true;
+  });
+
+  const targetRunningMode = computed<"steer" | "queue">(() => {
+    if (!targetSupportsActiveSteering()) return "queue";
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind === "lead") return effectiveRunningMode();
+    return getRunningSendMode ? getRunningSendMode() : effectiveRunningMode();
+  });
+
+  const resolveSubmitAction = (): "send" | "steer" | "queue" => {
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind === "all") return "send";
+    if (
+      recipient.kind === "lead" &&
+      attachments().length === 0 &&
+      parseSideChatCommand(draft().trim()) !== null
+    ) {
+      return "send";
+    }
+    if (targetRunning()) {
+      const mode = targetRunningMode();
+      if (
+        mode === "steer" &&
+        hasComposerDocContent(deserializeDraftToComposerDoc(draft()))
+      ) {
+        return "steer";
+      }
+      return "queue";
+    }
+    return "send";
+  };
+
   const hasContent = computed(
     () =>
       attachments().length > 0 ||
@@ -253,8 +354,8 @@ export function createComposerSendController(
       promptLengthValidation().level !== "error",
   );
 
-  const sendHint = computed(() =>
-    resolveComposerSendHint({
+  const sendHint = computed(() => {
+    const base = resolveComposerSendHint({
       running: running(),
       effectiveRunningMode: effectiveRunningMode(),
       supportsActiveSteering: supportsActiveSteering(),
@@ -269,8 +370,29 @@ export function createComposerSendController(
       queueHeld: queueHeld(),
       queuedCount: queuedCount(),
       canPromoteHead: canPromoteHeadQueued(),
-    }),
-  );
+    });
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
+    if (recipient.kind === "lead") {
+      if (base.primaryAction === "steer" && resolveSubmitAction() === "queue") {
+        return {
+          ...base,
+          primaryAction: "queue" as const,
+          primaryLabel: "Queue message (Enter)",
+        };
+      }
+      return base;
+    }
+    const workers = getTopicWorkers?.() ?? [];
+    const placeholder = resolveTopicRecipientPlaceholder(recipient, workers);
+    const targetAction = resolveSubmitAction();
+    const primaryLabel = resolveTopicRecipientPrimaryLabel(recipient, workers, targetAction);
+    if (placeholder === null && primaryLabel === null) return base;
+    return {
+      ...base,
+      ...(placeholder !== null ? { placeholder } : {}),
+      ...(primaryLabel !== null ? { primaryLabel } : {}),
+    };
+  });
 
   const updateThread = async (patch: {
     modelSelection?: ModelSelection;
@@ -374,8 +496,11 @@ export function createComposerSendController(
       return;
     }
 
+    const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
     const sideChatCommand =
-      currentAttachments.length === 0 ? parseSideChatCommand(text) : null;
+      recipient.kind === "lead" && currentAttachments.length === 0
+        ? parseSideChatCommand(text)
+        : null;
     if (sideChatCommand !== null) {
       const environmentId = registry.activeEnvironmentId();
       const thread = activeThread();
@@ -445,6 +570,185 @@ export function createComposerSendController(
     onUserInputActivity?.(environmentId, thread.id);
     const originKey = composerContextKey(environmentId, thread.id);
     const originSnapshot = getComposerSnapshot(registry, originKey);
+
+    const topicWorkers = getTopicWorkers?.() ?? [];
+    const activeTopicId = getTopicId?.() ?? null;
+    if (recipient.kind !== "lead") {
+      if (recipient.kind === "worker" && kind === "steer" && currentAttachments.length > 0) {
+        originSnapshot.lastSendBlockError =
+          "Steering only sends text. Queue the message to include attachments.";
+        error.set(originSnapshot.lastSendBlockError);
+        return;
+      }
+      if (currentAttachments.length > 0) {
+        const blockReason = attachmentSendBlockReason(
+          currentAttachments,
+          attachmentStatuses(),
+        );
+        if (blockReason !== null) {
+          originSnapshot.lastSendBlockError = blockReason;
+          error.set(blockReason);
+          return;
+        }
+      }
+      originSnapshot.lastSendBlockError = null;
+      const originDraftRaw = draft();
+      const pendingQuote = getPendingQuote() ?? null;
+      const quotePrefix =
+        pendingQuote !== null && pendingQuote.text.trim() !== ""
+          ? formatQuotedPrefix(pendingQuote.text)
+          : "";
+      const outgoingText = formatTerminalContextsForPrompt(
+        currentTerminalContexts,
+        `${quotePrefix}${serializeComposerDocToWireText(deserializeDraftToComposerDoc(text))}`,
+      );
+      const restoreOriginDraft = (savedAttachmentStatuses: Record<string, AttachmentUploadStatus>) => {
+        const currentDraftNow =
+          currentComposerKey() === originKey
+            ? draft()
+            : registry.getDraft(environmentId, thread.id);
+        if (currentDraftNow === "" && originDraftRaw !== "") {
+          if (currentComposerKey() === originKey) {
+            setRowDraft(originDraftRaw);
+            draft.set(originDraftRaw);
+          } else {
+            void registry
+              .setDraft(environmentId, thread.id, originDraftRaw)
+              .catch(() => undefined);
+          }
+        }
+        if (currentAttachments.length > 0) {
+          const snap = getComposerSnapshot(registry, originKey);
+          if (snap.attachments.length === 0) {
+            snap.attachments = currentAttachments.slice();
+            snap.attachmentStatuses = savedAttachmentStatuses;
+            if (currentComposerKey() === originKey) {
+              attachments.set(currentAttachments.slice());
+              attachmentStatuses.set(savedAttachmentStatuses);
+            }
+          }
+        }
+      };
+
+      error.set(null);
+      setContextBusy(originKey, "send");
+      try {
+        if (recipient.kind === "all") {
+          if (activeTopicId === null) {
+            throw new Error("No active Topic found for broadcast.");
+          }
+          const runId = crypto.randomUUID();
+          const envStore = store();
+          const insertedOptimistic =
+            envStore !== null
+              ? envStore.addOptimisticUserMessage(thread.id, runId, outgoingText, currentAttachments) !==
+                null
+              : false;
+          const savedAttachmentStatuses = { ...attachmentStatuses() };
+          recordSentHistoryForContext(originKey, text);
+          clearComposer(true, {
+            environmentId,
+            threadId: thread.id,
+            contextKey: originKey,
+            clearDraftText: true,
+            consumedQuote: pendingQuote,
+            consumedTerminalContextIds,
+          });
+          try {
+            await dispatchChecked(registry, environmentId, {
+              type: "topicBroadcastMessage",
+              topicId: activeTopicId,
+              runId,
+              text: outgoingText,
+              queueIfRunning: true,
+              ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
+            });
+            toast.success(
+              `Broadcast sent to Lead & ${topicWorkers.length} worker${topicWorkers.length === 1 ? "" : "s"}`,
+            );
+          } catch (sendError) {
+            if (insertedOptimistic) {
+              envStore?.removeOptimisticUserMessage(thread.id, runId);
+            }
+            restoreOriginDraft(savedAttachmentStatuses);
+            throw sendError;
+          }
+        } else {
+          const targetWorker = topicWorkers.find((w) => w.threadId === recipient.threadId);
+          if (targetWorker === undefined) {
+            throw new Error("Selected worker is no longer active.");
+          }
+          const runId = crypto.randomUUID();
+          const envStore = store();
+          const workerThread =
+            envStore?.threads().find((t) => t.id === targetWorker.threadId) ?? null;
+          const shouldSteer =
+            kind === "steer" &&
+            currentAttachments.length === 0 &&
+            Boolean(workerThread?.activeRunId);
+          const insertedOptimistic =
+            !shouldSteer && envStore !== null
+              ? envStore.addOptimisticUserMessage(
+                  targetWorker.threadId,
+                  runId,
+                  outgoingText,
+                  currentAttachments,
+                ) !== null
+              : false;
+          const savedAttachmentStatuses = { ...attachmentStatuses() };
+          recordSentHistoryForContext(originKey, text);
+          clearComposer(true, {
+            environmentId,
+            threadId: thread.id,
+            contextKey: originKey,
+            clearDraftText: true,
+            consumedQuote: pendingQuote,
+            consumedTerminalContextIds,
+          });
+          try {
+            if (shouldSteer && workerThread?.activeRunId) {
+              await dispatchChecked(registry, environmentId, {
+                type: "runSteer",
+                threadId: targetWorker.threadId,
+                targetRunId: workerThread.activeRunId,
+                text: outgoingText,
+                createdBy: "user",
+                creationSource: "client",
+              });
+            } else {
+              await dispatchChecked(registry, environmentId, {
+                type: "runSendMessage",
+                threadId: targetWorker.threadId,
+                runId,
+                text: outgoingText,
+                createdBy: "user",
+                creationSource: "client",
+                queueIfRunning: true,
+                ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
+              });
+            }
+            toast.success(
+              shouldSteer
+                ? `Steered @${targetWorker.label}`
+                : `Sent to @${targetWorker.label}`,
+            );
+          } catch (sendError) {
+            if (insertedOptimistic) {
+              envStore?.removeOptimisticUserMessage(targetWorker.threadId, runId);
+            }
+            restoreOriginDraft(savedAttachmentStatuses);
+            throw sendError;
+          }
+        }
+      } catch (actionError) {
+        if (currentComposerKey() === originKey) {
+          error.set(describeError(actionError));
+        }
+      } finally {
+        setContextBusy(originKey, null);
+      }
+      return;
+    }
 
     if (kind === "steer" && currentAttachments.length > 0) {
       originSnapshot.lastSendBlockError =
@@ -725,20 +1029,7 @@ export function createComposerSendController(
     if (imeComposing()) return;
     if (mentionMenuOpen()) return acceptMention();
     if (!canSend()) return;
-    if (attachments().length === 0 && parseSideChatCommand(draft().trim()) !== null) {
-      void runAction("send");
-      return;
-    }
-    if (running()) {
-      const mode = effectiveRunningMode();
-      if (mode === "steer" && hasComposerDocContent(deserializeDraftToComposerDoc(draft()))) {
-        void runAction("steer");
-      } else {
-        void runAction("queue");
-      }
-    } else {
-      void runAction("send");
-    }
+    void runAction(resolveSubmitAction());
   };
 
   return {
@@ -748,6 +1039,11 @@ export function createComposerSendController(
     preparingWorktree,
     detectedSecrets,
     running,
+    isLeadRecipient,
+    targetRunning,
+    targetSupportsActiveSteering,
+    targetRunningMode,
+    resolveSubmitAction,
     hasContent,
     promptLengthValidation,
     canSend,

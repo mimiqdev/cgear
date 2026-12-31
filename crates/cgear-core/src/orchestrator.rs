@@ -1564,6 +1564,14 @@ impl Orchestrator {
                     *attachments = offloaded;
                 }
             }
+            OrchestrationCommand::TopicBroadcastMessage { attachments, .. }
+                if !attachments.is_empty() =>
+            {
+                if let Some(store) = self.attachment_store() {
+                    let offloaded = store.offload_attachments(std::mem::take(attachments))?;
+                    *attachments = offloaded;
+                }
+            }
             OrchestrationCommand::RunEditQueued {
                 attachments: Some(attachments),
                 ..
@@ -5261,6 +5269,7 @@ impl Orchestrator {
                             candidate.queue_order = None;
                             candidate.error = Some(block_reason);
                             candidate.completed_at = Some(completed_at.clone());
+                            let _ = take_topic_broadcast_lead_run(tx, &cancelled_run_id)?;
                             ProjectionStore::upsert_run(tx, &candidate)?;
                             events.push(thread_event(
                                 &thread_id,
@@ -5326,12 +5335,13 @@ impl Orchestrator {
 
                     // Promote next queued run if any, otherwise a goal continuation.
                     if let Some(mut next_run) = promotable_next {
-                        if next_run.created_by == Actor::User
-                            && let Some(ref topic) = topic_for_settled
-                            && thread.id == topic.lead_thread_id
-                        {
-                            set_topic_auto_turns_used(tx, &topic.id, 0, &completed_at)?;
-                        }
+                        consume_topic_broadcast_lead_run_on_promote(
+                            tx,
+                            &thread_id,
+                            &next_run,
+                            topic_for_settled.as_ref(),
+                            &completed_at,
+                        )?;
                         let effective_selection = queued_run_model_selection(&thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
@@ -6620,6 +6630,7 @@ fn archive_single_thread(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run.id)?;
             ProjectionStore::upsert_run(tx, &run)?;
             topic_asks::settle_target_run_failed_tx(
                 tx,
@@ -6739,6 +6750,7 @@ fn delete_single_thread(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run.id)?;
             ProjectionStore::upsert_run(tx, &run)?;
             events.push(thread_event(
                 &thread_id,
@@ -6855,7 +6867,8 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::TopicMemoryRestore { topic_id, .. }
             | OrchestrationCommand::TopicAttachThread { topic_id, .. }
             | OrchestrationCommand::TopicDetachThread { topic_id, .. }
-            | OrchestrationCommand::TopicLeadRolloverSession { topic_id, .. } => (
+            | OrchestrationCommand::TopicLeadRolloverSession { topic_id, .. }
+            | OrchestrationCommand::TopicBroadcastMessage { topic_id, .. } => (
                 ExpectedAggregate::Exact {
                     kind: AggregateKind::Topic,
                     id: topic_id.to_string(),
@@ -7544,13 +7557,13 @@ fn build_command(
     if let ExpectedAggregate::Exact { kind: AggregateKind::Thread, id } =
         CommandReceiptExpectation::from_command(&command).aggregate
         && !matches!(&command, OrchestrationCommand::ThreadDelete { .. })
-        && let Some((target, _)) = checkpoint_recovery(tx, &ThreadId::new(id.clone()))?
+        && let Some(error) = checkpoint_recovery_error(tx, &ThreadId::new(id.clone()))?
     {
         return Ok(CommandDecision::Reject {
             aggregate_kind: AggregateKind::Thread,
             aggregate_id: id,
             command_type,
-            error: format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing."),
+            error,
         });
     }
 
@@ -10334,6 +10347,7 @@ fn build_command(
                 }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                promote_queued_run_topic_budget(tx, &thread_id, &next_run, &now)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
                 next_run.model_selection = effective_selection.clone();
                 next_run.queue_order = None;
@@ -10489,6 +10503,7 @@ fn build_command(
             }
             let effective_mode =
                 effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
             queued_run.provider_instance_id = effective_selection.instance_id.clone();
             queued_run.model_selection = effective_selection.clone();
             queued_run.queue_order = None;
@@ -10562,6 +10577,7 @@ fn build_command(
             run.status = RunStatus::Cancelled;
             run.queue_order = None;
             run.completed_at = Some(now.clone());
+            let _ = take_topic_broadcast_lead_run(tx, &run_id)?;
             let mut events = vec![thread_event(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
@@ -10800,6 +10816,7 @@ fn build_command(
                 queued_run.status = RunStatus::Cancelled;
                 queued_run.completed_at = Some(now.clone());
                 queued_run.queue_order = None;
+                let _ = take_topic_broadcast_lead_run(tx, &queued_run.id)?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run: queued_run },
@@ -10857,6 +10874,7 @@ fn build_command(
                 }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+                promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
                 queued_run.queue_order = None;
                 queued_run.runtime_mode = effective_mode;
                 thread.status = ThreadStatus::Running;
@@ -13023,6 +13041,26 @@ fn build_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::TopicBroadcastMessage {
+            command_id,
+            topic_id,
+            run_id,
+            text,
+            queue_if_running,
+            attachments,
+        } => plan_topic_broadcast_message(
+            tx,
+            command_id,
+            topic_id,
+            run_id,
+            text,
+            queue_if_running,
+            attachments,
+            max_mode,
+            fencing_origin,
+            caller_session_id,
+            now,
+        ),
         cmd @ (OrchestrationCommand::TopicCreate { .. }
         | OrchestrationCommand::TopicUpdate { .. }
         | OrchestrationCommand::TopicArchive { .. }
@@ -13139,7 +13177,13 @@ fn build_command(
                                     &mut commit.events,
                                 )?;
                             } else if next_run.created_by == Actor::User {
-                                set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
+                                consume_topic_broadcast_lead_run_on_promote(
+                                    tx,
+                                    &cand_tid,
+                                    &next_run,
+                                    Some(topic),
+                                    &now,
+                                )?;
                             }
                         }
                         topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
@@ -14299,6 +14343,395 @@ fn push_delegation_context_event(
     }
 }
 
+fn is_eligible_broadcast_worker(
+    worker: &ThreadShell,
+    topic: &TopicShell,
+    latest_task: Option<&DelegatedTaskRecord>,
+) -> bool {
+    if worker.side_chat
+        || worker.context_policy == ThreadContextPolicy::Blind
+        || worker.archived_at.is_some()
+        || worker.settled_at.is_some()
+        || check_handoff_mutation_lock(worker).is_some()
+    {
+        return false;
+    }
+    if worker
+        .project_id
+        .as_ref()
+        .is_some_and(|pid| !topic.projects.iter().any(|b| &b.project_id == pid))
+    {
+        return false;
+    }
+    if latest_task.is_some_and(|task| task.review_target.is_some()) {
+        return false;
+    }
+    let is_running = worker.active_run_id.is_some()
+        || matches!(
+            worker.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        );
+    if !is_running && let Some(task) = latest_task {
+        if task.status == RunStatus::Cancelled {
+            return false;
+        }
+        if task.acceptance.as_ref().is_some_and(|acc| {
+            acc.state == cgear_contracts::DelegatedAcceptanceState::Accepted
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn latest_delegated_tasks_by_child(
+    tasks: Vec<DelegatedTaskRecord>,
+) -> HashMap<ThreadId, DelegatedTaskRecord> {
+    let mut map: HashMap<ThreadId, DelegatedTaskRecord> = HashMap::new();
+    for task in tasks {
+        let should_replace = match map.get(&task.child_thread_id) {
+            None => true,
+            Some(existing) => {
+                (task.updated_at.as_str(), task.created_at.as_str())
+                    > (existing.updated_at.as_str(), existing.created_at.as_str())
+            }
+        };
+        if should_replace {
+            map.insert(task.child_thread_id.clone(), task);
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_topic_broadcast_message(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+    topic_id: TopicId,
+    lead_run_id: RunId,
+    text: String,
+    queue_if_running: bool,
+    attachments: Vec<cgear_contracts::ChatAttachment>,
+    max_mode: RuntimeMode,
+    fencing_origin: Option<&LinkOrigin>,
+    caller_session_id: Option<&str>,
+    now: IsoDateTime,
+) -> Result<CommandDecision> {
+    let command_type = "topicBroadcastMessage".to_owned();
+    let reject_topic = |error: String| CommandDecision::Reject {
+        aggregate_kind: AggregateKind::Topic,
+        aggregate_id: topic_id.to_string(),
+        command_type: command_type.clone(),
+        error,
+    };
+
+    if let Some(origin) = fencing_origin {
+        return Ok(reject_topic(format!(
+            "fenced link origin ({}/{}) cannot broadcast to topics",
+            origin.source_environment_id, origin.link_id
+        )));
+    }
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Ok(reject_topic("broadcast message cannot be empty".to_owned()));
+    }
+    let Some(topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
+        return Ok(reject_topic(format!("topic {topic_id} not found")));
+    };
+    if topic.status == cgear_contracts::TopicStatus::Archived {
+        return Ok(reject_topic(format!("topic {topic_id} is archived")));
+    }
+    let Some(mut lead) = ProjectionStore::get_thread_shell(tx, &topic.lead_thread_id)? else {
+        return Ok(reject_topic(format!(
+            "topic lead thread {} not found",
+            topic.lead_thread_id
+        )));
+    };
+    if let Some(err) = check_link_origin_for_thread(fencing_origin, &lead) {
+        return Ok(reject_topic(err));
+    }
+    if let Some(err) = check_thread_not_archived(&lead) {
+        return Ok(reject_topic(err));
+    }
+    if let Some(err) = check_handoff_mutation_lock(&lead) {
+        return Ok(reject_topic(err));
+    }
+    if let Some(err) = checkpoint_recovery_error(tx, &lead.id)? {
+        return Ok(reject_topic(err));
+    }
+    if ProjectionStore::get_run(tx, &lead_run_id)?.is_some() {
+        return Ok(reject_topic(format!("run {lead_run_id} already exists")));
+    }
+
+    let worker_ids: Vec<ThreadId> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM threads
+             WHERE parent_thread_id = ?1
+               AND id != ?1
+               AND side_chat = 0
+               AND archived_at IS NULL
+               AND context_policy != 'blind'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        stmt.query_map([lead.id.as_str()], |row| {
+            Ok(ThreadId::new(row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let latest_tasks =
+        latest_delegated_tasks_by_child(ProjectionStore::list_delegated_tasks(tx, &lead.id)?);
+    let mut workers = Vec::new();
+    for wid in worker_ids {
+        let Some(worker) = ProjectionStore::get_thread_shell(tx, &wid)? else {
+            continue;
+        };
+        if !is_eligible_broadcast_worker(&worker, &topic, latest_tasks.get(&wid)) {
+            continue;
+        }
+        workers.push(worker);
+    }
+
+    let lead_has_active = lead.active_run_id.is_some()
+        && matches!(
+            lead.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        );
+    if lead_has_active && !queue_if_running {
+        return Ok(reject_topic(format!(
+            "topic lead thread {} already has an active run",
+            lead.id
+        )));
+    }
+    for worker in &workers {
+        if let Some(err) = checkpoint_recovery_error(tx, &worker.id)? {
+            return Ok(reject_topic(err));
+        }
+        let has_active = worker.active_run_id.is_some()
+            && matches!(
+                worker.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            );
+        if has_active && !queue_if_running {
+            return Ok(reject_topic(format!(
+                "worker thread {} already has an active run",
+                worker.id
+            )));
+        }
+    }
+
+    // Charge each fanned-out Worker delivery against the Topic's auto-turn budget atomically.
+    // We intentionally do NOT reset topic_auto_turns_used on the Lead turn of a broadcast.
+    let worker_count = workers.len() as u64;
+    if topic.max_auto_turns_per_human_turn > 0 && worker_count > 0 {
+        let used = read_topic_auto_turns_used(tx, &topic.id)?;
+        let limit = u64::from(topic.max_auto_turns_per_human_turn);
+        if used.saturating_add(worker_count) > limit {
+            let remaining = limit.saturating_sub(used);
+            return Ok(reject_topic(format!(
+                "broadcast to {worker_count} worker(s) exceeds topic auto-turn budget ({used}/{limit} used, {remaining} remaining)"
+            )));
+        }
+        set_topic_auto_turns_used(tx, &topic.id, used + worker_count, &now)?;
+    }
+
+    let grant_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+
+    if thread_title::should_auto_title_on_message(tx, &lead, Actor::User, CreationSource::Client)?
+        && let Some(title) = thread_title::derive_auto_title(&text, &attachments)
+    {
+        lead.title = title;
+        thread_title::set_title_origin(tx, &lead.id, thread_title::TitleOrigin::Auto, &now)?;
+    }
+    ProjectionStore::delete_restart_recovery_state(tx, &lead.id)?;
+    reopen_settled_thread(&mut lead, &now);
+
+    let push_target_delivery = |tx: &Transaction<'_>,
+                                target: &mut ThreadShell,
+                                target_run_id: RunId,
+                                has_active: bool,
+                                ceiling: RuntimeMode,
+                                events: &mut Vec<PendingEvent>,
+                                effects: &mut Vec<PendingEffect>|
+     -> Result<()> {
+        let effective_mode = narrow_runtime_mode(ceiling, target.runtime_mode);
+        let ordinal = ProjectionStore::next_run_ordinal(tx, &target.id)?;
+        let delegation_grant = Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: grant_ceiling,
+            granted_by_session_id: caller_session_id.map(ToOwned::to_owned),
+            peer_ceiling: None,
+            topic_revision: Some(topic.revision),
+        });
+        let run = RunRecord {
+            id: target_run_id.clone(),
+            thread_id: target.id.clone(),
+            ordinal,
+            status: RunStatus::Queued,
+            provider_instance_id: target.model_selection.instance_id.clone(),
+            model_selection: target.model_selection.clone(),
+            runtime_mode: effective_mode,
+            interaction_mode: target.interaction_mode,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            parent_run_id: None,
+            delegated_task_id: None,
+            requested_at: now.clone(),
+            started_at: None,
+            completed_at: None,
+            error: None,
+            attachments: attachments.clone(),
+            usage: None,
+            queue_order: None,
+            follows_thread_selection: true,
+            fresh_context: false,
+            output_schema: None,
+            structured_output: None,
+            delegation_grant,
+        };
+        let user_item = TurnItem::UserMessage {
+            id: TurnItemId::generate(),
+            thread_id: target.id.clone(),
+            run_id: Some(target_run_id.clone()),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            notification: None,
+            sender_thread_id: None,
+            text: text.clone(),
+            attachments: attachments.clone(),
+            created_at: now.clone(),
+        };
+        if !has_active {
+            target.status = ThreadStatus::Running;
+            target.active_run_id = Some(target_run_id.clone());
+            target.runtime_mode = effective_mode;
+            target.last_error = None;
+            effects.push(PendingEffect::new(
+                target.id.clone(),
+                OutboxEffect::StartTurn {
+                    thread_id: target.id.clone(),
+                    run_id: target_run_id.clone(),
+                    prompt: text.clone(),
+                },
+            ));
+        }
+        target.latest_run_id = Some(target_run_id);
+        target.latest_message_preview = Some(preview_text(&text));
+        target.item_count = target.item_count.saturating_add(1);
+        target.limit_recovery = None;
+        target.updated_at = now.clone();
+        events.push(thread_event(&target.id, OrchestrationEvent::RunUpdated { run }));
+        events.push(thread_event(
+            &target.id,
+            OrchestrationEvent::TurnItemUpserted { item: user_item },
+        ));
+        events.push(thread_event(
+            &target.id,
+            OrchestrationEvent::ThreadUpdated {
+                thread: target.clone(),
+            },
+        ));
+        Ok(())
+    };
+
+    push_target_delivery(
+        tx,
+        &mut lead,
+        lead_run_id.clone(),
+        lead_has_active,
+        max_mode,
+        &mut events,
+        &mut effects,
+    )?;
+    if lead_has_active {
+        mark_topic_broadcast_lead_run(tx, &lead_run_id, &now)?;
+    }
+    for mut worker in workers {
+        let has_active = worker.active_run_id.is_some()
+            && matches!(
+                worker.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            );
+        push_target_delivery(
+            tx,
+            &mut worker,
+            RunId::generate(),
+            has_active,
+            grant_ceiling,
+            &mut events,
+            &mut effects,
+        )?;
+    }
+
+    Ok(CommandDecision::Commit(CommandCommit {
+        command_id,
+        aggregate_kind: AggregateKind::Topic,
+        aggregate_id: topic_id.to_string(),
+        command_type,
+        events,
+        effects,
+        notifications: Vec::new(),
+    }))
+}
+
+fn topic_broadcast_lead_run_key(run_id: &RunId) -> String {
+    format!("topic_broadcast_lead_run:{run_id}")
+}
+
+fn mark_topic_broadcast_lead_run(
+    tx: &Transaction<'_>,
+    run_id: &RunId,
+    now: &IsoDateTime,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO environment_meta (key, value, updated_at)
+         VALUES (?1, '1', ?2)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        params![topic_broadcast_lead_run_key(run_id), now.as_str()],
+    )?;
+    Ok(())
+}
+
+fn take_topic_broadcast_lead_run(tx: &Transaction<'_>, run_id: &RunId) -> Result<bool> {
+    let deleted = tx.execute(
+        "DELETE FROM environment_meta WHERE key = ?1",
+        [topic_broadcast_lead_run_key(run_id)],
+    )?;
+    Ok(deleted > 0)
+}
+
+fn consume_topic_broadcast_lead_run_on_promote(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    run: &RunRecord,
+    topic: Option<&TopicShell>,
+    now: &IsoDateTime,
+) -> Result<()> {
+    let was_broadcast = take_topic_broadcast_lead_run(tx, &run.id)?;
+    if run.created_by == Actor::User
+        && !was_broadcast
+        && let Some(topic) = topic
+        && *thread_id == topic.lead_thread_id
+    {
+        set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
+    }
+    Ok(())
+}
+
+fn promote_queued_run_topic_budget(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    run: &RunRecord,
+    now: &IsoDateTime,
+) -> Result<()> {
+    let topic = if run.created_by == Actor::User {
+        ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?
+    } else {
+        None
+    };
+    consume_topic_broadcast_lead_run_on_promote(tx, thread_id, run, topic.as_ref(), now)
+}
+
 fn read_topic_auto_turns_used(tx: &Transaction<'_>, topic_id: &TopicId) -> Result<u64> {
     let key = format!("topic_auto_turns_used:{topic_id}");
     let used = tx
@@ -14603,9 +15036,7 @@ fn promote_pending_human_run(
     let Some(prompt) = latest_user_prompt_for_run(tx, &thread.id, &run.id)? else {
         return Ok(false);
     };
-    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)? {
-        set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
-    }
+    promote_queued_run_topic_budget(tx, &thread.id, &run, now)?;
     let selection = queued_run_model_selection(thread, &run);
     let mode = effective_queued_runtime_mode(tx, thread, &run, max_mode)?;
     run.provider_instance_id = selection.instance_id.clone();
@@ -14875,6 +15306,12 @@ fn checkpoint_recovery(conn: &Connection, thread: &ThreadId) -> Result<Option<(S
         "SELECT run_id,files_pending FROM checkpoint_recovery WHERE thread_id=?1",
         [thread.as_str()], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?)
+}
+
+fn checkpoint_recovery_error(conn: &Connection, thread: &ThreadId) -> Result<Option<String>> {
+    Ok(checkpoint_recovery(conn, thread)?.map(|(target, _)| {
+        format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing.")
+    }))
 }
 
 fn plan_checkpoint_rewind(
