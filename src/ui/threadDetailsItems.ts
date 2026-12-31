@@ -11,7 +11,7 @@ export const THREAD_DETAILS_GROUP_TITLES: Readonly<Record<ThreadDetailsGroupId, 
 
 /**
  * Configurable sections for the Thread Details popover.
- * IDs are persisted in localStorage, so keep them stable.
+ * IDs are persisted in NSH Storage, so keep them stable.
  */
 export const THREAD_DETAILS_ITEMS = [
   { id: "environment", label: "Environment", group: "workspace", defaultVisible: true },
@@ -109,7 +109,7 @@ export function isDefaultThreadDetailsVisibility(visibility: ThreadDetailsVisibi
   return THREAD_DETAILS_ITEMS.every((item) => visibility[item.id] === item.defaultVisible);
 }
 
-/** Reads sparse visibility overrides from localStorage, falling back to `{}` on invalid data. */
+/** Reads sparse visibility overrides from storage, falling back to `{}` on invalid data. */
 export function readThreadDetailsVisibility(
   storage?: WebStorageLike,
 ): ThreadDetailsStoredVisibility {
@@ -124,7 +124,7 @@ export function readThreadDetailsVisibility(
   }
 }
 
-/** Persists sparse visibility overrides to localStorage, removing the key when all default. */
+/** Persists sparse visibility overrides to storage, removing the key when all default. */
 export function writeThreadDetailsVisibility(
   overrides: ThreadDetailsStoredVisibility,
   storage?: WebStorageLike,

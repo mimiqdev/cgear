@@ -13,6 +13,7 @@ import {
   parseSortableTimestamp,
   type ThreadTreeRow,
 } from "./logic";
+import { uiStorage } from "./nshPersistence";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/sidebarProjectGrouping.ts (PROJECT_GROUPING_MODE_LABELS, withProjectGroupingOverride, buildSidebarProjectSnapshots)
@@ -126,21 +127,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function defaultWebStorage(): WebStorageLike | null {
-  try {
-    const candidate = (globalThis as { localStorage?: unknown }).localStorage;
-    if (
-      typeof candidate === "object" &&
-      candidate !== null &&
-      typeof (candidate as WebStorageLike).getItem === "function" &&
-      typeof (candidate as WebStorageLike).setItem === "function"
-    ) {
-      return candidate as WebStorageLike;
-    }
-  } catch {
-    // Storage access can throw in restricted browser contexts.
-  }
-  return null;
+function defaultWebStorage(): WebStorageLike {
+  return uiStorage;
 }
 
 /**

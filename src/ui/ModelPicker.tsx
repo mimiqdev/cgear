@@ -43,6 +43,7 @@ import {
   validateRuntimeModeChange,
   type ResolvedModelOptionsState,
 } from "./modelPickerOptions";
+import { uiStorage } from "./nshPersistence";
 
 export interface ModelPickerProps {
   registry: ClientRegistry;
@@ -88,63 +89,30 @@ interface ProviderFilterOption {
   count: number;
 }
 
-interface WebStorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
 const FAVORITES_STORAGE_KEY_PREFIX = "cgear.ui.favoriteModels.";
-const favoriteModelsMemoryByEnv = new Map<string, string[]>();
 
 function favoritesStorageKey(environmentId: string): string {
   return `${FAVORITES_STORAGE_KEY_PREFIX}${encodeURIComponent(environmentId)}`;
 }
 
-function resolveFavoritesStorage(): WebStorageLike | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Blocked by privacy settings; use memory fallback.
-  }
-  return undefined;
-}
-
 function loadFavoriteKeys(environmentId: string | null): string[] {
   if (environmentId === null) return [];
-  const storage = resolveFavoritesStorage();
-  if (storage !== undefined) {
-    try {
-      const raw = storage.getItem(favoritesStorageKey(environmentId));
-      if (raw !== null) {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const valid = parsed.filter((item): item is string => typeof item === "string" && item !== "");
-          favoriteModelsMemoryByEnv.set(environmentId, valid);
-          return valid;
-        }
-      }
-      return [];
-    } catch {
-      // Ignore malformed storage payload.
+  try {
+    const raw = uiStorage.getItem(favoritesStorageKey(environmentId));
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string" && item !== "");
     }
+  } catch {
+    // Ignore malformed storage payload.
   }
-  return [...(favoriteModelsMemoryByEnv.get(environmentId) ?? [])];
+  return [];
 }
 
 function saveFavoriteKeys(environmentId: string, keys: string[]): void {
-  favoriteModelsMemoryByEnv.set(environmentId, [...keys]);
-  const storage = resolveFavoritesStorage();
-  if (storage === undefined) return;
   try {
-    storage.setItem(favoritesStorageKey(environmentId), JSON.stringify(keys));
+    uiStorage.setItem(favoritesStorageKey(environmentId), JSON.stringify(keys));
   } catch {
     // Ignore quota or privacy errors.
   }
@@ -209,6 +177,7 @@ export function ModelPicker(props: ModelPickerProps) {
 
   const favoriteKeys = computed<string[]>(() => {
     favoritesRevision();
+    uiStorage.revision();
     return loadFavoriteKeys(environmentId());
   });
   const favoriteSet = computed(() => new Set(favoriteKeys()));

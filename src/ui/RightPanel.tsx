@@ -70,12 +70,14 @@ import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
+import { uiStorage } from "./nshPersistence";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
   MAX_CLOSED_SURFACES,
   resolveDefaultRightPanelSurface,
   resolveRightPanelSyncAction,
+  RIGHT_PANEL_SURFACES_STORAGE_KEY,
   rightPanelContextKey,
   type AnyRightPanelSurface,
   type PersistedRightPanelSurface,
@@ -265,14 +267,29 @@ export function RightPanel(props: RightPanelProps) {
   let loadedKey = contextKey();
   let loadedHadPersistedState = loadedKey !== null && sessionCache.has(loadedKey);
   let hasUserMutatedTabs = false;
+  let suppressNextHydrationSave = false;
   let loadedIsTopicLead = isTopicLead();
   const markTabsMutated = () => {
     hasUserMutatedTabs = true;
+    suppressNextHydrationSave = false;
   };
   const initial = loadState(loadedKey);
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
   const closedSurfaces = signal<RightPanelSurface[]>(initial.closedSurfaces);
+  if (props.storage === undefined) {
+    cleanup(
+      uiStorage.subscribe(RIGHT_PANEL_SURFACES_STORAGE_KEY, () => {
+        if (hasUserMutatedTabs || loadedKey === null || !sessionCache.has(loadedKey)) return;
+        const next = untracked(() => loadState(loadedKey));
+        loadedHadPersistedState = true;
+        suppressNextHydrationSave = true;
+        surfaces.set(next.surfaces);
+        activeSurfaceId.set(next.activeSurfaceId);
+        closedSurfaces.set(next.closedSurfaces);
+      }),
+    );
+  }
   const pendingSideChatInit = signal<
     Record<string, { initialDraft?: string; initialCitation?: AssistantCitation }>
   >({});
@@ -391,6 +408,10 @@ export function RightPanel(props: RightPanelProps) {
         activeSurfaceId.set(fallback.id);
         closedSurfaces.set([]);
       }
+      return;
+    }
+    if (suppressNextHydrationSave) {
+      suppressNextHydrationSave = false;
       return;
     }
     if (!action.shouldSave || key === null) return;

@@ -17,6 +17,7 @@ import type {
 } from "../contracts";
 import type { RecentModelEntry, SavedEnvironment } from "../runtime/storage";
 import { encodeModelValue, RUNTIME_MODES, runtimeModeAllowed } from "./logic";
+import { uiStorage } from "./nshPersistence";
 import { isLoopbackHost } from "./peerLinkPairing";
 
 export function narrowRuntimeModeToCeiling(
@@ -70,30 +71,13 @@ function lastUsedLeadModelStorageKey(environmentId: string): string {
   return `${LAST_USED_LEAD_MODEL_KEY_PREFIX}${encodeURIComponent(environmentId)}`;
 }
 
-function resolveDefaultStorage(): WebStorageLike | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Blocked by privacy settings; use memory fallback.
-  }
-  return undefined;
-}
-
 export function loadLastUsedLeadModel(
   environmentId: EnvironmentId | null,
   storage?: WebStorageLike | null,
 ): ModelSelection | null {
   if (environmentId === null) return null;
-  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
-  if (resolved !== undefined && resolved !== null) {
+  const resolved = storage === undefined ? uiStorage : storage;
+  if (resolved !== null) {
     try {
       const raw = resolved.getItem(lastUsedLeadModelStorageKey(environmentId));
       if (raw !== null) {
@@ -132,8 +116,8 @@ export function saveLastUsedLeadModel(
     options: [],
   };
   lastUsedLeadModelMemory.set(environmentId, snapshot);
-  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
-  if (resolved === undefined || resolved === null) return;
+  const resolved = storage === undefined ? uiStorage : storage;
+  if (resolved === null) return;
   try {
     resolved.setItem(lastUsedLeadModelStorageKey(environmentId), JSON.stringify(snapshot));
   } catch {

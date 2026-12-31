@@ -95,7 +95,9 @@ import { vimModeStore as defaultVimModeStore, type VimAction, type VimModeStore 
 import { UiIcon, UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
+import { hydrateUiStorage } from "./nshPersistence";
 import {
+  bindWorkspaceLayoutStorage,
   captureDomActiveElement,
   clampRightPanelWidth,
   clampSidebarWidth,
@@ -168,6 +170,7 @@ export function Workspace(props: WorkspaceProps) {
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const activeVimMode = props.vimMode ?? defaultVimModeStore;
   const closedViews = createClosedPanelViews(storage);
+  cleanup(() => closedViews.dispose());
   const activeMainPage = registry.activePage;
   const topicViewMode = registry.activeTopicView;
   const needsYouTopicFilter = registry.needsYouTopicFilter;
@@ -207,6 +210,18 @@ export function Workspace(props: WorkspaceProps) {
   const inspectorMaximized = signal(false);
 
   const panelAnimationDurationMs = signal(readInitialPanelAnimationDurationMs(storage));
+  if (storage === undefined) {
+    cleanup(
+      bindWorkspaceLayoutStorage({
+        setSidebarWidth: (width) => sidebarWidth.set(width),
+        setSidebarOpen: (open) => desktopSidebarOpen.set(open),
+        setRightPanelWidth: (width) => inspectorWidth.set(width),
+        setRightPanelOpen: (open) => desktopInspectorOpen.set(open),
+        setPanelAnimationDurationMs: (ms) => panelAnimationDurationMs.set(ms),
+      }),
+    );
+    void hydrateUiStorage();
+  }
   const prefersReducedMotion = signal(readPrefersReducedMotion());
   const panelAnimation = computed(() =>
     resolvePanelAnimation(panelAnimationDurationMs(), prefersReducedMotion()),

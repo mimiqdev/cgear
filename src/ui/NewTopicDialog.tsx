@@ -29,6 +29,7 @@ import {
   encodeModelValue,
   environmentById,
 } from "./logic";
+import { uiStorage } from "./nshPersistence";
 import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
 import {
   allowedWorkerCeilingModes,
@@ -162,6 +163,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   };
 
   const effectiveLeadSelection = computed(() => {
+    uiStorage.revision();
     const targetEnvId = envId();
     const targetStore = store();
     if (!targetEnvId || !targetStore) {
