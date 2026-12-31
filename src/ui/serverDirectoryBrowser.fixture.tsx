@@ -60,6 +60,21 @@ const FS_TREE: Record<string, FsBrowseResult> = {
       { name: "antigravity", path: "/Users/dev/.gemini/antigravity", isDir: true, isGitRepo: false },
     ],
   },
+  "/work": {
+    path: "/work",
+    parentPath: "/",
+    entries: [
+      { name: "projects", path: "/work/projects", isDir: true, isGitRepo: false },
+      { name: "sandbox", path: "/work/sandbox", isDir: true, isGitRepo: false },
+    ],
+  },
+  "/work/projects": {
+    path: "/work/projects",
+    parentPath: "/work",
+    entries: [
+      { name: "demo", path: "/work/projects/demo", isDir: true, isGitRepo: true },
+    ],
+  },
 };
 
 export default function ServerDirectoryBrowserFixture() {
@@ -69,6 +84,8 @@ export default function ServerDirectoryBrowserFixture() {
   const browseCalls = signal<string[]>([]);
   const submittedProjects = signal<string[]>([]);
   const failNextBrowse = signal(false);
+  const holdWorkBrowse = signal(false);
+  const heldBrowseCount = signal(0);
   const agyGeminiDir = signal("~/.gemini");
   const projects = signal<ProjectShell[]>([
     {
@@ -107,6 +124,12 @@ export default function ServerDirectoryBrowserFixture() {
         failNextBrowse.set(false);
         throw new Error("Simulated browse failure");
       }
+      if (holdWorkBrowse() && key === "/work") {
+        heldBrowseCount.update((n) => n + 1);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 400);
+        });
+      }
       const hit = FS_TREE[key];
       if (!hit) {
         throw new Error(`directory does not exist: ${key}`);
@@ -130,6 +153,7 @@ export default function ServerDirectoryBrowserFixture() {
       <Toaster />
       <Text testID="browse-calls">{browseCalls().join(",") || "NONE"}</Text>
       <Text testID="browse-call-count">{String(browseCalls().length)}</Text>
+      <Text testID="held-browse-count">{String(heldBrowseCount())}</Text>
       <Text testID="submitted-projects">{submittedProjects().join(";") || "NONE"}</Text>
       <Text testID="agy-dir-value">{agyGeminiDir()}</Text>
       <View class="flex-row gap-2">
@@ -161,6 +185,9 @@ export default function ServerDirectoryBrowserFixture() {
         </BaseButton>
         <BaseButton testID="arm-browse-error" onPress={() => failNextBrowse.set(true)}>
           <Text>arm-error</Text>
+        </BaseButton>
+        <BaseButton testID="hold-work-browse" onPress={() => holdWorkBrowse.set(true)}>
+          <Text>hold-work</Text>
         </BaseButton>
       </View>
 

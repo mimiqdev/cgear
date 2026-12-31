@@ -51,6 +51,7 @@ export interface ServerDirectoryBrowserProps {
 
 export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
   const browseResult = signal<FsBrowseResult | null>(null);
+  const browseResultKey = signal<string | null>(null);
   const browseLoading = signal(false);
   const browseError = signal<string | null>(null);
   const highlightedIndex = signal<number | null>(null);
@@ -64,10 +65,18 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
   let disposed = false;
 
   const parsed = computed(() => parseBrowseInput(props.value));
-  const visibleEntries = computed(() =>
-    filterBrowseEntries(browseResult()?.entries ?? [], parsed().filterQuery),
+  const currentReqKey = computed(() =>
+    browseRequestKey(props.environmentId, parsed().directoryToLoad),
   );
-  const rows = computed(() => buildBrowseRows(browseResult(), visibleEntries()));
+  const currentResult = computed(() => {
+    const reqKey = currentReqKey();
+    if (reqKey === null || browseResultKey() !== reqKey) return null;
+    return browseResult();
+  });
+  const visibleEntries = computed(() =>
+    filterBrowseEntries(currentResult()?.entries ?? [], parsed().filterQuery),
+  );
+  const rows = computed(() => buildBrowseRows(currentResult(), visibleEntries()));
   const effectiveHighlight = computed<number | null>(() => {
     const idx = highlightedIndex();
     const len = rows().length;
@@ -96,8 +105,9 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
     abortActiveRequest();
   });
 
-  const setResult = (result: FsBrowseResult | null) => {
+  const setResult = (result: FsBrowseResult | null, reqKey: string | null) => {
     browseResult.set(result);
+    browseResultKey.set(result === null ? null : reqKey);
     props.onResolvedPathChange?.(result?.path ?? null);
   };
 
@@ -107,10 +117,10 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
     options?: { readonly force?: boolean; readonly syncValueToResult?: boolean },
   ) => {
     const reqKey = browseRequestKey(envId, targetDir);
+    clearDebounce();
     if (!options?.force && reqKey !== null && reqKey === lastRequestedKey) {
       return;
     }
-    clearDebounce();
     abortActiveRequest();
     const controller = new AbortController();
     activeController = controller;
@@ -122,13 +132,17 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
     try {
       const result = await props.registry.browseFilesystem(envId, targetDir, controller.signal);
       if (disposed || mine !== requestGeneration || props.environmentId !== envId) return;
-      setResult(result);
-      highlightedIndex.set(null);
       if (options?.syncValueToResult) {
         const nextValue = ensureTrailingSeparator(result.path);
+        const resolvedKey = browseRequestKey(envId, parseBrowseInput(nextValue).directoryToLoad);
         // Update key to the normalized path so the reactive value effect won't re-fetch.
-        lastRequestedKey = browseRequestKey(envId, parseBrowseInput(nextValue).directoryToLoad);
+        lastRequestedKey = resolvedKey;
+        setResult(result, resolvedKey);
+        highlightedIndex.set(null);
         props.onChange(nextValue);
+      } else {
+        setResult(result, reqKey);
+        highlightedIndex.set(null);
       }
     } catch (err) {
       if (
@@ -155,15 +169,15 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
     resetBeforeLoad = false,
   ) => {
     const reqKey = browseRequestKey(envId, targetDir);
-    if (!resetBeforeLoad && reqKey === lastRequestedKey) return;
     clearDebounce();
+    if (!resetBeforeLoad && reqKey === lastRequestedKey) return;
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       if (disposed || props.environmentId !== envId) return;
       if (resetBeforeLoad) {
         highlightedIndex.set(null);
         browseError.set(null);
-        setResult(null);
+        setResult(null, null);
       }
       void loadDirectory(envId, targetDir, { force: true });
     }, immediate ? 0 : BROWSE_DEBOUNCE_MS);
@@ -185,7 +199,7 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
           browseLoading.set(false);
           browseError.set(null);
           highlightedIndex.set(null);
-          setResult(null);
+          setResult(null, null);
         }, 0);
       }
       return;
@@ -315,14 +329,14 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
             {headerLabel()}
           </Text>
           <Text class="flex-1 min-w-0 truncate font-mono text-[11px] text-foreground/80">
-            {browseResult()?.path ??
+            {currentResult()?.path ??
               (props.environmentId === null
                 ? "No server selected"
-                : browseLoading()
+                : browseError() === null
                   ? "Loading…"
                   : "")}
           </Text>
-          <If when={browseLoading() && browseResult() !== null}>
+          <If when={browseLoading() && currentResult() !== null}>
             <Spinner class="size-3 shrink-0" />
           </If>
           <View class="shrink-0 flex-row items-center gap-0.5">
@@ -369,7 +383,13 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
           contentClass="p-1.5 gap-0.5"
           testID={props.listTestID}
         >
-          <If when={browseLoading() && browseResult() === null && browseError() === null}>
+          <If
+            when={
+              props.environmentId !== null &&
+              currentResult() === null &&
+              browseError() === null
+            }
+          >
             <View class="flex-row items-center gap-2 px-2.5 py-2.5">
               <Spinner class="size-3.5 shrink-0" />
               <Text class="text-xs text-muted-foreground">Loading folders…</Text>
@@ -440,7 +460,7 @@ export function ServerDirectoryBrowser(props: ServerDirectoryBrowserProps) {
             when={
               !browseLoading() &&
               browseError() === null &&
-              browseResult() !== null &&
+              currentResult() !== null &&
               visibleEntries().length === 0
             }
           >

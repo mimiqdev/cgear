@@ -136,4 +136,74 @@ describe("ServerDirectoryBrowser integration", () => {
       app.dispose();
     }
   });
+
+  test("deleting and retyping trailing slash within debounce cancels stale parent request", async () => {
+    const app = await open("./serverDirectoryBrowser.fixture.tsx", {
+      platform: "linux",
+      width: 1200,
+      height: 800,
+    });
+    try {
+      await app.press("id:switch-to-add-project");
+      await app.waitFor("id:add-project-dialog");
+      await app.waitFor("text:projects");
+
+      await app.press("text:projects");
+      await app.waitUntil(() => app.value("id:add-project-path") === "/Users/dev/projects/");
+      await app.waitFor("text:web-app");
+      expect(app.texts("id:browse-call-count")[0]).toBe("2");
+
+      await app.keyboard.press("backspace");
+      expect(app.value("id:add-project-path")).toBe("/Users/dev/projects");
+      await app.type("id:add-project-path", "/");
+      expect(app.value("id:add-project-path")).toBe("/Users/dev/projects/");
+
+      // Wait past the 120ms debounce window; the cancelled parent request must not fire.
+      await app.wait(250);
+      expect(app.texts("id:browse-call-count")[0]).toBe("2");
+      expect(app.texts()).toContain("/Users/dev/projects");
+      expect(app.texts()).toContain("web-app");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("Tab does not complete stale Home entries while target directory browse is pending", async () => {
+    const app = await open("./serverDirectoryBrowser.fixture.tsx", {
+      platform: "linux",
+      width: 1200,
+      height: 800,
+    });
+    try {
+      await app.press("id:hold-work-browse");
+      await app.press("id:switch-to-add-project");
+      await app.waitFor("id:add-project-dialog");
+      await app.waitFor("text:projects");
+      expect(app.texts()).toContain("/Users/dev");
+
+      await app.clear("id:add-project-path");
+      await app.type("id:add-project-path", "/work/pro");
+      expect(app.value("id:add-project-path")).toBe("/work/pro");
+      await app.waitFor("text:Loading folders…");
+
+      // While debouncing, Tab must not complete Home's /Users/dev/projects/.
+      await app.keyboard.press("tab");
+      expect(app.value("id:add-project-path")).toBe("/work/pro");
+
+      // Wait until /work browse RPC is actively in flight, re-focus input, then press Tab again.
+      await app.waitUntil(() => app.texts("id:held-browse-count")[0] === "1");
+      await app.keyboard.press("shift+tab");
+      await app.keyboard.press("tab");
+      expect(app.value("id:add-project-path")).toBe("/work/pro");
+
+      // Once /work resolves, re-focus input and Tab completes /work/projects/.
+      await app.waitFor("text:projects");
+      await app.keyboard.press("shift+tab");
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.value("id:add-project-path") === "/work/projects/");
+      await app.waitFor("text:demo");
+    } finally {
+      app.dispose();
+    }
+  });
 });
