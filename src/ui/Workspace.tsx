@@ -45,7 +45,16 @@ import {
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { createTopicStarterPrompts } from "./topicStarterPrompts";
-import { clearComposerCache } from "./composerDraftState";
+import {
+  clearComposerCache,
+  commitMigratedComposerSnapshot,
+  composerContextKey,
+  getComposerSnapshot,
+  hasInFlightAttachmentWork,
+  hasStagedAttachments,
+  persistComposerStash,
+  persistMigratedComposerStash,
+} from "./composerDraftState";
 import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
 import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
 import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
@@ -57,6 +66,7 @@ import { HandoffDialog } from "./HandoffDialog";
 import { NewTopicDialog } from "./NewTopicDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
 import {
+  hasChildThreadsFor,
   isSessionOperable,
   isThreadTargetMutable,
   resolveRetargetModelSelection,
@@ -991,31 +1001,64 @@ export function Workspace(props: WorkspaceProps) {
     ) {
       return;
     }
-    const detail = sourceStore.activeThreadDetail();
-    const sourceThread =
-      detail !== null && detail.thread.id === sourceThreadId
-        ? detail.thread
-        : (sourceStore.threads().find((thread) => thread.id === sourceThreadId) ?? null);
+    const readSourceThread = () => {
+      const currentDetail = sourceStore.activeThreadDetail();
+      const currentThreads = sourceStore.threads();
+      const currentThread =
+        currentDetail !== null && currentDetail.thread.id === sourceThreadId
+          ? currentDetail.thread
+          : (currentThreads.find((thread) => thread.id === sourceThreadId) ?? null);
+      return { currentDetail, currentThreads, currentThread };
+    };
+    const canRetargetSource = () => {
+      if (
+        registry.activeEnvironmentId() !== sourceEnvId ||
+        registry.activeThreadId() !== sourceThreadId
+      ) {
+        return false;
+      }
+      const { currentDetail, currentThreads, currentThread } = readSourceThread();
+      if (currentThread === null) return false;
+      const topic = registry.getTopicForThread(sourceEnvId, sourceThreadId);
+      return isThreadTargetMutable({
+        thread: currentThread,
+        detail: currentDetail,
+        activeThreadId: sourceThreadId,
+        isTopicLead: topic !== null && topic.leadThreadId === sourceThreadId,
+        isTopicWorker: topic !== null && topic.leadThreadId !== sourceThreadId,
+        hasChildThreads: hasChildThreadsFor(currentThreads, sourceThreadId),
+        isSideChat: currentThread.sideChat === true,
+        readOnly: !isSessionOperable(sourceStore.sessionScopes()),
+        busy: false,
+      });
+    };
+    const { currentThread: sourceThread } = readSourceThread();
     if (sourceThread === null) return;
-    if (target.environmentId === sourceEnvId && target.projectId === sourceThread.projectId) {
+    const sameServer = target.environmentId === sourceEnvId;
+    if (sameServer && target.projectId === sourceThread.projectId) {
       return;
     }
-    const topic = registry.getTopicForThread(sourceEnvId, sourceThreadId);
-    const mutable = isThreadTargetMutable({
-      thread: sourceThread,
-      detail,
-      activeThreadId: sourceThreadId,
-      isTopicLead: topic !== null && topic.leadThreadId === sourceThreadId,
-      isTopicWorker: topic !== null && topic.leadThreadId !== sourceThreadId,
-      isSideChat: sourceThread.sideChat === true,
-      readOnly: !isSessionOperable(sourceStore.sessionScopes()),
-      busy: false,
-    });
-    if (!mutable) return;
+    if (!canRetargetSource()) return;
+
+    const sourceContextKey = composerContextKey(sourceEnvId, sourceThreadId);
+    const sourceSnapshot = getComposerSnapshot(registry, sourceContextKey);
+    const checkAttachmentGuard = () => {
+      if (!sameServer && hasStagedAttachments(sourceSnapshot)) {
+        toast.info("Remove staged attachments before switching servers.");
+        return false;
+      }
+      if (sameServer && hasInFlightAttachmentWork(sourceSnapshot)) {
+        toast.info("Wait for attachments to finish uploading before switching projects.");
+        return false;
+      }
+      return true;
+    };
+    if (!checkAttachmentGuard()) return;
 
     const nextThreadId = crypto.randomUUID();
+    const targetContextKey = composerContextKey(target.environmentId, nextThreadId);
     const modelSelection = resolveRetargetModelSelection({
-      sameServer: target.environmentId === sourceEnvId,
+      sameServer,
       currentModelSelection: sourceThread.modelSelection,
       preferredTargetModel:
         target.projectId !== null
@@ -1023,6 +1066,17 @@ export function Workspace(props: WorkspaceProps) {
           : null,
       fallbackTargetModel: resolvePiModelSelection(targetStore),
     });
+
+    const discardNewThread = (clearTargetStash = false) => {
+      if (clearTargetStash) {
+        void persistComposerStash(registry, targetContextKey, [], {
+          commitOnFailure: true,
+        });
+      }
+      void registry
+        .deleteThread(target.environmentId, nextThreadId, { onlyIfUnused: true })
+        .catch(() => undefined);
+    };
 
     retargetingThread.set(true);
     try {
@@ -1038,39 +1092,50 @@ export function Workspace(props: WorkspaceProps) {
         creationSource: "client",
         ...(target.projectId !== null ? { workspaceMode: "shared" as const } : {}),
       });
-      if (
-        registry.activeEnvironmentId() !== sourceEnvId ||
-        registry.activeThreadId() !== sourceThreadId
-      ) {
-        void registry
-          .deleteThread(target.environmentId, nextThreadId, { onlyIfUnused: true })
-          .catch(() => undefined);
+      if (!canRetargetSource() || !checkAttachmentGuard()) {
+        discardNewThread();
+        return;
+      }
+      const { hasStash, targetPersisted } = await persistMigratedComposerStash(
+        registry,
+        sourceContextKey,
+        targetContextKey,
+        {
+          sourceEnvironmentId: sourceEnvId,
+          sameServer,
+        },
+      );
+      if (!canRetargetSource() || !checkAttachmentGuard()) {
+        discardNewThread(hasStash);
         return;
       }
       const unsentDraft = registry.getDraft(sourceEnvId, sourceThreadId);
-      let draftCopied = true;
-      if (unsentDraft !== "") {
-        draftCopied = await registry
-          .setDraft(target.environmentId, nextThreadId, unsentDraft)
-          .then(() => true)
-          .catch(() => false);
-      }
-      if (
-        registry.activeEnvironmentId() !== sourceEnvId ||
-        registry.activeThreadId() !== sourceThreadId
-      ) {
-        void registry
-          .deleteThread(target.environmentId, nextThreadId, { onlyIfUnused: true })
-          .catch(() => undefined);
-        return;
-      }
+      const draftCopyPromise =
+        unsentDraft !== ""
+          ? registry
+              .setDraft(target.environmentId, nextThreadId, unsentDraft)
+              .then(() => true)
+              .catch(() => false)
+          : null;
+      commitMigratedComposerSnapshot(registry, sourceContextKey, targetContextKey, {
+        includeAttachments: sameServer,
+      });
       registry.selectEnvironmentProjectThread(
         target.environmentId,
         target.projectId,
         nextThreadId,
       );
-      if (unsentDraft !== "" && draftCopied) {
-        void registry.clearDraft(sourceEnvId, sourceThreadId).catch(() => undefined);
+      if (draftCopyPromise !== null) {
+        void draftCopyPromise.then((copied) => {
+          if (copied) {
+            void registry.clearDraft(sourceEnvId, sourceThreadId).catch(() => undefined);
+          }
+        });
+      }
+      if (hasStash && targetPersisted) {
+        void persistComposerStash(registry, sourceContextKey, [], {
+          commitOnFailure: true,
+        });
       }
       void registry
         .deleteThread(sourceEnvId, sourceThreadId, { onlyIfUnused: true })

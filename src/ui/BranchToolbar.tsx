@@ -70,6 +70,7 @@ import {
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import {
   formatTargetServerLabel,
+  hasChildThreadsFor,
   isSessionOperable,
   isThreadTargetMutable,
   resolveAvailableTargetProjects,
@@ -239,6 +240,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (pid === null) return "No project";
     return availableProjects().find((project) => project.id === pid)?.title ?? "No project";
   });
+  const hasChildThreads = computed(() => {
+    const tid = threadId();
+    return tid !== null && hasChildThreadsFor(threads(), tid);
+  });
   const currentEnvOperable = computed(() => isSessionOperable(store()?.sessionScopes() ?? []));
   const isTargetMutable = computed(() =>
     isThreadTargetMutable({
@@ -247,6 +252,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       activeThreadId: threadId(),
       isTopicLead: isTopicLead(),
       isTopicWorker: isTopicWorker(),
+      hasChildThreads: hasChildThreads(),
       isSideChat: isSideChat(),
       readOnly: !currentEnvOperable(),
       busy: props.retargeting === true,

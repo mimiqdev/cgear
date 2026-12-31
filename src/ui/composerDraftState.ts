@@ -893,6 +893,91 @@ export function persistComposerSelection(
   );
 }
 
+export function hasStagedAttachments(
+  snapshot: Pick<ComposerContextSnapshot, "attachments" | "pendingImages">,
+): boolean {
+  return snapshot.attachments.length > 0 || snapshot.pendingImages > 0;
+}
+
+export function hasInFlightAttachmentWork(
+  snapshot: Pick<ComposerContextSnapshot, "pendingImages" | "attachmentStatuses">,
+): boolean {
+  if (snapshot.pendingImages > 0) return true;
+  return Object.values(snapshot.attachmentStatuses).some(
+    (status) => status.status === "uploading",
+  );
+}
+
+/**
+ * Hydrates and copies stashed drafts from `sourceContextKey` to `targetContextKey`
+ * before retargeting an empty thread. On cross-server retargets, pins entries with
+ * uploaded attachments to `sourceEnvironmentId` so their server reference stays valid.
+ */
+export async function persistMigratedComposerStash(
+  registry: object,
+  sourceContextKey: string,
+  targetContextKey: string,
+  options: {
+    sourceEnvironmentId?: EnvironmentId;
+    sameServer: boolean;
+  },
+): Promise<{ hasStash: boolean; targetPersisted: boolean }> {
+  if (sourceContextKey === targetContextKey) {
+    return { hasStash: false, targetPersisted: false };
+  }
+  await hydrateComposerSnapshot(registry, sourceContextKey);
+  const source = getComposerSnapshot(registry, sourceContextKey);
+  if (source.stashedDrafts.length === 0) {
+    return { hasStash: false, targetPersisted: false };
+  }
+  const targetStash = source.stashedDrafts.map((entry) =>
+    !options.sameServer &&
+    options.sourceEnvironmentId !== undefined &&
+    entry.environmentId === undefined &&
+    hasUploadedStashAttachment(entry)
+      ? { ...entry, environmentId: options.sourceEnvironmentId }
+      : { ...entry },
+  );
+  const result = await persistComposerStash(registry, targetContextKey, targetStash, {
+    commitOnFailure: true,
+  });
+  return { hasStash: true, targetPersisted: result.written };
+}
+
+/**
+ * Synchronously moves live composer snapshot state from `sourceContextKey` to
+ * `targetContextKey` before selecting the new thread, then clears and bumps the
+ * source generation so stale async callbacks cannot mutate it.
+ */
+export function commitMigratedComposerSnapshot(
+  registry: object,
+  sourceContextKey: string,
+  targetContextKey: string,
+  options: { includeAttachments: boolean },
+): void {
+  if (sourceContextKey === targetContextKey) return;
+  const source = getComposerSnapshot(registry, sourceContextKey);
+  const target = getComposerSnapshot(registry, targetContextKey);
+
+  if (options.includeAttachments) {
+    target.attachments = source.attachments.slice();
+    target.attachmentStatuses = { ...source.attachmentStatuses };
+    target.pendingUploadSources = new Map(source.pendingUploadSources);
+    target.lastUploadErrorMessage = source.lastUploadErrorMessage;
+    target.lastSendBlockError = source.lastSendBlockError;
+    target.attachError = source.attachError;
+  }
+
+  source.attachmentGeneration += 1;
+  source.pendingImages = 0;
+  source.pendingUploadSources.clear();
+  source.attachments = [];
+  source.attachmentStatuses = {};
+  source.lastUploadErrorMessage = null;
+  source.lastSendBlockError = null;
+  source.attachError = null;
+}
+
 export async function hydrateComposerSnapshot(
   registry: object,
   contextKey: string,

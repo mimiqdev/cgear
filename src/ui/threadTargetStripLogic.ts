@@ -42,9 +42,19 @@ export interface ThreadTargetMutabilityInput {
   readonly activeThreadId: ThreadId | null;
   readonly isTopicLead: boolean;
   readonly isTopicWorker: boolean;
+  readonly hasChildThreads: boolean;
   readonly isSideChat?: boolean;
   readonly readOnly?: boolean;
   readonly busy?: boolean;
+}
+
+export function hasChildThreadsFor(
+  threads: readonly Pick<ThreadShell, "id" | "lineage">[],
+  threadId: ThreadId,
+): boolean {
+  return threads.some(
+    (thread) => thread.id !== threadId && thread.lineage.parentThreadId === threadId,
+  );
 }
 
 export interface ContextStripVisibilityInput {
@@ -102,6 +112,7 @@ export function isThreadTargetMutable(input: ThreadTargetMutabilityInput): boole
     return false;
   }
   if (input.isTopicLead || input.isTopicWorker) return false;
+  if (input.hasChildThreads) return false;
   if (input.isSideChat === true || thread.sideChat === true) return false;
   if (input.readOnly === true || thread.linkOrigin?.fenced === true) return false;
   if (input.busy === true) return false;

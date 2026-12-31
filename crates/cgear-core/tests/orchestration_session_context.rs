@@ -1473,6 +1473,48 @@ async fn thread_delete_only_if_unused_and_side_chat_lifecycle_cascades() {
             .is_some()
     );
 
+    // Empty parent thread with side chats is preserved (no-op accepted) when only_if_unused is true.
+    let del_parent_unused = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete parent with side chats and only_if_unused");
+    assert_eq!(del_parent_unused.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_shell(&parent_id).unwrap().is_some());
+    assert!(orch.get_thread_shell(&active_side_id).unwrap().is_some());
+    assert!(orch.get_thread_shell(&early_side_id).unwrap().is_some());
+
+    // Empty parent thread with a non-side-chat fork child is also preserved.
+    let fork_parent_id = create_thread(&orch, &project_id, "inst-lc", "ForkParent").await;
+    let fork_child_id = ThreadId::generate();
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: fork_parent_id.clone(),
+            new_thread_id: fork_child_id.clone(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: None,
+            side_chat: false,
+        })
+        .await
+        .expect("fork child");
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    let del_fork_parent = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: fork_parent_id.clone(),
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete fork parent with only_if_unused");
+    assert_eq!(del_fork_parent.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_shell(&fork_parent_id).unwrap().is_some());
+    assert!(orch.get_thread_shell(&fork_child_id).unwrap().is_some());
+
     // Deleting parent cascades to all side chat children (both active and archived).
     let r = orch
         .dispatch(OrchestrationCommand::ThreadDelete {

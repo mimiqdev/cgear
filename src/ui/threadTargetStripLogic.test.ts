@@ -3,7 +3,16 @@ import { describe, expect, test } from "nsh/test";
 import type { AuthScope, ModelSelection, ProjectShell, ThreadShell } from "../contracts";
 import type { ConnectionState } from "../runtime";
 import {
+  commitMigratedComposerSnapshot,
+  composerContextKey,
+  getComposerSnapshot,
+  hasInFlightAttachmentWork,
+  hasStagedAttachments,
+  persistMigratedComposerStash,
+} from "./composerDraftState";
+import {
   formatTargetServerLabel,
+  hasChildThreadsFor,
   isSessionOperable,
   isThreadTargetMutable,
   resolveAvailableTargetProjects,
@@ -79,6 +88,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(true);
   });
@@ -91,6 +101,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -100,6 +111,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
   });
@@ -112,6 +124,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -121,6 +134,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -130,6 +144,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -139,6 +154,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -148,6 +164,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -157,11 +174,12 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
   });
 
-  test("returns false for Topic Lead, Topic Worker, Side Chat, read-only, fenced, and busy threads", () => {
+  test("returns false for Topic Lead, Topic Worker, Side Chat, child-bearing, read-only, fenced, and busy threads", () => {
     expect(
       isThreadTargetMutable({
         thread: baseThread(),
@@ -169,6 +187,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: true,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -178,15 +197,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: true,
-      }),
-    ).toBe(false);
-    expect(
-      isThreadTargetMutable({
-        thread: baseThread({ sideChat: true }),
-        detail: emptyDetail(),
-        activeThreadId: "thread-1",
-        isTopicLead: false,
-        isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -196,6 +207,27 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: true,
+      }),
+    ).toBe(false);
+    expect(
+      isThreadTargetMutable({
+        thread: baseThread({ sideChat: true }),
+        detail: emptyDetail(),
+        activeThreadId: "thread-1",
+        isTopicLead: false,
+        isTopicWorker: false,
+        hasChildThreads: false,
+      }),
+    ).toBe(false);
+    expect(
+      isThreadTargetMutable({
+        thread: baseThread(),
+        detail: emptyDetail(),
+        activeThreadId: "thread-1",
+        isTopicLead: false,
+        isTopicWorker: false,
+        hasChildThreads: false,
         isSideChat: true,
       }),
     ).toBe(false);
@@ -206,6 +238,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
         readOnly: true,
       }),
     ).toBe(false);
@@ -222,6 +255,7 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
       }),
     ).toBe(false);
     expect(
@@ -231,9 +265,153 @@ describe("isThreadTargetMutable", () => {
         activeThreadId: "thread-1",
         isTopicLead: false,
         isTopicWorker: false,
+        hasChildThreads: false,
         busy: true,
       }),
     ).toBe(false);
+  });
+});
+
+describe("hasChildThreadsFor", () => {
+  test("detects side chats and child forks while ignoring self and unrelated threads", () => {
+    const parent = baseThread({ id: "parent-1" });
+    const selfRef = baseThread({
+      id: "parent-1",
+      lineage: { parentThreadId: "parent-1", relationshipToParent: null, rootThreadId: "parent-1" },
+    });
+    const unrelated = baseThread({ id: "other-1" });
+    const sideChat = baseThread({
+      id: "side-1",
+      sideChat: true,
+      lineage: { parentThreadId: "parent-1", relationshipToParent: "fork", rootThreadId: "parent-1" },
+    });
+
+    expect(hasChildThreadsFor([parent, selfRef, unrelated], "parent-1")).toBe(false);
+    expect(hasChildThreadsFor([parent, sideChat], "parent-1")).toBe(true);
+    expect(hasChildThreadsFor([parent, sideChat], "other-1")).toBe(false);
+  });
+});
+
+describe("retarget composer migration helpers", () => {
+  test("detects staged and in-flight attachments", () => {
+    expect(hasStagedAttachments({ attachments: [], pendingImages: 0 })).toBe(false);
+    expect(hasStagedAttachments({ attachments: [], pendingImages: 1 })).toBe(true);
+    expect(
+      hasStagedAttachments({
+        attachments: [{ id: "att-1", name: "a.png", mimeType: "image/png" }],
+        pendingImages: 0,
+      }),
+    ).toBe(true);
+
+    expect(hasInFlightAttachmentWork({ pendingImages: 0, attachmentStatuses: {} })).toBe(false);
+    expect(hasInFlightAttachmentWork({ pendingImages: 1, attachmentStatuses: {} })).toBe(true);
+    expect(
+      hasInFlightAttachmentWork({
+        pendingImages: 0,
+        attachmentStatuses: { "att-1": { status: "uploading" } },
+      }),
+    ).toBe(true);
+    expect(
+      hasInFlightAttachmentWork({
+        pendingImages: 0,
+        attachmentStatuses: { "att-1": { status: "ready", source: "uploaded" } },
+      }),
+    ).toBe(false);
+  });
+
+  test("migrates attachments, statuses, and upload sources on same-server retarget and clears source", () => {
+    const registry = {};
+    const srcKey = composerContextKey("env-1", "th-old");
+    const dstKey = composerContextKey("env-1", "th-new");
+    const src = getComposerSnapshot(registry, srcKey);
+    src.attachments = [{ id: "att-1", name: "spec.md", mimeType: "text/markdown" }];
+    src.attachmentStatuses = { "att-1": { status: "failed", reason: "offline" } };
+    src.pendingUploadSources.set("att-1", {
+      name: "spec.md",
+      mimeType: "text/markdown",
+      dataBase64: "YQ==",
+    });
+    src.lastUploadErrorMessage = "offline";
+    src.lastSendBlockError = "blocked";
+    src.attachError = "attach err";
+    const initialGen = src.attachmentGeneration;
+
+    commitMigratedComposerSnapshot(registry, srcKey, dstKey, { includeAttachments: true });
+
+    const dst = getComposerSnapshot(registry, dstKey);
+    expect(dst.attachments).toEqual([{ id: "att-1", name: "spec.md", mimeType: "text/markdown" }]);
+    expect(dst.attachmentStatuses).toEqual({ "att-1": { status: "failed", reason: "offline" } });
+    expect(dst.pendingUploadSources.get("att-1")?.name).toBe("spec.md");
+    expect(dst.lastUploadErrorMessage).toBe("offline");
+    expect(dst.lastSendBlockError).toBe("blocked");
+    expect(dst.attachError).toBe("attach err");
+
+    expect(src.attachments).toEqual([]);
+    expect(src.attachmentStatuses).toEqual({});
+    expect(src.pendingUploadSources.size).toBe(0);
+    expect(src.attachmentGeneration).toBe(initialGen + 1);
+  });
+
+  test("migrates stashed prompts and pins uploaded attachment entries to source server on cross-server retarget", async () => {
+    const registry = {};
+    const srcKey = composerContextKey("env-1", "th-old");
+    const dstKey = composerContextKey("env-2", "th-new");
+    const src = getComposerSnapshot(registry, srcKey);
+    src.stashLoaded = true;
+    src.stashDirty = true;
+    src.stashedDrafts = [
+      {
+        id: "st-1",
+        createdAt: "2026-12-31T00:00:00.000Z",
+        prompt: "plain stash",
+        attachments: [],
+        droppedImageNames: [],
+        unreadableImageNames: [],
+      },
+      {
+        id: "st-2",
+        createdAt: "2026-12-31T00:01:00.000Z",
+        prompt: "uploaded stash",
+        attachments: [
+          {
+            id: "att-up",
+            name: "shot.png",
+            mimeType: "image/png",
+            kind: "image",
+            uploaded: true,
+          },
+        ],
+        droppedImageNames: [],
+        unreadableImageNames: [],
+      },
+    ];
+
+    const res = await persistMigratedComposerStash(registry, srcKey, dstKey, {
+      sourceEnvironmentId: "env-1",
+      sameServer: false,
+    });
+    expect(res.hasStash).toBe(true);
+
+    const dst = getComposerSnapshot(registry, dstKey);
+    expect(dst.stashedDrafts.map((entry) => entry.id)).toEqual(["st-1", "st-2"]);
+    expect(dst.stashedDrafts[0]?.environmentId).toBeUndefined();
+    expect(dst.stashedDrafts[1]?.environmentId).toBe("env-1");
+  });
+
+  test("skips attachment migration on cross-server retarget while clearing source", () => {
+    const registry = {};
+    const srcKey = composerContextKey("env-1", "th-old");
+    const dstKey = composerContextKey("env-2", "th-new");
+    const src = getComposerSnapshot(registry, srcKey);
+    src.attachments = [{ id: "att-1", name: "a.png", mimeType: "image/png" }];
+    src.attachmentStatuses = { "att-1": { status: "ready", source: "uploaded" } };
+
+    commitMigratedComposerSnapshot(registry, srcKey, dstKey, { includeAttachments: false });
+
+    const dst = getComposerSnapshot(registry, dstKey);
+    expect(dst.attachments).toEqual([]);
+    expect(dst.attachmentStatuses).toEqual({});
+    expect(src.attachments).toEqual([]);
   });
 });
 
