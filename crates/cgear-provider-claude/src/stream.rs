@@ -77,10 +77,7 @@ impl Stream {
             native_turn_id: None,
             started_at: IsoDateTime::now(),
         });
-        let mut reader = lines.into_inner();
-        let mut line_buf = String::with_capacity(4096);
         loop {
-            line_buf.clear();
             tokio::select! {
                 biased;
                 action=actions.recv()=>match action{
@@ -92,10 +89,11 @@ impl Stream {
                     None=>return Err("Claude session closed".into()),
                 },
                 _ = self.events.closed() => return Err("Claude event receiver closed".into()),
-                read=reader.read_line(&mut line_buf)=>{
-                    let n=read.map_err(|e|e.to_string())?;
-                    if n==0 { return Err("Claude exited before a result".into()); }
-                    if self.handle_line(&line_buf, native, stdin).await? { return Ok(None); }
+                read=lines.next_line()=>{
+                    let Some(line)=read.map_err(|e|e.to_string())? else {
+                        return Err("Claude exited before a result".into());
+                    };
+                    if self.handle_line(&line, native, stdin).await? { return Ok(None); }
                 }
             }
         }

@@ -59,6 +59,11 @@ pub(crate) struct CachedWebAsset {
     pub mime: &'static str,
     pub is_html: bool,
     pub content_encoding: Option<PrecompressedEncoding>,
+    pub source_path: PathBuf,
+    pub modified: std::time::SystemTime,
+    pub len: u64,
+    #[cfg(unix)]
+    pub ino: u64,
 }
 
 #[derive(Clone)]
@@ -1839,6 +1844,12 @@ async fn ws_loop(
     let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
     let mut revoke_check = tokio::time::interval(Duration::from_millis(500));
     revoke_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    const WS_REVOKE_FRESH_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+    let mut fresh_revoke_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_REVOKE_FRESH_CHECK_INTERVAL,
+        WS_REVOKE_FRESH_CHECK_INTERVAL,
+    );
+    fresh_revoke_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let initial_expiry = next_expiry_duration(session.expires_at.as_str());
     let mut has_expiry_timer = initial_expiry.is_some();
     let expiry_timer = tokio::time::sleep(initial_expiry.unwrap_or(MAX_EXPIRY_TIMER));
@@ -1885,6 +1896,29 @@ async fn ws_loop(
                         break 'connection;
                     }
                     checked_epoch = current_epoch;
+                }
+            }
+            _ = fresh_revoke_check.tick() => {
+                // Detect out-of-band revocations (e.g. separate `cgear revoke` CLI process)
+                // via ReadPool without contending on the writer mutex or hot frame flushes.
+                let auth_cache = Arc::clone(&state.auth_cache);
+                let orch = state.orchestrator.clone();
+                let sid = session.session_id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    auth_cache.check_session_active_fresh(&orch, &sid)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        close_inactive(&mut socket, &mut e2e, None, &err).await;
+                        break 'connection;
+                    }
+                    Err(err) => {
+                        let auth_err = AuthError::Internal(err.to_string());
+                        close_inactive(&mut socket, &mut e2e, None, &auth_err).await;
+                        break 'connection;
+                    }
                 }
             }
             incoming = socket.recv() => {
@@ -3353,12 +3387,48 @@ async fn serve_web_asset(
     }
     let enc_prefs = preferred_precompressed_encodings(&headers);
     let cache_key = (rel.to_owned(), enc_prefs);
-    let asset = if let Some(cached) = state
-        .web_asset_cache
-        .read()
-        .ok()
-        .and_then(|cache| cache.get(&cache_key).cloned())
-    {
+    let cached_hit = {
+        let maybe_cached = state
+            .web_asset_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned());
+        if let Some(cached) = maybe_cached {
+            if cached.is_html {
+                if let Ok(mut cache) = state.web_asset_cache.write() {
+                    cache.remove(&cache_key);
+                }
+                None
+            } else {
+                let valid = match tokio::fs::metadata(&cached.source_path).await {
+                    Ok(meta) if meta.is_file() => {
+                        let mtime_ok = meta.modified().ok() == Some(cached.modified);
+                        let len_ok = meta.len() == cached.len;
+                        #[cfg(unix)]
+                        let ino_ok = {
+                            use std::os::unix::fs::MetadataExt;
+                            meta.ino() == cached.ino
+                        };
+                        #[cfg(not(unix))]
+                        let ino_ok = true;
+                        mtime_ok && len_ok && ino_ok
+                    }
+                    _ => false,
+                };
+                if valid {
+                    Some(cached)
+                } else {
+                    if let Ok(mut cache) = state.web_asset_cache.write() {
+                        cache.remove(&cache_key);
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    let asset = if let Some(cached) = cached_hit {
         cached
     } else {
         let candidate = web_dir.join(rel);
@@ -3400,6 +3470,10 @@ async fn serve_web_asset(
                 }
             }
         }
+        let meta = match tokio::fs::metadata(&served_path).await {
+            Ok(meta) if meta.is_file() => meta,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
         let Ok(raw) = tokio::fs::read(&served_path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -3413,8 +3487,17 @@ async fn serve_web_asset(
             mime: content_type_for_path(&resolved),
             is_html,
             content_encoding,
+            source_path: served_path,
+            modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            },
         };
-        if let Ok(mut cache) = state.web_asset_cache.write()
+        if !is_html
+            && let Ok(mut cache) = state.web_asset_cache.write()
             && cache.len() < 256
         {
             cache.insert(cache_key, asset.clone());

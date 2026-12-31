@@ -2169,3 +2169,86 @@ async fn patch_environment_renames_server_with_access_write_scope() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn out_of_band_sqlite_revocation_closes_passive_ws() {
+    let temp = TempDir::new("cgear-oob-revoke");
+    let db_path = temp.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("file-backed db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("oob-device".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("create invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({
+            "code": invite.code,
+            "deviceLabel": "oob-device",
+            "deviceOs": "linux",
+            "deviceType": "cli"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let exchanged: Value = serde_json::from_str(&body).expect("parse exchange");
+    let token = exchanged["accessToken"].as_str().expect("token").to_owned();
+    let session_id = exchanged["sessionId"].as_str().expect("sessionId").to_owned();
+
+    // Open a passive WS connection and send no further client frames.
+    let mut ws = WsClient::connect_bearer(addr, &token)
+        .await
+        .expect("ws connect");
+
+    // Simulate a separate `cgear revoke` CLI process updating SQLite directly,
+    // bypassing the server's in-memory AUTH_EPOCH and broadcast channel.
+    let external_conn = rusqlite::Connection::open(&db_path).expect("open external sqlite conn");
+    let updated = external_conn
+        .execute(
+            "UPDATE auth_sessions SET revoked_at = '2026-12-31T23:59:59.000Z' WHERE session_id = ?1",
+            [&session_id],
+        )
+        .expect("direct sqlite revoke");
+    assert_eq!(updated, 1);
+    drop(external_conn);
+
+    // Periodic ReadPool check in ws_loop (every 2s) must close the passive WS with 4001.
+    let close_code = ws.wait_close(Duration::from_secs(5)).await;
+    assert_eq!(
+        close_code,
+        Some(4001),
+        "out-of-band SQLite revocation must terminate passive WS with 4001"
+    );
+
+    // The fresh check should also have evicted the session from AuthCache.
+    let (status, _) = http_request(addr, "GET", "/api/providers", Some(&token), None).await;
+    assert_eq!(status, 401, "revoked bearer must fail HTTP with 401");
+
+    server.abort();
+    let _ = server.await;
+}

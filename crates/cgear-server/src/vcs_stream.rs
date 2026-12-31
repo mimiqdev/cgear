@@ -25,13 +25,17 @@ use crate::{
 mod remote;
 
 type Local = (GitStatusSnapshot, GitBranchesSnapshot);
-struct SharedFeed<T> {
-    rx: watch::Receiver<Option<Arc<T>>>,
+struct FeedSignals {
     /// Wakes the poll task immediately when a new viewer attaches so it gets a fresh read.
     poll_now: tokio::sync::Notify,
     /// Notified after each completed read so newly attached viewers (!ready) receive a fresh snapshot
     /// while steady-state viewers only wake on actual `rx.changed()` diffs.
     completed: tokio::sync::Notify,
+}
+
+struct SharedFeed<T> {
+    rx: watch::Receiver<Option<Arc<T>>>,
+    signals: Arc<FeedSignals>,
 }
 type Feed<T = Local> = watch::Receiver<Option<Arc<T>>>;
 type Feeds<T> = Arc<Mutex<HashMap<String, Weak<SharedFeed<T>>>>>;
@@ -63,18 +67,22 @@ impl Streams {
             // the next fresh read instead of replaying the previous viewer's snapshot.
             let mut rx = feed.rx.clone();
             rx.borrow_and_update();
-            feed.poll_now.notify_one();
+            feed.signals.poll_now.notify_one();
             return (feed, rx);
         }
         feeds.retain(|_, weak| weak.strong_count() != 0);
         let (tx, rx) = watch::channel(None);
-        let feed = Arc::new(SharedFeed {
-            rx: rx.clone(),
+        let signals = Arc::new(FeedSignals {
             poll_now: tokio::sync::Notify::new(),
             completed: tokio::sync::Notify::new(),
         });
+        let feed = Arc::new(SharedFeed {
+            rx: rx.clone(),
+            signals: Arc::clone(&signals),
+        });
         feeds.insert(root.clone(), Arc::downgrade(&feed));
-        let task_feed = Arc::clone(&feed);
+        // Hold only `signals` (never `Arc<SharedFeed>` or a `watch::Receiver`) so
+        // dropping the last subscriber immediately closes `tx` and stops this task.
         tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             let mut watch = None;
@@ -117,7 +125,7 @@ impl Streams {
                         true
                     }
                 });
-                task_feed.completed.notify_waiters();
+                signals.completed.notify_waiters();
                 if changed {
                     unchanged_polls = 0;
                 } else {
@@ -151,7 +159,7 @@ impl Streams {
                 };
                 tokio::select! {
                     _ = tx.closed() => break,
-                    _ = task_feed.poll_now.notified() => {
+                    _ = signals.poll_now.notified() => {
                         unchanged_polls = 0;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
@@ -185,7 +193,7 @@ impl Streams {
             loop {
                 tokio::select! {
                     changed = rx.changed() => if changed.is_err() { break; },
-                    _ = feed.completed.notified(), if !ready => {}
+                    _ = feed.signals.completed.notified(), if !ready => {}
                 }
                 let bound =
                     resolve_thread_workspace_root(&state, &thread_id).is_ok_and(|p| p == root);
@@ -234,7 +242,7 @@ impl Streams {
                     changed = rx.changed() => {
                         if changed.is_err() { break; }
                     }
-                    _ = feed.completed.notified(), if !ready => {}
+                    _ = feed.signals.completed.notified(), if !ready => {}
                     ev = thread_events.recv(), if thread_events_open => {
                         match ev {
                             Ok(
@@ -285,5 +293,35 @@ impl Streams {
             }
             drop(feed);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_last_subscriber_releases_feed_without_strong_cycle() {
+        let sources: Feeds<u32> = Feeds::default();
+        let root = "/tmp/nonexistent-cgear-vcs-cycle-test".to_owned();
+        let (feed, mut rx) = Streams::feed(&sources, root.clone(), |_| Some(42), false);
+
+        // Wait until the poll task produces the initial value.
+        rx.changed().await.expect("initial value");
+        assert_eq!(rx.borrow().as_deref().copied(), Some(42));
+
+        let weak_feed = {
+            let map = sources.lock().expect("feeds lock");
+            map.get(&root).cloned().expect("feed entry")
+        };
+        assert!(weak_feed.upgrade().is_some());
+
+        // Drop all subscriber handles; the poll task must not keep SharedFeed alive.
+        drop(rx);
+        drop(feed);
+        assert!(
+            weak_feed.upgrade().is_none(),
+            "SharedFeed must drop immediately once the last subscriber leaves"
+        );
     }
 }
