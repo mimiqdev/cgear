@@ -2989,10 +2989,9 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (sender_thread_id, notification) = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                ProjectionStore::run_input_origin(db.connection(), thread_id, run_id)?
-            };
+            let (sender_thread_id, notification) = orchestrator.with_read_connection(|conn| {
+                ProjectionStore::run_input_origin(conn, thread_id, run_id)
+            })?;
             let delegated_wake = matches!(&notification, Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }));
             let is_topic_ask_turn = matches!(&notification, Some(cgear_contracts::DelegatedNotification::TopicAsk { .. }));
             let start_result = async {
@@ -3000,7 +2999,7 @@ async fn execute_effect(
                     setup.prepare(thread_id).await?;
                 }
                 // Read fresh state after setup. A waiting run may have been cancelled or archived.
-                let (
+                let Some((
                     thread,
                     run,
                     project,
@@ -3008,14 +3007,12 @@ async fn execute_effect(
                     worker_role,
                     mut extra_mcp_servers,
                     lead_topic_context,
-                ) = {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    let conn = db.connection();
+                )) = orchestrator.with_read_transaction(|conn| {
                     let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-                        return Ok(EffectOutcome::StartSkipped);
+                        return Ok(None);
                     };
                     let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
-                        return Ok(EffectOutcome::StartSkipped);
+                        return Ok(None);
                     };
                     let project = match thread.project_id.as_ref() {
                         Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
@@ -3073,7 +3070,7 @@ async fn execute_effect(
                         } else {
                             None
                         };
-                    (
+                    Ok(Some((
                         thread,
                         run,
                         project,
@@ -3081,7 +3078,9 @@ async fn execute_effect(
                         worker_role,
                         extra_mcp_servers,
                         lead_topic_context,
-                    )
+                    )))
+                })? else {
+                    return Ok(EffectOutcome::StartSkipped);
                 };
 
                 if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
@@ -3267,11 +3266,11 @@ async fn execute_effect(
                         .checkpoint_engine()
                         .or_else(|| orchestrator.checkpoint_engine())
                 {
-                    let has_existing_checkpoints = {
-                        let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::has_any_checkpoint(db.connection(), thread_id)
-                            .unwrap_or(false)
-                    };
+                    let has_existing_checkpoints = orchestrator
+                        .with_read_connection(|conn| {
+                            ProjectionStore::has_any_checkpoint(conn, thread_id)
+                        })
+                        .unwrap_or(false);
                     if !has_existing_checkpoints {
                         let _ = engine.capture_baseline(root_path, thread_id).await;
                     }
@@ -3316,12 +3315,9 @@ async fn execute_effect(
                         || thread.lineage.relationship_to_parent
                             == Some(ThreadRelationship::Fork));
                 let has_prior_completed_run = if needs_first_turn_check {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    ProjectionStore::has_prior_completed_started_run(
-                        db.connection(),
-                        thread_id,
-                        run_id,
-                    )?
+                    orchestrator.with_read_connection(|conn| {
+                        ProjectionStore::has_prior_completed_started_run(conn, thread_id, run_id)
+                    })?
                 } else {
                     true
                 };
@@ -3578,11 +3574,9 @@ async fn execute_effect(
                         Some(cgear_contracts::SessionOpenDisposition::Resumed)
                     )
                 {
-                    let (prior_items, delegated_tasks) = {
-                        let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        let conn = db.connection();
+                    let (prior_items, delegated_tasks) = orchestrator.with_read_transaction(|conn| {
                         // Bounded SQLite read of the latest 80 non-rewound items (chronological).
-                        let mut stmt = conn.prepare(
+                        let mut stmt = conn.prepare_cached(
                             "SELECT i.payload_json FROM turn_items i
                              LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
                              WHERE i.thread_id = ?1 AND b.rewound_to IS NULL
@@ -3618,8 +3612,8 @@ async fn execute_effect(
                             })
                             .take(50)
                             .collect::<Vec<_>>();
-                        (items, tasks)
-                    };
+                        Ok((items, tasks))
+                    })?;
                     let built = crate::rollover_handoff::build_rollover_handoff_context(
                         &prior_items,
                         &delegated_tasks,
@@ -3864,9 +3858,7 @@ async fn execute_effect(
                 ).await? {
                     return Ok(EffectOutcome::AlreadySettled);
                 }
-                let still_eligible = {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    let conn = db.connection();
+                let still_eligible = orchestrator.with_read_transaction(|conn| {
                     let thread_open = ProjectionStore::get_thread_shell(conn, thread_id)
                         .ok()
                         .flatten()
@@ -3875,8 +3867,8 @@ async fn execute_effect(
                         .ok()
                         .flatten()
                         .is_some_and(|r| !r.status.is_terminal());
-                    thread_open && run_active
-                };
+                    Ok(thread_open && run_active)
+                })?;
                 if !still_eligible {
                     return Ok(EffectOutcome::StartSkipped);
                 }
@@ -3902,23 +3894,21 @@ async fn execute_effect(
             session_id: expected_session,
         } => {
             // A steer can come from a different actor than the run it interrupts.
-            let item = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                ProjectionStore::get_turn_item_for_thread(db.connection(), thread_id, item_id)?
-            };
+            let item = orchestrator.with_read_connection(|conn| {
+                ProjectionStore::get_turn_item_for_thread(conn, thread_id, item_id)
+            })?;
             let Some(TurnItem::UserMessage {
                 run_id: Some(owner), text, sender_thread_id, created_by, creation_source, notification, ..
             }) = item else {
                 anyhow::bail!("steer input {item_id} missing on thread {thread_id}");
             };
             anyhow::ensure!(&owner == run_id, "steer input {item_id} belongs to another run");
-            let is_still_active_run = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                ProjectionStore::get_thread_shell(db.connection(), thread_id)?
+            let is_still_active_run = orchestrator.with_read_connection(|conn| {
+                Ok(ProjectionStore::get_thread_shell(conn, thread_id)?
                     .and_then(|t| t.active_run_id)
                     .as_ref()
-                    == Some(run_id)
-            };
+                    == Some(run_id))
+            })?;
             let steer_result = if !is_still_active_run {
                 Err(anyhow::anyhow!(
                     "target run {run_id} is no longer the active running turn"
@@ -3953,9 +3943,8 @@ async fn execute_effect(
                 }
             };
             if let Err(err) = steer_result {
-                let (is_topic_worker_agent_steer, fallback_max_mode, fallback_grant) = {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    let conn = db.connection();
+                let (is_topic_worker_agent_steer, fallback_max_mode, fallback_grant) =
+                    orchestrator.with_read_transaction(|conn| {
                     let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
                     let target_run = ProjectionStore::get_run(conn, run_id)?;
                     let is_topic_worker = thread
@@ -3975,8 +3964,8 @@ async fn execute_effect(
                         .or_else(|| target_run.as_ref().map(|r| r.runtime_mode))
                         .or_else(|| thread.as_ref().map(|t| t.runtime_mode))
                         .unwrap_or(RuntimeMode::ApprovalRequired);
-                    (is_topic_worker && created_by == Actor::Agent, max_mode, grant)
-                };
+                    Ok((is_topic_worker && created_by == Actor::Agent, max_mode, grant))
+                })?;
                 if is_topic_worker_agent_steer {
                     warn!(
                         thread_id = %thread_id,
@@ -4096,27 +4085,27 @@ async fn execute_effect(
                     false,
                 )),
                 Some((active_session_id, adapter)) => {
-                    let (native_request_id, missing_secret) = {
-                        let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        let req = ProjectionStore::get_runtime_request(db.connection(), request_id)?;
-                        let missing = live_secret_answers.is_none()
-                            && req.as_ref().is_some_and(|r| {
-                                let secret_ids: Vec<&str> = r
-                                    .questions
-                                    .iter()
-                                    .filter(|q| q.is_secret == Some(true))
-                                    .map(|q| q.id.as_str())
-                                    .collect();
-                                if secret_ids.is_empty() {
-                                    return false;
-                                }
-                                answers.as_ref().is_some_and(|persisted| match persisted.as_object() {
-                                    Some(map) => secret_ids.iter().any(|id| map.contains_key(*id)),
-                                    None => true,
-                                })
-                            });
-                        (req.and_then(|r| r.native_request_id), missing)
-                    };
+                    let (native_request_id, missing_secret) =
+                        orchestrator.with_read_connection(|conn| {
+                            let req = ProjectionStore::get_runtime_request(conn, request_id)?;
+                            let missing = live_secret_answers.is_none()
+                                && req.as_ref().is_some_and(|r| {
+                                    let secret_ids: Vec<&str> = r
+                                        .questions
+                                        .iter()
+                                        .filter(|q| q.is_secret == Some(true))
+                                        .map(|q| q.id.as_str())
+                                        .collect();
+                                    if secret_ids.is_empty() {
+                                        return false;
+                                    }
+                                    answers.as_ref().is_some_and(|persisted| match persisted.as_object() {
+                                        Some(map) => secret_ids.iter().any(|id| map.contains_key(*id)),
+                                        None => true,
+                                    })
+                                });
+                            Ok((req.and_then(|r| r.native_request_id), missing))
+                        })?;
                     if missing_secret {
                         Some((
                             format!(

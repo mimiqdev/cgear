@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 /// Default bounded size of the read-only WAL connection pool for file-backed databases.
 pub const DEFAULT_READ_POOL_SIZE: usize = 6;
-const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
+const PREPARED_STMT_CACHE_CAPACITY: usize = 256;
 const READER_MMAP_SIZE_BYTES: i64 = 268_435_456;
 const READER_CACHE_SIZE_KIB: i64 = -16_000;
 const BUSY_TIMEOUT_MS: i64 = 5_000;

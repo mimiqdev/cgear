@@ -342,17 +342,18 @@ impl ProjectionStore {
     }
 
     pub fn set_pruned_through_seq(tx: &Transaction<'_>, seq: u64, now: &IsoDateTime) -> Result<()> {
-        let current: u64 = tx
-            .query_row(
-                "SELECT value FROM environment_meta WHERE key = ?1",
-                [META_PRUNED_THROUGH_SEQ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let current: u64 = query_row_cached(
+            tx,
+            "SELECT value FROM environment_meta WHERE key = ?1",
+            [META_PRUNED_THROUGH_SEQ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
         if seq > current {
-            tx.execute(
+            execute_cached(
+                tx,
                 "INSERT INTO environment_meta (key, value, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![META_PRUNED_THROUGH_SEQ, seq.to_string(), now.as_str()],
@@ -361,21 +362,27 @@ impl ProjectionStore {
         Ok(())
     }
 
-    pub fn prune_old_events(tx: &Transaction<'_>, retention: i64, now: &IsoDateTime) -> Result<u64> {
-        let head = tx.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM events",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?;
+    pub fn prune_old_events(
+        tx: &Transaction<'_>,
+        head_seq: u64,
+        retention: i64,
+        now: &IsoDateTime,
+    ) -> Result<Option<u64>> {
+        let head = head_seq as i64;
         let cutoff = head.saturating_sub(retention).min(head);
         if cutoff <= 0 {
-            return Ok(0);
+            return Ok(None);
         }
-        let deleted = tx.execute("DELETE FROM events WHERE sequence <= ?1", params![cutoff])?;
+        let deleted = execute_cached(
+            tx,
+            "DELETE FROM events WHERE sequence <= ?1",
+            params![cutoff],
+        )?;
         if deleted > 0 {
             Self::set_pruned_through_seq(tx, cutoff as u64, now)?;
+            return Ok(Some(cutoff as u64));
         }
-        Ok(deleted as u64)
+        Ok(None)
     }
 
     pub fn next_stream_version(
@@ -399,7 +406,8 @@ impl ProjectionStore {
         let projects = Self::list_projects(conn, false)?;
         let threads = Self::list_threads(conn, true)?;
         let topics = Self::list_topics(conn, true)?;
-        let pending_attention = Self::list_pending_attention(conn)?;
+        let pending_attention =
+            Self::list_pending_attention_with_preloaded(conn, Some(&topics), Some(&threads))?;
         Ok(ShellSnapshotData {
             seq,
             projects,
@@ -415,6 +423,14 @@ impl ProjectionStore {
     pub fn list_pending_attention(
         conn: &Connection,
     ) -> Result<Vec<cgear_contracts::PendingAttentionItem>> {
+        Self::list_pending_attention_with_preloaded(conn, None, None)
+    }
+
+    fn list_pending_attention_with_preloaded(
+        conn: &Connection,
+        preloaded_topics: Option<&[TopicShell]>,
+        preloaded_threads: Option<&[ThreadShell]>,
+    ) -> Result<Vec<cgear_contracts::PendingAttentionItem>> {
         use cgear_contracts::{AttentionRequestKind, PendingAttentionItem};
 
         // Build fast lookup maps for topic ownership and thread titles.
@@ -429,7 +445,23 @@ impl ProjectionStore {
             String,
             Option<cgear_contracts::AutomationPauseReason>,
         )> = Vec::new();
-        {
+        if let Some(topics) = preloaded_topics {
+            topic_by_lead.reserve(topics.len());
+            for topic in topics {
+                topic_by_lead.insert(topic.lead_thread_id.as_str().to_owned(), topic.id.clone());
+                if topic.status == TopicStatus::Archived {
+                    archived_topic_ids.insert(topic.id.clone());
+                } else if topic.status == TopicStatus::Active && topic.automation_paused {
+                    paused_topics.push((
+                        topic.id.clone(),
+                        topic.lead_thread_id.clone(),
+                        topic.title.clone(),
+                        topic.updated_at.as_str().to_owned(),
+                        topic.automation_pause_reason,
+                    ));
+                }
+            }
+        } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, lead_thread_id, title, status, automation_paused, updated_at,
                         automation_pause_reason
@@ -461,9 +493,35 @@ impl ProjectionStore {
 
         let mut thread_meta: std::collections::HashMap<
             String,
-            (String, Option<String>, Option<String>, Option<String>),
+            (String, Option<String>, Option<String>, Option<TopicId>),
         > = std::collections::HashMap::new();
-        {
+        if let Some(threads) = preloaded_threads {
+            thread_meta.reserve(threads.len());
+            for thread in threads {
+                if thread.archived_at.is_some() {
+                    continue;
+                }
+                thread_meta.insert(
+                    thread.id.as_str().to_owned(),
+                    (
+                        thread.title.clone(),
+                        thread
+                            .lineage
+                            .parent_thread_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned()),
+                        thread
+                            .attached_topic_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned()),
+                        thread
+                            .link_origin
+                            .as_ref()
+                            .and_then(|o| o.source_topic_id.clone()),
+                    ),
+                );
+            }
+        } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, title, parent_thread_id, attached_topic_id, link_origin_json
                  FROM threads
@@ -480,7 +538,11 @@ impl ProjectionStore {
             })?;
             for row in rows {
                 let (id, title, parent, attached_topic_id, link_origin_json) = row?;
-                thread_meta.insert(id, (title, parent, attached_topic_id, link_origin_json));
+                let source_topic_id = link_origin_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<cgear_contracts::LinkOrigin>(raw).ok())
+                    .and_then(|origin| origin.source_topic_id);
+                thread_meta.insert(id, (title, parent, attached_topic_id, source_topic_id));
             }
         }
 
@@ -488,7 +550,7 @@ impl ProjectionStore {
             if let Some(tid) = topic_by_lead.get(thread_id) {
                 return Some(tid.clone());
             }
-            if let Some((_, parent, attached, link_origin_json)) = thread_meta.get(thread_id) {
+            if let Some((_, parent, attached, source_topic_id)) = thread_meta.get(thread_id) {
                 if let Some(tid) = attached {
                     return Some(TopicId::new(tid.clone()));
                 }
@@ -497,11 +559,8 @@ impl ProjectionStore {
                 {
                     return Some(tid.clone());
                 }
-                if let Some(raw_origin) = link_origin_json
-                    && let Ok(origin) = serde_json::from_str::<cgear_contracts::LinkOrigin>(raw_origin)
-                    && let Some(source_tid) = origin.source_topic_id
-                {
-                    return Some(source_tid);
+                if let Some(source_tid) = source_topic_id {
+                    return Some(source_tid.clone());
                 }
             }
             None
@@ -1161,7 +1220,7 @@ impl ProjectionStore {
     }
 
     pub fn list_threads_with_limit_recovery(conn: &Connection) -> Result<Vec<ThreadShell>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
                     model_selection_json, runtime_mode, interaction_mode,
                     parent_thread_id, relationship_to_parent, root_thread_id,
@@ -1384,7 +1443,7 @@ impl ProjectionStore {
     }
 
     pub fn list_restart_recovery_states(conn: &Connection) -> Result<Vec<RestartRecoveryState>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT thread_id, interrupted_run_id, interrupted_at, continuation_count,
                     last_continuation_run_id, updated_at
              FROM restart_recovery_state ORDER BY interrupted_at ASC",
@@ -1799,7 +1858,7 @@ impl ProjectionStore {
     }
 
     pub fn list_active_runs(conn: &Connection) -> Result<Vec<RunRecord>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
@@ -1925,7 +1984,7 @@ impl ProjectionStore {
 
     /// Keep the transcript readable while excluding rewound runs from future prompts.
     pub fn list_context_items(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnItem>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT i.payload_json FROM turn_items i
              LEFT JOIN provider_turn_bindings b ON b.run_id=i.run_id
              WHERE i.thread_id=?1 AND b.rewound_to IS NULL ORDER BY i.ordinal ASC",
@@ -1935,7 +1994,7 @@ impl ProjectionStore {
     }
 
     pub fn list_turn_items(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnItem>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT payload_json FROM turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], |row| row.get::<_, String>(0))?;
@@ -2326,7 +2385,7 @@ impl ProjectionStore {
         effect_id: &str,
         history: &[TurnItem],
     ) -> Result<Vec<TurnItem>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "UPDATE pending_import_items SET effect_id=?2 WHERE thread_id=?1 RETURNING item_id",
         )?;
         let ids = stmt.query_map(params![thread_id.as_str(), effect_id], |row| row.get::<_, String>(0))?
@@ -2478,7 +2537,7 @@ impl ProjectionStore {
         conn: &Connection,
         parent_thread_id: &ThreadId,
     ) -> Result<Vec<ThreadId>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id FROM threads WHERE parent_thread_id = ?1 AND side_chat = 1 ORDER BY created_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([parent_thread_id.as_str()], |row| {
@@ -2668,19 +2727,18 @@ impl ProjectionStore {
         limit: usize,
     ) -> Result<Vec<DelegatedTaskRecord>> {
         let mut stmt = conn.prepare_cached(
-            "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
-                    title, role, model_selection_json, runtime_mode, interaction_mode,
-                    work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
-                    (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id),
-                    (SELECT acceptance_json FROM delegated_task_acceptance a
-                     WHERE a.task_id = delegated_tasks.task_id),
-                    (SELECT review_target_json FROM delegated_task_acceptance a
-                     WHERE a.task_id = delegated_tasks.task_id)
-             FROM delegated_tasks
-             WHERE task_id IN (
+            "SELECT dt.task_id, dt.parent_thread_id, dt.parent_run_id, dt.child_thread_id, dt.child_run_id,
+                    dt.title, dt.role, dt.model_selection_json, dt.runtime_mode, dt.interaction_mode,
+                    dt.work_state, dt.status, dt.summary, dt.has_pending_question, dt.has_pending_approval,
+                    dt.client_request_id, dt.wake_policy, dt.observed_by_parent_run_id,
+                    dt.created_at, dt.updated_at, dt.completed_at, dt.notification_disposed_at, dt.preset_json,
+                    d.delivery_json,
+                    a.acceptance_json,
+                    a.review_target_json
+             FROM delegated_tasks dt
+             LEFT JOIN delegated_completion_delivery d ON d.task_id = dt.task_id
+             LEFT JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+             WHERE dt.task_id IN (
                  SELECT task_id FROM delegated_tasks
                  WHERE parent_thread_id = ?1
                    AND (status IN ('queued', 'running')
@@ -2692,7 +2750,7 @@ impl ProjectionStore {
                      ORDER BY created_at DESC, rowid DESC LIMIT ?2
                  )
              )
-             ORDER BY created_at ASC",
+             ORDER BY dt.created_at ASC",
         )?;
         let rows =
             stmt.query_map(params![parent_thread_id.as_str(), limit as i64], map_delegated_task_row)?;
@@ -2707,19 +2765,20 @@ impl ProjectionStore {
         conn: &Connection,
         task_id: &DelegatedTaskId,
     ) -> Result<Option<DelegatedTaskRecord>> {
-        conn.query_row(
-            "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
-                    title, role, model_selection_json, runtime_mode, interaction_mode,
-                    work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
-                    (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id),
-                    (SELECT acceptance_json FROM delegated_task_acceptance a
-                     WHERE a.task_id = delegated_tasks.task_id),
-                    (SELECT review_target_json FROM delegated_task_acceptance a
-                     WHERE a.task_id = delegated_tasks.task_id)
-             FROM delegated_tasks WHERE task_id = ?1",
+        query_row_cached(
+            conn,
+            "SELECT dt.task_id, dt.parent_thread_id, dt.parent_run_id, dt.child_thread_id, dt.child_run_id,
+                    dt.title, dt.role, dt.model_selection_json, dt.runtime_mode, dt.interaction_mode,
+                    dt.work_state, dt.status, dt.summary, dt.has_pending_question, dt.has_pending_approval,
+                    dt.client_request_id, dt.wake_policy, dt.observed_by_parent_run_id,
+                    dt.created_at, dt.updated_at, dt.completed_at, dt.notification_disposed_at, dt.preset_json,
+                    d.delivery_json,
+                    a.acceptance_json,
+                    a.review_target_json
+             FROM delegated_tasks dt
+             LEFT JOIN delegated_completion_delivery d ON d.task_id = dt.task_id
+             LEFT JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+             WHERE dt.task_id = ?1",
             [task_id.as_str()],
             map_delegated_task_row,
         )
@@ -2737,12 +2796,12 @@ impl ProjectionStore {
                     dt.work_state, dt.status, dt.summary, dt.has_pending_question, dt.has_pending_approval,
                     dt.client_request_id, dt.wake_policy, dt.observed_by_parent_run_id,
                     dt.created_at, dt.updated_at, dt.completed_at, dt.notification_disposed_at, dt.preset_json,
-                    (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = dt.task_id),
+                    d.delivery_json,
                     a.acceptance_json,
                     a.review_target_json
              FROM delegated_tasks dt
              JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+             LEFT JOIN delegated_completion_delivery d ON d.task_id = dt.task_id
              WHERE a.logical_task_id = ?1
              ORDER BY dt.created_at ASC, dt.rowid ASC",
         )?;
@@ -3001,7 +3060,7 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Vec<NotificationMailboxEntry>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, source_kind, source_id, payload_json, status, created_at, delivered_at
              FROM notification_mailbox WHERE thread_id = ?1 AND status = 'pending'
              ORDER BY created_at ASC",
@@ -3528,9 +3587,40 @@ impl ProjectionStore {
         let rows = stmt.query_map([], map_topic_row)?;
         let mut out = Vec::new();
         for row in rows {
-            let mut topic = row?;
-            topic.projects = Self::list_topic_projects(conn, &topic.id)?;
-            out.push(topic);
+            out.push(row?);
+        }
+        if !out.is_empty() {
+            let mut idx_by_topic: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(out.len());
+            for (idx, topic) in out.iter().enumerate() {
+                idx_by_topic.insert(topic.id.as_str().to_owned(), idx);
+            }
+            let mut bindings_stmt = conn.prepare_cached(
+                "SELECT topic_id, project_id, is_primary, note, added_at
+                 FROM topic_projects
+                 ORDER BY is_primary DESC, added_at ASC",
+            )?;
+            let bindings = bindings_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in bindings {
+                let (topic_id_str, project_id_str, is_primary, note, added_at) = row?;
+                if let Some(&idx) = idx_by_topic.get(&topic_id_str) {
+                    out[idx].projects.push(TopicProjectBinding {
+                        topic_id: TopicId::new(topic_id_str),
+                        project_id: ProjectId::new(project_id_str),
+                        is_primary,
+                        note,
+                        added_at: IsoDateTime::new(added_at),
+                    });
+                }
+            }
         }
         Ok(out)
     }
@@ -4183,7 +4273,7 @@ impl ProjectionStore {
         now: &IsoDateTime,
     ) -> Result<Option<StoredOutboxEffect>> {
         let lane_str = enum_to_str(&lane)?;
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT effect_id, command_id, thread_id, lane, payload_json, status,
                     attempt_count, available_at, lease_owner, lease_expires_at,
                     created_at, updated_at, completed_at, last_error
@@ -4206,7 +4296,8 @@ impl ProjectionStore {
             return Ok(None);
         };
         let next_attempt = eff.attempt_count + 1;
-        tx.execute(
+        execute_cached(
+            tx,
             "UPDATE effect_outbox
              SET status = 'running', attempt_count = ?1, lease_owner = ?2, updated_at = ?3
              WHERE effect_id = ?4 AND status = 'pending'",
@@ -4232,14 +4323,15 @@ impl ProjectionStore {
         now: &IsoDateTime,
     ) -> Result<()> {
         let status = if succeeded { "succeeded" } else { "failed" };
-        tx.execute(
+        execute_cached(
+            tx,
             "UPDATE effect_outbox
              SET status = ?1, completed_at = ?2, updated_at = ?2, last_error = ?3
              WHERE effect_id = ?4",
             params![status, now.as_str(), error, effect_id],
         )?;
         if succeeded {
-            tx.execute("DELETE FROM pending_import_items WHERE effect_id=?1", [effect_id])?;
+            execute_cached(tx, "DELETE FROM pending_import_items WHERE effect_id=?1", [effect_id])?;
         }
         Ok(())
     }
@@ -4249,7 +4341,7 @@ impl ProjectionStore {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<Option<String>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT payload_json FROM turn_items
              WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'assistant_message'
              ORDER BY ordinal DESC LIMIT 1",
@@ -4473,7 +4565,7 @@ impl ProjectionStore {
         thread_id: &ThreadId,
         states: Option<&[PullRequestState]>,
     ) -> Result<Vec<ThreadPullRequestLink>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT thread_id, host, repository, number, url, source, linked_at,
                     snapshot_json, watch_json, ended_watch_json
              FROM thread_pull_requests
@@ -4681,7 +4773,7 @@ impl ProjectionStore {
         if threads.is_empty() {
             return Ok(());
         }
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT thread_id, host, repository, number, url, source, linked_at,
                     snapshot_json, watch_json, ended_watch_json
              FROM thread_pull_requests
@@ -4711,16 +4803,7 @@ impl ProjectionStore {
     }
 
     fn hydrate_thread_activities(conn: &Connection, threads: &mut [ThreadShell]) -> Result<()> {
-        for thread in threads {
-            thread.active_activity = crate::activity::derive_thread_active_activity(
-                conn,
-                &thread.id,
-                thread.status,
-                thread.active_run_id.as_ref(),
-                None,
-            )?;
-        }
-        Ok(())
+        crate::activity::derive_threads_active_activities(conn, threads)
     }
 
     /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
@@ -4728,7 +4811,7 @@ impl ProjectionStore {
     pub fn list_all_thread_pull_request_links(
         conn: &Connection,
     ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT p.host, p.repository, p.number, t.id, t.title, t.status
              FROM thread_pull_requests p
              INNER JOIN threads t ON t.id = p.thread_id
@@ -4765,7 +4848,7 @@ impl ProjectionStore {
     pub fn list_all_thread_issue_links(
         conn: &Connection,
     ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT i.host, i.repository, i.number, t.id, t.title, t.status
              FROM thread_issues i
              INNER JOIN threads t ON t.id = i.thread_id
@@ -4800,7 +4883,7 @@ impl ProjectionStore {
     pub fn list_active_watched_pull_requests(
         conn: &Connection,
     ) -> Result<Vec<ThreadPullRequestLink>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT p.thread_id, p.host, p.repository, p.number, p.url, p.source, p.linked_at,
                     p.snapshot_json, p.watch_json, p.ended_watch_json
              FROM thread_pull_requests p
@@ -5432,16 +5515,179 @@ fn map_thread_issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadIssue
 }
 
 pub fn enum_to_str<T: Serialize>(value: &T) -> Result<String> {
-    match serde_json::to_value(value)? {
-        serde_json::Value::String(s) => Ok(s),
-        other => anyhow::bail!("expected enum to serialize as string, got {other}"),
+    struct StrEnumSerializer;
+
+    #[derive(Debug)]
+    struct NotStrError(String);
+
+    impl std::fmt::Display for NotStrError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
     }
+
+    impl std::error::Error for NotStrError {}
+
+    impl serde::ser::Error for NotStrError {
+        fn custom<E: std::fmt::Display>(msg: E) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    impl serde::Serializer for StrEnumSerializer {
+        type Ok = String;
+        type Error = NotStrError;
+        type SerializeSeq = serde::ser::Impossible<String, NotStrError>;
+        type SerializeTuple = serde::ser::Impossible<String, NotStrError>;
+        type SerializeTupleStruct = serde::ser::Impossible<String, NotStrError>;
+        type SerializeTupleVariant = serde::ser::Impossible<String, NotStrError>;
+        type SerializeMap = serde::ser::Impossible<String, NotStrError>;
+        type SerializeStruct = serde::ser::Impossible<String, NotStrError>;
+        type SerializeStructVariant = serde::ser::Impossible<String, NotStrError>;
+
+        fn serialize_bool(self, v: bool) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_i8(self, v: i8) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_i16(self, v: i16) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_i32(self, v: i32) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_i64(self, v: i64) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_u8(self, v: u8) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_u16(self, v: u16) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_u32(self, v: u32) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_u64(self, v: u64) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_f32(self, v: f32) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_f64(self, v: f64) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_char(self, v: char) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {v}")))
+        }
+        fn serialize_str(self, v: &str) -> std::result::Result<String, Self::Error> {
+            Ok(v.to_owned())
+        }
+        fn serialize_bytes(self, _v: &[u8]) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got bytes".to_owned()))
+        }
+        fn serialize_none(self) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got null".to_owned()))
+        }
+        fn serialize_some<U: ?Sized + Serialize>(
+            self,
+            _value: &U,
+        ) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got option".to_owned()))
+        }
+        fn serialize_unit(self) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got unit".to_owned()))
+        }
+        fn serialize_unit_struct(self, name: &'static str) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!("expected enum to serialize as string, got {name}")))
+        }
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            variant: &'static str,
+        ) -> std::result::Result<String, Self::Error> {
+            Ok(variant.to_owned())
+        }
+        fn serialize_newtype_struct<U: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            value: &U,
+        ) -> std::result::Result<String, Self::Error> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<U: ?Sized + Serialize>(
+            self,
+            name: &'static str,
+            _variant_index: u32,
+            variant: &'static str,
+            _value: &U,
+        ) -> std::result::Result<String, Self::Error> {
+            Err(NotStrError(format!(
+                "expected enum to serialize as string, got {name}::{variant}"
+            )))
+        }
+        fn serialize_seq(
+            self,
+            _len: Option<usize>,
+        ) -> std::result::Result<Self::SerializeSeq, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got seq".to_owned()))
+        }
+        fn serialize_tuple(
+            self,
+            _len: usize,
+        ) -> std::result::Result<Self::SerializeTuple, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got tuple".to_owned()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
+            _len: usize,
+        ) -> std::result::Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got tuple struct".to_owned()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> std::result::Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got tuple variant".to_owned()))
+        }
+        fn serialize_map(
+            self,
+            _len: Option<usize>,
+        ) -> std::result::Result<Self::SerializeMap, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got map".to_owned()))
+        }
+        fn serialize_struct(
+            self,
+            _name: &'static str,
+            _len: usize,
+        ) -> std::result::Result<Self::SerializeStruct, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got struct".to_owned()))
+        }
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> std::result::Result<Self::SerializeStructVariant, Self::Error> {
+            Err(NotStrError("expected enum to serialize as string, got struct variant".to_owned()))
+        }
+    }
+
+    value.serialize(StrEnumSerializer).map_err(anyhow::Error::new)
 }
 
 pub fn enum_from_str<T: DeserializeOwned>(raw: &str) -> Result<T> {
-    Ok(serde_json::from_value(serde_json::Value::String(
-        raw.to_owned(),
-    ))?)
+    use serde::de::IntoDeserializer as _;
+    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        raw.into_deserializer();
+    T::deserialize(deserializer).map_err(anyhow::Error::new)
 }
 
 fn from_sql_err(err: anyhow::Error) -> rusqlite::Error {
@@ -6550,13 +6796,42 @@ pub fn compact_tool_call_for_page(item: TurnItem) -> TurnItem {
         };
     }
 
-    let input_bytes = serde_json::to_vec(&input).map(|b| b.len()).unwrap_or(0);
-    let output_bytes = output
-        .as_ref()
-        .and_then(|v| serde_json::to_vec(v).ok())
-        .map(|b| b.len())
-        .unwrap_or(0);
-    if input_bytes.saturating_add(output_bytes) <= TOOL_CALL_COMPACT_THRESHOLD_BYTES {
+    struct CountingWriter {
+        bytes: usize,
+        limit: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self.bytes.saturating_add(buf.len());
+            if self.bytes > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "threshold exceeded",
+                ));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = CountingWriter {
+        bytes: 0,
+        limit: TOOL_CALL_COMPACT_THRESHOLD_BYTES,
+    };
+    let mut exceeded = serde_json::to_writer(&mut counter, &input).is_err()
+        && counter.bytes > TOOL_CALL_COMPACT_THRESHOLD_BYTES;
+    if !exceeded
+        && let Some(out) = output.as_ref()
+        && serde_json::to_writer(&mut counter, out).is_err()
+        && counter.bytes > TOOL_CALL_COMPACT_THRESHOLD_BYTES
+    {
+        exceeded = true;
+    }
+    if !exceeded && counter.bytes <= TOOL_CALL_COMPACT_THRESHOLD_BYTES {
         return TurnItem::ToolCall {
             id,
             thread_id,
@@ -6948,7 +7223,7 @@ mod tests {
                     ),
                 )?;
             }
-            Ok(())
+            Ok::<_, anyhow::Error>(())
         })
         .expect("seed db");
 
@@ -7113,5 +7388,535 @@ mod tests {
         let err = ProjectionStore::set_environment_display_name(db.connection(), "   ")
             .expect_err("blank name rejected");
         assert!(err.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn compact_tool_call_threshold_boundary_is_exact() {
+        let base_input = json!({});
+        let base_input_len = serde_json::to_vec(&base_input).unwrap().len();
+        // JSON string adds 2 bytes for surrounding quotes.
+        let exact_str_len = TOOL_CALL_COMPACT_THRESHOLD_BYTES - base_input_len - 2;
+
+        let exact = sample_tool_call(
+            "tc-exact",
+            "t-1",
+            "read_file",
+            base_input.clone(),
+            Some(json!("x".repeat(exact_str_len))),
+            ToolCallStatus::Completed,
+        );
+        assert_eq!(compact_tool_call_for_page(exact.clone()), exact);
+
+        let over = sample_tool_call(
+            "tc-over",
+            "t-1",
+            "read_file",
+            base_input,
+            Some(json!("x".repeat(exact_str_len + 1))),
+            ToolCallStatus::Completed,
+        );
+        match compact_tool_call_for_page(over) {
+            TurnItem::ToolCall {
+                details_truncated,
+                output,
+                ..
+            } => {
+                assert!(details_truncated);
+                assert!(output.is_none());
+            }
+            other => panic!("expected compacted tool call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_helpers_round_trip_and_reject_non_strings() {
+        let mode = RuntimeMode::ApprovalRequired;
+        let encoded = enum_to_str(&mode).expect("encode runtime mode");
+        assert_eq!(encoded, "approval-required");
+        assert_eq!(enum_from_str::<RuntimeMode>(&encoded).unwrap(), mode);
+
+        let forge = ForgeKind::Forgejo;
+        let forge_str = enum_to_str(&forge).expect("encode forge");
+        assert_eq!(enum_from_str::<ForgeKind>(&forge_str).unwrap(), forge);
+
+        let kind = AggregateKind::Topic;
+        let kind_str = enum_to_str(&kind).expect("encode aggregate kind");
+        assert_eq!(enum_from_str::<AggregateKind>(&kind_str).unwrap(), kind);
+
+        let status = ThreadStatus::WaitingApproval;
+        let status_str = enum_to_str(&status).expect("encode thread status");
+        assert_eq!(status_str, "waiting_approval");
+        assert_eq!(enum_from_str::<ThreadStatus>(&status_str).unwrap(), status);
+
+        let reason = cgear_contracts::AutomationPauseReason::AutoTurnBudget;
+        let reason_str = enum_to_str(&reason).expect("encode pause reason");
+        assert_eq!(
+            enum_from_str::<cgear_contracts::AutomationPauseReason>(&reason_str).unwrap(),
+            reason
+        );
+
+        assert!(enum_to_str(&42i64).is_err());
+        assert!(enum_to_str(&true).is_err());
+        assert!(enum_to_str(&json!({ "a": 1 })).is_err());
+        assert!(enum_from_str::<RuntimeMode>("not-a-valid-mode").is_err());
+    }
+
+    #[test]
+    fn list_topics_batch_hydrates_bindings_and_snapshot_matches_attention() {
+        let mut db = crate::persistence::Database::open_in_memory().expect("open db");
+        let ts1 = IsoDateTime::new("2026-12-30T00:00:00.000Z");
+        let ts2 = IsoDateTime::new("2026-12-31T00:00:00.000Z");
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("pi"),
+            model: "default".to_owned(),
+            options: Vec::new(),
+        };
+        let make_thread = |id: &str, title: &str, parent: Option<&str>, source_topic: Option<&str>| {
+            ThreadShell {
+                id: ThreadId::new(id),
+                project_id: Some(ProjectId::new("p1")),
+                title: title.to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                provider_instance_id: ProviderInstanceId::new("pi"),
+                model_selection: model.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                lineage: ThreadLineage {
+                    parent_thread_id: parent.map(ThreadId::new),
+                    relationship_to_parent: parent.map(|_| ThreadRelationship::Subagent),
+                    root_thread_id: ThreadId::new(parent.unwrap_or(id)),
+                    side_chat_context_thread_id: None,
+                },
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
+                status: ThreadStatus::Idle,
+                active_run_id: None,
+                latest_run_id: None,
+                active_provider_thread_id: None,
+                pending_request_count: 0,
+                item_count: 0,
+                last_error: None,
+                latest_message_preview: None,
+                created_at: ts1.clone(),
+                updated_at: ts2.clone(),
+                archived_at: None,
+                workspace: None,
+                link_origin: source_topic.map(|tid| LinkOrigin {
+                    source_environment_id: EnvironmentId::new("env-1"),
+                    link_id: cgear_contracts::PeerLinkId::new("link-1"),
+                    fenced: false,
+                    source_topic_id: Some(TopicId::new(tid)),
+                }),
+                handoff: None,
+                pinned_at: None,
+                goal: None,
+                queue_held: false,
+                limit_recovery: None,
+                settled_override: None,
+                settled_at: None,
+                unsettled_at: None,
+                snoozed_until: None,
+                last_visited_at: None,
+                last_activity_at: None,
+                unread_override: false,
+                tags: Vec::new(),
+                group: None,
+                side_chat: false,
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: ThreadContextPolicy::Normal,
+                issues: Vec::new(),
+                pull_requests: Vec::new(),
+                active_activity: None,
+            }
+        };
+        let make_topic = |id: &str, lead: &str, status: TopicStatus, paused: bool| TopicShell {
+            id: TopicId::new(id),
+            slug: id.to_owned(),
+            title: format!("Title {id}"),
+            brief_md: String::new(),
+            brief_revision: 1,
+            lead_thread_id: ThreadId::new(lead),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: RuntimeMode::FullAccess,
+            automation_paused: paused,
+            automation_pause_reason: paused.then_some(cgear_contracts::AutomationPauseReason::Manual),
+            max_auto_turns_per_human_turn: 15,
+            default_model_selection: None,
+            status,
+            revision: 1,
+            created_at: ts1.clone(),
+            updated_at: if id == "top-1" { ts2.clone() } else { ts1.clone() },
+            archived_at: (status == TopicStatus::Archived).then(|| ts2.clone()),
+            projects: Vec::new(),
+        };
+
+        db.transaction(|tx| {
+            for pid in ["p1", "p2"] {
+                ProjectionStore::upsert_project(
+                    tx,
+                    &ProjectShell {
+                        id: ProjectId::new(pid),
+                        title: pid.to_owned(),
+                        workspace_root: format!("/tmp/{pid}"),
+                        default_model_selection: None,
+                        created_at: ts1.clone(),
+                        updated_at: ts1.clone(),
+                        archived_at: None,
+                    },
+                )?;
+            }
+            ProjectionStore::upsert_thread(tx, &make_thread("lead-1", "Lead 1", None, None))?;
+            ProjectionStore::upsert_thread(tx, &make_thread("lead-2", "Lead 2", None, None))?;
+            ProjectionStore::upsert_thread(tx, &make_thread("lead-3", "Lead 3", None, None))?;
+            ProjectionStore::upsert_thread(
+                tx,
+                &make_thread("worker-origin", "Origin Worker", None, Some("top-1")),
+            )?;
+            ProjectionStore::upsert_topic(tx, &make_topic("top-1", "lead-1", TopicStatus::Active, true))?;
+            ProjectionStore::upsert_topic(tx, &make_topic("top-2", "lead-2", TopicStatus::Active, false))?;
+            ProjectionStore::upsert_topic(tx, &make_topic("top-3", "lead-3", TopicStatus::Archived, false))?;
+
+            ProjectionStore::upsert_topic_project(
+                tx,
+                &TopicProjectBinding {
+                    topic_id: TopicId::new("top-1"),
+                    project_id: ProjectId::new("p1"),
+                    is_primary: false,
+                    note: "secondary".to_owned(),
+                    added_at: ts1.clone(),
+                },
+            )?;
+            ProjectionStore::upsert_topic_project(
+                tx,
+                &TopicProjectBinding {
+                    topic_id: TopicId::new("top-1"),
+                    project_id: ProjectId::new("p2"),
+                    is_primary: true,
+                    note: "primary".to_owned(),
+                    added_at: ts2.clone(),
+                },
+            )?;
+            ProjectionStore::upsert_topic_project(
+                tx,
+                &TopicProjectBinding {
+                    topic_id: TopicId::new("top-3"),
+                    project_id: ProjectId::new("p1"),
+                    is_primary: true,
+                    note: "archived".to_owned(),
+                    added_at: ts1.clone(),
+                },
+            )?;
+
+            ProjectionStore::upsert_runtime_request(
+                tx,
+                &RuntimeRequest {
+                    id: RequestId::new("req-1"),
+                    thread_id: ThreadId::new("worker-origin"),
+                    run_id: None,
+                    turn_item_id: None,
+                    native_request_id: None,
+                    kind: cgear_contracts::RuntimeRequestKind::Command,
+                    status: cgear_contracts::RequestStatus::Pending,
+                    tool_name: Some("bash".to_owned()),
+                    prompt: Some("Run cargo check?".to_owned()),
+                    reason: None,
+                    input: Some(json!({ "command": "cargo check" })),
+                    questions: Vec::new(),
+                    decision: None,
+                    feedback: None,
+                    answers: None,
+                    answered_by: None,
+                    created_at: ts1.clone(),
+                    resolved_at: None,
+                },
+            )?;
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::SecretRequest {
+                    id: TurnItemId::new("sec-item-1"),
+                    thread_id: ThreadId::new("lead-2"),
+                    run_id: None,
+                    request_id: "sec-1".to_owned(),
+                    label: "API Key".to_owned(),
+                    reason: "needed for test".to_owned(),
+                    kind: None,
+                    delivery: cgear_contracts::SecretDeliveryMode::File,
+                    placeholder: None,
+                    url: None,
+                    fields: Vec::new(),
+                    ttl_seconds: 300,
+                    status: cgear_contracts::SecretRequestStatus::Pending,
+                    created_at: ts2.clone(),
+                    resolved_at: None,
+                },
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("seed db");
+
+        let active_topics = ProjectionStore::list_topics(db.connection(), false).expect("active topics");
+        assert_eq!(active_topics.len(), 2);
+        assert_eq!(active_topics[0].id.as_str(), "top-1");
+        assert_eq!(active_topics[0].projects.len(), 2);
+        assert!(active_topics[0].projects[0].is_primary);
+        assert_eq!(active_topics[0].projects[0].project_id.as_str(), "p2");
+        assert_eq!(active_topics[1].id.as_str(), "top-2");
+        assert!(active_topics[1].projects.is_empty());
+
+        let all_topics = ProjectionStore::list_topics(db.connection(), true).expect("all topics");
+        assert_eq!(all_topics.len(), 3);
+        for topic in &all_topics {
+            let expected =
+                ProjectionStore::list_topic_projects(db.connection(), &topic.id).unwrap();
+            assert_eq!(topic.projects, expected);
+        }
+
+        let snap = ProjectionStore::get_shell_snapshot(db.connection()).expect("snapshot");
+        let direct_attention =
+            ProjectionStore::list_pending_attention(db.connection()).expect("attention");
+        assert_eq!(snap.pending_attention, direct_attention);
+        assert_eq!(snap.pending_attention.len(), 3);
+    }
+
+    #[test]
+    fn delegated_task_left_joins_hydrate_optional_and_present_records() {
+        let mut db = crate::persistence::Database::open_in_memory().expect("open db");
+        let ts = IsoDateTime::new("2026-12-31T00:00:00.000Z");
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("pi"),
+            model: "default".to_owned(),
+            options: Vec::new(),
+        };
+        let make_thread = |id: &str, parent: Option<&str>| ThreadShell {
+            id: ThreadId::new(id),
+            project_id: None,
+            title: id.to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            lineage: ThreadLineage {
+                parent_thread_id: parent.map(ThreadId::new),
+                relationship_to_parent: parent.map(|_| ThreadRelationship::Subagent),
+                root_thread_id: ThreadId::new(parent.unwrap_or(id)),
+                side_chat_context_thread_id: None,
+            },
+            forked_from_thread_id: None,
+            forked_from_run_id: None,
+            status: ThreadStatus::Idle,
+            active_run_id: None,
+            latest_run_id: None,
+            active_provider_thread_id: None,
+            pending_request_count: 0,
+            item_count: 0,
+            last_error: None,
+            latest_message_preview: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            archived_at: None,
+            workspace: None,
+            link_origin: None,
+            handoff: None,
+            pinned_at: None,
+            goal: None,
+            queue_held: false,
+            limit_recovery: None,
+            settled_override: None,
+            settled_at: None,
+            unsettled_at: None,
+            snoozed_until: None,
+            last_visited_at: None,
+            last_activity_at: None,
+            unread_override: false,
+            tags: Vec::new(),
+            group: None,
+            side_chat: false,
+            session_epoch: 1,
+            attached_topic_id: None,
+            context_policy: ThreadContextPolicy::Normal,
+            issues: Vec::new(),
+            pull_requests: Vec::new(),
+            active_activity: None,
+        };
+        let make_run = |id: &str, tid: &str| RunRecord {
+            id: RunId::new(id),
+            thread_id: ThreadId::new(tid),
+            ordinal: 1,
+            status: RunStatus::Running,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            parent_run_id: None,
+            delegated_task_id: None,
+            requested_at: ts.clone(),
+            started_at: Some(ts.clone()),
+            completed_at: None,
+            error: None,
+            attachments: Vec::new(),
+            usage: None,
+            queue_order: None,
+            follows_thread_selection: false,
+            output_schema: None,
+            structured_output: None,
+            fresh_context: false,
+            delegation_grant: None,
+        };
+
+        let task_plain = DelegatedTaskRecord {
+            completion_delivery: None,
+            task_id: DelegatedTaskId::new("task-plain"),
+            parent_thread_id: ThreadId::new("p"),
+            parent_run_id: RunId::new("rp"),
+            child_thread_id: ThreadId::new("c1"),
+            child_run_id: Some(RunId::new("rc1")),
+            title: "Plain".to_owned(),
+            role: None,
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            work_state: DelegatedTaskWorkState::Completed,
+            status: RunStatus::Completed,
+            summary: None,
+            has_pending_question: false,
+            has_pending_approval: false,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            observed_by_parent_run_id: None,
+            notification_disposed_at: None,
+            preset: None,
+            acceptance: None,
+            review_target: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            completed_at: Some(ts.clone()),
+        };
+        let task_rich = DelegatedTaskRecord {
+            task_id: DelegatedTaskId::new("task-rich"),
+            child_thread_id: ThreadId::new("c2"),
+            child_run_id: Some(RunId::new("rc2")),
+            title: "Rich".to_owned(),
+            completion_delivery: Some(cgear_contracts::CompletionDelivery::Pending),
+            acceptance: Some(Box::new(cgear_contracts::DelegatedAcceptance {
+                policy: cgear_contracts::DelegatedAcceptancePolicy {
+                    acceptor: cgear_contracts::DelegatedAcceptor::User,
+                    ..Default::default()
+                },
+                state: cgear_contracts::DelegatedAcceptanceState::Pending,
+                evidence: None,
+                decision: None,
+                reviewer_task_id: None,
+                rework: Some(cgear_contracts::DelegatedReworkState {
+                    logical_task_id: DelegatedTaskId::new("logical-1"),
+                    attempt: 1,
+                    rework_attempts_used: 0,
+                    max_rework_attempts: 2,
+                    no_progress_streak: 0,
+                    stop_reason: None,
+                    history: Vec::new(),
+                }),
+            })),
+            review_target: Some(Box::new(cgear_contracts::DelegatedReviewTarget {
+                task_id: DelegatedTaskId::new("task-plain"),
+                child_run_id: RunId::new("rc1"),
+                revision: Some("abc123".to_owned()),
+            })),
+            ..task_plain.clone()
+        };
+
+        db.transaction(|tx| {
+            ProjectionStore::upsert_thread(tx, &make_thread("p", None))?;
+            ProjectionStore::upsert_thread(tx, &make_thread("c1", Some("p")))?;
+            ProjectionStore::upsert_thread(tx, &make_thread("c2", Some("p")))?;
+            ProjectionStore::upsert_run(tx, &make_run("rp", "p"))?;
+            ProjectionStore::upsert_run(tx, &make_run("rc1", "c1"))?;
+            ProjectionStore::upsert_run(tx, &make_run("rc2", "c2"))?;
+            ProjectionStore::upsert_delegated_task(tx, &task_plain)?;
+            ProjectionStore::upsert_delegated_task(tx, &task_rich)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("seed delegated tasks");
+
+        let recent =
+            ProjectionStore::list_recent_delegated_tasks(db.connection(), &ThreadId::new("p"), 10)
+                .expect("list recent");
+        assert_eq!(recent.len(), 2);
+        let fetched_plain =
+            ProjectionStore::get_delegated_task(db.connection(), &DelegatedTaskId::new("task-plain"))
+                .unwrap()
+                .unwrap();
+        assert!(fetched_plain.completion_delivery.is_none());
+        assert!(fetched_plain.acceptance.is_none());
+        assert!(fetched_plain.review_target.is_none());
+
+        let fetched_rich =
+            ProjectionStore::get_delegated_task(db.connection(), &DelegatedTaskId::new("task-rich"))
+                .unwrap()
+                .unwrap();
+        assert!(fetched_rich.completion_delivery.is_some());
+        assert!(fetched_rich.acceptance.is_some());
+        assert_eq!(
+            fetched_rich.review_target.as_ref().unwrap().revision.as_deref(),
+            Some("abc123")
+        );
+
+        let chain = ProjectionStore::list_delegated_tasks_in_logical_chain(
+            db.connection(),
+            &DelegatedTaskId::new("logical-1"),
+        )
+        .expect("logical chain");
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].task_id.as_str(), "task-rich");
+        assert!(chain[0].completion_delivery.is_some());
+    }
+
+    #[test]
+    fn query_plans_use_new_partial_indexes() {
+        let db = crate::persistence::Database::open_in_memory().expect("open db");
+        let explain = |sql: &str| -> String {
+            let mut stmt = db.connection().prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let active_tool_plan = explain(
+            "SELECT thread_id, run_id, payload_json
+             FROM turn_items INDEXED BY idx_turn_items_active_tool
+             WHERE item_type = 'tool_call'
+               AND json_extract(payload_json, '$.status') IN ('inProgress', 'pending')
+             ORDER BY thread_id ASC, ordinal DESC",
+        );
+        assert!(
+            active_tool_plan.contains("idx_turn_items_active_tool"),
+            "unexpected active tool plan: {active_tool_plan}"
+        );
+
+        let child_run_plan = explain(
+            "SELECT task_id FROM delegated_tasks WHERE child_run_id = 'r1'",
+        );
+        assert!(
+            child_run_plan.contains("idx_delegated_tasks_child_run"),
+            "unexpected child_run plan: {child_run_plan}"
+        );
+
+        let outbox_plan = explain(
+            "SELECT effect_id FROM effect_outbox
+             WHERE lane = 'turnStart' AND status = 'pending' AND available_at <= '2026-12-31T00:00:00Z'
+             ORDER BY created_at ASC, rowid ASC",
+        );
+        assert!(
+            outbox_plan.contains("idx_effect_outbox_claim"),
+            "unexpected outbox plan: {outbox_plan}"
+        );
     }
 }

@@ -19,6 +19,8 @@ use crate::projection::{
 
 const SHELL_CHANNEL_CAPACITY: usize = 1_024;
 const THREAD_CHANNEL_CAPACITY: usize = 1_024;
+const PRUNE_INTERVAL_COMMITS: u64 = 256;
+const PRUNE_SLACK_EVENTS: i64 = 500;
 
 #[derive(Debug, Clone)]
 pub struct PendingEvent {
@@ -80,8 +82,8 @@ pub struct CommitOutcome {
 /// Holds in-process broadcast channels for streams and per-lane wakeup notifications
 /// for the `EffectWorker`. Publishing always happens after SQLite commit.
 pub struct StreamHub {
-    shell_tx: broadcast::Sender<ShellStreamMessage>,
-    thread_txs: Mutex<HashMap<ThreadId, broadcast::Sender<ThreadStreamMessage>>>,
+    shell_tx: broadcast::Sender<Arc<ShellStreamMessage>>,
+    thread_txs: Mutex<HashMap<ThreadId, broadcast::Sender<Arc<ThreadStreamMessage>>>>,
     turn_start_notify: Arc<Notify>,
     control_notify: Arc<Notify>,
     notification_notify: Arc<Notify>,
@@ -99,14 +101,14 @@ impl StreamHub {
         }
     }
 
-    pub fn subscribe_shell_raw(&self) -> broadcast::Receiver<ShellStreamMessage> {
+    pub fn subscribe_shell_raw(&self) -> broadcast::Receiver<Arc<ShellStreamMessage>> {
         self.shell_tx.subscribe()
     }
 
     pub fn subscribe_thread_raw(
         &self,
         thread_id: &ThreadId,
-    ) -> broadcast::Receiver<ThreadStreamMessage> {
+    ) -> broadcast::Receiver<Arc<ThreadStreamMessage>> {
         let mut map = self.thread_txs.lock().expect("thread_txs mutex poisoned");
         if let Some(tx) = map.get(thread_id) {
             return tx.subscribe();
@@ -117,7 +119,10 @@ impl StreamHub {
     }
 
     pub fn publish_shell(&self, msg: ShellStreamMessage) {
-        let _ = self.shell_tx.send(msg);
+        if self.shell_tx.receiver_count() == 0 {
+            return;
+        }
+        let _ = self.shell_tx.send(Arc::new(msg));
     }
 
     pub fn publish_thread(&self, thread_id: &ThreadId, msg: ThreadStreamMessage) {
@@ -133,15 +138,24 @@ impl StreamHub {
                 return;
             }
         };
-        let _ = tx.send(msg);
+        let _ = tx.send(Arc::new(msg));
     }
 
     pub fn publish_events(&self, events: &[StoredEvent]) {
+        let has_shell = self.shell_tx.receiver_count() > 0;
+        let has_any_thread = {
+            let map = self.thread_txs.lock().expect("thread_txs mutex poisoned");
+            !map.is_empty()
+        };
+        if !has_shell && !has_any_thread {
+            return;
+        }
         for stored in events {
-            if let Some(shell_msg) = shell_message_from_event(stored) {
+            if has_shell && let Some(shell_msg) = shell_message_from_event(stored) {
                 self.publish_shell(shell_msg);
             }
-            if let Some((thread_id, thread_msg)) = thread_message_from_event(stored) {
+            if has_any_thread && let Some((thread_id, thread_msg)) = thread_message_from_event(stored)
+            {
                 self.publish_thread(&thread_id, thread_msg);
             }
         }
@@ -186,24 +200,57 @@ pub struct EventSink {
     db: Arc<Mutex<Database>>,
     read_pool: ReadPool,
     latest_seq: Arc<AtomicU64>,
+    pruned_through_seq: Arc<AtomicU64>,
+    commits_since_prune: Arc<AtomicU64>,
     hub: Arc<StreamHub>,
     event_retention: i64,
 }
 
 impl EventSink {
     pub fn new(db: Arc<Mutex<Database>>, hub: Arc<StreamHub>) -> Self {
-        let (read_pool, initial_seq) = {
+        let (read_pool, initial_seq, initial_pruned) = {
             let guard = db.lock().expect("database mutex poisoned");
             let pool = guard.read_pool();
             let seq = ProjectionStore::latest_seq(guard.connection()).unwrap_or(0);
-            (pool, seq)
+            let pruned = ProjectionStore::pruned_through_seq(guard.connection()).unwrap_or(0);
+            (pool, seq, pruned)
         };
         Self {
             db,
             read_pool,
             latest_seq: Arc::new(AtomicU64::new(initial_seq)),
+            pruned_through_seq: Arc::new(AtomicU64::new(initial_pruned)),
+            commits_since_prune: Arc::new(AtomicU64::new(0)),
             hub,
             event_retention: DEFAULT_EVENT_RETENTION,
+        }
+    }
+
+    fn should_prune_events(&self, last_seq: u64, retention: i64) -> bool {
+        if last_seq as i64 <= retention {
+            return false;
+        }
+        let pruned_through = self.pruned_through_seq.load(Ordering::Acquire);
+        let slack_exceeded = (last_seq.saturating_sub(pruned_through) as i64)
+            > retention.saturating_add(PRUNE_SLACK_EVENTS);
+        let pending_commits = self.commits_since_prune.load(Ordering::Relaxed).saturating_add(1);
+        slack_exceeded || pending_commits >= PRUNE_INTERVAL_COMMITS
+    }
+
+    fn record_prune_result(&self, has_events: bool, last_seq: u64, retention: i64, outcome: PruneOutcome) {
+        if !has_events || last_seq as i64 <= retention {
+            return;
+        }
+        match outcome {
+            PruneOutcome::Skipped => {
+                self.commits_since_prune.fetch_add(1, Ordering::Relaxed);
+            }
+            PruneOutcome::Ran(new_cutoff) => {
+                self.commits_since_prune.store(0, Ordering::Relaxed);
+                if let Some(cutoff) = new_cutoff {
+                    self.pruned_through_seq.fetch_max(cutoff, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -260,13 +307,15 @@ impl EventSink {
         let now = IsoDateTime::now();
         let retention = self.event_retention;
 
-        let (outcome, lanes_to_wake, attention_update) = {
+        let (outcome, lanes_to_wake, attention_update, prune_outcome, last_seq_written) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
             let res = db.transaction(
                 |tx| -> Result<(
                     CommitOutcome,
                     Vec<EffectLane>,
                     Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                    PruneOutcome,
+                    u64,
                 )> {
                     if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
                         verify_existing(tx, &existing)?;
@@ -278,6 +327,8 @@ impl EventSink {
                             },
                             Vec::new(),
                             None,
+                            PruneOutcome::Skipped,
+                            0,
                         ));
                     }
 
@@ -309,9 +360,15 @@ impl EventSink {
                                     lanes.push(lane);
                                 }
                             }
-                            if !stored_events.is_empty() && last_seq as i64 > retention {
-                                ProjectionStore::prune_old_events(tx, retention, &now)?;
-                            }
+                            let prune_outcome =
+                                if !stored_events.is_empty() && self.should_prune_events(last_seq, retention)
+                                {
+                                    let cutoff =
+                                        ProjectionStore::prune_old_events(tx, last_seq, retention, &now)?;
+                                    PruneOutcome::Ran(cutoff)
+                                } else {
+                                    PruneOutcome::Skipped
+                                };
                             let attention = if events_may_change_attention(&stored_events) {
                                 Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
                             } else {
@@ -336,6 +393,8 @@ impl EventSink {
                                 },
                                 lanes,
                                 attention,
+                                prune_outcome,
+                                last_seq,
                             ))
                         }
                         CommandDecision::Reject {
@@ -364,6 +423,8 @@ impl EventSink {
                                 },
                                 Vec::new(),
                                 None,
+                                PruneOutcome::Skipped,
+                                0,
                             ))
                         }
                         CommandDecision::ReturnExisting { receipt } => Ok((
@@ -374,6 +435,8 @@ impl EventSink {
                             },
                             Vec::new(),
                             None,
+                            PruneOutcome::Skipped,
+                            0,
                         )),
                     }
                 },
@@ -383,6 +446,12 @@ impl EventSink {
             }
             res
         };
+        self.record_prune_result(
+            !outcome.stored_events.is_empty(),
+            last_seq_written,
+            retention,
+            prune_outcome,
+        );
 
         // Publish and wake strictly after commit and mutex release.
         if !outcome.stored_events.is_empty() {
@@ -421,20 +490,22 @@ impl EventSink {
         let retention = self.event_retention;
         let synthetic_cmd = CommandId::generate();
 
-        let (stored_events, lanes_to_wake, attention_update) = {
+        let (stored_events, lanes_to_wake, attention_update, prune_outcome, last_seq_written) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
             let res = db.transaction(
                 |tx| -> Result<(
                     Vec<StoredEvent>,
                     Vec<EffectLane>,
                     Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                    PruneOutcome,
+                    u64,
                 )> {
                     let mut write = build(tx)?;
                     if write.events.is_empty()
                         && write.effects.is_empty()
                         && write.notifications.is_empty()
                     {
-                        return Ok((Vec::new(), Vec::new(), None));
+                        return Ok((Vec::new(), Vec::new(), None, PruneOutcome::Skipped, 0));
                     }
                     let (stored, last_seq) =
                         append_and_apply(tx, write.command_id.as_ref(), &mut write.events, &now)?;
@@ -476,15 +547,20 @@ impl EventSink {
                             lanes.push(lane);
                         }
                     }
-                    if !stored.is_empty() && last_seq as i64 > retention {
-                        ProjectionStore::prune_old_events(tx, retention, &now)?;
-                    }
+                    let prune_outcome =
+                        if !stored.is_empty() && self.should_prune_events(last_seq, retention) {
+                            let cutoff =
+                                ProjectionStore::prune_old_events(tx, last_seq, retention, &now)?;
+                            PruneOutcome::Ran(cutoff)
+                        } else {
+                            PruneOutcome::Skipped
+                        };
                     let attention = if events_may_change_attention(&stored) {
                         Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
                     } else {
                         None
                     };
-                    Ok((stored, lanes, attention))
+                    Ok((stored, lanes, attention, prune_outcome, last_seq))
                 },
             )?;
             if let Some(last) = res.0.last() {
@@ -492,6 +568,12 @@ impl EventSink {
             }
             res
         };
+        self.record_prune_result(
+            !stored_events.is_empty(),
+            last_seq_written,
+            retention,
+            prune_outcome,
+        );
 
         if !stored_events.is_empty() {
             self.hub.publish_events(&stored_events);
@@ -529,6 +611,12 @@ impl EventSink {
             },
         );
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PruneOutcome {
+    Skipped,
+    Ran(Option<u64>),
 }
 
 pub enum CommandDecision {
@@ -634,4 +722,133 @@ fn events_may_change_attention(events: &[StoredEvent]) -> bool {
                 }
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgear_contracts::{ProjectId, ProjectShell};
+
+    fn make_project_event(id: &str, title: &str) -> PendingEvent {
+        let now = IsoDateTime::new("2026-12-31T00:00:00.000Z");
+        PendingEvent {
+            aggregate_kind: AggregateKind::Project,
+            stream_id: id.to_owned(),
+            event: OrchestrationEvent::ProjectUpserted {
+                project: ProjectShell {
+                    id: ProjectId::new(id),
+                    title: title.to_owned(),
+                    workspace_root: format!("/tmp/{id}"),
+                    default_model_selection: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    archived_at: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn batched_prune_respects_commit_interval_and_slack_threshold() {
+        let db = Arc::new(Mutex::new(Database::open_in_memory().expect("open db")));
+        let hub = Arc::new(StreamHub::new());
+        let sink = EventSink::new(Arc::clone(&db), Arc::clone(&hub)).with_retention(10);
+
+        // Under retention + slack and under commit interval: no pruning yet.
+        for i in 1..=25u64 {
+            let id = format!("proj-{i}");
+            let cmd = CommandId::new(format!("cmd-{i}"));
+            sink.commit_command_with(&cmd, |_| {
+                Ok(CommandDecision::Commit(CommandCommit {
+                    command_id: cmd.clone(),
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: id.clone(),
+                    command_type: "projectCreate".to_owned(),
+                    events: vec![make_project_event(&id, &id)],
+                    effects: Vec::new(),
+                    notifications: Vec::new(),
+                }))
+            })
+            .expect("commit");
+        }
+        {
+            let guard = db.lock().expect("lock");
+            assert_eq!(ProjectionStore::pruned_through_seq(guard.connection()).unwrap(), 0);
+        }
+
+        // Cross PRUNE_INTERVAL_COMMITS (256 commits past retention=10 -> 266 total): prune runs.
+        for i in 26..=266u64 {
+            let id = format!("proj-{i}");
+            let cmd = CommandId::new(format!("cmd-{i}"));
+            sink.commit_command_with(&cmd, |_| {
+                Ok(CommandDecision::Commit(CommandCommit {
+                    command_id: cmd.clone(),
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: id.clone(),
+                    command_type: "projectCreate".to_owned(),
+                    events: vec![make_project_event(&id, &id)],
+                    effects: Vec::new(),
+                    notifications: Vec::new(),
+                }))
+            })
+            .expect("commit");
+        }
+        {
+            let guard = db.lock().expect("lock");
+            let pruned = ProjectionStore::pruned_through_seq(guard.connection()).unwrap();
+            assert_eq!(pruned, 256, "expected prune through 266 - 10");
+            let remaining: i64 = guard
+                .connection()
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining, 10);
+        }
+
+        // A single large commit exceeding retention + PRUNE_SLACK_EVENTS triggers prune immediately.
+        let burst: Vec<PendingEvent> = (267..=780u64)
+            .map(|i| make_project_event(&format!("proj-{i}"), &format!("proj-{i}")))
+            .collect();
+        let cmd = CommandId::new("cmd-burst");
+        sink.commit_command_with(&cmd, |_| {
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id: cmd.clone(),
+                aggregate_kind: AggregateKind::Project,
+                aggregate_id: "proj-burst".to_owned(),
+                command_type: "projectCreate".to_owned(),
+                events: burst,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        })
+        .expect("burst commit");
+        {
+            let guard = db.lock().expect("lock");
+            let pruned = ProjectionStore::pruned_through_seq(guard.connection()).unwrap();
+            assert_eq!(pruned, 770, "expected slack-triggered prune through 780 - 10");
+            let remaining: i64 = guard
+                .connection()
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining, 10);
+        }
+    }
+
+    #[test]
+    fn stream_hub_broadcasts_shared_arc_to_multiple_subscribers() {
+        let hub = StreamHub::new();
+        let mut s1 = hub.subscribe_shell_raw();
+        let mut s2 = hub.subscribe_shell_raw();
+        hub.publish_shell(ShellStreamMessage::Synchronized { seq: 42 });
+        let m1 = s1.try_recv().expect("s1 msg");
+        let m2 = s2.try_recv().expect("s2 msg");
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        let tid = ThreadId::new("t-shared");
+        let mut t1 = hub.subscribe_thread_raw(&tid);
+        let mut t2 = hub.subscribe_thread_raw(&tid);
+        hub.publish_thread(&tid, ThreadStreamMessage::Synchronized { seq: 43 });
+        let tm1 = t1.try_recv().expect("t1 msg");
+        let tm2 = t2.try_recv().expect("t2 msg");
+        assert!(Arc::ptr_eq(&tm1, &tm2));
+    }
 }

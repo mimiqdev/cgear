@@ -541,13 +541,13 @@ impl Orchestrator {
     }
 
     pub fn publish_attention_snapshot(&self) {
-        let payload = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let conn = db.connection();
-            let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
-            let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
-            (seq, items)
-        };
+        let payload = self
+            .with_read_transaction(|tx| {
+                let seq = ProjectionStore::latest_seq(tx).unwrap_or(0);
+                let items = ProjectionStore::list_pending_attention(tx).unwrap_or_default();
+                Ok((seq, items))
+            })
+            .unwrap_or_default();
         self.hub
             .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
                 seq: payload.0,
@@ -3709,14 +3709,12 @@ impl Orchestrator {
     /// items within 32,000 bytes), stripping run IDs, provider session IDs, requests,
     /// and credentials.
     pub fn build_portable_context(&self, thread_id: &ThreadId) -> Result<(Vec<TurnItem>, String)> {
-        let items = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let conn = db.connection();
-            if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
+        let items = self.with_read_transaction(|tx| {
+            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
                 anyhow::bail!("thread {thread_id} not found");
             }
-            ProjectionStore::list_context_items(conn, thread_id)?
-        };
+            ProjectionStore::list_context_items(tx, thread_id)
+        })?;
 
         let bounded = bound_portable_items(&items, MAX_PORTABLE_BYTES);
         let summary = format_portable_context(&bounded, MAX_PORTABLE_BYTES);

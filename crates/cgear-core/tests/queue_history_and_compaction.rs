@@ -3281,17 +3281,17 @@ async fn promoted_queued_user_message_emits_upsert_after_truncated_snapshot() {
     let mut saw_thread_promoted_seq = None;
     let mut saw_user_b_upsert_seq = None;
     while let Ok(msg) = rx.try_recv() {
-        match msg {
+        match &*msg {
             ThreadStreamMessage::ThreadUpdated { seq, thread }
                 if thread.active_run_id.as_ref() == Some(&run_b) =>
             {
-                saw_thread_promoted_seq = Some(seq);
+                saw_thread_promoted_seq = Some(*seq);
             }
             ThreadStreamMessage::ItemUpserted {
                 seq,
                 item: TurnItem::UserMessage { text, run_id, .. },
             } if text == "User B" && run_id.as_ref() == Some(&run_b) => {
-                saw_user_b_upsert_seq = Some(seq);
+                saw_user_b_upsert_seq = Some(*seq);
             }
             _ => {}
         }
