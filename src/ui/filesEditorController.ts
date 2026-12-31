@@ -178,8 +178,7 @@ export interface FilesEditorController {
   conflict: Signal<FileWriteResult | null>;
   conflictDiffOpen: Signal<boolean>;
   conflictDiscardConfirm: Signal<boolean>;
-  treePaneSize: Signal<number>;
-  editorPaneSize: Signal<number>;
+  closeConfirmOpen: Signal<boolean>;
   revealLine: Signal<number | null>;
   revealEndLine: Signal<number | null>;
   quoteOpen: Signal<boolean>;
@@ -251,6 +250,10 @@ export interface FilesEditorController {
   cancelConflictDiscard: () => void;
   confirmConflictDiscard: () => void;
   discardDraft: () => void;
+  closeFile: (force?: boolean) => void;
+  cancelClose: () => void;
+  saveAndClose: () => Promise<void>;
+  discardDraftAndClose: () => void;
   copyOpenedFilePath: () => Promise<void>;
   openFileLineReference: (reference: FileLineReference) => void;
   appendQuoteToDraft: (
@@ -389,8 +392,7 @@ export function createFilesEditorController(
   const conflict = signal<FileWriteResult | null>(null);
   const conflictDiffOpen = signal(false);
   const conflictDiscardConfirm = signal(false);
-  const treePaneSize = signal(320);
-  const editorPaneSize = signal(680);
+  const closeConfirmOpen = signal(false);
   const revealLine = signal<number | null>(null);
   const revealEndLine = signal<number | null>(null);
   const quoteOpen = signal(false);
@@ -761,6 +763,7 @@ export function createFilesEditorController(
     conflict.set(null);
     conflictDiffOpen.set(false);
     conflictDiscardConfirm.set(false);
+    closeConfirmOpen.set(false);
     conflictReloadCancelRef = null;
     revealLine.set(null);
     revealEndLine.set(null);
@@ -834,6 +837,7 @@ export function createFilesEditorController(
     dismissFloatingSelection();
     editorValue.set(value);
     conflictDiscardConfirm.set(false);
+    closeConfirmOpen.set(false);
     saveStatus.set(null);
     draftRestored.set(false);
     const file = openedFile();
@@ -966,6 +970,7 @@ export function createFilesEditorController(
     conflict.set(null);
     conflictDiffOpen.set(false);
     conflictDiscardConfirm.set(false);
+    closeConfirmOpen.set(false);
     conflictReloadCancelRef = null;
     revealLine.set(null);
     revealEndLine.set(null);
@@ -1321,6 +1326,7 @@ export function createFilesEditorController(
       conflict.set(null);
       conflictDiscardConfirm.set(false);
       conflictDiffOpen.set(false);
+      closeConfirmOpen.set(false);
       openedFile.set({ ...file, content, sha256: result.sha256 });
       const currentValue = editorValue();
       const stillDirty = currentValue !== content;
@@ -1431,11 +1437,79 @@ export function createFilesEditorController(
     }
     conflictDiscardConfirm.set(false);
     conflictDiffOpen.set(false);
+    closeConfirmOpen.set(false);
     void openFile(file.path, null, {
       discardDraft: true,
       clampSelection: currentSelection,
       focusEditor: true,
     });
+  };
+
+  const closeFile = (force = false) => {
+    if (!force) {
+      if (saving()) return;
+      if (floatingSelection() !== null) {
+        dismissFloatingSelection();
+        return;
+      }
+      if (conflictDiscardConfirm()) {
+        cancelConflictDiscard();
+        return;
+      }
+      if (closeConfirmOpen()) {
+        cancelClose();
+        return;
+      }
+      if (draftDirty()) {
+        closeConfirmOpen.set(true);
+        return;
+      }
+      captureCurrentFileState();
+      persistCurrentSession();
+    }
+    resetFileState();
+  };
+
+  const cancelClose = () => {
+    if (saving() || !closeConfirmOpen()) return;
+    closeConfirmOpen.set(false);
+    restoreEditorFocusAndSelection();
+  };
+
+  const saveAndClose = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || !canSave()) return;
+    const epoch = getContextEpoch();
+    const mineFile = fileGeneration;
+    await save();
+    if (!mounted || mineFile !== fileGeneration || !isCurrentContext(env, tid, epoch)) {
+      return;
+    }
+    if (!draftDirty() && conflict() === null && saveError() === null) {
+      captureCurrentFileState();
+      persistCurrentSession();
+      resetFileState();
+    } else {
+      closeConfirmOpen.set(false);
+    }
+  };
+
+  const discardDraftAndClose = () => {
+    if (saving()) return;
+    const file = openedFile();
+    if (file !== null && sessionEnv !== "" && sessionTid !== "") {
+      const existing = sessionState.files[file.path];
+      if (existing !== undefined) {
+        const { draft: _discarded, ...withoutDraft } = existing;
+        sessionState = upsertStoredFileView(sessionState, {
+          ...withoutDraft,
+          updatedAt: Date.now(),
+        });
+        persistCurrentSession();
+      }
+    }
+    resetFileState();
   };
 
   const copyOpenedFilePath = async () => {
@@ -1684,8 +1758,7 @@ export function createFilesEditorController(
     conflict,
     conflictDiffOpen,
     conflictDiscardConfirm,
-    treePaneSize,
-    editorPaneSize,
+    closeConfirmOpen,
     revealLine,
     revealEndLine,
     quoteOpen,
@@ -1762,6 +1835,10 @@ export function createFilesEditorController(
     cancelConflictDiscard,
     confirmConflictDiscard,
     discardDraft,
+    closeFile,
+    cancelClose,
+    saveAndClose,
+    discardDraftAndClose,
     copyOpenedFilePath,
     openFileLineReference,
     appendQuoteToDraft,
