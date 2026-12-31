@@ -4,10 +4,17 @@ import { describe, expect, test } from "nsh/test";
 import type { ChatAttachment, EnvironmentId, ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
+  MAX_ATTACHMENT_BYTES,
+  PICKER_UNAVAILABLE_FILES_MESSAGE,
+  PICKER_UNAVAILABLE_IMAGES_MESSAGE,
+  formatTooLargeFileError,
+} from "./composerAttachments";
+import {
   createComposerAttachmentsController,
   hasImagePreview,
   parseImageAttachmentInput,
   toAttachmentState,
+  type WebFileInputLike,
 } from "./composerAttachmentsController";
 import { composerContextKey, getComposerSnapshot } from "./composerDraftState";
 
@@ -204,5 +211,253 @@ describe("createComposerAttachmentsController", () => {
     expect(ctrl.attachments()).toEqual([]);
     expect(ctrl.attachPanelOpen()).toBe(false);
     expect(ctrl.pendingImages()).toBe(0);
+  });
+
+  test("pickFiles prefers NSH Picker.pickFiles over DOM input, handles read, cancel, tooLarge, and rejection", async () => {
+    const envId = "env-att-picker-files" as EnvironmentId;
+    const threadId = `th-att-picker-files-${Math.random().toString(36).slice(2)}` as ThreadId;
+    const key = composerContextKey(envId, threadId);
+    const uploaded: Array<{ name: string; mimeType: string; dataBase64: string }> = [];
+    const registry = createTestRegistry({
+      envId,
+      threadId,
+      uploadAttachment: async (_env, payload) => {
+        uploaded.push(payload);
+        return {
+          id: `server-${uploaded.length}`,
+          name: payload.name,
+          mimeType: payload.mimeType,
+          sizeBytes: 5,
+        };
+      },
+    });
+    const textBytes = new TextEncoder().encode("hello");
+    const sampleFile = {
+      name: "notes.txt",
+      type: "text/plain",
+      size: textBytes.byteLength,
+      arrayBuffer: async () => textBytes.slice().buffer,
+    } as unknown as File;
+
+    let domCreateCalls = 0;
+    const pickCalls: Array<unknown> = [];
+    let nextPick: () => Promise<Array<{ file: File | null; name: string; type: string; size: number; status: "read" | "tooLarge" }>> = async () => [];
+
+    const ctrl = createComposerAttachmentsController({
+      registry,
+      threadIdProp: () => threadId,
+      activeContextKey: () => key,
+      currentComposerKey: () => key,
+      error: signal<string | null>(null),
+      queuedEntries: () => [],
+      setSnapshotStashNotice: () => undefined,
+      webHost: {
+        document: {
+          createElement: () => {
+            domCreateCalls += 1;
+            return { type: "", accept: "", multiple: false, click: () => undefined };
+          },
+        },
+      },
+      picker: {
+        pickFiles: async (opts) => {
+          pickCalls.push(opts);
+          return nextPick();
+        },
+      },
+    });
+
+    // Cancel returns []: no error, no panel opened, DOM not touched.
+    ctrl.pickFiles();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(pickCalls[0]).toEqual({ multiple: true, maxSize: MAX_ATTACHMENT_BYTES });
+    expect(domCreateCalls).toBe(0);
+    expect(ctrl.attachError()).toBeNull();
+    expect(ctrl.attachPanelOpen()).toBe(false);
+    expect(ctrl.attachments()).toEqual([]);
+
+    // Mixed valid + tooLarge: stages valid file and shows size error.
+    nextPick = async () => [
+      { file: sampleFile, name: "notes.txt", type: "text/plain", size: textBytes.byteLength, status: "read" },
+      {
+        file: null,
+        name: "huge.zip",
+        type: "application/zip",
+        size: MAX_ATTACHMENT_BYTES + 10,
+        status: "tooLarge",
+      },
+    ];
+    ctrl.pickFiles();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(domCreateCalls).toBe(0);
+    expect(uploaded.length).toBe(1);
+    expect(uploaded[0]?.name).toBe("notes.txt");
+    expect(ctrl.attachments().length).toBe(1);
+    expect(ctrl.attachments()[0]?.id).toBe("server-1");
+    expect(ctrl.attachError()).toBe(
+      formatTooLargeFileError({ name: "huge.zip", size: MAX_ATTACHMENT_BYTES + 10 }),
+    );
+
+    // Rejection opens fallback panel on file tab with unavailable message.
+    nextPick = async () => {
+      throw new Error("ERR_ACCESS_DENIED");
+    };
+    ctrl.pickFiles();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ctrl.attachPanelOpen()).toBe(true);
+    expect(ctrl.attachTab()).toBe("file");
+    expect(ctrl.attachError()).toBe(PICKER_UNAVAILABLE_FILES_MESSAGE);
+  });
+
+  test("pickImageFiles prefers NSH Picker.pickImages over DOM input and handles cancel and rejection", async () => {
+    const envId = "env-att-picker-img" as EnvironmentId;
+    const threadId = `th-att-picker-img-${Math.random().toString(36).slice(2)}` as ThreadId;
+    const key = composerContextKey(envId, threadId);
+    const uploaded: Array<{ name: string; mimeType: string; dataBase64: string }> = [];
+    const registry = createTestRegistry({
+      envId,
+      threadId,
+      uploadAttachment: async (_env, payload) => {
+        uploaded.push(payload);
+        return {
+          id: `img-${uploaded.length}`,
+          name: payload.name,
+          mimeType: payload.mimeType,
+          sizeBytes: 8,
+        };
+      },
+    });
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const imageFile = {
+      name: "shot.png",
+      type: "image/png",
+      size: pngBytes.byteLength,
+      arrayBuffer: async () => pngBytes.slice().buffer,
+    } as unknown as File;
+
+    let domCreateCalls = 0;
+    const pickCalls: Array<unknown> = [];
+    let nextPick: () => Promise<Array<{ file: File; size: { width: number; height: number } }>> =
+      async () => [];
+
+    const ctrl = createComposerAttachmentsController({
+      registry,
+      threadIdProp: () => threadId,
+      activeContextKey: () => key,
+      currentComposerKey: () => key,
+      error: signal<string | null>(null),
+      queuedEntries: () => [],
+      setSnapshotStashNotice: () => undefined,
+      webHost: {
+        document: {
+          createElement: () => {
+            domCreateCalls += 1;
+            return { type: "", accept: "", multiple: false, click: () => undefined };
+          },
+        },
+      },
+      picker: {
+        pickImages: async (opts) => {
+          pickCalls.push(opts);
+          return nextPick();
+        },
+      },
+    });
+
+    // Cancel returns []: no error and no panel opened.
+    ctrl.pickImageFiles();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(pickCalls[0]).toEqual({ multiple: true, format: "compatible" });
+    expect(domCreateCalls).toBe(0);
+    expect(ctrl.attachError()).toBeNull();
+    expect(ctrl.attachPanelOpen()).toBe(false);
+
+    // Normal selection stages and uploads image.
+    nextPick = async () => [{ file: imageFile, size: { width: 100, height: 80 } }];
+    ctrl.pickImageFiles();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(domCreateCalls).toBe(0);
+    expect(uploaded.length).toBe(1);
+    expect(uploaded[0]?.name).toBe("shot.png");
+    expect(uploaded[0]?.mimeType).toBe("image/png");
+    expect(ctrl.attachments()[0]?.id).toBe("img-1");
+
+    // Rejection opens fallback panel on image tab with unavailable message.
+    nextPick = async () => {
+      throw new Error("picker failed");
+    };
+    ctrl.pickImageFiles();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ctrl.attachPanelOpen()).toBe(true);
+    expect(ctrl.attachTab()).toBe("image");
+    expect(ctrl.attachError()).toBe(PICKER_UNAVAILABLE_IMAGES_MESSAGE);
+  });
+
+  test("falls back to DOM input when Picker methods are unavailable, and shows error when both are absent", async () => {
+    const envId = "env-att-fallback" as EnvironmentId;
+    const threadId = `th-att-fallback-${Math.random().toString(36).slice(2)}` as ThreadId;
+    const key = composerContextKey(envId, threadId);
+    const registry = createTestRegistry({ envId, threadId });
+
+    let createdInput: WebFileInputLike | null = null;
+    const domCtrl = createComposerAttachmentsController({
+      registry,
+      threadIdProp: () => threadId,
+      activeContextKey: () => key,
+      currentComposerKey: () => key,
+      error: signal<string | null>(null),
+      queuedEntries: () => [],
+      setSnapshotStashNotice: () => undefined,
+      picker: null,
+      webHost: {
+        document: {
+          createElement: () => {
+            const bytes = new TextEncoder().encode("dom");
+            const input: WebFileInputLike = {
+              type: "",
+              accept: "",
+              multiple: false,
+              files: [
+                {
+                  name: "from-dom.txt",
+                  type: "text/plain",
+                  size: bytes.byteLength,
+                  arrayBuffer: async () => bytes.slice().buffer,
+                },
+              ],
+              click: () => {
+                input.onchange?.({});
+              },
+            };
+            createdInput = input;
+            return input;
+          },
+        },
+      },
+    });
+
+    domCtrl.pickFiles();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(createdInput).not.toBeNull();
+    expect(domCtrl.attachments()[0]?.name).toBe("from-dom.txt");
+
+    const threadId2 = `th-att-nopicker-${Math.random().toString(36).slice(2)}` as ThreadId;
+    const key2 = composerContextKey(envId, threadId2);
+    const noneCtrl = createComposerAttachmentsController({
+      registry,
+      threadIdProp: () => threadId2,
+      activeContextKey: () => key2,
+      currentComposerKey: () => key2,
+      error: signal<string | null>(null),
+      queuedEntries: () => [],
+      setSnapshotStashNotice: () => undefined,
+      picker: {},
+      webHost: {},
+    });
+
+    noneCtrl.pickFiles();
+    expect(noneCtrl.attachPanelOpen()).toBe(true);
+    expect(noneCtrl.attachTab()).toBe("file");
+    expect(noneCtrl.attachError()).toBe(PICKER_UNAVAILABLE_FILES_MESSAGE);
   });
 });

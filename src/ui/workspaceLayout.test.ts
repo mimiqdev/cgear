@@ -1,3 +1,4 @@
+import { signal } from "nsh";
 import { describe, expect, test } from "nsh/test";
 
 import type { ThreadId } from "../contracts";
@@ -8,6 +9,8 @@ import {
   SIDEBAR_TOGGLE_CONTENT_GAP,
   SIDEBAR_TOGGLE_LEFT_OFFSET,
   createRightPanelSessionCache,
+  observePrefersReducedMotion,
+  readPrefersReducedMotion,
   readRightPanelSurfacesForContext,
   resolveDefaultRightPanelSurface,
   resolveHeaderSidebarToggleClearance,
@@ -325,5 +328,102 @@ describe("Settings toggle helpers", () => {
   test("returns contextual accessibility label for Settings trigger", () => {
     expect(settingsToggleLabel(false)).toBe("Settings");
     expect(settingsToggleLabel(true)).toBe("Close settings");
+  });
+});
+
+describe("Reduced motion helpers", () => {
+  test("readPrefersReducedMotion prefers native reduceMotion and falls back to matchMedia", () => {
+    const g = globalThis as {
+      window?: { matchMedia?: (query: string) => { matches?: boolean } };
+    };
+    const prevWindow = g.window;
+    try {
+      g.window = {
+        matchMedia: (query: string) => ({ matches: query === "(prefers-reduced-motion: reduce)" }),
+      };
+
+      expect(readPrefersReducedMotion(() => false)).toBe(false);
+      expect(readPrefersReducedMotion(() => true)).toBe(true);
+      expect(readPrefersReducedMotion(null)).toBe(true);
+      expect(
+        readPrefersReducedMotion(() => {
+          throw new Error("unavailable");
+        }),
+      ).toBe(true);
+
+      g.window = undefined;
+      expect(readPrefersReducedMotion(null)).toBe(false);
+      expect(readPrefersReducedMotion(() => true)).toBe(true);
+    } finally {
+      g.window = prevWindow;
+    }
+  });
+
+  test("observePrefersReducedMotion reacts to native reduceMotion signal and stops after unsubscribe", async () => {
+    const native = signal(false);
+    const changes: boolean[] = [];
+    const stop = observePrefersReducedMotion((matches) => changes.push(matches), {
+      nativeReduceMotion: native,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(changes).toEqual([]);
+
+    native.set(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(changes).toEqual([true]);
+
+    native.set(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(changes).toEqual([true]);
+
+    stop();
+    native.set(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(changes).toEqual([true]);
+  });
+
+  test("observePrefersReducedMotion falls back to window.matchMedia when native is unavailable", () => {
+    const g = globalThis as {
+      window?: {
+        matchMedia?: (query: string) => {
+          matches?: boolean;
+          addEventListener?: (type: string, listener: (event: { matches?: boolean }) => void) => void;
+          removeEventListener?: (type: string, listener: (event: { matches?: boolean }) => void) => void;
+        };
+      };
+    };
+    const prevWindow = g.window;
+    const listeners: Array<(event: { matches?: boolean }) => void> = [];
+    let removed = false;
+    try {
+      g.window = {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener: (_type, cb) => {
+            listeners.push(cb);
+          },
+          removeEventListener: (_type, cb) => {
+            const idx = listeners.indexOf(cb);
+            if (idx >= 0) {
+              listeners.splice(idx, 1);
+              removed = true;
+            }
+          },
+        }),
+      };
+
+      const changes: boolean[] = [];
+      const stop = observePrefersReducedMotion((matches) => changes.push(matches), {
+        nativeReduceMotion: null,
+      });
+      for (const cb of listeners) {
+        cb({ matches: true });
+      }
+      expect(changes).toEqual([true]);
+      stop();
+      expect(removed).toBe(true);
+    } finally {
+      g.window = prevWindow;
+    }
   });
 });
