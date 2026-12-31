@@ -40,6 +40,7 @@ import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { keybindingsStore } from "./keybindings";
 import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import { showThreadArchivedUndoToast } from "./threadArchiveToast";
 import type { ThreadDetailsPresentation } from "./threadDetailsLayout";
 import {
   formatIssueChipLabel,
@@ -1202,6 +1203,12 @@ export function ChatHeader(props: ChatHeaderProps) {
         await dispatchChecked(props.registry, environmentId, {
           type: "threadArchive",
           threadId: thread.id,
+        });
+        showThreadArchivedUndoToast({
+          registry: props.registry,
+          environmentId,
+          threadId: thread.id,
+          title: thread.title,
         });
       }
     } catch (archiveError) {

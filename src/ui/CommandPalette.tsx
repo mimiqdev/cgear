@@ -33,6 +33,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
 import { THEME_MODE_OPTIONS, WIREFRAME_PALETTES } from "./appearanceSettingsLogic";
+import { showThreadArchivedUndoToast } from "./threadArchiveToast";
 import {
   COMMAND_PALETTE_THREADS_TOGGLE_ID,
   CrossEnvMessageSearchCoordinator,
@@ -806,11 +807,20 @@ export function CommandPalette(props: CommandPaletteProps) {
         disabledReason: availability.disabledReason,
         score: { quality: 0, score: 0, wholeName: false },
         run: () => {
+          const threadTitle = ctx.thread?.title ?? "thread";
           void runThreadCommand("thread-archive", async (envId, threadId) => {
             await dispatchChecked(props.registry, envId, {
               type: availability.isArchived ? "threadUnarchive" : "threadArchive",
               threadId,
             });
+            if (!availability.isArchived) {
+              showThreadArchivedUndoToast({
+                registry: props.registry,
+                environmentId: envId,
+                threadId,
+                title: threadTitle,
+              });
+            }
             close();
           });
         },

@@ -69,6 +69,22 @@ const fakeSupervisor = {
         }),
       );
     }
+    if (command.type === "threadArchive") {
+      const threadId = command.threadId;
+      store.threads.set(
+        store.threads().map((t) =>
+          t.id === threadId ? { ...t, archivedAt: "2026-12-31T08:00:00Z" } : t,
+        ),
+      );
+    }
+    if (command.type === "threadUnarchive") {
+      const threadId = command.threadId;
+      store.threads.set(
+        store.threads().map((t) =>
+          t.id === threadId ? { ...t, archivedAt: null } : t,
+        ),
+      );
+    }
     return Promise.resolve({ status: "accepted", commandId: "cmd-1", seq: 101 });
   },
   snapshotSubscriptions() {

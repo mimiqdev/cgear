@@ -405,6 +405,7 @@ export function Sidebar(props: SidebarProps) {
     currentSnoozedUntil: string | null;
   } | null>(null);
   const rowMoveGuard = createRowMoveGuard();
+  const openSwipeRowKey = signal<string | null>(null);
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
   const collapsedThreads = signal<Record<string, boolean>>({});
@@ -1776,12 +1777,23 @@ export function Sidebar(props: SidebarProps) {
     activePage: props.activePage,
     vimActive: computed(() => props.vimActive?.() ?? false),
     vimCursorKey: computed(() => props.vimCursorKey?.() ?? null),
+    openSwipeRowKey,
+    onOpenSwipeRowKeyChange: (key: string | null) => openSwipeRowKey.set(key),
     onRecordUserInput: () => rowMoveGuard.recordUserInput(),
     onThreadPress: handleThreadPress,
     onToggleSelect: handleThreadToggleSelect,
     onLongPressSelect: handleThreadLongPressSelect,
     onEnterSelectionMode: enterSelectionMode,
   };
+
+  effect(() => {
+    selectionMode();
+    threadFilter();
+    searchQuery();
+    if (untracked(openSwipeRowKey) !== null) {
+      openSwipeRowKey.set(null);
+    }
+  });
 
   let sidebarListRef: ListRef | undefined;
   const scrollSidebarToThreadKey = (threadKey: string) => {
@@ -3005,6 +3017,9 @@ export function Sidebar(props: SidebarProps) {
         each={sidebarListRows()}
         keyExtractor={(row) => row.key}
         estimatedItemSize={38}
+        onScroll={() => {
+          if (untracked(openSwipeRowKey) !== null) openSwipeRowKey.set(null);
+        }}
         testID="sidebar-list"
       >
         {(row) => (
