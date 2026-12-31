@@ -7,7 +7,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  ButtonGroup,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -21,13 +20,13 @@ import {
   buildHtmlDataUri,
   buildVideoPlayerHtml,
   clampPreviewZoom,
+  computeFittedImageSize,
   DELIMITED_TABLE_CLASSES,
   IMAGE_PREVIEW_MAX_ZOOM,
   IMAGE_PREVIEW_MIN_ZOOM,
 } from "./AttachmentPreviewDialog";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
-  CHECKER_BG_SVG,
   MAX_FILES_TABLE_ROWS,
   type FilesEditorController,
 } from "./filesEditorController";
@@ -38,7 +37,11 @@ import {
   previewCategoryIconName,
 } from "./filesPreviewMode";
 import { formatByteLength } from "./filesSearch";
-import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
+import {
+  activeThemeStyle,
+  CGEAR_POPOVER_DROP_SHADOW,
+  cgearChamferFrameStyles,
+} from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiButton } from "./primitives";
@@ -49,6 +52,15 @@ export interface FilesPreviewViewsProps {
 
 export function FilesPreviewViews(props: FilesPreviewViewsProps) {
   const { editor } = props;
+  const imageDisplaySize = () =>
+    computeFittedImageSize(
+      editor.imageNaturalSize(),
+      {
+        width: Math.max(120, editor.imageViewportSize().width - 48),
+        height: Math.max(120, editor.imageViewportSize().height - 88),
+      },
+      mimeTypeForPreviewPath(editor.openedFile()?.path ?? ""),
+    );
 
   return (
     <>
@@ -62,107 +74,10 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
       >
         <View
           testID="files-image-preview"
-          class="flex-1 min-h-0 flex-col gap-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+          class="relative flex-1 min-h-0 flex-col overflow-hidden rounded-md border border-border/60 bg-background"
         >
-          <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-1.5 border-b border-border/50 bg-muted/30 px-2 py-1">
-            <ButtonGroup
-              accessibilityLabel="Image zoom controls"
-              style={cgearChamferStyle(activeThemeStyle(), 5)}
-              class={activeThemeStyle() === "cgear" ? "rounded-none" : undefined}
-            >
-              <UiIconButton
-                icon="minus"
-                size="xs"
-                accessibilityLabel="Zoom out"
-                disabled={editor.imageUnavailable() || editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
-                onPress={() => editor.applyImageZoom("out")}
-                testID="files-image-zoom-out"
-              />
-              <Badge
-                variant="secondary"
-                label={editor.imageZoomLabel()}
-                testID="files-image-zoom-level"
-                class="h-6 min-w-12 justify-center px-2 font-mono text-[11px] tabular-nums"
-              />
-              <UiIconButton
-                icon="plus"
-                size="xs"
-                accessibilityLabel="Zoom in"
-                disabled={editor.imageUnavailable() || editor.imageZoom() >= IMAGE_PREVIEW_MAX_ZOOM}
-                onPress={() => editor.applyImageZoom("in")}
-                testID="files-image-zoom-in"
-              />
-              <UiButton
-                variant="ghost"
-                size="xs"
-                label="Reset"
-                accessibilityLabel="Reset zoom"
-                disabled={editor.imageUnavailable() || editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
-                onPress={() => editor.applyImageZoom("reset")}
-                testID="files-image-zoom-reset"
-                class="px-1.5 text-[11px]"
-              />
-            </ButtonGroup>
-
-            <View class="flex-row items-center gap-1.5">
-              <ButtonGroup
-                accessibilityLabel="Image background tone"
-                style={cgearChamferStyle(activeThemeStyle(), 5)}
-                class={activeThemeStyle() === "cgear" ? "rounded-none" : undefined}
-              >
-                <UiButton
-                  variant={editor.imageBgTone() === "checker" ? "secondary" : "ghost"}
-                  selected={editor.imageBgTone() === "checker"}
-                  size="xs"
-                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
-                  label="Checker"
-                  accessibilityLabel="Checker background"
-                  onPress={() => editor.imageBgTone.set("checker")}
-                  testID="files-image-bg-checker"
-                  class="px-1.5 text-[11px]"
-                />
-                <UiButton
-                  variant={editor.imageBgTone() === "dark" ? "secondary" : "ghost"}
-                  selected={editor.imageBgTone() === "dark"}
-                  size="xs"
-                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
-                  label="Dark"
-                  accessibilityLabel="Dark background"
-                  onPress={() => editor.imageBgTone.set("dark")}
-                  testID="files-image-bg-dark"
-                  class="px-1.5 text-[11px]"
-                />
-                <UiButton
-                  variant={editor.imageBgTone() === "light" ? "secondary" : "ghost"}
-                  selected={editor.imageBgTone() === "light"}
-                  size="xs"
-                  chamferPx={activeThemeStyle() === "cgear" ? 4 : undefined}
-                  label="Light"
-                  accessibilityLabel="Light background"
-                  onPress={() => editor.imageBgTone.set("light")}
-                  testID="files-image-bg-light"
-                  class="px-1.5 text-[11px]"
-                />
-              </ButtonGroup>
-              <If when={editor.canDownloadRawFile()}>
-                <UiButton
-                  variant="secondary"
-                  size="xs"
-                  label="Open raw"
-                  onPress={() => {
-                    const path = editor.openedFile()?.path;
-                    if (path) void editor.openOrDownloadRawFile(path);
-                  }}
-                  testID="files-image-open-raw"
-                  class="px-1.5 text-[11px]"
-                  leading={<UiIcon name="download" class="size-3 shrink-0 text-current" />}
-                />
-              </If>
-            </View>
-          </View>
-
           <If when={editor.currentPreviewResolution()?.category === "svg" && editor.draftDirty()}>
-            <View class="shrink-0 border-b border-border/50 bg-amber-500/10 px-2 py-1">
+            <View class="shrink-0 border-b border-border/50 bg-amber-500/10 px-2.5 py-1">
               <Text class="text-[11px] text-amber-800 dark:text-amber-200">
                 Showing saved SVG. Save your edits to refresh the preview.
               </Text>
@@ -170,18 +85,13 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
           </If>
 
           <View
-            class="relative flex-1 min-h-0 w-full items-center justify-center overflow-hidden"
-            classList={{
-              "bg-zinc-950": editor.imageBgTone() === "dark",
-              "bg-white": editor.imageBgTone() === "light",
-              "bg-zinc-200": editor.imageBgTone() === "checker",
-            }}
+            class="relative flex-1 min-h-0 w-full items-center justify-center overflow-hidden bg-muted/25 dark:bg-zinc-950/85"
             onLayout={({ bounds }) => {
               if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
-              const nextW = Math.max(120, Math.round(bounds.size.width - 16));
+              const nextW = Math.max(120, Math.round(bounds.size.width));
               const nextH = Math.max(
                 120,
-                Math.round(bounds.size.height > 16 ? bounds.size.height - 16 : 260),
+                Math.round(bounds.size.height > 0 ? bounds.size.height : 280),
               );
               const current = untracked(() => editor.imageViewportSize());
               if (current.width !== nextW || current.height !== nextH) {
@@ -189,13 +99,6 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
               }
             }}
           >
-            <If when={editor.imageBgTone() === "checker"}>
-              <Image
-                src={CHECKER_BG_SVG}
-                accessibilityLabel=""
-                class="pointer-events-none absolute inset-0 h-full w-full object-cover"
-              />
-            </If>
             <If
               when={!editor.rawFileLoading()}
               else={
@@ -253,7 +156,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       width: editor.imageViewportSize().width,
                       height: editor.imageViewportSize().height,
                     }}
-                    class="items-center justify-center p-2"
+                    class="items-center justify-center p-6 pb-16"
                   >
                     <Image
                       src={editor.rawFileUrl() ?? ""}
@@ -265,14 +168,91 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       }}
                       onError={() => editor.imageFailedUrl.set(editor.rawFileUrl())}
                       style={{
-                        width: editor.imageFittedSize().width,
-                        height: editor.imageFittedSize().height,
+                        width: imageDisplaySize().width,
+                        height: imageDisplaySize().height,
                       }}
-                      class="object-contain"
+                      class="object-contain shadow-sm"
                       testID="files-image-img"
                     />
                   </View>
                 </Scroll>
+
+                <View
+                  class="absolute bottom-4 z-10 self-center"
+                  style={
+                    activeThemeStyle() === "cgear"
+                      ? { filter: CGEAR_POPOVER_DROP_SHADOW }
+                      : undefined
+                  }
+                >
+                  <View
+                    role="toolbar"
+                    accessibilityLabel="Image preview controls"
+                    testID="files-image-controls"
+                    style={cgearChamferFrameStyles(activeThemeStyle(), 6).outer}
+                    class={
+                      activeThemeStyle() === "cgear"
+                        ? "flex-row items-center gap-1 rounded-none border border-border/60 bg-background/90 px-2 py-1"
+                        : "flex-row items-center gap-1 rounded-lg border border-border/60 bg-background/90 px-2 py-1 shadow-md"
+                    }
+                  >
+                    <UiIconButton
+                      icon="minus"
+                      size="xs"
+                      accessibilityLabel="Zoom out"
+                      disabled={editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      onPress={() => editor.applyImageZoom("out")}
+                      testID="files-image-zoom-out"
+                    />
+                    <UiButton
+                      variant="ghost"
+                      size="xs"
+                      mono
+                      accessibilityLabel={
+                        editor.imageZoom() > IMAGE_PREVIEW_MIN_ZOOM
+                          ? `Reset zoom from ${editor.imageZoomLabel()} to 100%`
+                          : "Zoom level 100%"
+                      }
+                      disabled={editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      onPress={() => editor.applyImageZoom("reset")}
+                      testID="files-image-zoom-level"
+                      class="min-w-12 justify-center px-1.5"
+                    >
+                      <Text
+                        class={
+                          editor.imageZoom() > IMAGE_PREVIEW_MIN_ZOOM
+                            ? "font-mono text-[11px] font-medium leading-none tabular-nums text-foreground"
+                            : "font-mono text-[11px] font-medium leading-none tabular-nums text-muted-foreground"
+                        }
+                      >
+                        {editor.imageZoomLabel()}
+                      </Text>
+                    </UiButton>
+                    <UiIconButton
+                      icon="plus"
+                      size="xs"
+                      accessibilityLabel="Zoom in"
+                      disabled={editor.imageZoom() >= IMAGE_PREVIEW_MAX_ZOOM}
+                      onPress={() => editor.applyImageZoom("in")}
+                      testID="files-image-zoom-in"
+                    />
+                    <If when={editor.canDownloadRawFile()}>
+                      <View class="mx-0.5 h-3.5 w-px bg-border/60" />
+                      <UiButton
+                        variant="ghost"
+                        size="xs"
+                        label="Open raw"
+                        onPress={() => {
+                          const path = editor.openedFile()?.path;
+                          if (path) void editor.openOrDownloadRawFile(path);
+                        }}
+                        testID="files-image-open-raw"
+                        class="px-1.5 text-[11px]"
+                        leading={<UiIcon name="externalLink" class="size-3 shrink-0 text-current" />}
+                      />
+                    </If>
+                  </View>
+                </View>
               </If>
             </If>
           </View>
