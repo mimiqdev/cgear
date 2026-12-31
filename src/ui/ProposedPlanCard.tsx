@@ -172,8 +172,12 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
     const write = props.onCopyText?.(exportMarkdown()) ?? null;
     if (write === null) return;
     void write.then(
-      () => {
+      (ok) => {
         if (disposed || generation !== copyGeneration) return;
+        if (ok === false) {
+          toast.error("Failed to copy plan");
+          return;
+        }
         clearCopyTimer();
         copied.set(true);
         toast.success("Plan copied");

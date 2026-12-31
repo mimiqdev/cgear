@@ -42,6 +42,7 @@ import {
   findSameTitleProjects,
   shouldReusePendingAttempt,
 } from "./AddProjectDialog";
+import { copyTextWithResult } from "./clipboard";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiButton, UiSelect } from "./primitives";
 import {
@@ -238,25 +239,8 @@ export function formatProjectTimestamp(iso: string | null | undefined): string {
 export async function copyProjectText(
   text: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  const nav = (
-    globalThis as {
-      navigator?: { clipboard?: { writeText?: (value: string) => unknown } };
-    }
-  ).navigator;
-  const clipboard = nav?.clipboard;
-  const writeText = clipboard?.writeText;
-  if (clipboard === undefined || typeof writeText !== "function") {
-    return {
-      ok: false,
-      error: "Clipboard access is unavailable in this environment. Select and copy the text manually.",
-    };
-  }
-  try {
-    await Promise.resolve(writeText.call(clipboard, text));
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: describeError(error) };
-  }
+  const result = await copyTextWithResult(text);
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
 
 function sameModelSelection(

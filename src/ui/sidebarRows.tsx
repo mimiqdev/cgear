@@ -31,6 +31,7 @@ import type { ClientRegistry } from "../runtime";
 import type { WorkspacePage } from "../runtime/navigationHistory";
 import { resolveTopicBoundProjectId, resolveTopicProjectsIndicator } from "./topicUiLogic";
 import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
+import { copyTextWithResult, writeTextToClipboard } from "./clipboard";
 import { resolveChevronRotateDeg } from "./iconMotion";
 import { HoverBaseButton, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
@@ -140,24 +141,8 @@ function visibleBranchLabel(thread: ThreadShell): string | null {
   return branch;
 }
 
-interface BrowserClipboardLike {
-  writeText?: (text: string) => Promise<unknown> | unknown;
-}
-
-interface BrowserNavigatorLike {
-  clipboard?: BrowserClipboardLike;
-}
-
-export function copyTextToClipboard(text: string): Promise<unknown> | null {
-  const nav = (globalThis as { navigator?: BrowserNavigatorLike }).navigator;
-  const clipboard = nav?.clipboard;
-  const writeText = clipboard?.writeText;
-  if (clipboard === undefined || typeof writeText !== "function") return null;
-  try {
-    return Promise.resolve(writeText.call(clipboard, text));
-  } catch {
-    return null;
-  }
+export function copyTextToClipboard(text: string): Promise<boolean> {
+  return writeTextToClipboard(text);
 }
 
 export interface SidebarSnoozeContext {
@@ -308,12 +293,10 @@ export function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
               canMoveDown: r.canMoveDown,
               onNewThread: () => props.onCreateThread(p.id),
               onCopyPath: () => {
-                const pending = copyTextToClipboard(p.workspaceRoot);
-                if (pending !== null) {
-                  void pending
-                    .then(() => toast.success("Project path copied"))
-                    .catch(() => undefined);
-                }
+                void copyTextToClipboard(p.workspaceRoot).then((ok) => {
+                  if (ok) toast.success("Project path copied");
+                  else toast.error("Failed to copy project path");
+                });
               },
               onMoveUp: () => props.onMove("up"),
               onMoveDown: () => props.onMove("down"),
@@ -518,12 +501,10 @@ export function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
               onNewThread: () =>
                 props.onCreateThread(rep.environmentId, rep.project.id),
               onCopyPath: () => {
-                const pending = copyTextToClipboard(rep.project.workspaceRoot);
-                if (pending !== null) {
-                  void pending
-                    .then(() => toast.success("Project path copied"))
-                    .catch(() => undefined);
-                }
+                void copyTextToClipboard(rep.project.workspaceRoot).then((ok) => {
+                  if (ok) toast.success("Project path copied");
+                  else toast.error("Failed to copy project path");
+                });
               },
               onMoveUp: () => props.onMove("up"),
               onMoveDown: () => props.onMove("down"),
@@ -1076,15 +1057,12 @@ export function ThreadRow(props: ThreadRowProps) {
 
   const copyThreadId = async () => {
     const key = threadKey();
-    try {
-      const pending = copyTextToClipboard(thread().id);
-      if (pending !== null) {
-        await pending;
-        toast.success("Thread ID copied");
-      }
-    } catch (error) {
-      if (threadKey() === key) rowError.set(describeError(error));
-      toast.error(`Failed to copy thread ID: ${describeError(error)}`);
+    const result = await copyTextWithResult(thread().id);
+    if (result.ok) {
+      toast.success("Thread ID copied");
+    } else {
+      if (threadKey() === key) rowError.set(result.error);
+      toast.error(`Failed to copy thread ID: ${result.error}`);
     }
   };
 

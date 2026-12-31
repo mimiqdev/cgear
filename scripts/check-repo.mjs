@@ -518,6 +518,30 @@ function rel(file) {
   }
 }
 
+// 13. Forbid raw `navigator.clipboard` / `.clipboard?.writeText` outside `src/ui/clipboard.ts` (issue #390).
+//     In the native macOS Desktop App, `navigator.clipboard` is undefined; all clipboard
+//     writes must go through `src/ui/clipboard.ts` (backed by NSH `Clipboard.writeText`).
+{
+  const srcFiles = walkFiles(path.join(REPO_ROOT, "src"), [".ts", ".tsx"])
+    .filter((f) => !/\.test\.tsx?$/.test(f))
+    .filter((f) => rel(f).replaceAll(path.sep, "/") !== "src/ui/clipboard.ts");
+  const rawNavClipboardRe = /\bnavigator\s*\??\.\s*clipboard\b|\.clipboard\s*\??\.\s*writeText\b/;
+  for (const file of srcFiles) {
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    lines.forEach((text, idx) => {
+      if (rawNavClipboardRe.test(text)) {
+        fail(
+          "no-raw-navigator-clipboard",
+          rel(file),
+          idx + 1,
+          "Found raw `navigator.clipboard` / `.clipboard?.writeText` access, which is undefined in the native macOS Desktop App.",
+          "Use `writeTextToClipboard` or `copyTextWithResult` from `src/ui/clipboard.ts` (backed by NSH `Clipboard.writeText`).",
+        );
+      }
+    });
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -528,4 +552,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (12 structural checks, 0 violations)");
+console.log("✓ check-repo passed (13 structural checks, 0 violations)");

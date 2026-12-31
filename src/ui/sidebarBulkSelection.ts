@@ -331,16 +331,17 @@ export function createSidebarBulkSelection(
       return;
     }
     const text = formatThreadIdsForClipboard(targets);
-    const pending = copyTextToClipboard(text);
-    if (pending === null) {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      const errMessage = "Clipboard is unavailable in this environment.";
       bulkFeedback.set({
         tone: "error",
-        message: "Clipboard is unavailable in this environment.",
+        message: errMessage,
       });
+      toast.error(errMessage);
       return;
     }
     try {
-      await pending;
       const summary = summarizeBulkSelection(targets);
       const dupNote = summary.hasDuplicateRawIds
         ? " Prefixed with environment ID to avoid duplicate IDs."

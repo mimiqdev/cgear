@@ -91,8 +91,12 @@ function useTransientCopied(onCopyText?: CopyTextFn, toastMessage = "Copied to c
     const result = onCopyText?.(text) ?? null;
     if (result === null) return;
     void result.then(
-      () => {
+      (ok) => {
         if (disposed || currentGen !== generation) return;
+        if (ok === false) {
+          toast.error("Failed to copy to clipboard");
+          return;
+        }
         clearTimer();
         copied.set(true);
         toast.success(toastMessage);
