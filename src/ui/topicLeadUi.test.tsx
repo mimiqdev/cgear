@@ -14,6 +14,7 @@ describe("Topic Lead UI polish", () => {
       expect(app.shows("id:header-pr-link")).toBe(true);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:composer-permission-pill")).toBe(false);
+      expect(app.shows("id:topic-recipient-bar")).toBe(false);
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
 
       // Noisy Topic Lead status/mode/count/enforcement badges and header Pause button are removed.

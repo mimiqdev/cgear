@@ -96,6 +96,12 @@ export interface ChatComposerProps {
   onChangeThreadServer?: (nextEnvironmentId: EnvironmentId) => void;
   onChangeThreadProject?: (nextProjectId: ProjectId | null) => void;
   retargetingThread?: boolean;
+  /**
+   * Show the TopicRecipientBar switcher above the composer for eligible workers.
+   * Defaults to `false` in single-Lead Topics where delegated Workers are ephemeral
+   * subagents; kept for future Bot Mode / multi-Agent group chats.
+   */
+  enableTopicRecipientBar?: boolean;
 }
 
 export function ChatComposer(props: ChatComposerProps) {
@@ -205,14 +211,18 @@ export function ChatComposer(props: ChatComposerProps) {
     if (topic === null) return null;
     return { environmentId: envId, topic };
   });
+  const topicRecipientBarEnabled = computed(() => props.enableTopicRecipientBar === true);
   const activeTopicWorkers = computed(() =>
-    resolveEligibleTopicWorkers({
-      topic: activeTopicInfo()?.topic ?? null,
-      threads: threads(),
-      delegatedTasks: detail()?.delegatedTasks ?? [],
-    }),
+    topicRecipientBarEnabled()
+      ? resolveEligibleTopicWorkers({
+          topic: activeTopicInfo()?.topic ?? null,
+          threads: threads(),
+          delegatedTasks: detail()?.delegatedTasks ?? [],
+        })
+      : [],
   );
   const effectiveTopicRecipient = computed(() => {
+    if (!topicRecipientBarEnabled()) return DEFAULT_TOPIC_RECIPIENT;
     const key = activeContextKey();
     const raw = (key !== null ? recipientByContext()[key] : undefined) ?? DEFAULT_TOPIC_RECIPIENT;
     return normalizeTopicRecipient(raw, activeTopicWorkers());
@@ -854,7 +864,13 @@ export function ChatComposer(props: ChatComposerProps) {
           isCGear={isCGear()}
         />
 
-        <If when={activeTopicInfo() !== null && activeTopicWorkers().length > 0}>
+        <If
+          when={
+            topicRecipientBarEnabled() &&
+            activeTopicInfo() !== null &&
+            activeTopicWorkers().length > 0
+          }
+        >
           <TopicRecipientBar
             workers={activeTopicWorkers()}
             recipient={effectiveTopicRecipient()}
