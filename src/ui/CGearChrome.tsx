@@ -26,6 +26,7 @@ import { nextTheme, themeIconName } from "./Sidebar";
 import type { NotificationSettings, ThreadNotificationCoordinator } from "./threadNotifications";
 import { ThreadNotificationsControl } from "./ThreadNotificationsControl";
 import { resolveContextWindowUsage } from "./tokenUsageFormat";
+import { settingsToggleLabel } from "./workspaceLayout";
 
 const FRAME_INSET = 28;
 const ROW_MIN_HEIGHT = 36;
@@ -39,6 +40,7 @@ export interface CGearFrameProps {
   onOpenHome: () => void;
   onOpenNeedsYou: () => void;
   onOpenSettings: () => void;
+  settingsOpen?: boolean;
   onOpenCommandPalette: () => void;
   onOpenServers: () => void;
   /** The sidebar's footer tools, which the bottom row shows in its place. */
@@ -129,6 +131,7 @@ export function CGearFrame(props: CGearFrameProps) {
               registry={props.registry}
               palette={palette()}
               onOpenSettings={props.onOpenSettings}
+              settingsOpen={props.settingsOpen}
               onOpenCommandPalette={props.onOpenCommandPalette}
               onOpenServers={props.onOpenServers}
               activePage={props.activePage}
@@ -312,6 +315,7 @@ function CGearBottomRow(props: {
   registry: ClientRegistry;
   palette: CGearChromePalette;
   onOpenSettings: () => void;
+  settingsOpen?: boolean;
   onOpenCommandPalette: () => void;
   onOpenServers: () => void;
   activePage: WorkspacePage;
@@ -448,7 +452,14 @@ function CGearBottomRow(props: {
       <View class="flex-1" />
       <HostPressureIndicator registry={props.registry} />
       <View class="flex-row items-center gap-1.5">
-        <CGearHexButton palette={p()} icon="settings" label="Open settings" testID="cgear-open-settings" onPress={props.onOpenSettings} />
+        <CGearHexButton
+          palette={p()}
+          icon="settings"
+          label={settingsToggleLabel(props.settingsOpen === true)}
+          active={props.settingsOpen === true}
+          testID="cgear-open-settings"
+          onPress={props.onOpenSettings}
+        />
         <CGearHexButton
           palette={p()}
           icon="gitPullRequest"

@@ -7,16 +7,9 @@ import type { ThemePreference } from "../runtime";
 import {
   THEME_MODE_OPTIONS,
   WIREFRAME_PALETTES,
-  canUndoTheme,
-  formatThemeDeviceScopeNote,
-  formatThemeStatusSummary,
-  formatThemeUndoFeedback,
   shouldCommitThemeSelection,
-  shouldShowThemeReset,
-  themeModeLabel,
   themeTileTestId,
   type AppearanceDraftState,
-  type ResolvedAppearance,
   type WireframePalette,
 } from "./appearanceSettingsLogic";
 import { UiIcon } from "./icons";
@@ -275,12 +268,7 @@ function ThemeModeWireframe(props: { mode: ThemePreference }) {
 
 export interface AppearanceSettingsProps {
   state: AppearanceDraftState;
-  systemScheme?: ResolvedAppearance;
-  environmentName: string | null;
-  scopedProjectTitle: string | null;
   onApply: (mode: ThemePreference) => void;
-  onUndo: () => void;
-  onReset: () => void;
   onRetry: () => void;
   onRegisterFocusActive?: (handle: { focus: () => void } | null) => void;
 }
@@ -307,12 +295,6 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       props.onRegisterFocusActive(tileRefs.size > 0 ? { focus: focusActiveTile } : null);
     }
   };
-
-  const undoAvailable = () => canUndoTheme(props.state);
-  const undoFeedback = () => formatThemeUndoFeedback(props.state);
-  const statusSummary = () => formatThemeStatusSummary(props.state, props.systemScheme);
-  const scopeNote = () =>
-    formatThemeDeviceScopeNote(props.environmentName, props.scopedProjectTitle);
 
   return (
     <View class="gap-3" testID="settings-appearance-panel">
@@ -396,59 +378,6 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
           </Alert>
         )}
       </If>
-
-      {/* Undo / Reset & live status line */}
-      <View
-        testID="settings-theme-status-row"
-        class="flex-row flex-wrap items-center justify-between gap-2 px-0.5"
-      >
-        <Text
-          testID="settings-theme-status-text"
-          class="flex-1 min-w-0 text-sm text-muted-foreground"
-        >
-          {undoFeedback() ?? statusSummary()}
-        </Text>
-        <View class="shrink-0 flex-row items-center gap-2">
-          <If when={undoAvailable()}>
-            <UiButton
-              size="sm"
-              variant="secondary"
-              label={`Undo (${themeModeLabel(props.state.undoTheme!)})`}
-              disabled={props.state.saving}
-              onPress={() => {
-                const target = props.state.undoTheme;
-                props.onUndo();
-                if (target !== null) focusTile(target);
-              }}
-              testID="settings-theme-undo"
-            />
-          </If>
-          <If when={shouldShowThemeReset(props.state)}>
-            <UiButton
-              size="sm"
-              variant="ghost"
-              label="Reset to Auto"
-              disabled={props.state.saving}
-              onPress={() => {
-                props.onReset();
-                focusTile("system");
-              }}
-              testID="settings-theme-reset"
-            />
-          </If>
-        </View>
-      </View>
-
-      {/* Device-scope linkage note */}
-      <View
-        testID="settings-theme-scope-note"
-        class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-2"
-      >
-        <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
-        <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
-          {scopeNote()}
-        </Text>
-      </View>
     </View>
   );
 }

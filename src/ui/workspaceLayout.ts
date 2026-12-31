@@ -906,3 +906,11 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
 
   return { has, load, save, clear };
 }
+
+export function resolveSettingsToggleAction(settingsOpen: boolean): "open" | "close" {
+  return settingsOpen ? "close" : "open";
+}
+
+export function settingsToggleLabel(settingsOpen: boolean): string {
+  return settingsOpen ? "Close settings" : "Settings";
+}
