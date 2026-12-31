@@ -70,12 +70,15 @@ import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
+import { isTopicLeadThread } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
-  DEFAULT_BUILT_IN_SURFACE,
   MAX_CLOSED_SURFACES,
+  resolveDefaultRightPanelSurface,
+  resolveRightPanelSyncAction,
   rightPanelContextKey,
   type AnyRightPanelSurface,
+  type PersistedRightPanelSurface,
   type WebStorageLike,
 } from "./workspaceLayout";
 
@@ -123,7 +126,6 @@ export interface RightPanelProps {
   sessionCache?: ReturnType<typeof createRightPanelSessionCache>;
 }
 
-const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
 const TAB_MENU_POPUP_CLASS =
   "w-56 rounded-lg border border-border bg-popover p-1 shadow-lg";
 const ADD_MENU_POPUP_CLASS =
@@ -203,8 +205,22 @@ export function RightPanel(props: RightPanelProps) {
   };
   const selectionScope = computed(() => contextKey());
 
+  const isTopicLead = computed(() => {
+    const currentStore = store();
+    const tid = threadId();
+    if (currentStore === null || tid === null) return false;
+    return isTopicLeadThread({
+      threadId: tid,
+      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
+    });
+  });
+  const defaultSurface = computed<PersistedRightPanelSurface>(() =>
+    resolveDefaultRightPanelSurface(isTopicLead()),
+  );
+
   const loadState = (key: string | null) => {
-    const state = sessionCache.load(key);
+    const fallback = defaultSurface();
+    const state = sessionCache.load(key, fallback);
     const parent = threadId();
     const current = store();
     const children = new Set(summarizeSubagents(current, parent).entries.map((entry) => entry.id));
@@ -216,7 +232,7 @@ export function RightPanel(props: RightPanelProps) {
             (thread) => thread.id === surface.threadId && thread.lineage.parentThreadId === parent,
           )));
     const tabs = state.surfaces.filter(valid);
-    if (!tabs.length) tabs.push(DEFAULT_SURFACE);
+    if (!tabs.length) tabs.push(fallback);
     return {
       surfaces: tabs,
       activeSurfaceId: tabs.some((tab) => tab.id === state.activeSurfaceId)
@@ -226,6 +242,12 @@ export function RightPanel(props: RightPanelProps) {
     };
   };
   let loadedKey = contextKey();
+  let loadedHadPersistedState = loadedKey !== null && sessionCache.has(loadedKey);
+  let hasUserMutatedTabs = false;
+  let loadedIsTopicLead = isTopicLead();
+  const markTabsMutated = () => {
+    hasUserMutatedTabs = true;
+  };
   const initial = loadState(loadedKey);
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
@@ -306,9 +328,25 @@ export function RightPanel(props: RightPanelProps) {
   const requestedIssueTarget = signal<RequestedIssueTarget | null>(null);
   effect(() => {
     const key = contextKey();
-    if (key !== loadedKey) {
+    const topicLead = isTopicLead();
+    const fallback = defaultSurface();
+    const currentSurfaces = surfaces();
+    const currentActiveSurfaceId = activeSurfaceId();
+    const currentClosedSurfaces = closedSurfaces();
+    const action = resolveRightPanelSyncAction({
+      contextChanged: key !== loadedKey,
+      hadPersistedState: loadedHadPersistedState,
+      userMutated: hasUserMutatedTabs,
+      loadedIsTopicLead,
+      isTopicLead: topicLead,
+    });
+    if (action.load === "context") {
+      const hadPersisted = key !== null && sessionCache.has(key);
       const next = untracked(() => loadState(key));
       loadedKey = key;
+      loadedHadPersistedState = hadPersisted;
+      hasUserMutatedTabs = false;
+      loadedIsTopicLead = topicLead;
       changedFileCount.set(0);
       requestedPrTarget.set(null);
       requestedIssueTarget.set(null);
@@ -321,12 +359,30 @@ export function RightPanel(props: RightPanelProps) {
       surfaces.set(next.surfaces);
       activeSurfaceId.set(next.activeSurfaceId);
       closedSurfaces.set(next.closedSurfaces);
+      return;
     }
-    sessionCache.save(key, {
-      surfaces: surfaces(),
-      activeSurfaceId: activeSurfaceId(),
-      closedSurfaces: closedSurfaces(),
-    });
+    if (action.load === "default") {
+      const hadPersisted = key !== null && sessionCache.has(key);
+      loadedHadPersistedState = hadPersisted;
+      loadedIsTopicLead = topicLead;
+      if (!hadPersisted) {
+        surfaces.set([fallback]);
+        activeSurfaceId.set(fallback.id);
+        closedSurfaces.set([]);
+      }
+      return;
+    }
+    if (!action.shouldSave || key === null) return;
+    loadedHadPersistedState = true;
+    sessionCache.save(
+      key,
+      {
+        surfaces: currentSurfaces,
+        activeSurfaceId: currentActiveSurfaceId,
+        closedSurfaces: currentClosedSurfaces,
+      },
+      fallback,
+    );
   });
 
   const selectedIds = computed(() => {
@@ -491,6 +547,7 @@ export function RightPanel(props: RightPanelProps) {
   ) => {
     clearSelections();
     tabMenuId.set(null);
+    markTabsMutated();
     const current = surfaces();
     if (!current.some((entry) => entry.id === surface.id)) {
       surfaces.set([...current, surface]);
@@ -551,7 +608,7 @@ export function RightPanel(props: RightPanelProps) {
       activeSurfaceId: activeSurfaceId(),
       closedSurfaces: closedSurfaces(),
       closingIds: existing,
-      fallbackSurface: DEFAULT_SURFACE,
+      fallbackSurface: defaultSurface(),
       maxClosed: MAX_CLOSED_SURFACES,
       forcedActiveId: options?.forcedActiveId ?? null,
       fallbackActiveId: options?.fallbackActiveId ?? null,
@@ -575,6 +632,7 @@ export function RightPanel(props: RightPanelProps) {
         }
       }
     }
+    if (!result.closedPanel) markTabsMutated();
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(filteredClosed);
@@ -644,6 +702,7 @@ export function RightPanel(props: RightPanelProps) {
       return;
     }
     clearSelections();
+    if (activeSurfaceId() !== surface.id) markTabsMutated();
     activeSurfaceId.set(surface.id);
     focusTab(surface.id);
   };
@@ -658,6 +717,7 @@ export function RightPanel(props: RightPanelProps) {
       const current = surfaces();
       const next = moveRightPanelSurfacesByStep(current, moving, step);
       if (next.map((entry) => entry.id).join("\u0000") !== current.map((entry) => entry.id).join("\u0000")) {
+        markTabsMutated();
         surfaces.set(next);
       }
       focusTab(surface.id);
@@ -678,6 +738,7 @@ export function RightPanel(props: RightPanelProps) {
         return;
       }
       clearSelections();
+      if (activeSurfaceId() !== nextId) markTabsMutated();
       activeSurfaceId.set(nextId);
       focusTab(nextId);
       return;
@@ -694,6 +755,7 @@ export function RightPanel(props: RightPanelProps) {
         return;
       }
       clearSelections();
+      if (activeSurfaceId() !== next.id) markTabsMutated();
       activeSurfaceId.set(next.id);
       focusTab(next.id);
       return;
@@ -730,6 +792,7 @@ export function RightPanel(props: RightPanelProps) {
     }
     selection.set(null);
     touchSelection.set(null);
+    markTabsMutated();
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(result.closedSurfaces);
@@ -876,6 +939,7 @@ export function RightPanel(props: RightPanelProps) {
       next.map((entry) => entry.id).join("\u0000") !==
       current.map((entry) => entry.id).join("\u0000")
     ) {
+      markTabsMutated();
       surfaces.set(next);
     }
   };
@@ -991,7 +1055,7 @@ export function RightPanel(props: RightPanelProps) {
     () =>
       surfaces().find((entry) => entry.id === activeSurfaceId()) ??
       surfaces()[0] ??
-      DEFAULT_SURFACE,
+      defaultSurface(),
   );
   effect(() => {
     if (activeSurface().kind !== "terminal") {
