@@ -5,7 +5,11 @@ import type { EnvironmentId, ProjectId, ProjectShell } from "../contracts";
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
 import { NewTopicDialog } from "./NewTopicDialog";
-import { resolveActiveEnvironmentProjectTarget, WorkspaceEmpty } from "./Workspace";
+import {
+  resolveActiveEnvironmentProjectTarget,
+  resolveActiveExplicitProjectOrStandaloneTarget,
+  WorkspaceEmpty,
+} from "./Workspace";
 
 const ENV_ID = "env-empty-test" as EnvironmentId;
 const PROJ_ALPHA_ID = "proj-alpha" as ProjectId;
@@ -105,6 +109,19 @@ function Fixture() {
         <View
           role="button"
           focusable
+          testID="fixture-clear-projects"
+          onPress={() => {
+            store.connectionState.set("connected");
+            store.sessionScopes.set(["orchestration:read", "orchestration:operate"]);
+            store.projects.set([]);
+            registry.activeProjectId.set(null);
+          }}
+        >
+          <Text>clear-projects</Text>
+        </View>
+        <View
+          role="button"
+          focusable
           testID="fixture-readonly"
           onPress={() => {
             store.connectionState.set("connected");
@@ -122,8 +139,10 @@ function Fixture() {
         onOpenRunning={() => {}}
         onOpenPairing={() => {}}
         onNewThread={() => {
-          const target = resolveActiveEnvironmentProjectTarget(registry);
-          lastThreadTarget.set(target ? `${target.environmentId}:${target.projectId}` : "none");
+          const target = resolveActiveExplicitProjectOrStandaloneTarget(registry);
+          lastThreadTarget.set(
+            target ? `${target.environmentId}:${target.projectId ?? "standalone"}` : "none",
+          );
         }}
         onNewTopic={() => newTopicOpen.set(true)}
       />

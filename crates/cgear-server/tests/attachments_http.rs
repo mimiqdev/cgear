@@ -236,7 +236,7 @@ async fn attachments_upload_download_and_sqlite_offload() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "att-thread".to_owned(),
             model_selection: model_selection.clone(),
             runtime_mode: RuntimeMode::FullAccess,

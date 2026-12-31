@@ -29,7 +29,7 @@ describe("WorkspaceEmpty project quick actions", () => {
     }
   });
 
-  test("falls back to the first project when no project is explicitly selected", async () => {
+  test("creates a standalone thread instead of guessing the first project when no project is selected", async () => {
     const app = await open("./workspaceEmpty.fixture.tsx", {
       platform: "linux",
       width: 900,
@@ -42,12 +42,32 @@ describe("WorkspaceEmpty project quick actions", () => {
       expect(app.texts()).toContain("Start a thread or topic, or choose one from the sidebar.");
 
       await app.press("id:empty-workspace-new-thread");
-      expect(app.texts("id:fixture-thread-target")).toContain("env-empty-test:proj-alpha");
+      expect(app.texts("id:fixture-thread-target")).toContain("env-empty-test:standalone");
 
       await app.press("id:empty-workspace-new-topic");
       await app.waitFor("id:new-topic-project-proj-alpha");
       expect(app.texts("id:new-topic-project-proj-alpha")).toContain("[x]Alpha Core");
       expect(app.texts("id:new-topic-project-proj-beta")).toContain("[ ]Beta App");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("enables New thread for a connected server even when zero projects exist", async () => {
+    const app = await open("./workspaceEmpty.fixture.tsx", {
+      platform: "linux",
+      width: 900,
+      height: 700,
+    });
+    try {
+      await app.waitFor("id:fixture-clear-projects");
+      await app.press("id:fixture-clear-projects");
+      await app.waitFor("id:empty-workspace-new-thread");
+      expect(app.texts()).toContain("No projects yet");
+      expect(app.enabled("id:empty-workspace-new-thread")).toBe(true);
+
+      await app.press("id:empty-workspace-new-thread");
+      expect(app.texts("id:fixture-thread-target")).toContain("env-empty-test:standalone");
     } finally {
       app.dispose();
     }

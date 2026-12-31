@@ -3442,7 +3442,7 @@ impl OrchestratorMcpService {
         let create_cmd = OrchestrationCommand::ThreadCreate {
             command_id: CommandId::new(format!("cmd_peer_create_{}", task_id.as_str())),
             thread_id: remote_thread_id.clone(),
-            project_id: project.id.clone(),
+            project_id: Some(project.id.clone()),
             title,
             model_selection,
             runtime_mode: effective_mode,
@@ -4086,10 +4086,20 @@ impl OrchestratorMcpService {
                         .map_err(|e| McpToolError::internal(e.to_string()))?
                     {
                         pid.to_string()
-                    } else {
+                    } else if caller_topic.is_some() {
                         return Err(McpToolError::invalid(
                             "Topic has no bound project. Bind a project first.",
                         ));
+                    } else {
+                        let threads = if include_archived || parent.archived_at.is_none() {
+                            vec![parent]
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok(json!({
+                            "projectId": Value::Null,
+                            "threads": threads,
+                        }));
                     }
                 }
             };
@@ -4624,7 +4634,13 @@ impl OrchestratorMcpService {
             }
         }
 
-        Ok(target.project_id == parent.project_id)
+        if target.id == parent.id {
+            return Ok(true);
+        }
+        let Some(ref caller_pid) = parent.project_id else {
+            return Ok(false);
+        };
+        Ok(target.project_id.as_ref() == Some(caller_pid))
     }
 
     fn ensure_thread_in_project(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
@@ -6878,6 +6894,182 @@ mod tests {
                 "real Topic Worker must still see same-Topic same-project sibling Worker"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn standalone_project_free_thread_is_isolated_and_normal_role() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgear-mcp-standalone-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = tmp_root.join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo");
+        let db = cgear_core::Database::open_in_memory().expect("open db");
+        let orch = Orchestrator::new(db, cgear_core::OrchestratorConfig::default());
+        orch.set_topic_cwd_root(tmp_root.join("topic-cwd"));
+
+        let project_id = ProjectId::new("proj_regular");
+        orch.dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Regular".to_owned(),
+            workspace_root: repo_dir.to_string_lossy().into_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("create project");
+
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("pi"),
+            model: "fake-model".to_owned(),
+            options: Vec::new(),
+        };
+        let make_standalone = |title: &str| {
+            let tid = ThreadId::generate();
+            (
+                tid.clone(),
+                OrchestrationCommand::ThreadCreate {
+                    command_id: CommandId::generate(),
+                    thread_id: tid,
+                    project_id: None,
+                    title: title.to_owned(),
+                    model_selection: model.clone(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    initial_text: None,
+                    worktree_base_ref: None,
+                    worktree_branch: None,
+                    worktree_pull_request: None,
+                    worktree_repositories: Vec::new(),
+                    workspace_mode: None,
+                    link_origin: None,
+                    output_schema: None,
+                },
+            )
+        };
+
+        let (s1_id, s1_cmd) = make_standalone("Standalone 1");
+        let (s2_id, s2_cmd) = make_standalone("Standalone 2");
+        orch.dispatch(s1_cmd).await.expect("create s1");
+        orch.dispatch(s2_cmd).await.expect("create s2");
+
+        let proj_thread_id = ThreadId::generate();
+        orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: proj_thread_id.clone(),
+            project_id: Some(project_id.clone()),
+            title: "Project thread".to_owned(),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create project thread");
+
+        let lead_id = ThreadId::generate();
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: cgear_contracts::TopicId::generate(),
+            slug: "unbound-topic".to_owned(),
+            title: "Unbound Topic".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: lead_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::ApprovalRequired),
+            max_auto_turns_per_human_turn: None,
+            projects: vec![cgear_contracts::TopicProjectLinkInput {
+                project_id: project_id.clone(),
+                is_primary: true,
+                note: "Primary".to_owned(),
+            }],
+        })
+        .await
+        .expect("create topic");
+
+        let s1_shell = orch.get_thread_shell(&s1_id).unwrap().unwrap();
+        let s2_shell = orch.get_thread_shell(&s2_id).unwrap().unwrap();
+        let lead_shell = orch.get_thread_shell(&lead_id).unwrap().unwrap();
+        let proj_shell = orch.get_thread_shell(&proj_thread_id).unwrap().unwrap();
+
+        let s1_service = OrchestratorMcpService::new(
+            orch.clone(),
+            ProviderRegistry::default(),
+            McpRunScope {
+                parent_thread_id: s1_id.clone(),
+                parent_run_id: RunId::generate(),
+                session_epoch: 1,
+                effective_runtime_mode: RuntimeMode::ApprovalRequired,
+                active: true,
+            },
+        );
+
+        let access = s1_service.resolve_tool_access().expect("resolve access");
+        assert!(
+            matches!(access.role, ThreadToolRole::Normal),
+            "standalone project-free thread must have Normal role, got {:?}",
+            access.role
+        );
+
+        {
+            let db = orch.db().lock().unwrap();
+            let conn = db.connection();
+            assert!(
+                s1_service
+                    .is_thread_visible_to_caller(conn, &s1_shell, &s1_shell)
+                    .expect("self visibility")
+            );
+            assert!(
+                !s1_service
+                    .is_thread_visible_to_caller(conn, &s1_shell, &s2_shell)
+                    .expect("other standalone visibility"),
+                "standalone thread must NOT see another project-free standalone thread"
+            );
+            assert!(
+                !s1_service
+                    .is_thread_visible_to_caller(conn, &s1_shell, &lead_shell)
+                    .expect("lead visibility"),
+                "standalone thread must NOT see a Topic Lead"
+            );
+            assert!(
+                !s1_service
+                    .is_thread_visible_to_caller(conn, &s1_shell, &proj_shell)
+                    .expect("project thread visibility"),
+                "standalone thread must NOT see a project thread"
+            );
+        }
+
+        let listed = s1_service.thread_list(&json!({})).expect("thread list");
+        assert_eq!(listed["projectId"], Value::Null);
+        let threads = listed["threads"].as_array().expect("threads array");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0]["id"], s1_id.as_str());
+
+        let read_other = s1_service
+            .thread_read(&json!({ "threadId": s2_id.as_str() }))
+            .await;
+        assert!(read_other.is_err(), "reading another standalone thread must be forbidden");
+
+        let read_lead = s1_service
+            .thread_read(&json!({ "threadId": lead_id.as_str() }))
+            .await;
+        assert!(read_lead.is_err(), "reading a Topic Lead must be forbidden");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

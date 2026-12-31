@@ -763,7 +763,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         orch.dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: outside_tid.clone(),
-            project_id: unbound_proj.clone(),
+            project_id: Some(unbound_proj.clone()),
             title: "Outside Thread".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,
@@ -1097,7 +1097,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         orch.dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: standalone_tid.clone(),
-            project_id: bound_proj.clone(),
+            project_id: Some(bound_proj.clone()),
             title: "Standalone User Thread".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,

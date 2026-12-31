@@ -111,7 +111,7 @@ impl Orchestrator {
             }
             anyhow::ensure!(project.archived_at.is_none(), "import project is archived");
             let create = OrchestrationCommand::ThreadCreate {
-                command_id: CommandId::generate(), thread_id: id.clone(), project_id: input.project_id,
+                command_id: CommandId::generate(), thread_id: id.clone(), project_id: Some(input.project_id),
                 title: input.title.trim().to_owned(), model_selection: input.model_selection,
                 runtime_mode: input.runtime_mode, interaction_mode: input.interaction_mode,
                 created_by: Actor::Agent, creation_source: CreationSource::Mcp,
@@ -209,7 +209,7 @@ impl Orchestrator {
             let create = OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: thread_id.clone(),
-                project_id: input.project_id.clone(),
+                project_id: Some(input.project_id.clone()),
                 title: title.clone(),
                 model_selection: input.model_selection,
                 runtime_mode: narrow_runtime_mode(

@@ -51,7 +51,7 @@ async fn setup_service() -> (Orchestrator, ThreadId, OrchestratorMcpService) {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Organize Target".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

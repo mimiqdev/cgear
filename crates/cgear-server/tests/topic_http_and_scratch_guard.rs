@@ -335,7 +335,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: unrelated_thread_id.clone(),
-            project_id: user_proj.clone(),
+            project_id: Some(user_proj.clone()),
             title: "Unrelated".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,

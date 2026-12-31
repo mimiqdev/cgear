@@ -1959,7 +1959,7 @@ export type OrchestrationCommand =
       type: "threadCreate";
       commandId: CommandId;
       threadId: ThreadId;
-      projectId: ProjectId;
+      projectId?: ProjectId | null;
       title: string;
       modelSelection: ModelSelection;
       runtimeMode: RuntimeMode;

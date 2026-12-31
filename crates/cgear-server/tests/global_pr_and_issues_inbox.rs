@@ -310,7 +310,7 @@ async fn create_thread(orchestrator: &Orchestrator, project_id: &str, thread_id:
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::new(format!("cmd-thread-{thread_id}")),
             thread_id: ThreadId::new(thread_id),
-            project_id: ProjectId::new(project_id),
+            project_id: Some(ProjectId::new(project_id)),
             title: title.to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi-default"),

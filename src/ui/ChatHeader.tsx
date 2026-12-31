@@ -272,6 +272,18 @@ export function ChatHeader(props: ChatHeaderProps) {
     }),
   );
   const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const hasNoProject = computed(() => effectiveProjectId() === null);
+  const standaloneBreadcrumbLabel = computed(() => {
+    const envs = props.registry.environments();
+    if (envs.length > 1) {
+      const envId = props.registry.activeEnvironmentId();
+      const matched = envs.find((entry) => entry.environmentId === envId);
+      if (matched !== undefined && matched.displayName.trim() !== "") {
+        return matched.displayName;
+      }
+    }
+    return "General";
+  });
   const activeProject = computed(() => {
     const projectId = effectiveProjectId();
     if (projectId === null) return null;
@@ -320,7 +332,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     );
   });
   const prSnapshot = computed(() => {
-    if (needsBoundProject()) return null;
+    if (hasNoProject()) return null;
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
@@ -331,7 +343,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || needsBoundProject()) return;
+    if (envId === null || threadId === null || hasNoProject()) return;
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch {
@@ -503,7 +515,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const threadId = props.registry.activeThreadId();
     const envId = props.registry.activeEnvironmentId();
     const projectId = effectiveProjectId();
-    const unbound = needsBoundProject();
+    const unbound = hasNoProject();
     const scope = JSON.stringify([envId, threadId, projectId]);
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
@@ -545,7 +557,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const tid = props.registry.activeThreadId();
     const _pid = effectiveProjectId();
     const streams = store()?.pullRequestStreams;
-    if (!streams || !env || !tid || needsBoundProject() || lifecycle() === "background" || !remoteAvailable()) return;
+    if (!streams || !env || !tid || hasNoProject() || lifecycle() === "background" || !remoteAvailable()) return;
     cleanup(streams.watch(tid, snapshot => {
       if (snapshot && effectiveProjectId() === _pid) {
         props.registry.applyPullRequestStatus(env, tid, snapshot);
@@ -629,6 +641,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     const unbound = needsBoundProject();
+    const noProject = hasNoProject();
     const mine = ++scriptsGeneration;
     batch(() => {
       if (untracked(projectScripts).length > 0) projectScripts.set([]);
@@ -637,7 +650,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       if (untracked(worktreeSetup) !== null) worktreeSetup.set(null);
       if (untracked(retryingSetup)) retryingSetup.set(false);
       if (untracked(scriptsBusy)) scriptsBusy.set(false);
-      const nextLoading = envId !== null && threadId !== null && !unbound;
+      const nextLoading = envId !== null && threadId !== null && !noProject;
       if (untracked(scriptsLoading) !== nextLoading) scriptsLoading.set(nextLoading);
     });
     if (envId === null || threadId === null) {
@@ -645,6 +658,9 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
     if (unbound) {
       scriptWarnings.set(["Bind a project to this Topic to use project scripts."]);
+      return;
+    }
+    if (noProject) {
       return;
     }
     const timer = setTimeout(() => {
@@ -1376,6 +1392,23 @@ export function ChatHeader(props: ChatHeaderProps) {
               </View>
             )}
           </If>
+          <If when={!activeProject() && activeThread() !== null && !isTopicLead()}>
+            <View class="shrink min-w-0 max-w-[160px] flex-row items-center gap-2.5 overflow-hidden">
+              <View class="min-w-0 shrink flex-row items-center gap-1.5 overflow-hidden">
+                <UiIcon
+                  name={props.registry.environments().length > 1 ? "server" : "messageSquare"}
+                  class="size-3.5 shrink-0 tint-muted-foreground"
+                />
+                <Text
+                  testID="header-standalone-scope"
+                  class="min-w-0 shrink truncate text-xs text-muted-foreground"
+                >
+                  {standaloneBreadcrumbLabel()}
+                </Text>
+              </View>
+              <Text class="shrink-0 text-xs text-muted-foreground/50">/</Text>
+            </View>
+          </If>
 
           <If when={parentId() !== null}>
             <View class="shrink-0 flex-row items-center gap-2.5">
@@ -1680,7 +1713,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-edit-${script().id}`}
                       accessibilityLabel={`Edit ${script().name}`}
-                      disabled={scriptsSaving() || needsBoundProject()}
+                      disabled={scriptsSaving() || hasNoProject()}
                       onSelect={() => openEditScriptEditor(script())}
                       class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
                     >
@@ -1705,7 +1738,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <DropdownMenuItem
                       testID={`project-script-import-${script().id}`}
                       accessibilityLabel={`Import ${script().name}`}
-                      disabled={scriptsSaving() || needsBoundProject()}
+                      disabled={scriptsSaving() || hasNoProject()}
                       onSelect={() => void importRepositoryScript(script())}
                       class="h-auto gap-2 rounded-sm px-2 py-1.5"
                     >
@@ -1729,7 +1762,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               <DropdownMenuItem
                 testID="project-script-add"
                 accessibilityLabel="Add project script"
-                disabled={scriptsSaving() || needsBoundProject()}
+                disabled={scriptsSaving() || hasNoProject()}
                 onSelect={openAddScriptEditor}
                 class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
               >

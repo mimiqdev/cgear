@@ -128,7 +128,7 @@ async fn setup_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: title.to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),
@@ -638,7 +638,7 @@ async fn pr_list_update_respond_review_merge_and_ci_tools() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: close_thread_id.clone(),
-            project_id: _project_id.clone(),
+            project_id: Some(_project_id.clone()),
             title: "Close PR Thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

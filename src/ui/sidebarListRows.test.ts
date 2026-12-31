@@ -487,3 +487,60 @@ test("unified mode omits archived rows from main list while avoiding false empty
   );
   expect(searchRows.some((r) => r.key === "empty:search")).toBe(false);
 });
+
+test("buildSidebarListRows keeps standalone project-free threads visible with zero projects", () => {
+  const standalone: ThreadShell = {
+    ...makeThread("t-standalone", "proj-unused", { title: "Standalone chat" }),
+    projectId: null,
+  };
+  const env0: SidebarListEnvironmentInput = {
+    environmentId: "env-0",
+    displayName: "Local",
+    hostPort: "127.0.0.1:7319",
+    connectionState: "connected",
+    isActiveEnvironment: true,
+    shellHydrated: true,
+    projects: [],
+  };
+  const unifiedPartition = partitionSidebarThreadSections({
+    environments: [{ environmentId: "env-0", environmentName: "Local", projects: [], threads: [standalone] }],
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "all",
+    activeThreadKey: null,
+    settledVisibleCount: 20,
+  });
+
+  const unifiedRows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: true,
+      threadsByEnv: new Map([["env-0", [standalone]]]),
+      unifiedSections: unifiedPartition,
+    }),
+  );
+  expect(unifiedRows.some((r) => r.kind === "empty_projects")).toBe(false);
+  expect(
+    unifiedRows.some((r) => r.kind === "unified_thread" && r.entry.thread.id === "t-standalone"),
+  ).toBe(true);
+
+  const separateRows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: false,
+      threadsByEnv: new Map([["env-0", [standalone]]]),
+      orgPrefs: {
+        ...baseInput().orgPrefs,
+        projectGroupingMode: "separate",
+      },
+    }),
+  );
+  expect(separateRows.some((r) => r.kind === "section_header" && r.label === "General")).toBe(true);
+  expect(
+    separateRows.some((r) => r.kind === "tree_thread" && r.row.thread.id === "t-standalone"),
+  ).toBe(true);
+});

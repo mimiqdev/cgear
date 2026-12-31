@@ -161,7 +161,7 @@ async fn create_thread_in_project(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: title.to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

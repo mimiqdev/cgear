@@ -111,7 +111,7 @@ async fn setup_harness(preview_config_fn: impl FnOnce(u16) -> PreviewBrowserConf
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Preview Test Thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

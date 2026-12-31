@@ -351,7 +351,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: p1.clone(),
+            project_id: Some(p1.clone()),
             title: "Hello".to_owned(),
             model_selection: mock_model("prov_mock"),
             runtime_mode: RuntimeMode::ApprovalRequired,
@@ -506,7 +506,7 @@ async fn idempotent_command_and_single_approval_consumption() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "T".to_owned(),
         model_selection: mock_model("prov_mock"),
         runtime_mode: RuntimeMode::ApprovalRequired,
@@ -650,7 +650,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: parent_thread_id.clone(),
-        project_id: project_id.clone(),
+        project_id: Some(project_id.clone()),
         title: "Parent".to_owned(),
         model_selection: mock_model("prov_mock"),
         runtime_mode: RuntimeMode::FullAccess,
@@ -849,7 +849,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Original".to_owned(),
             model_selection: mock_model("prov_mock"),
             runtime_mode: RuntimeMode::Auto,

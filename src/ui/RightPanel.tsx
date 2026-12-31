@@ -70,7 +70,7 @@ import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
-import { isTopicLeadThread } from "./topicUiLogic";
+import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
   MAX_CLOSED_SURFACES,
@@ -213,6 +213,27 @@ export function RightPanel(props: RightPanelProps) {
       threadId: tid,
       topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
     });
+  });
+  const activeThread = computed(() => {
+    const currentStore = store();
+    const tid = threadId();
+    if (currentStore === null || tid === null) return null;
+    const detail = currentStore.activeThreadDetail();
+    if (detail !== null && detail.thread.id === tid) return detail.thread;
+    return currentStore.threads().find((thread) => thread.id === tid) ?? null;
+  });
+  const isStandaloneProjectFree = computed(() => {
+    const thread = activeThread();
+    if (thread === null || isTopicLead()) return false;
+    const currentStore = store();
+    return (
+      resolveEffectiveProjectId({
+        thread,
+        topicByLeadThread: null,
+        projects: currentStore?.projects() ?? [],
+        fallbackProjectId: null,
+      }) === null
+    );
   });
   const defaultSurface = computed<PersistedRightPanelSurface>(() =>
     resolveDefaultRightPanelSurface(isTopicLead()),
@@ -1057,6 +1078,18 @@ export function RightPanel(props: RightPanelProps) {
       surfaces()[0] ??
       defaultSurface(),
   );
+  const needsProjectWorkspace = computed(() => {
+    const kind = activeSurface().kind;
+    return (
+      isStandaloneProjectFree() &&
+      (kind === "changes" ||
+        kind === "files" ||
+        kind === "terminal" ||
+        kind === "preview" ||
+        kind === "pull-request" ||
+        kind === "issue")
+    );
+  });
   effect(() => {
     if (activeSurface().kind !== "terminal") {
       props.onTerminalFocusChange?.(false);
@@ -1655,7 +1688,23 @@ export function RightPanel(props: RightPanelProps) {
 
       <If when={ready()}>
         <View class="flex-1 min-h-0">
-          <If when={activeSurface().kind === "changes"}>
+          <If when={needsProjectWorkspace()}>
+            <View class="flex-1 items-center justify-center p-6" testID="right-panel-no-project">
+              <Empty class="border-0">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <UiIcon name="folder" class="size-6 shrink-0 text-muted-foreground" />
+                  </EmptyMedia>
+                  <EmptyTitle title="No project workspace" class="text-xs font-medium" />
+                  <EmptyDescription
+                    description="This standalone thread isn't attached to a project. Changes, files, terminals, previews, and pull requests require a project."
+                    class="text-xs"
+                  />
+                </EmptyHeader>
+              </Empty>
+            </View>
+          </If>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "changes"}>
             <ChangesTab
               registry={props.registry}
               onChangedFileCount={(count) => changedFileCount.set(count)}
@@ -1663,7 +1712,7 @@ export function RightPanel(props: RightPanelProps) {
               onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
-          <If when={activeSurface().kind === "files"}>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "files"}>
             <FilesTab
               registry={props.registry}
               requestedFilePath={pendingJump("file")?.path ?? null}
@@ -1685,11 +1734,11 @@ export function RightPanel(props: RightPanelProps) {
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
             />
           </If>
-          <If when={activeSurface().kind === "preview"}>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "preview"}>
             <PreviewPanel registry={props.registry} requestedPreview={pendingJump("preview")?.preview ?? null}
               onPreviewOpened={() => finishJump("preview")} />
           </If>
-          <If when={activeSurface().kind === "terminal"}>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry}
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
               requestedTerminalId={pendingJump("terminal")?.terminalId ?? null}
@@ -1701,7 +1750,7 @@ export function RightPanel(props: RightPanelProps) {
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />
           </If>
-          <If when={activeSurface().kind === "pull-request"}>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "pull-request"}>
             <PullRequestPanel
               registry={props.registry}
               onCreatePullRequest={props.onCreatePullRequest}
@@ -1710,7 +1759,7 @@ export function RightPanel(props: RightPanelProps) {
               onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
-          <If when={activeSurface().kind === "issue"}>
+          <If when={!needsProjectWorkspace() && activeSurface().kind === "issue"}>
             <IssueDetailPanel
               registry={props.registry}
               targetIssue={requestedIssueTarget()}

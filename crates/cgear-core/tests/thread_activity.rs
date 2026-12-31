@@ -59,7 +59,7 @@ async fn shell_stream_projects_activity_transitions_without_leaking_command_args
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::new("cmd-thread"),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "Background Run".to_owned(),
         model_selection: model,
         runtime_mode: RuntimeMode::FullAccess,

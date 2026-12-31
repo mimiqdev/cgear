@@ -526,7 +526,7 @@ async fn agent_mcp_token(host: &Host) -> Result<String> {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Agent".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,

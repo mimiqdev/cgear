@@ -365,7 +365,7 @@ async fn create_project_and_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: "Test Thread".to_owned(),
             model_selection: model_selection(instance_id),
             runtime_mode: RuntimeMode::FullAccess,

@@ -165,7 +165,7 @@ impl Fixture {
             .dispatch(OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: thread_id.clone(),
-                project_id: fx.project.clone(),
+                project_id: Some(fx.project.clone()),
                 title: "Parent".to_owned(),
                 model_selection: model(),
                 runtime_mode: RuntimeMode::FullAccess,

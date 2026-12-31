@@ -1649,7 +1649,8 @@ pub enum OrchestrationCommand {
     ThreadCreate {
         command_id: CommandId,
         thread_id: ThreadId,
-        project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
         title: String,
         model_selection: ModelSelection,
         runtime_mode: RuntimeMode,

@@ -881,7 +881,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   const willShowThreadsHeader =
     topicsHeaderShown &&
     input.isUnifiedMode &&
-    input.allProjectCount > 0 &&
     input.threadFilter === "all" &&
     standaloneCount > 0;
 
@@ -926,7 +925,11 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   }
 
   if (input.isUnifiedMode) {
-    if (input.allProjectCount === 0) {
+    const hasAnyUnifiedThreads =
+      standaloneCount > 0 ||
+      input.unifiedSections.archived.length > 0 ||
+      input.unifiedSections.filtered.length > 0;
+    if (input.allProjectCount === 0 && !hasAnyUnifiedThreads) {
       const loading = input.environments.some(
         (env) => env.shellHydrated === false,
       );
@@ -1129,6 +1132,42 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       }
 
       if (env.projects.length === 0) {
+        const standaloneThreads = (input.threadsByEnv.get(env.environmentId) ?? []).filter(
+          (thread) => thread.projectId === null,
+        );
+        const standaloneRows = buildSidebarThreadRows(
+          standaloneThreads,
+          input.searchQuery,
+          input.threadFilter,
+          "",
+          (thread) => input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
+          input.collapsedThreadKeys !== undefined
+            ? (thread) =>
+                input.collapsedThreadKeys!.has(threadIdentityKey(env.environmentId, thread.id))
+            : undefined,
+        );
+        if (standaloneRows.length > 0) {
+          rows.push({
+            kind: "section_header",
+            key: `sec:standalone:${env.environmentId}`,
+            label: "General",
+            icon: null,
+            testID: "sidebar-general-section",
+            topPadding: false,
+          });
+          for (const row of standaloneRows) {
+            rows.push({
+              kind: "tree_thread",
+              key: `t:standalone:${env.environmentId}:${row.thread.id}`,
+              environmentId: env.environmentId,
+              environmentName: env.displayName,
+              scopeKey: `standalone:${env.environmentId}`,
+              row,
+              runningSubagentCount: 0,
+            });
+          }
+          continue;
+        }
         const loading = env.connectionState === "connected" && env.shellHydrated === false;
         rows.push({
           kind: "empty_state",
@@ -1289,6 +1328,42 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
             row,
             runningSubagentCount: runningSubagentsByParent.get(row.thread.id) ?? 0,
           });
+        }
+      }
+
+      if (scopedId === null) {
+        const standaloneThreads = envThreads.filter((thread) => thread.projectId === null);
+        const standaloneRows = buildSidebarThreadRows(
+          standaloneThreads,
+          input.searchQuery,
+          input.threadFilter,
+          "",
+          (thread) => input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
+          input.collapsedThreadKeys !== undefined
+            ? (thread) =>
+                input.collapsedThreadKeys!.has(threadIdentityKey(env.environmentId, thread.id))
+            : undefined,
+        );
+        if (standaloneRows.length > 0) {
+          rows.push({
+            kind: "section_header",
+            key: `sec:standalone:${env.environmentId}`,
+            label: "General",
+            icon: null,
+            testID: "sidebar-general-section",
+            topPadding: visibleProjects.length > 0,
+          });
+          for (const row of standaloneRows) {
+            rows.push({
+              kind: "tree_thread",
+              key: `t:standalone:${env.environmentId}:${row.thread.id}`,
+              environmentId: env.environmentId,
+              environmentName: env.displayName,
+              scopeKey: `standalone:${env.environmentId}`,
+              row,
+              runningSubagentCount: 0,
+            });
+          }
         }
       }
     }

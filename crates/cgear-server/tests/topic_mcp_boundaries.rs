@@ -232,7 +232,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         orch.dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: external_tid.clone(),
-            project_id: user_proj,
+            project_id: Some(user_proj),
             title: "External Agent".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,
@@ -920,7 +920,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         orch.dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: other_tid.clone(),
-            project_id: ProjectId::new("proj_blind"),
+            project_id: Some(ProjectId::new("proj_blind")),
             title: "Other Structured".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,

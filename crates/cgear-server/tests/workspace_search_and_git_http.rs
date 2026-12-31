@@ -193,7 +193,7 @@ async fn workspace_search_and_git_http_routes() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: tid.clone(),
-            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            project_id: Some(cgear_contracts::ProjectId::new(project_id.clone())),
             title: "Ergonomics smoke thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),
@@ -421,7 +421,7 @@ async fn workspace_search_and_git_http_routes() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: wt_tid.clone(),
-            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            project_id: Some(cgear_contracts::ProjectId::new(project_id.clone())),
             title: "Worktree thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

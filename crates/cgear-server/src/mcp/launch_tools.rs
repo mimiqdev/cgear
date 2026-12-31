@@ -240,7 +240,7 @@ impl OrchestratorMcpService {
                     OrchestrationCommand::ThreadCreate {
                         command_id: cgear_contracts::CommandId::generate(),
                         thread_id: thread_id.clone(),
-                        project_id: project.id.clone(),
+                        project_id: Some(project.id.clone()),
                         title: entry.title.clone(),
                         model_selection: entry.model_selection,
                         runtime_mode: effective_mode,
@@ -338,7 +338,7 @@ impl OrchestratorMcpService {
                 OrchestrationCommand::ThreadCreate {
                     command_id: cgear_contracts::CommandId::generate(),
                     thread_id: thread_id.clone(),
-                    project_id: project.id,
+                    project_id: Some(project.id),
                     title: title.clone(),
                     model_selection,
                     runtime_mode: effective_mode,
