@@ -55,5 +55,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | No `nsh-shadcn` Lucide `icon=` props or `IconName` imports in non-test `src/ui/*.tsx`; use Kubai `<UiIcon>` / `<UiIconButton>` (#265) | `scripts/check-repo.mjs` (`no-shadcn-icon-prop`) |
 | No raw `Button` imports from `nsh-shadcn` in `src/ui/`; use `<UiButton>` or `<UiIconButton>` (`BaseButton` only for custom rows/backdrops) (#285) | `scripts/check-repo.mjs` (`no-raw-shadcn-button`) |
 | `<Alert>` using `flex-row` must also include `flex` so it overrides default `grid-cols-[0_1fr]` (#265) | `scripts/check-repo.mjs` (`alert-flex-row-requires-flex`) |
+| No raw `navigator.clipboard` or `.clipboard?.writeText` outside `src/ui/clipboard.ts`; use NSH `Clipboard.writeText` via `src/ui/clipboard.ts` (#390) | `scripts/check-repo.mjs` (`no-raw-navigator-clipboard`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

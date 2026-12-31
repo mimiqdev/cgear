@@ -52,8 +52,12 @@ function useTransientCopied(onCopyText?: MermaidCopyFn) {
     const result = onCopyText?.(text) ?? null;
     if (result === null) return;
     void result.then(
-      () => {
+      (ok) => {
         if (disposed || current !== generation) return;
+        if (ok === false) {
+          toast.error("Failed to copy to clipboard");
+          return;
+        }
         copied.set(true);
         toast.success("Mermaid source copied");
         timer = setTimeout(() => {

@@ -19,6 +19,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ConnectionState } from "../runtime";
+import { writeTextToClipboard } from "./clipboard";
 import {
   formatKeybindingLabel,
   isImeOrDeadKeyEvent,
@@ -1053,13 +1054,8 @@ export function resolveCommandShortcutLabel(
 
 // --- Clipboard helper ---
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  const nav = (globalThis as { navigator?: { clipboard?: { writeText?: (value: string) => Promise<void> } } }).navigator;
-  if (typeof nav?.clipboard?.writeText !== "function") {
-    return false;
-  }
-  await nav.clipboard.writeText(text);
-  return true;
+export function copyTextToClipboard(text: string): Promise<boolean> {
+  return writeTextToClipboard(text);
 }
 
 // --- Default empty-query thread filtering ---

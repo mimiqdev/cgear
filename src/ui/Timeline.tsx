@@ -97,6 +97,7 @@ import {
   buildMediaPreviewItemFromAttachment,
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
+import { writeTextToClipboard } from "./clipboard";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
@@ -456,28 +457,6 @@ function toolIconName(
   if (category === "search") return "search";
   if (paths.length > 0) return "fileCode";
   return "wrench";
-}
-
-interface BrowserClipboard {
-  writeText?: (text: string) => Promise<unknown>;
-}
-
-interface BrowserNavigator {
-  clipboard?: BrowserClipboard;
-}
-
-declare const navigator: BrowserNavigator | undefined;
-
-function writeTextToBrowserClipboard(text: string): Promise<unknown> | null {
-  if (typeof navigator === "undefined") return null;
-  const clipboard = navigator.clipboard;
-  const writeText = clipboard?.writeText;
-  if (clipboard === undefined || typeof writeText !== "function") return null;
-  try {
-    return Promise.resolve(writeText.call(clipboard, text));
-  } catch {
-    return null;
-  }
 }
 
 interface TimelineDomNodeLike {
@@ -3346,7 +3325,7 @@ export function Timeline(props: TimelineProps) {
         <HtmlPreviewDialog
           request={htmlPreview()}
           onClose={() => htmlPreview.set(null)}
-          onCopyText={writeTextToBrowserClipboard}
+          onCopyText={writeTextToClipboard}
         />
       </If>
     </View>
@@ -4243,13 +4222,10 @@ function UserMessageRow(props: {
                   size="xs"
                   accessibilityLabel="Copy message"
                   onPress={() => {
-                    const write = writeTextToBrowserClipboard(props.item().text);
-                    if (write !== null) {
-                      void write.then(
-                        () => toast.success("Copied to clipboard"),
-                        () => undefined,
-                      );
-                    }
+                    void writeTextToClipboard(props.item().text).then((ok) => {
+                      if (ok) toast.success("Copied to clipboard");
+                      else toast.error("Failed to copy to clipboard");
+                    });
                   }}
                 />
               }
@@ -4496,21 +4472,20 @@ function AssistantMessageRow(props: {
     clearCopyResetTimer();
     copied.set(false);
     const generation = ++copyGeneration;
-    const write = writeTextToBrowserClipboard(props.item().text);
-    if (write === null) return;
-    void write.then(
-      () => {
-        if (disposed || generation !== copyGeneration) return;
-        clearCopyResetTimer();
-        copied.set(true);
-        toast.success("Copied to clipboard");
-        copyResetTimer = setTimeout(() => {
-          copyResetTimer = null;
-          if (!disposed) copied.set(false);
-        }, 1600);
-      },
-      () => undefined,
-    );
+    void writeTextToClipboard(props.item().text).then((ok) => {
+      if (disposed || generation !== copyGeneration) return;
+      if (!ok) {
+        toast.error("Failed to copy to clipboard");
+        return;
+      }
+      clearCopyResetTimer();
+      copied.set(true);
+      toast.success("Copied to clipboard");
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        if (!disposed) copied.set(false);
+      }, 1600);
+    });
   };
 
   const usageInfo = computed(() => {
@@ -4599,7 +4574,7 @@ function AssistantMessageRow(props: {
                                   defaultRepo={props.defaultRepo()}
                                   onLinkPress={props.onLinkPress}
                                   onOpenHtmlPreview={props.onOpenHtmlPreview}
-                                  onCopyText={writeTextToBrowserClipboard}
+                                  onCopyText={writeTextToClipboard}
                                   resolveImageUrl={props.resolveMarkdownImage}
                                   onPreviewImage={props.onPreviewMarkdownImage}
                                   textViewRef={(ref) => {
@@ -4641,7 +4616,7 @@ function AssistantMessageRow(props: {
                             citationJumpKey={props.citationJumpKey()}
                             onLinkPress={props.onLinkPress}
                             onOpenHtmlPreview={props.onOpenHtmlPreview}
-                            onCopyText={writeTextToBrowserClipboard}
+                            onCopyText={writeTextToClipboard}
                             onQuotePlan={quotePlan}
                             onReadFile={props.onReadFile}
                             onWriteFile={props.onWriteFile}
@@ -4800,7 +4775,7 @@ function ReasoningRow(props: {
               defaultRepo={props.defaultRepo()}
               onLinkPress={props.onLinkPress}
               onOpenHtmlPreview={props.onOpenHtmlPreview}
-              onCopyText={writeTextToBrowserClipboard}
+              onCopyText={writeTextToClipboard}
             />
           </View>
         </CollapsibleContent>
@@ -4898,13 +4873,10 @@ function ToolCallRow(props: {
       props.item().exitCode !== undefined,
   );
   const copySectionText = (text: string, label: string) => {
-    const write = writeTextToBrowserClipboard(text);
-    if (write !== null) {
-      void write.then(
-        () => toast.success(`${label} copied`),
-        () => undefined,
-      );
-    }
+    void writeTextToClipboard(text).then((ok) => {
+      if (ok) toast.success(`${label} copied`);
+      else toast.error(`Failed to copy ${label}`);
+    });
   };
 
   return (
