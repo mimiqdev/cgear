@@ -6,6 +6,7 @@ import {
   clearEnvironmentStorage,
   getDraft,
   loadDrafts,
+  loadFollowUpBehavior,
   loadLastModelForProject,
   loadLastRuntimeMode,
   loadLastSelection,
@@ -15,6 +16,7 @@ import {
   recordRecentModel,
   removeEnvironment,
   saveEnvironment,
+  saveFollowUpBehavior,
   saveLastModelForProject,
   saveLastRuntimeMode,
   saveLastSelection,
@@ -67,6 +69,10 @@ test("preferences persist theme, recent models, and per-environment settings", a
   await saveTheme("light");
   expect(await loadTheme()).toBe("light");
 
+  expect(await loadFollowUpBehavior()).toBe("steer");
+  await saveFollowUpBehavior("queue");
+  expect(await loadFollowUpBehavior()).toBe("queue");
+
   expect(await loadRecentModels("env-1")).toEqual([]);
   expect(await loadLastRuntimeMode("env-1")).toBeNull();
   expect(await loadLastModelForProject("env-1", "p1")).toBeNull();
@@ -110,6 +116,12 @@ test("preferences persist theme, recent models, and per-environment settings", a
   expect(await loadTheme()).toBe("system");
   await saveTheme("dark");
 
+  await Storage.setItem("cgear.followUpBehavior", JSON.stringify("invalid"));
+  expect(await loadFollowUpBehavior()).toBe("steer");
+  await Storage.setItem("cgear.followUpBehavior", "{not-json");
+  expect(await loadFollowUpBehavior()).toBe("steer");
+  await saveFollowUpBehavior("queue");
+
   await recordRecentModel("env-2", "pi", "other");
   await saveLastRuntimeMode("env-2", "full-access");
   await clearEnvironmentStorage("env-1");
@@ -119,4 +131,5 @@ test("preferences persist theme, recent models, and per-environment settings", a
   expect((await loadRecentModels("env-2"))[0]?.model).toBe("other");
   expect(await loadLastRuntimeMode("env-2")).toBe("full-access");
   expect(await loadTheme()).toBe("dark");
+  expect(await loadFollowUpBehavior()).toBe("queue");
 });

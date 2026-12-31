@@ -529,6 +529,10 @@ export function ChatComposer(props: ChatComposerProps) {
   });
 
   effect(() => {
+    queueCtrl.syncFollowUpBehavior();
+  });
+
+  effect(() => {
     const key = completionCtrl.currentCompletionSearchKey();
     if (key === null) return;
     if (untracked(() => completionCtrl.activeTrigger()?.kind) === "slash-command") {

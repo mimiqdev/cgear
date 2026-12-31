@@ -129,6 +129,7 @@ export type SettingsTargetId =
   | "theme-style"
   | "local-server"
   | "desktop-updates"
+  | "follow-up-behavior"
   | "default-runtime-mode"
   | "default-workspace-mode"
   | "git-fetch-interval"
@@ -244,6 +245,15 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     targetId: "local-server",
     scope: "device",
     terms: ["local", "backend", "sidecar", "daemon", "start", "stop", "restart", "logs"],
+  },
+  {
+    id: "follow-up-behavior",
+    title: "Follow-up behavior",
+    description: "Choose whether messages sent while a run is active steer the current run or queue for next.",
+    section: "general",
+    targetId: "follow-up-behavior",
+    scope: "device",
+    terms: ["follow-up", "follow up", "steer", "queue", "running", "active", "send mode"],
   },
   {
     id: "default-runtime-mode",

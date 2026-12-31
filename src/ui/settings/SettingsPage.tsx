@@ -1392,6 +1392,7 @@ export function SettingsPage(props: SettingsPageProps) {
           <GeneralSection
             activeEnvironmentId={activeEnvironmentId()}
             scopedProject={scopedProject()}
+            followUpBehavior={props.registry.followUpBehavior()}
             settingsLoading={settingsLoading()}
             settingsError={settingsError()}
             generalError={generalError()}
@@ -1422,6 +1423,11 @@ export function SettingsPage(props: SettingsPageProps) {
                 resetPendingSettingsSaves();
                 void loadSettings(envId, ++loadGeneration);
               }
+            }}
+            onChangeFollowUpBehavior={(mode) => {
+              void props.registry.setFollowUpBehavior(mode).catch((error) => {
+                toast.error(`Could not save follow-up behavior: ${describeError(error)}`);
+              });
             }}
             onChangeRuntimeMode={(mode) => {
               defaultRuntimeMode.set(mode);

@@ -392,6 +392,7 @@ import {
   loadDrafts,
   loadEnvironmentProfiles,
   loadEnvironmentRecordsWithCredential,
+  loadFollowUpBehavior,
   loadLastRuntimeMode,
   loadLastSelection,
   loadProjectModels,
@@ -404,6 +405,7 @@ import {
   recordRecentModel,
   removeEnvironmentWithCredential,
   saveEnvironmentWithCredential,
+  saveFollowUpBehavior,
   saveLastModelForProject,
   saveLastRuntimeMode,
   saveLastSelection,
@@ -413,6 +415,7 @@ import {
   updateEnvironmentProfile,
   type CredentialStorageCapability,
   type CredentialStore,
+  type FollowUpBehavior,
   type LastSelection,
   type RecentModelEntry,
   type SavedEnvironment,
@@ -656,6 +659,7 @@ export class ClientRegistry {
   readonly activeStore: Accessor<EnvironmentStore | null>;
   readonly theme: Signal<ThemePreference> = signal<ThemePreference>("system");
   readonly themeStyle: Signal<ThemeStyle> = signal<ThemeStyle>("clean");
+  readonly followUpBehavior: Signal<FollowUpBehavior> = signal<FollowUpBehavior>("steer");
   readonly recentModelsByEnv: Signal<Record<string, RecentModelEntry[]>> = signal<
     Record<string, RecentModelEntry[]>
   >({});
@@ -749,12 +753,20 @@ export class ClientRegistry {
         console.warn("Failed to migrate plaintext credentials to OS keychain:", error);
       }
     }
-    const [loadedEnvironments, savedDrafts, savedSelection, savedTheme, savedThemeStyle] = await Promise.all([
+    const [
+      loadedEnvironments,
+      savedDrafts,
+      savedSelection,
+      savedTheme,
+      savedThemeStyle,
+      savedFollowUpBehavior,
+    ] = await Promise.all([
       loadEnvironmentRecordsWithCredential(this.credentialStore),
       loadDrafts(),
       loadLastSelection(),
       loadTheme(),
       loadThemeStyle(),
+      loadFollowUpBehavior(),
     ]);
     const savedEnvironments = loadedEnvironments.environments;
     const missingCredentialIds = loadedEnvironments.missingCredentialIds;
@@ -805,6 +817,7 @@ export class ClientRegistry {
     batch(() => {
       this.theme.set(savedTheme);
       this.themeStyle.set(savedThemeStyle);
+      this.followUpBehavior.set(savedFollowUpBehavior);
       this.recentModelsByEnv.set(recentByEnv);
       this.projectModelsByEnv.set(projectModelsByEnv);
       this.runtimeModesByEnv.set(runtimeModesByEnv);
@@ -2091,6 +2104,11 @@ export class ClientRegistry {
   async setThemeStyle(style: ThemeStyle): Promise<void> {
     await saveThemeStyle(style);
     this.themeStyle.set(style);
+  }
+
+  async setFollowUpBehavior(mode: FollowUpBehavior): Promise<void> {
+    await saveFollowUpBehavior(mode);
+    this.followUpBehavior.set(mode);
   }
 
   getRecentModels(environmentId: EnvironmentId): RecentModelEntry[] {
