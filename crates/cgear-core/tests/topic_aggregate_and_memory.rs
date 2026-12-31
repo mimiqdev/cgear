@@ -716,8 +716,8 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                  ) VALUES (?1, ?2, ?3, 'completed', 'pi', ?4, 'approval-required', 'default', 'user', 'client', ?5, ?5, ?5, 0, 0)",
             )?;
             let mut item_stmt = tx.prepare(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'user_message', ?5, ?6, ?6)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'user_message', ?5, ?6, ?6)",
             )?;
             for i in 2..=10_001i64 {
                 let rid = format!("run_bulk_{i}");
@@ -1347,8 +1347,8 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                 created_at: now.clone(),
             })?;
             tx.execute(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES ('item_compact_old', ?1, NULL, 100, 'system_note', ?2, ?3, ?3)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_compact_old', ?1, NULL, 100, 100, 'system_note', ?2, ?3, ?3)",
                 rusqlite::params![fork_thread.as_str(), compact_payload, now.as_str()],
             )?;
             let later_item_payload = serde_json::to_string(&TurnItem::UserMessage {
@@ -1364,8 +1364,8 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                 created_at: now.clone(),
             })?;
             tx.execute(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES ('item_after_compact', ?1, 'run_fork_5001', 5001, 'user_message', ?2, ?3, ?3)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_after_compact', ?1, 'run_fork_5001', 5001, 5001, 'user_message', ?2, ?3, ?3)",
                 rusqlite::params![fork_thread.as_str(), later_item_payload, now.as_str()],
             )?;
             outbox_stmt.execute(rusqlite::params![
@@ -1425,8 +1425,8 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                 created_at: now.clone(),
             })?;
             tx.execute(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES ('item_compact_unconsumed', ?1, NULL, 6000, 'system_note', ?2, ?3, ?3)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_compact_unconsumed', ?1, NULL, 6000, 6000, 'system_note', ?2, ?3, ?3)",
                 rusqlite::params![fork_thread.as_str(), new_compact, now.as_str()],
             )?;
             for k in 1..=25i64 {
@@ -1439,8 +1439,8 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                     created_at: now.clone(),
                 })?;
                 tx.execute(
-                    "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                     VALUES (?1, ?2, NULL, ?3, 'system_note', ?4, ?5, ?5)",
+                    "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, ?3, 'system_note', ?4, ?5, ?5)",
                     rusqlite::params![
                         format!("item_goal_{k}"),
                         fork_thread.as_str(),
