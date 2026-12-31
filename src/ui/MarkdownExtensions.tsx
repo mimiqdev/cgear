@@ -33,9 +33,11 @@ import {
 } from "nsh-shadcn";
 
 import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
+import { colorSwatchTestId, parseCssColorLiteral } from "./colorSwatchLogic";
 import { UiIcon, UiIconButton } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 import {
+  COLOR_SWATCH_CUSTOM_NAME,
   computeInlineMarkdownImageSize,
   formatBlockedImagePlaceholder,
   formatHtmlIsolationSummary,
@@ -45,6 +47,7 @@ import {
   HTML_PREVIEW_MIN_ZOOM,
   INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
   INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
+  injectInlineColorSwatches,
   resolveCodeBlockDisplayMeta,
   resolveHtmlPreviewLayout,
   sanitizeHtmlDocument,
@@ -530,6 +533,23 @@ const COMPACT_MARKDOWN_CLASSES: TextViewClasses = {
   heading3: "text-xs font-medium text-foreground",
 };
 
+export function InlineColorSwatch(props: { color: string; raw: string; marginLeft?: number }) {
+  return (
+    <View
+      selectable={false}
+      testID={colorSwatchTestId(props.raw)}
+      accessibilityLabel={`Color preview ${props.raw}`}
+      class="shrink-0 rounded-[3px] border border-foreground/20"
+      style={{
+        width: 12,
+        height: 12,
+        backgroundColor: props.color,
+        marginLeft: props.marginLeft ?? 4,
+      }}
+    />
+  );
+}
+
 const STREAM_MARKDOWN_THROTTLE_MS = 60;
 const ENHANCED_MARKDOWN_CACHE_LIMIT = 160;
 const enhancedMarkdownCache = new Map<string, ReturnType<typeof enhanceMarkdownDocument>>();
@@ -545,7 +565,9 @@ function parseAndEnhanceMarkdownCached(
       streaming: true,
       preserveLineBreaks: true,
     });
-    return enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo });
+    return injectInlineColorSwatches(
+      enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo }),
+    );
   }
   const key = `${workspaceRoot ?? ""}\u0000${defaultRepo ?? ""}\u0000${markdown}`;
   const hit = enhancedMarkdownCache.get(key);
@@ -559,7 +581,9 @@ function parseAndEnhanceMarkdownCached(
     streaming: false,
     preserveLineBreaks: true,
   });
-  const enhanced = enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo });
+  const enhanced = injectInlineColorSwatches(
+    enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo }),
+  );
   enhancedMarkdownCache.set(key, enhanced);
   if (enhancedMarkdownCache.size > ENHANCED_MARKDOWN_CACHE_LIMIT) {
     const oldestKey = enhancedMarkdownCache.keys().next().value;
@@ -669,6 +693,15 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
       currentSearchMatch={props.currentSearchMatch}
       onSelectionChange={props.onSelectionChange}
       onLinkPress={({ url, modifiers }) => props.onLinkPress(url, modifiers)}
+      renderCustom={(node) => {
+        if (node.name === COLOR_SWATCH_CUSTOM_NAME) {
+          const color = parseCssColorLiteral(node.attributes?.color ?? "");
+          if (color !== null) {
+            return <InlineColorSwatch color={color} raw={node.attributes?.raw ?? color} />;
+          }
+        }
+        return <View />;
+      }}
       renderCodeBlock={(block) => {
         const meta = resolveCodeBlockDisplayMeta(block, props.streaming);
         if (meta.kind === "mermaid") {
