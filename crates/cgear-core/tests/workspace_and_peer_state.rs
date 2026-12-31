@@ -2647,3 +2647,94 @@ async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
 
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn turn_boundary_ignores_queued_or_never_started_cancelled_run_when_retrying_commit() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_queued_lfs", "/repo/queued-lfs").await;
+    let tid = ThreadId::new("thr_queued_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Queued run does not supersede".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Wait for run 1's first LayerFS commit attempt (fails transiently, schedules 250ms retry).
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run1_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Insert a higher-ordinal queued-then-cancelled run with started_at = NULL.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id,
+                    model_selection_json, runtime_mode, interaction_mode,
+                    created_by, creation_source, requested_at, started_at
+                 ) VALUES (
+                    'run_never_started', ?1, 99, 'cancelled', 'pi-mock',
+                    ?2, 'auto', 'default', 'user', 'client', ?3, NULL
+                 )",
+                rusqlite::params![
+                    tid.as_str(),
+                    serde_json::to_string(&model_selection("pi-mock")).unwrap(),
+                    IsoDateTime::now().as_str(),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Run 1's retry must NOT be suppressed by the never-started cancelled run.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run1_cp.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    assert_eq!(cp_engine.state.lock().unwrap().captures.len(), 1);
+
+    worker.shutdown().await;
+}

@@ -4368,10 +4368,10 @@ async fn execute_effect(
                     .into_iter()
                     .rev()
                     .find(|cp| cp.run_id == *run_id);
-                let existing_layerfs_commit = existing
-                    .as_ref()
-                    .and_then(|cp| ProjectionStore::get_checkpoint_layerfs_commit(conn, &cp.id).ok())
-                    .flatten();
+                let existing_layerfs_commit = match existing.as_ref() {
+                    Some(cp) => ProjectionStore::get_checkpoint_layerfs_commit(conn, &cp.id)?,
+                    None => None,
+                };
                 let root_path = thread
                     .workspace
                     .as_ref()
@@ -4517,13 +4517,6 @@ fn is_layerfs_checkpoint_run_superseded(
     let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
         return Ok(true);
     };
-    if thread
-        .active_run_id
-        .as_ref()
-        .is_some_and(|active| active != run_id)
-    {
-        return Ok(true);
-    }
     let current_ordinal: Option<i64> = conn
         .query_row(
             "SELECT ordinal FROM runs WHERE id = ?1 AND thread_id = ?2",
@@ -4534,14 +4527,24 @@ fn is_layerfs_checkpoint_run_superseded(
     let Some(ordinal) = current_ordinal else {
         return Ok(true);
     };
-    let newer_run: Option<i64> = conn
+    let active_other = thread
+        .active_run_id
+        .as_ref()
+        .map(RunId::as_str)
+        .filter(|active| *active != run_id.as_str())
+        .unwrap_or("");
+    let newer_started_run: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM runs WHERE thread_id = ?1 AND ordinal > ?2 LIMIT 1",
-            params![thread_id.as_str(), ordinal],
+            "SELECT 1 FROM runs
+             WHERE thread_id = ?1
+               AND started_at IS NOT NULL
+               AND (ordinal > ?2 OR (?3 != '' AND id = ?3))
+             LIMIT 1",
+            params![thread_id.as_str(), ordinal, active_other],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(newer_run.is_some())
+    Ok(newer_started_run.is_some())
 }
 
 async fn commit_layerfs_checkpoint(
