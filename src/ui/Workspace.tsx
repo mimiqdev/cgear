@@ -116,6 +116,7 @@ import {
   readWindowInnerWidth,
   resolveEffectiveViewportWidth,
   resolveEscapeOverlayAction,
+  resolveHeaderSidebarToggleClearance,
   resolvePanelAnimation,
   resolveSettingsToggleAction,
   restoreWorkspaceFocus,
@@ -270,6 +271,9 @@ export function Workspace(props: WorkspaceProps) {
   );
   const titleBarInsets = computed(() =>
     computeTitleBarInsets(paneTitleBar(), !layout().inlineSidebarVisible),
+  );
+  const headerSidebarClearance = computed(() =>
+    resolveHeaderSidebarToggleClearance(sidebarOpen(), titleBarInsets().headerLeftInset),
   );
   const expandedSidebarLeftInset = computed(() =>
     computeTitleBarInsets(paneTitleBar(), false).sidebarLeftInset,
@@ -1865,13 +1869,7 @@ export function Workspace(props: WorkspaceProps) {
                   registry.navigate({ page: "needs-you", needsYouTopic: { environmentId, topicId, title } });
                 }}
                 onBackToChat={() => registry.navigate({ page: "chat" })}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
+                titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
                 titleBarRightInset={titleBarInsets().headerRightInset}
               />
             </If>
@@ -1883,13 +1881,7 @@ export function Workspace(props: WorkspaceProps) {
                 onClearTopicFilter={() => registry.navigate({ needsYouTopic: null })}
                 onOpenAttentionItem={openAttentionItemInChat}
                 onBackToChat={() => registry.navigate({ page: "chat" })}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
+                titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
                 titleBarRightInset={titleBarInsets().headerRightInset}
               />
             </If>
@@ -1897,13 +1889,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={activeMainPage() === "pull-requests"}>
               <PullRequestsPage
                 registry={registry}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
+                titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
                 titleBarRightInset={titleBarInsets().headerRightInset}
                 onOpenThread={(envId, projId, tid) => {
                   registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
@@ -1914,13 +1900,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={activeMainPage() === "issues"}>
               <IssuesPage
                 registry={registry}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
+                titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
                 titleBarRightInset={titleBarInsets().headerRightInset}
                 onOpenThread={(envId, projId, tid) => {
                   registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
@@ -1933,13 +1913,7 @@ export function Workspace(props: WorkspaceProps) {
                 <RemoteThreadView
                   registry={registry}
                   state={view().state}
-                  titleBarLeftInset={
-                    titleBarInsets().headerLeftInset > 0
-                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                      : !sidebarOpen()
-                        ? 44
-                        : 0
-                  }
+                  titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
                   titleBarRightInset={titleBarInsets().headerRightInset}
                   onClose={() => remoteThreadView.set(null)}
                   onConnected={(state) => void handleRemoteConnected(state)}
@@ -1972,15 +1946,9 @@ export function Workspace(props: WorkspaceProps) {
               onOpenCommandPalette={openCommandPaletteDialog}
               onOpenTerminal={terminalId => { panelJump.request({ kind: "terminal", terminalId }); openInspector(); }}
               onOpenScriptPreview={preview => { panelJump.request({ kind: "preview", preview }); openInspector(); }}
-              titleBarLeftInset={
-                titleBarInsets().headerLeftInset > 0
-                  ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                  : 0
-              }
+              titleBarLeftInset={headerSidebarClearance().titleBarLeftInset}
               titleBarRightInset={titleBarInsets().headerRightInset}
-              titleBarLeadingOffset={
-                !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
-              }
+              titleBarLeadingOffset={headerSidebarClearance().titleBarLeadingOffset}
               topicViewMode={topicViewMode}
               onChangeTopicViewMode={(mode) => registry.navigate({ topicView: mode })}
             />

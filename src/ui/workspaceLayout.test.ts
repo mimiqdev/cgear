@@ -4,9 +4,13 @@ import type { ThreadId } from "../contracts";
 import {
   DEFAULT_BUILT_IN_SURFACE,
   DEFAULT_TOPIC_LEAD_SURFACE,
+  SIDEBAR_TOGGLE_BUTTON_SIZE,
+  SIDEBAR_TOGGLE_CONTENT_GAP,
+  SIDEBAR_TOGGLE_LEFT_OFFSET,
   createRightPanelSessionCache,
   readRightPanelSurfacesForContext,
   resolveDefaultRightPanelSurface,
+  resolveHeaderSidebarToggleClearance,
   resolveRightPanelSyncAction,
   resolveSettingsToggleAction,
   rightPanelContextKey,
@@ -16,6 +20,7 @@ import {
   writeRightPanelSurfacesForContext,
   type WebStorageLike,
 } from "./workspaceLayout";
+import { TITLE_BAR_CONTROL_GAP, computeTitleBarInsets } from "./desktopShell";
 
 function createMemoryStorage(): WebStorageLike {
   const map = new Map<string, string>();
@@ -237,6 +242,77 @@ describe("Right panel default surface", () => {
         isTopicLead: true,
       }),
     ).toEqual({ load: "none", shouldSave: true });
+  });
+});
+
+describe("resolveHeaderSidebarToggleClearance", () => {
+  test("covers sidebar open and collapsed across Web, macOS windowed, and macOS fullscreen", () => {
+    const webInset = computeTitleBarInsets({ height: 0, left: 0, right: 0 }, true).headerLeftInset;
+    const macWindowedInset = computeTitleBarInsets(
+      { height: 40, left: 72, right: 0 },
+      true,
+    ).headerLeftInset;
+    const macFullscreenInset = computeTitleBarInsets(
+      { height: 40, left: 0, right: 0 },
+      true,
+    ).headerLeftInset;
+
+    // Sidebar open: no toggle overlay, so no extra clearance on any host.
+    expect(resolveHeaderSidebarToggleClearance(true, 0)).toEqual({
+      titleBarLeftInset: 0,
+      titleBarLeadingOffset: 0,
+    });
+    expect(resolveHeaderSidebarToggleClearance(true, macWindowedInset)).toEqual({
+      titleBarLeftInset: 0,
+      titleBarLeadingOffset: 0,
+    });
+    expect(resolveHeaderSidebarToggleClearance(true, macFullscreenInset)).toEqual({
+      titleBarLeftInset: 0,
+      titleBarLeadingOffset: 0,
+    });
+
+    // Sidebar collapsed on Web (headerLeftInset === 0): clears button [12, 40] + 12px gap.
+    const expectedZeroInset =
+      SIDEBAR_TOGGLE_LEFT_OFFSET + SIDEBAR_TOGGLE_BUTTON_SIZE + SIDEBAR_TOGGLE_CONTENT_GAP;
+    expect(resolveHeaderSidebarToggleClearance(false, webInset)).toEqual({
+      titleBarLeftInset: expectedZeroInset,
+      titleBarLeadingOffset: expectedZeroInset,
+    });
+    expect(expectedZeroInset).toBe(52);
+    expect(expectedZeroInset).toBeGreaterThanOrEqual(
+      SIDEBAR_TOGGLE_LEFT_OFFSET + SIDEBAR_TOGGLE_BUTTON_SIZE,
+    );
+
+    // Sidebar collapsed on macOS fullscreen (headerLeftInset === 0): identical clearance.
+    expect(resolveHeaderSidebarToggleClearance(false, macFullscreenInset)).toEqual({
+      titleBarLeftInset: expectedZeroInset,
+      titleBarLeadingOffset: expectedZeroInset,
+    });
+
+    // Sidebar collapsed on macOS windowed (headerLeftInset = 80, button [80, 108] + 12px gap).
+    const macWindowed = resolveHeaderSidebarToggleClearance(false, macWindowedInset);
+    expect(macWindowed).toEqual({
+      titleBarLeftInset: 120,
+      titleBarLeadingOffset: 48,
+    });
+    // Web / non-TitleBar edge matches TitleBar native inset (72) + leading offset (48).
+    expect(macWindowed.titleBarLeftInset).toBe(
+      macWindowedInset - TITLE_BAR_CONTROL_GAP + macWindowed.titleBarLeadingOffset,
+    );
+    expect(macWindowed.titleBarLeftInset).toBeGreaterThanOrEqual(
+      macWindowedInset + SIDEBAR_TOGGLE_BUTTON_SIZE,
+    );
+  });
+
+  test("treats non-finite or negative headerLeftInset as zero", () => {
+    expect(resolveHeaderSidebarToggleClearance(false, Number.NaN)).toEqual({
+      titleBarLeftInset: 52,
+      titleBarLeadingOffset: 52,
+    });
+    expect(resolveHeaderSidebarToggleClearance(false, -10)).toEqual({
+      titleBarLeftInset: 52,
+      titleBarLeadingOffset: 52,
+    });
   });
 });
 
