@@ -1845,8 +1845,8 @@ async fn task_context_get_preserves_correction_after_agent_noise_and_reports_ret
         let db = orch.db().lock().unwrap();
         db.connection()
             .execute(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES (?1, ?2, NULL, ?3, 'user_message', ?4, ?5, ?5)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, NULL, ?3, ?3, 'user_message', ?4, ?5, ?5)",
                 rusqlite::params![id, lead.as_str(), ordinal, payload, now.as_str()],
             )
             .unwrap();
