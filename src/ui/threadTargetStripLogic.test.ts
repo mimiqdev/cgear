@@ -8,6 +8,7 @@ import {
   getComposerSnapshot,
   hasInFlightAttachmentWork,
   hasStagedAttachments,
+  hasWorkspaceRelativeAttachments,
   persistMigratedComposerStash,
 } from "./composerDraftState";
 import {
@@ -317,6 +318,51 @@ describe("retarget composer migration helpers", () => {
         attachmentStatuses: { "att-1": { status: "ready", source: "uploaded" } },
       }),
     ).toBe(false);
+  });
+
+  test("detects workspace-relative file attachments without flagging uploaded or inline attachments", () => {
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [],
+        attachmentStatuses: {},
+      }),
+    ).toBe(false);
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [{ id: "att-up", name: "shot.png", mimeType: "image/png" }],
+        attachmentStatuses: { "att-up": { status: "ready", source: "uploaded" } },
+      }),
+    ).toBe(false);
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [
+          { id: "att-inline", name: "p.png", mimeType: "image/png", dataBase64: "YQ==" },
+        ],
+        attachmentStatuses: { "att-inline": { status: "ready", source: "inline-image" } },
+      }),
+    ).toBe(false);
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [
+          { id: "att-ws", name: "blank.txt", mimeType: "text/plain", filePath: "   " },
+        ],
+        attachmentStatuses: {},
+      }),
+    ).toBe(false);
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [
+          { id: "att-ws", name: "lib.rs", mimeType: "text/x-rust", filePath: "src/lib.rs" },
+        ],
+        attachmentStatuses: {},
+      }),
+    ).toBe(true);
+    expect(
+      hasWorkspaceRelativeAttachments({
+        attachments: [{ id: "att-ws-status", name: "notes.md", mimeType: "text/markdown" }],
+        attachmentStatuses: { "att-ws-status": { status: "ready", source: "workspace" } },
+      }),
+    ).toBe(true);
   });
 
   test("migrates attachments, statuses, and upload sources on same-server retarget and clears source", () => {

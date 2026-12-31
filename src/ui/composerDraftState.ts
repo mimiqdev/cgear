@@ -908,6 +908,18 @@ export function hasInFlightAttachmentWork(
   );
 }
 
+export function hasWorkspaceRelativeAttachments(
+  snapshot: Pick<ComposerContextSnapshot, "attachments" | "attachmentStatuses">,
+): boolean {
+  return snapshot.attachments.some((attachment) => {
+    if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") {
+      return true;
+    }
+    const status = snapshot.attachmentStatuses[attachment.id];
+    return status?.status === "ready" && status.source === "workspace";
+  });
+}
+
 /**
  * Hydrates and copies stashed drafts from `sourceContextKey` to `targetContextKey`
  * before retargeting an empty thread. On cross-server retargets, pins entries with

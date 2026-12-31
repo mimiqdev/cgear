@@ -52,6 +52,7 @@ import {
   getComposerSnapshot,
   hasInFlightAttachmentWork,
   hasStagedAttachments,
+  hasWorkspaceRelativeAttachments,
   persistComposerStash,
   persistMigratedComposerStash,
 } from "./composerDraftState";
@@ -1051,6 +1052,10 @@ export function Workspace(props: WorkspaceProps) {
         toast.info("Wait for attachments to finish uploading before switching projects.");
         return false;
       }
+      if (sameServer && hasWorkspaceRelativeAttachments(sourceSnapshot)) {
+        toast.info("Remove workspace file attachments before switching projects.");
+        return false;
+      }
       return true;
     };
     if (!checkAttachmentGuard()) return;
@@ -1132,14 +1137,20 @@ export function Workspace(props: WorkspaceProps) {
           }
         });
       }
-      if (hasStash && targetPersisted) {
-        void persistComposerStash(registry, sourceContextKey, [], {
-          commitOnFailure: true,
-        });
+      if (hasStash && !targetPersisted) {
+        toast.error(
+          "Could not save stashed prompts to the new thread. Kept the previous thread so they are not lost.",
+        );
+      } else {
+        if (hasStash) {
+          void persistComposerStash(registry, sourceContextKey, [], {
+            commitOnFailure: true,
+          });
+        }
+        void registry
+          .deleteThread(sourceEnvId, sourceThreadId, { onlyIfUnused: true })
+          .catch(() => undefined);
       }
-      void registry
-        .deleteThread(sourceEnvId, sourceThreadId, { onlyIfUnused: true })
-        .catch(() => undefined);
     } catch (error) {
       toast.error(describeError(error));
     } finally {
