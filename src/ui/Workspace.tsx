@@ -906,26 +906,12 @@ export function Workspace(props: WorkspaceProps) {
       });
   };
 
-  const createNewThreadFromMenu = async () => {
-    const entries = registry.allEnvironmentEntries();
-    const activeEnvId = registry.activeEnvironmentId();
-    const activeProjId = registry.activeProjectId();
-    let target: { environmentId: typeof entries[number]["environmentId"]; projectId: ProjectId } | null = null;
-    if (activeEnvId !== null && activeProjId !== null) {
-      const entry = entries.find((item) => item.environmentId === activeEnvId);
-      if (entry?.store.projects().some((project) => project.id === activeProjId) === true) {
-        target = { environmentId: activeEnvId, projectId: activeProjId };
-      }
-    }
-    if (target === null && activeEnvId !== null) {
-      const entry = entries.find((item) => item.environmentId === activeEnvId);
-      const first = entry?.store.projects()[0];
-      if (first !== undefined) {
-        target = { environmentId: activeEnvId, projectId: first.id };
-      }
-    }
+  const createNewThreadFromMenu = async (
+    explicitTarget?: { environmentId: EnvironmentId; projectId: ProjectId } | null,
+  ) => {
+    let target = explicitTarget ?? resolveActiveEnvironmentProjectTarget(registry);
     if (target === null) {
-      for (const entry of entries) {
+      for (const entry of registry.allEnvironmentEntries()) {
         const first = entry.store.projects()[0];
         if (first !== undefined) {
           target = { environmentId: entry.environmentId, projectId: first.id };
@@ -2205,6 +2191,10 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
                 onOpenRunning={() => registry.navigate({ page: "all-topics", needsYouTopic: null })}
                 onOpenPairing={openServersOrPairing}
+                onNewThread={() =>
+                  void createNewThreadFromMenu(resolveActiveEnvironmentProjectTarget(registry))
+                }
+                onNewTopic={() => homeNewTopicOpen.set(true)}
               />
             </If>
             </If>
@@ -2465,20 +2455,7 @@ export function Workspace(props: WorkspaceProps) {
         registry={registry}
         open={homeNewTopicOpen()}
         environmentId={registry.activeEnvironmentId()}
-        initialProject={(() => {
-          const activeEnv = registry.activeEnvironmentId();
-          const activeProj = registry.activeProjectId();
-          if (activeEnv !== null && activeProj !== null) {
-            const match = registry
-              .getStore(activeEnv)
-              ?.projects()
-              .find((p) => p.id === activeProj);
-            if (match !== undefined) {
-              return { environmentId: activeEnv, projectId: activeProj };
-            }
-          }
-          return null;
-        })()}
+        initialProject={resolveActiveEnvironmentProjectTarget(registry)}
         onClose={() => homeNewTopicOpen.set(false)}
         onCreated={() => {
           registry.navigate({ page: "chat", needsYouTopic: null });
@@ -2575,14 +2552,30 @@ function CommandRadarHome(props: CommandRadarHomeProps) {
   );
 }
 
-interface WorkspaceEmptyProps {
+export function resolveActiveEnvironmentProjectTarget(
+  registry: ClientRegistry,
+): { environmentId: EnvironmentId; projectId: ProjectId } | null {
+  const activeEnvId = registry.activeEnvironmentId();
+  if (activeEnvId === null) return null;
+  const projects = registry.getStore(activeEnvId)?.projects() ?? [];
+  if (projects.length === 0) return null;
+  const activeProjId = registry.activeProjectId();
+  if (activeProjId !== null && projects.some((project) => project.id === activeProjId)) {
+    return { environmentId: activeEnvId, projectId: activeProjId };
+  }
+  return { environmentId: activeEnvId, projectId: projects[0]!.id };
+}
+
+export interface WorkspaceEmptyProps {
   registry: ClientRegistry;
   onOpenNeedsYou: () => void;
   onOpenRunning: () => void;
   onOpenPairing: () => void;
+  onNewThread: () => void;
+  onNewTopic: () => void;
 }
 
-function WorkspaceEmpty(props: WorkspaceEmptyProps) {
+export function WorkspaceEmpty(props: WorkspaceEmptyProps) {
   const environments = computed(() => props.registry.environments());
   const store = computed(() => props.registry.activeStore());
   const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
@@ -2590,10 +2583,16 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
   const isLoadingWorkspace = computed(() => connectionState() === "connected" && !shellHydrated());
   const connectionStatus = computed(() => connectionMeta(connectionState()));
   const projects = computed(() => store()?.projects() ?? []);
+  const targetProject = computed(() => resolveActiveEnvironmentProjectTarget(props.registry));
   const activeProjectTitle = computed(() => {
     const projectId = props.registry.activeProjectId();
     if (projectId === null) return null;
     return projects().find((project) => project.id === projectId)?.title ?? null;
+  });
+  const canCreateInProject = computed(() => {
+    if (targetProject() === null || connectionState() !== "connected") return false;
+    const scopes = store()?.sessionScopes() ?? [];
+    return scopes.length === 0 || scopes.includes("orchestration:operate");
   });
 
   return (
@@ -2669,8 +2668,36 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
                   : "Select a thread"
               }
             />
-            <EmptyDescription description="Choose a thread from the sidebar, or start a fresh conversation from any project." />
+            <EmptyDescription
+              description={
+                activeProjectTitle() !== null
+                  ? `Start a thread or topic in ${activeProjectTitle()}, or choose one from the sidebar.`
+                  : "Start a thread or topic, or choose one from the sidebar."
+              }
+            />
           </EmptyHeader>
+          <EmptyContent>
+            <View class="flex-row flex-wrap items-center justify-center gap-2">
+              <UiButton
+                variant="primary"
+                size="sm"
+                label="New thread"
+                leading={<UiIcon name="squarePen" class="size-3.5 shrink-0 text-current" />}
+                disabled={!canCreateInProject()}
+                onPress={props.onNewThread}
+                testID="empty-workspace-new-thread"
+              />
+              <UiButton
+                variant="secondary"
+                size="sm"
+                label="New topic"
+                leading={<UiIcon name="galleryVerticalEnd" class="size-3.5 shrink-0 text-current" />}
+                disabled={!canCreateInProject()}
+                onPress={props.onNewTopic}
+                testID="empty-workspace-new-topic"
+              />
+            </View>
+          </EmptyContent>
         </If>
       </Empty>
     </View>
