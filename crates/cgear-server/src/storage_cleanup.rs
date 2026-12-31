@@ -18,7 +18,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use cgear_contracts::{
     AuthScope, IsoDateTime, StorageCleanupAction, StorageCleanupEntry, StorageCleanupReport,
-    StorageCleanupRequest, StorageSummaryResponse, WorkspaceBinding,
+    StorageCleanupRequest, StorageSummaryResponse, WorkspaceBackendKind, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
@@ -513,6 +513,7 @@ struct WorktreeUsage {
     thread_count: usize,
     archived_count: usize,
     has_active: bool,
+    has_layerfs: bool,
 }
 
 impl WorktreeUsage {
@@ -579,6 +580,9 @@ fn load_worktree_usage(conn: &Connection) -> Result<HashMap<PathBuf, WorktreeUsa
             || status == "running"
         {
             entry.has_active = true;
+        }
+        if binding.backend == WorkspaceBackendKind::Layerfs {
+            entry.has_layerfs = true;
         }
     }
 
@@ -828,6 +832,9 @@ fn inspect_worktrees(
         return stats;
     };
     for dir in dirs {
+        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
+            continue;
+        }
         let size = dir_size_bytes(&dir);
         stats.total_bytes = stats.total_bytes.saturating_add(size);
         stats.total_count += 1;
@@ -916,6 +923,16 @@ fn cleanup_archived_worktrees(
         }
         let path_str = dir.to_string_lossy().into_owned();
         let bytes = dir_size_bytes(&dir);
+        if usage.has_layerfs {
+            entries.push(StorageCleanupEntry {
+                category: "archived_worktree".to_owned(),
+                path: path_str,
+                bytes,
+                action: StorageCleanupAction::Skipped,
+                reason: "LayerFS workspaces are not removed by filesystem cleanup".to_owned(),
+            });
+            continue;
+        }
         if usage.has_active {
             entries.push(StorageCleanupEntry {
                 category: "archived_worktree".to_owned(),
@@ -1008,6 +1025,16 @@ fn cleanup_worktree_targets(
         }
         let bytes = dir_size_bytes(&target_dir);
         let path_str = target_dir.to_string_lossy().into_owned();
+        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
+            entries.push(StorageCleanupEntry {
+                category: "worktree_target".to_owned(),
+                path: path_str,
+                bytes,
+                action: StorageCleanupAction::Skipped,
+                reason: "Skipping target/ cleanup inside LayerFS workspace".to_owned(),
+            });
+            continue;
+        }
         if usage_map.get(&dir).is_some_and(|u| u.has_active) {
             entries.push(StorageCleanupEntry {
                 category: "worktree_target".to_owned(),

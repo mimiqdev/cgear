@@ -144,6 +144,7 @@ async fn create_worker(
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: None,
+            workspace_backend: None,
             wake_policy: Default::default(),
             target_project_id: Some(project_id.clone()),
             target_thread_id: None,

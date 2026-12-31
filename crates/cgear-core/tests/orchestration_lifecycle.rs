@@ -364,6 +364,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -519,6 +520,7 @@ async fn idempotent_command_and_single_approval_consumption() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -663,6 +665,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -862,6 +865,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1047,6 +1051,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             up_to_run_id: Some(run1.clone()),
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await

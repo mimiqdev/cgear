@@ -1382,6 +1382,7 @@ async fn worker_completion_during_topic_ask_is_queued_not_steered() {
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: None,
+            workspace_backend: None,
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,

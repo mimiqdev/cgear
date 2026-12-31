@@ -53,6 +53,8 @@ pub fn provider_settings_changed(current: &ServerSettings, next: &ServerSettings
         || current.codex_bin != next.codex_bin
         || current.agy_bin != next.agy_bin
         || current.agy_gemini_dir != next.agy_gemini_dir
+        || current.layerfs_bin != next.layerfs_bin
+        || current.layerfs_root != next.layerfs_root
 }
 
 /// Validates and trims optional provider executable and profile directory fields on save.
@@ -64,6 +66,10 @@ pub fn sanitize_server_settings_paths(settings: &mut ServerSettings) -> Result<(
     settings.agy_bin = normalize_optional_setting_path("agyBin", settings.agy_bin.take(), true)?;
     settings.agy_gemini_dir =
         normalize_optional_setting_path("agyGeminiDir", settings.agy_gemini_dir.take(), false)?;
+    settings.layerfs_bin =
+        normalize_optional_setting_path("layerfsBin", settings.layerfs_bin.take(), true)?;
+    settings.layerfs_root =
+        normalize_optional_setting_path("layerfsRoot", settings.layerfs_root.take(), false)?;
     Ok(())
 }
 

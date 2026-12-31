@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cgear_contracts::{McpTransport, ServerSettings};
+use cgear_contracts::{McpTransport, ServerSettings, WorkspaceBackendKind};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -199,6 +199,7 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
 
     let mut database_inspection = None;
     let mut loaded_settings: Option<ServerSettings> = None;
+    let mut active_layerfs_threads = 0usize;
 
     if data_dir_exists {
         match open_readonly(&db_path) {
@@ -285,6 +286,9 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
                 if tables.contains("mcp_servers") {
                     checks.push(check_mcp_servers(&opened.conn));
                 }
+                if tables.contains("threads") {
+                    active_layerfs_threads = count_active_layerfs_threads(&opened.conn).unwrap_or(0);
+                }
 
                 database_inspection = Some(inspection);
             }
@@ -292,6 +296,10 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
     }
 
     checks.push(check_providers(loaded_settings.as_ref()));
+    checks.push(check_layerfs_backend(
+        loaded_settings.as_ref(),
+        active_layerfs_threads,
+    ));
 
     let ok_count = checks
         .iter()
@@ -564,11 +572,14 @@ fn check_settings(conn: &Connection) -> (DoctorCheck, Option<ServerSettings>) {
                     "configured": true,
                     "defaultRuntimeMode": settings.default_runtime_mode,
                     "defaultWorkspaceMode": settings.default_workspace_mode,
+                    "defaultWorkspaceBackend": settings.default_workspace_backend,
                     "autoTitleEnabled": settings.auto_title_enabled,
                     "hasCustomPiBin": settings.pi_bin.is_some(),
                     "hasCustomCodexBin": settings.codex_bin.is_some(),
                     "hasCustomAgyBin": settings.agy_bin.is_some(),
                     "hasAgyGeminiDir": settings.agy_gemini_dir.is_some(),
+                    "hasCustomLayerfsBin": settings.layerfs_bin.is_some(),
+                    "hasCustomLayerfsRoot": settings.layerfs_root.is_some(),
                     "hasCustomInstructions": settings.custom_instructions.is_some(),
                     "autoCompactThresholdTokens": settings.auto_compact_threshold_tokens,
                     "autoCompactIdleMinutes": settings.auto_compact_idle_minutes,
@@ -871,6 +882,83 @@ fn check_mcp_servers(conn: &Connection) -> DoctorCheck {
                 "invalid": 0,
                 "servers": items,
             })),
+        }
+    }
+}
+
+fn count_active_layerfs_threads(conn: &Connection) -> Option<usize> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM threads
+         WHERE archived_at IS NULL
+           AND json_extract(workspace_json, '$.backend') = 'layerfs'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .ok()
+    .and_then(|n| usize::try_from(n).ok())
+}
+
+fn check_layerfs_backend(
+    settings: Option<&ServerSettings>,
+    active_layerfs_threads: usize,
+) -> DoctorCheck {
+    let bin_override = settings
+        .and_then(|s| s.layerfs_bin.as_deref())
+        .filter(|v| !v.trim().is_empty());
+    let default_is_layerfs = settings
+        .is_some_and(|s| s.default_workspace_backend == WorkspaceBackendKind::Layerfs);
+    let configured = bin_override.is_some() || default_is_layerfs;
+    let cap = cgear_workspace::probe_layerfs_capability(bin_override);
+
+    let details = serde_json::json!({
+        "optional": true,
+        "available": cap.available,
+        "configured": configured,
+        "defaultBackendSelected": default_is_layerfs,
+        "activeLayerfsThreads": active_layerfs_threads,
+        "version": cap.version,
+        "mountRoute": cap.mount_route,
+        "binaryPath": cap.binary_path,
+        "reason": cap.reason,
+    });
+
+    if cap.available {
+        DoctorCheck {
+            id: "layerfs_backend".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "layerfs {} ready (route: {})",
+                cap.version.as_deref().unwrap_or("unknown"),
+                cap.mount_route.as_deref().unwrap_or("unknown")
+            ),
+            remediation: None,
+            details: Some(details),
+        }
+    } else if configured || active_layerfs_threads > 0 {
+        DoctorCheck {
+            id: "layerfs_backend".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "layerfs unavailable ({}); configured={} activeThreads={active_layerfs_threads}",
+                cap.reason.as_deref().unwrap_or("unknown reason"),
+                configured
+            ),
+            remediation: Some(
+                "install layerfs >= 2.0.1 and satisfy host mount prerequisites, or switch defaultWorkspaceBackend back to git-worktree"
+                    .to_owned(),
+            ),
+            details: Some(details),
+        }
+    } else {
+        DoctorCheck {
+            id: "layerfs_backend".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "layerfs not enabled (optional; {} — git-worktree backend active)",
+                cap.reason.as_deref().unwrap_or("not installed")
+            ),
+            remediation: None,
+            details: Some(details),
         }
     }
 }

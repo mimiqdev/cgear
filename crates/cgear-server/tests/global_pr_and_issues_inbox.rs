@@ -327,6 +327,7 @@ async fn create_thread(orchestrator: &Orchestrator, project_id: &str, thread_id:
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })

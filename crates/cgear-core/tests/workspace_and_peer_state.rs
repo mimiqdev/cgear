@@ -225,6 +225,7 @@ impl WorkspaceBackend for MockWorkspaceBackend {
             branch: Some(format!("mmq/{thread_id}")),
             base_commit: Some("abc1234".to_owned()),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 
@@ -246,6 +247,7 @@ impl WorkspaceBackend for MockWorkspaceBackend {
             branch: Some("main".to_owned()),
             base_commit: Some("abc1234".to_owned()),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 }
@@ -384,6 +386,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -443,6 +446,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             interaction_mode: InteractionMode::Default,
             client_request_id: Some("req_wt_1".to_owned()),
             isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
@@ -500,6 +504,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -707,6 +712,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -811,6 +817,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
                 link_origin: None,
                 output_schema: None,
@@ -881,6 +888,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
                 target_project_id: None,
                 target_thread_id: None,
@@ -938,6 +946,7 @@ async fn thread_handoff_state_machine_and_handback() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1129,6 +1138,7 @@ async fn thread_handoff_state_machine_and_handback() {
         branch: Some("handoff/thr_ho".to_owned()),
         base_commit: None,
         repositories: Vec::new(),
+        layerfs: None,
     };
     let adopted = target
         .adopt_handoff(payload.clone(), Some(adopted_ws.clone()))
@@ -1343,6 +1353,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
             worktree_pull_request: None,
             worktree_repositories: (0..count).map(|i| format!("packages/{i}")).collect(),
             workspace_mode: Some(mode),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         };
@@ -1380,6 +1391,7 @@ async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() 
         }),
         worktree_repositories: Vec::new(),
         workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     };

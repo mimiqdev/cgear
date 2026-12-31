@@ -178,6 +178,7 @@ async fn create_thread_in_project(
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(workspace_mode),
+            workspace_backend: None,
             link_origin,
             output_schema: None,
         })

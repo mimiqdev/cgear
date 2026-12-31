@@ -237,6 +237,7 @@ async fn setup_project_and_thread(
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1031,6 +1032,7 @@ async fn fork_merge_back_appends_structured_system_note() {
             up_to_run_id: None,
             title: Some("Investigation Fork".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -1197,6 +1199,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -1370,6 +1373,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -1458,6 +1462,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -1548,6 +1553,7 @@ async fn thread_merge_fork_source_point_slices_and_rejects_invalid() {
             up_to_run_id: None,
             title: Some("Sliceable Fork".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -2031,6 +2037,7 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
             up_to_run_id: None,
             title: Some("Out-of-order Fork".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -2864,6 +2871,7 @@ async fn idle_compaction_skips_snoozed_settled_and_active_delegated_child_thread
                     worktree_pull_request: None,
                     worktree_repositories: Vec::new(),
                     workspace_mode: None,
+                    workspace_backend: None,
                     link_origin: None,
                     output_schema: None,
                 })

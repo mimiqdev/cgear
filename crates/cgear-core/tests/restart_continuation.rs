@@ -76,6 +76,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1459,6 +1460,7 @@ async fn setup_topic_worker_for_restart(
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: DelegatedWakePolicy::OnComplete,
                 target_project_id: None,
                 target_thread_id: None,

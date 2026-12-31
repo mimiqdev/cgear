@@ -178,6 +178,7 @@ async fn spawn_worker(
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(target_project_id.clone()),
             target_thread_id: None,
@@ -931,6 +932,7 @@ async fn summary_interrupted_after_ack_reconnect_attention_and_project_delete_cl
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1065,6 +1067,7 @@ async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_qu
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(proj.clone()),
             target_thread_id: None,

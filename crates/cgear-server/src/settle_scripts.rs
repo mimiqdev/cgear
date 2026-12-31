@@ -6,11 +6,11 @@ use std::{
 };
 
 use anyhow::Result;
-use cgear_contracts::{SettlementOverride, ThreadId, WorkspaceBinding};
+use cgear_contracts::{SettlementOverride, ThreadId, WorkspaceBackend, WorkspaceBinding};
 use cgear_core::{
     Database, ProjectionStore, SettingsStore, orchestrator::check_handoff_mutation_lock,
 };
-use cgear_workspace::{PtyEvent, PtyManager, pty::PtyLocation, worktree::validate_script_worktree};
+use cgear_workspace::{PtyEvent, PtyManager, WorkspaceBackendRouter, pty::PtyLocation};
 use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -20,7 +20,7 @@ use crate::workspace_api::project_scripts::resolve_project_script_roles;
 pub(crate) struct SettlementScripts {
     db: Arc<Mutex<Database>>,
     terminals: Arc<PtyManager>,
-    root: PathBuf,
+    workspace_router: Arc<WorkspaceBackendRouter>,
     workspace_gates: crate::workspace_api::WorkspaceGates,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
@@ -133,13 +133,13 @@ impl SettlementScripts {
     pub(crate) fn new(
         db: Arc<Mutex<Database>>,
         terminals: Arc<PtyManager>,
-        root: PathBuf,
+        workspace_router: Arc<WorkspaceBackendRouter>,
         workspace_gates: crate::workspace_api::WorkspaceGates,
     ) -> Self {
         Self {
             db,
             terminals,
-            root,
+            workspace_router,
             workspace_gates,
             serial: Default::default(),
         }
@@ -231,7 +231,8 @@ impl SettlementScripts {
             }
         };
         let _permit = self.workspace_gates.script_launch(&plan.owner);
-        validate_script_worktree(&self.root, &plan.project, &plan.owner, &plan.workspace)?;
+        self.workspace_router
+            .validate_managed_workspace(&plan.project, &plan.owner, &plan.workspace)?;
         let location = PtyLocation {
             project_root: plan.project.clone(),
             cwd: plan.workspace.root_path.clone().into(),

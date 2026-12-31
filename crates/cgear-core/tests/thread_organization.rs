@@ -84,6 +84,7 @@ async fn setup_thread(orch: &Orchestrator, title: &str) -> (ProjectId, ThreadId)
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -494,6 +495,7 @@ async fn group_set_enforces_expected_group_id_and_forks_inherit_group() {
             up_to_run_id: None,
             title: Some("Forked".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -672,6 +674,7 @@ async fn shell_snapshot_hydrates_thread_pull_requests_isolated_per_thread() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })

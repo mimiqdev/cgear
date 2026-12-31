@@ -439,6 +439,7 @@ async fn setup_test_env(can_resume: bool) -> (
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -684,6 +685,7 @@ async fn mcp_server_update_enforces_permissions_and_validation() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: Some(WorkspaceMode::Shared),
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -737,6 +739,7 @@ async fn mcp_server_update_enforces_permissions_and_validation() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: Some(WorkspaceMode::Shared),
+        workspace_backend: None,
         link_origin: Some(LinkOrigin {
             source_environment_id: EnvironmentId::new("env-peer-1"),
             link_id: PeerLinkId::new("peer-1"),

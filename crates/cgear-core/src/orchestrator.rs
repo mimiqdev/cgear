@@ -2079,7 +2079,7 @@ impl Orchestrator {
         // under the global command lock. Recheck the receipt and project afterwards.
         let pr_base = if let OrchestrationCommand::ThreadCreate {
             command_id, project_id: Some(project_id), thread_id, worktree_pull_request: Some(selection),
-            workspace_mode: Some(WorkspaceMode::Worktree), worktree_base_ref: None,
+            workspace_mode: Some(WorkspaceMode::Worktree), workspace_backend, worktree_base_ref: None,
             worktree_repositories, worktree_branch: None | Some(WorktreeBranch::New { .. }), ..
         } = &command && worktree_repositories.is_empty() {
             if let Some(existing) = self.with_read_connection(|conn| {
@@ -2095,7 +2095,10 @@ impl Orchestrator {
                 self.workspace_backend(), self.get_project_shell(project_id)?, self.get_thread_shell(thread_id)?,
             ) {
                 let root = project.workspace_root;
-                let result = backend.fetch_pull_request_base(&root, selection).await;
+                let requested_backend = self.resolve_requested_workspace_backend(*workspace_backend);
+                let result = backend
+                    .fetch_pull_request_base_for(requested_backend, &root, selection)
+                    .await;
                 Some((root, result))
             } else {
                 None
@@ -2416,6 +2419,19 @@ impl Orchestrator {
         Ok(outcome.receipt)
     }
 
+    fn resolve_requested_workspace_backend(
+        &self,
+        explicit: Option<WorkspaceBackendKind>,
+    ) -> WorkspaceBackendKind {
+        if let Some(kind) = explicit {
+            return kind;
+        }
+        self.with_read_connection(|conn| {
+            Ok(SettingsStore::get_server_settings(conn)?.default_workspace_backend)
+        })
+        .unwrap_or(WorkspaceBackendKind::GitWorktree)
+    }
+
     async fn prepare_workspace_if_needed(
         &self,
         command: &OrchestrationCommand,
@@ -2427,6 +2443,20 @@ impl Orchestrator {
         let Some(backend) = self.workspace_backend() else {
             return Ok(None);
         };
+
+        let explicit_backend = match command {
+            OrchestrationCommand::ThreadCreate {
+                workspace_backend, ..
+            }
+            | OrchestrationCommand::ThreadFork {
+                workspace_backend, ..
+            }
+            | OrchestrationCommand::DelegatedTaskCreate {
+                workspace_backend, ..
+            } => *workspace_backend,
+            _ => None,
+        };
+        let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
 
         let target = match command {
             OrchestrationCommand::ThreadCreate {
@@ -2668,7 +2698,7 @@ impl Orchestrator {
             OrchestrationCommand::ThreadCreate { worktree_branch: Some(WorktreeBranch::New { name }), .. } => Some(name.as_str()),
             _ => None,
         };
-        let created_fresh = backend.worktree_path_exists(&target_thread_id) == Some(false);
+        let created_fresh = backend.worktree_path_exists_for(requested_backend, &target_thread_id) == Some(false);
         let prepared = match command {
             OrchestrationCommand::ThreadCreate {
                 worktree_branch: Some(WorktreeBranch::Existing { name, head_sha }),
@@ -2677,7 +2707,15 @@ impl Orchestrator {
                 if base_ref.is_some() || worktree_pull_request.is_some() || !worktree_repositories.is_empty() {
                     return Err((target_thread_id.to_string(), "An existing branch requires a single checkout with no separate base or pull request".to_owned()));
                 }
-                backend.checkout_existing_branch(&repo_root, &target_thread_id, name, head_sha).await
+                backend
+                    .checkout_existing_branch_for(
+                        requested_backend,
+                        &repo_root,
+                        &target_thread_id,
+                        name,
+                        head_sha,
+                    )
+                    .await
             }
             OrchestrationCommand::ThreadCreate { worktree_repositories, .. }
                 if !worktree_repositories.is_empty() =>
@@ -2685,10 +2723,28 @@ impl Orchestrator {
                 if worktree_repositories.len() > 128 {
                     return Err((target_thread_id.to_string(), "select at most 128 repositories".to_owned()));
                 }
-                backend.prepare_task_folder(&repo_root, &target_thread_id, base_ref, new_branch, worktree_repositories)
+                backend
+                    .prepare_task_folder_for(
+                        requested_backend,
+                        &repo_root,
+                        &target_thread_id,
+                        base_ref,
+                        new_branch,
+                        worktree_repositories,
+                    )
                     .await
             }
-            _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref, new_branch).await,
+            _ => {
+                backend
+                    .prepare_worktree_for(
+                        requested_backend,
+                        &repo_root,
+                        &target_thread_id,
+                        base_ref,
+                        new_branch,
+                    )
+                    .await
+            }
         };
         match prepared {
             Ok(binding) if matches!(command,
@@ -4130,6 +4186,7 @@ impl Orchestrator {
             interaction_mode: input.interaction_mode,
             client_request_id: input.client_request_id,
             isolation: None,
+            workspace_backend: None,
             wake_policy: input.wake_policy,
             target_project_id: None,
             target_thread_id: None,
@@ -8364,6 +8421,7 @@ fn build_command(
             worktree_pull_request,
             worktree_repositories,
             workspace_mode,
+            workspace_backend: _,
             link_origin,
             output_schema,
         } => {
@@ -8440,6 +8498,7 @@ fn build_command(
                         branch: None,
                         base_commit: None,
                         repositories: Vec::new(),
+                        layerfs: None,
                     })
                 })
             } else {
@@ -8638,6 +8697,7 @@ fn build_command(
             up_to_run_id,
             title,
             workspace_mode,
+            workspace_backend: _,
             side_chat,
         } => {
             let Some(source) = ProjectionStore::get_thread_shell(tx, &source_thread_id)? else {
@@ -12412,6 +12472,7 @@ fn build_command(
             interaction_mode,
             client_request_id,
             isolation,
+            workspace_backend: _,
             wake_policy,
             target_project_id,
             target_thread_id,
@@ -12928,6 +12989,7 @@ fn build_command(
                     branch: None,
                     base_commit: None,
                     repositories: Vec::new(),
+                    layerfs: None,
                 }),
                 None => {
                     if topic_for_lead.is_some() {
@@ -12938,6 +13000,7 @@ fn build_command(
                             branch: None,
                             base_commit: None,
                             repositories: Vec::new(),
+                            layerfs: None,
                         })
                     } else {
                         parent_thread.workspace.clone()

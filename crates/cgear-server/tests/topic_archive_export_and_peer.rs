@@ -238,6 +238,7 @@ async fn topic_archive_cascade_skips_running_workers_and_restores_only_cascaded_
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: Some(WorkspaceMode::Shared),
+                workspace_backend: None,
                 wake_policy: DelegatedWakePolicy::Silent,
                 target_project_id: Some(proj.clone()),
                 target_thread_id: None,

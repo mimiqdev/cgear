@@ -435,6 +435,14 @@ fn headless_serve_starts_without_display_and_responds_to_doctor_and_status() {
     assert_eq!(doctor_json["runtime"]["headless"], true);
     assert_eq!(doctor_json["summary"]["warnings"], 0);
     assert_eq!(doctor_json["summary"]["failures"], 0);
+    let layerfs_check = doctor_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "layerfs_backend")
+        .expect("layerfs_backend check present");
+    assert_eq!(layerfs_check["status"], "ok");
+    assert_eq!(layerfs_check["details"]["optional"], true);
 
     let exit = guard.terminate_gracefully(Duration::from_secs(5));
     assert!(

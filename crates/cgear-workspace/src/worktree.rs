@@ -209,6 +209,7 @@ impl GitWorktreeBackend {
             branch: Some(branch),
             base_commit: Some(expected),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 }
@@ -649,6 +650,39 @@ impl WorkspaceBackend for GitWorktreeBackend {
         WorkspaceBackendKind::GitWorktree
     }
 
+    fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceBackendError> {
+        if binding.backend != WorkspaceBackendKind::GitWorktree {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend: binding.backend,
+                reason: format!("workspace backend {:?} is not handled by GitWorktreeBackend", binding.backend),
+            });
+        }
+        if binding.mode == WorkspaceMode::Worktree && !Path::new(&binding.root_path).is_dir() {
+            return Err(WorkspaceBackendError::MountUnavailable {
+                path: binding.root_path.clone(),
+                reason: "worktree directory does not exist".to_owned(),
+                remediation: Some("restore the worktree directory or recreate the thread".to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_managed_workspace(
+        &self,
+        project_root: &Path,
+        thread_id: &ThreadId,
+        binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        if binding.backend != WorkspaceBackendKind::GitWorktree {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend: binding.backend,
+                reason: format!("workspace backend {:?} is not handled by GitWorktreeBackend", binding.backend),
+            });
+        }
+        validate_script_worktree(&self.worktrees_root, project_root, thread_id, binding)
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))
+    }
+
     async fn fetch_pull_request_base(
         &self,
         repo_root: &str,
@@ -826,6 +860,7 @@ impl GitWorktreeBackend {
                     branch: Some(branch),
                     base_commit: existing.head_commit,
                     repositories: Vec::new(),
+                    layerfs: None,
                 });
             }
             return Err(WorkspaceBackendError::CommandFailed(format!(
@@ -891,6 +926,7 @@ impl GitWorktreeBackend {
             branch: Some(branch),
             base_commit: Some(base_commit),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 
@@ -997,6 +1033,7 @@ fn inspect_workspace_blocking(path: &str) -> Result<WorkspaceBinding, WorkspaceB
         branch,
         base_commit: head_commit,
         repositories: Vec::new(),
+        layerfs: None,
     })
 }
 

@@ -1791,6 +1791,7 @@ async fn thread_item_endpoint_hydrates_truncated_tool_call_with_auth_and_thread_
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 link_origin: None,
                 output_schema: None,
             })

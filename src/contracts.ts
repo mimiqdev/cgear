@@ -168,6 +168,29 @@ export interface TaskFolderInspection {
   checkouts: TaskCheckoutInspection[];
 }
 
+export interface LayerfsBindingMeta {
+  store: string;
+  project: string;
+  branch: string;
+  workspaceHandle: string;
+  mountId?: string;
+  baseLayerfsCommit?: string;
+  lastCommitId?: string;
+}
+
+export interface LayerfsCapability {
+  available: boolean;
+  version?: string;
+  mountRoute?: string;
+  binaryPath?: string;
+  reason?: string;
+}
+
+export interface WorkspaceBackendCapabilities {
+  gitWorktree: boolean;
+  layerfs: LayerfsCapability;
+}
+
 export interface WorkspaceBinding {
   mode: WorkspaceMode;
   backend: WorkspaceBackendKind;
@@ -175,6 +198,7 @@ export interface WorkspaceBinding {
   branch?: string;
   baseCommit?: string;
   repositories?: string[];
+  layerfs?: LayerfsBindingMeta;
 }
 
 export type GitChangeStatus =
@@ -2101,6 +2125,7 @@ export type OrchestrationCommand =
       worktreePullRequest?: WorktreePullRequest;
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
+      workspaceBackend?: WorkspaceBackendKind;
       linkOrigin?: LinkOrigin;
       outputSchema?: unknown;
     }
@@ -2122,6 +2147,7 @@ export type OrchestrationCommand =
       upToRunId?: RunId;
       title?: string;
       workspaceMode?: WorkspaceMode;
+      workspaceBackend?: WorkspaceBackendKind;
       sideChat?: boolean;
     }
   | {
@@ -2309,6 +2335,7 @@ export type OrchestrationCommand =
       interactionMode: InteractionMode;
       clientRequestId?: string;
       isolation?: WorkspaceMode;
+      workspaceBackend?: WorkspaceBackendKind;
       wakePolicy?: DelegatedWakePolicy;
       targetProjectId?: ProjectId;
       targetThreadId?: ThreadId;
@@ -2934,6 +2961,7 @@ export interface ServerUpdateResponse {
 export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
+  defaultWorkspaceBackend?: WorkspaceBackendKind;
   autoTitleEnabled: boolean;
   keepAwakeWhileAgentsWork: boolean;
   continueThreadsAfterServerUpdate: boolean;
@@ -2943,6 +2971,8 @@ export interface ServerSettings {
   codexBin: string | null;
   agyBin: string | null;
   agyGeminiDir: string | null;
+  layerfsBin?: string | null;
+  layerfsRoot?: string | null;
   customInstructions: string | null;
   autoCompactThresholdTokens?: number | null;
   autoCompactIdleMinutes?: number | null;

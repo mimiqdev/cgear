@@ -3288,6 +3288,7 @@ impl OrchestratorMcpService {
             interaction_mode,
             client_request_id,
             isolation,
+            workspace_backend: None,
             wake_policy,
             target_project_id,
             target_thread_id,
@@ -3511,6 +3512,7 @@ impl OrchestratorMcpService {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: isolation,
+            workspace_backend: None,
             link_origin: Some(link_origin),
             output_schema: None,
         };
@@ -6815,6 +6817,7 @@ mod tests {
                 up_to_run_id: None,
                 title: Some("Side chat".to_owned()),
                 workspace_mode: None,
+                workspace_backend: None,
                 side_chat: true,
             })
             .await
@@ -6859,6 +6862,7 @@ mod tests {
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
                 target_project_id: Some(project_id.clone()),
                 target_thread_id: None,
@@ -6888,6 +6892,7 @@ mod tests {
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
                 target_project_id: Some(project_id.clone()),
                 target_thread_id: None,
@@ -7017,6 +7022,7 @@ mod tests {
                     worktree_pull_request: None,
                     worktree_repositories: Vec::new(),
                     workspace_mode: None,
+                    workspace_backend: None,
                     link_origin: None,
                     output_schema: None,
                 },
@@ -7045,6 +7051,7 @@ mod tests {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })

@@ -698,6 +698,7 @@ async fn topic_lead_relaxed_tools_issue_preview_scheduler_file_inspection_and_is
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(bound_proj.clone()),
             target_thread_id: None,

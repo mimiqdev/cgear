@@ -259,39 +259,49 @@ fn resolve_thread_raw_file_access(
     thread_id: &ThreadId,
     allow_unbound_lead_raster: bool,
 ) -> Result<RawFileAccess, ApiError> {
-    let db = state
-        .orchestrator
-        .db()
-        .lock()
-        .expect("database mutex poisoned");
-    let conn = db.connection();
-    let thread = ProjectionStore::get_thread_shell(conn, thread_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-    let effective_project = ProjectionStore::resolve_effective_project(conn, &thread)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some(project) = effective_project else {
-        if allow_unbound_lead_raster {
-            return Ok(RawFileAccess::UnboundLeadRasterOnly);
-        }
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "topic_no_bound_project",
-            "Topic has no bound project. Bind a project first.",
-            false,
-        ));
+    let (workspace, fallback_root) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let thread = ProjectionStore::get_thread_shell(conn, thread_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
+        let effective_project = ProjectionStore::resolve_effective_project(conn, &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let Some(project) = effective_project else {
+            if allow_unbound_lead_raster {
+                return Ok(RawFileAccess::UnboundLeadRasterOnly);
+            }
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "topic_no_bound_project",
+                "Topic has no bound project. Bind a project first.",
+                false,
+            ));
+        };
+        (thread.workspace, project.workspace_root)
     };
-    if let Some(root) = thread
-        .workspace
-        .as_ref()
-        .map(|ws| ws.root_path.trim())
-        .filter(|root| !root.is_empty())
-    {
-        return Ok(RawFileAccess::Workspace {
-            root: root.to_owned(),
-        });
+    if let Some(ws) = workspace.as_ref() {
+        let root = ws.root_path.trim();
+        if !root.is_empty() {
+            if ws.mode != cgear_contracts::WorkspaceMode::Shared
+                || ws.backend != cgear_contracts::WorkspaceBackendKind::GitWorktree
+            {
+                use cgear_contracts::WorkspaceBackend as _;
+                state
+                    .workspace_router
+                    .ensure_ready(ws)
+                    .map_err(map_workspace_backend_err)?;
+            }
+            return Ok(RawFileAccess::Workspace {
+                root: root.to_owned(),
+            });
+        }
     }
-    let root = project.workspace_root.trim();
+    let root = fallback_root.trim();
     if root.is_empty() {
         return Err(ApiError::bad_request(format!(
             "Thread {thread_id} has no configured workspace root."
@@ -300,6 +310,44 @@ fn resolve_thread_raw_file_access(
     Ok(RawFileAccess::Workspace {
         root: root.to_owned(),
     })
+}
+
+fn map_workspace_backend_err(err: cgear_contracts::WorkspaceBackendError) -> ApiError {
+    let status = match &err {
+        cgear_contracts::WorkspaceBackendError::MountUnavailable { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        cgear_contracts::WorkspaceBackendError::Unavailable { .. }
+        | cgear_contracts::WorkspaceBackendError::Unsupported { .. } => StatusCode::CONFLICT,
+        cgear_contracts::WorkspaceBackendError::NotARepository(_) => StatusCode::BAD_REQUEST,
+        cgear_contracts::WorkspaceBackendError::Io(_)
+        | cgear_contracts::WorkspaceBackendError::CommandFailed(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    ApiError::new(status, err.code(), err.to_string(), status.is_server_error())
+}
+
+pub(crate) async fn get_workspace_backends(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<cgear_contracts::WorkspaceBackendCapabilities> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let layerfs_bin = {
+        let db = state.db();
+        cgear_core::SettingsStore::get_server_settings(db.connection())
+            .ok()
+            .and_then(|s| s.layerfs_bin)
+    };
+    let layerfs = tokio::task::spawn_blocking(move || {
+        cgear_workspace::probe_layerfs_capability(layerfs_bin.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(cgear_contracts::WorkspaceBackendCapabilities {
+        git_worktree: true,
+        layerfs,
+    }))
 }
 
 /// Resolves the authoritative workspace root for `thread_id`.
@@ -3285,6 +3333,25 @@ pub(crate) async fn post_review_fast_forward(
             .ok_or_else(|| ApiError::not_found("Project not found."))?
     };
     let binding = thread.workspace.ok_or_else(|| ApiError::bad_request("Missing review checkout."))?;
+    {
+        use cgear_contracts::WorkspaceBackend as _;
+        state
+            .workspace_router
+            .validate_managed_workspace(
+                std::path::Path::new(&project.workspace_root),
+                &tid,
+                &binding,
+            )
+            .map_err(map_workspace_backend_err)?;
+    }
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::GitWorktree {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("review fast-forward is not implemented for {:?} yet", binding.backend),
+            false,
+        ));
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         cgear_workspace::worktree::fast_forward_review(
@@ -3664,6 +3731,17 @@ fn inspect_task_folder(state: &AppState, tid: &ThreadId) -> ApiResult<cgear_cont
             .map_err(|err| ApiError::internal(err.to_string()))?;
         (binding, project.workspace_root, roots, busy, fenced)
     };
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::GitWorktree {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!(
+                "task folder inspection is not implemented for {:?} yet",
+                binding.backend
+            ),
+            false,
+        ));
+    }
     let mut report = cgear_workspace::GitWorktreeBackend::new(&state.worktrees_root)
         .inspect_task_folder(std::path::Path::new(&project), tid, &binding)
         .map_err(|_| ApiError::new(StatusCode::CONFLICT, "task_folder_unverified",

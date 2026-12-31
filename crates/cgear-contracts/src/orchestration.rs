@@ -12,7 +12,7 @@ use crate::ids::{
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
 use crate::permissions::{InteractionMode, RuntimeMode};
 use crate::provider::ModelSelection;
-use crate::workspace::{CheckpointRecord, WorkspaceBinding, WorkspaceMode};
+use crate::workspace::{CheckpointRecord, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1989,6 +1989,8 @@ pub enum OrchestrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_mode: Option<WorkspaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_backend: Option<WorkspaceBackendKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         link_origin: Option<LinkOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_schema: Option<Value>,
@@ -2019,6 +2021,8 @@ pub enum OrchestrationCommand {
         title: Option<String>,
         #[serde(default)]
         workspace_mode: Option<WorkspaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_backend: Option<WorkspaceBackendKind>,
         #[serde(default)]
         side_chat: bool,
     },
@@ -2256,6 +2260,8 @@ pub enum OrchestrationCommand {
         client_request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         isolation: Option<WorkspaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_backend: Option<WorkspaceBackendKind>,
         #[serde(default)]
         wake_policy: DelegatedWakePolicy,
         #[serde(default, skip_serializing_if = "Option::is_none")]

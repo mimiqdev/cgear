@@ -24,7 +24,7 @@ use cgear_contracts::{
 use cgear_core::{
     AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
 };
-use cgear_workspace::{GitWorktreeBackend, PtyEvent, PtyManager};
+use cgear_workspace::{GitWorktreeBackend, PtyEvent, PtyManager, WorkspaceBackendRouter};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -79,6 +79,7 @@ pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub(crate) settlement_scripts: crate::settle_scripts::SettlementScripts,
     pub worktrees_root: PathBuf,
+    pub workspace_router: Arc<WorkspaceBackendRouter>,
     pub db_path: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
@@ -128,8 +129,9 @@ impl AppState {
         worktrees_root: PathBuf,
     ) -> Self {
         let worktree_backend = Arc::new(GitWorktreeBackend::new(&worktrees_root));
-        orchestrator.set_workspace_backend(worktree_backend.clone());
-        registry.set_workspace_backend(worktree_backend);
+        let workspace_router = Arc::new(WorkspaceBackendRouter::new(worktree_backend));
+        orchestrator.set_workspace_backend(workspace_router.clone());
+        registry.set_workspace_backend(workspace_router.clone());
 
         let checkpoint_engine = Arc::new(WorkspaceCheckpointEngine::new());
         orchestrator.set_checkpoint_engine(checkpoint_engine.clone());
@@ -153,7 +155,7 @@ impl AppState {
         );
         let workspace_gates = crate::workspace_api::WorkspaceGates::default();
         let setup = crate::worktree_setup::SetupRunner::new(
-            orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(),
+            orchestrator.db().clone(), pty_manager.clone(), workspace_router.clone(),
             workspace_gates.clone(), orchestrator.config().host_max_runtime_mode,
         );
         if let Err(error) = setup.recover() {
@@ -161,7 +163,7 @@ impl AppState {
         }
         orchestrator.set_worktree_setup(Arc::new(setup));
         let settlement_scripts = crate::settle_scripts::SettlementScripts::new(
-            orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(), workspace_gates.clone(),
+            orchestrator.db().clone(), pty_manager.clone(), workspace_router.clone(), workspace_gates.clone(),
         );
         let terminals = pty_manager.clone();
         let scripts = settlement_scripts.clone();
@@ -218,6 +220,7 @@ impl AppState {
             pty_manager,
             settlement_scripts,
             worktrees_root,
+            workspace_router,
             db_path,
             state_dir,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
@@ -1379,6 +1382,7 @@ async fn post_thread_fork(
                 up_to_run_id: request.up_to_run_id,
                 title: request.title,
                 workspace_mode: request.workspace_mode,
+                workspace_backend: None,
                 side_chat: false,
             },
             session.max_runtime_mode,
@@ -2807,6 +2811,10 @@ fn build_inner_router(state: AppState) -> Router {
             post(workspace_api::post_clone_project),
         )
         .route("/api/fs/browse", get(workspace_api::get_fs_browse))
+        .route(
+            "/api/workspace/backends",
+            get(workspace_api::get_workspace_backends),
+        )
         .route("/api/threads/search", get(workspace_api::get_thread_search))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/threads/{thread_id}/compact", post(post_compact_thread))
