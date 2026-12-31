@@ -1,7 +1,7 @@
 // Pure CSS color literal parsing and inline backtick-code scanning helpers.
 
 const MAX_COLOR_LITERAL_LENGTH = 64;
-const HEX_COLOR_PATTERN = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const HEX_COLOR_PATTERN = /^#([0-9a-f]{6}|[0-9a-f]{8})$/i;
 const FUNC_COLOR_PATTERN = /^(rgba?|hsla?)\(([^()]*)\)$/i;
 const UNSIGNED_NUMBER_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const SIGNED_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
@@ -22,20 +22,6 @@ function parseHexColor(raw: string): string | null {
   const match = HEX_COLOR_PATTERN.exec(raw);
   if (match === null) return null;
   const digits = match[1]!.toLowerCase();
-  if (digits.length === 3) {
-    const r = digits[0]!;
-    const g = digits[1]!;
-    const b = digits[2]!;
-    return `#${r}${r}${g}${g}${b}${b}`;
-  }
-  if (digits.length === 4) {
-    const r = digits[0]!;
-    const g = digits[1]!;
-    const b = digits[2]!;
-    const a = digits[3]!;
-    const expanded = `${r}${r}${g}${g}${b}${b}`;
-    return a === "f" ? `#${expanded}` : `#${expanded}${a}${a}`;
-  }
   if (digits.length === 6) {
     return `#${digits}`;
   }
@@ -144,9 +130,11 @@ function splitFunctionalArgs(body: string): { channels: string[]; alpha: string 
 }
 
 /**
- * Strictly parses a CSS color literal (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`,
+ * Strictly parses a CSS color literal (`#RRGGBB`, `#RRGGBBAA`,
  * `rgb()`, `rgba()`, `hsl()`, `hsla()`) and normalizes it to `#rrggbb` or
  * `#rrggbbaa` for consistent rendering across NSH Web and native targets.
+ * Rejects 3/4-digit hex literals so issue/PR references like `#236` or `#1024`
+ * never render false swatches.
  * Returns `null` for invalid or out-of-range inputs.
  */
 export function parseCssColorLiteral(raw: string): string | null {

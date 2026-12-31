@@ -179,11 +179,11 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
     "",
     "CJK: #E4D7F5 测试一下我发消息，颜色：#ABCDEF、#123456FF。",
     "",
-    "Links [#FEEDAC](https://example.com/#FEEDAC) and https://example.com/page#DEADBE stay plain, while `#fff` and #fff differ.",
+    "Links [#FEEDAC](https://example.com/#FEEDAC) and https://example.com/page#DEADBE stay plain, while `#fff`, `#236`, `#418`, `#f0a8`, and #fff also stay plain.",
     "",
     "- Bullet `hsl(220, 80%, 50%)` and `not-a-color`",
     "",
-    "> Quote `#fff`",
+    "> Quote `#236` and `#fff` and `#f0a8`",
     "",
     "| Token | Color |",
     "| --- | --- |",
@@ -209,16 +209,14 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
     { color: "#e4d7f5", raw: "#E4D7F5" },
     { color: "#abcdef", raw: "#ABCDEF" },
     { color: "#123456", raw: "#123456FF" },
-    { color: "#ffffff", raw: "#fff" },
     { color: "#195ee6", raw: "hsl(220, 80%, 50%)" },
-    { color: "#ffffff", raw: "#fff" },
     { color: "#143bc780", raw: "#143BC780" },
   ]);
 
   // Idempotent if called twice: returns the exact same doc reference.
   const secondPass = injectInlineColorSwatches(withSwatches);
   expect(secondPass).toBe(withSwatches);
-  expect(collectCustomSwatches(secondPass)).toHaveLength(12);
+  expect(collectCustomSwatches(secondPass)).toHaveLength(10);
 
   // Fenced code blocks are never touched.
   const codeBlock = withSwatches.blocks.find((block) => block.type === "codeBlock");
@@ -228,7 +226,7 @@ test("injectInlineColorSwatches inserts swatches after inline color code spans a
 
 test("injectInlineColorSwatches returns the original doc reference when no colors are present", () => {
   const doc = TextView.parse(
-    "Plain text #414, #fff, #1234, foo#E4D7F5, #E4D7F5FF00, https://example.com/#E4D7F5, and `src/ui/Sidebar.tsx`.",
+    "Plain text #414, #fff, #1234, `#236`, `#418`, `#fff`, `#f0a8`, foo#E4D7F5, #E4D7F5FF00, https://example.com/#E4D7F5, and `src/ui/Sidebar.tsx`.",
   );
   expect(injectInlineColorSwatches(doc)).toBe(doc);
 });
