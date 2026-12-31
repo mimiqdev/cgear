@@ -199,10 +199,6 @@ export default function ApprovalCardFixture() {
     environments: { set(value: unknown[]): void };
     initialized: { set(value: boolean): void };
   };
-  const internals = store as unknown as {
-    threadDetails: Map<ThreadId, ThreadDetail>;
-    detailsRevision: { update(next: (revision: number) => number): void };
-  };
   const saved = {
     environmentId: ENV_ID,
     displayName: "Local Host",
@@ -298,7 +294,7 @@ export default function ApprovalCardFixture() {
   };
 
   const setDetails = (leadTasks: DelegatedTaskRecord[], workerRequests: RuntimeRequest[]) => {
-    internals.threadDetails.set(LEAD_ID, {
+    store.setThreadDetail(LEAD_ID, {
       thread: LEAD_THREAD,
       runs: [],
       items: [],
@@ -307,7 +303,7 @@ export default function ApprovalCardFixture() {
       checkpoints: [],
       seq: 1,
     });
-    internals.threadDetails.set(WORKER_ID, {
+    store.setThreadDetail(WORKER_ID, {
       thread: WORKER_THREAD,
       runs: [],
       items: [],
@@ -316,7 +312,6 @@ export default function ApprovalCardFixture() {
       checkpoints: [],
       seq: 1,
     });
-    internals.detailsRevision.update((r) => r + 1);
   };
 
   const attentionView = (): AttentionView | null => {

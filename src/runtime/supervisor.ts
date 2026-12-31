@@ -1095,7 +1095,7 @@ export class EnvironmentSupervisor {
         if (isCurrent()) this.store.commandOutputs.apply(frame);
       },
       onThreadMessage: (threadId, message) => {
-        if (isCurrent()) this.store.applyThreadMessage(threadId, message);
+        if (isCurrent()) this.store.enqueueThreadMessage(threadId, message);
       },
       onCommandResult: (requestId, receipt) => {
         if (isCurrent()) this.settleCommand(requestId, receipt);

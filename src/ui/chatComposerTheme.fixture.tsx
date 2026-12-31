@@ -211,11 +211,6 @@ function ChatComposerThemeFixture() {
   const citationRequest = signal<CitationInsertRequest | null>(null);
   let citationNonce = 0;
 
-  const storeInternals = store as unknown as {
-    threadDetails: Map<ThreadId, ThreadDetail>;
-    detailsRevision: { update: (fn: (r: number) => number) => void };
-  };
-
   store.projects.set([PROJECT]);
   store.providers.set([PROVIDER]);
   store.topics.set([]);
@@ -227,8 +222,7 @@ function ChatComposerThemeFixture() {
     const activeId = empty ? EMPTY_RUNNING_THREAD_ID : THREAD_ID;
     const thread = makeThread(running, activeId);
     store.threads.set([thread]);
-    storeInternals.threadDetails.set(activeId, makeDetail(running, activeId));
-    storeInternals.detailsRevision.update((r) => r + 1);
+    store.setThreadDetail(activeId, makeDetail(running, activeId));
     store.activeThreadId.set(activeId);
     registry.selectEnvironmentProjectThread(ENV_ID, PROJECT_ID, activeId);
   };

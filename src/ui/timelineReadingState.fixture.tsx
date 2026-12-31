@@ -120,13 +120,10 @@ function Fixture() {
   const select = (threadId: ThreadId) => internal.activeThreadId.set(threadId);
   const appendToA = () => {
     const detail = store.threadDetails.get("a" as ThreadId)!;
-    store.threadDetails.set("a" as ThreadId, {
+    store.setThreadDetail("a" as ThreadId, {
       ...detail,
       items: [...detail.items, message("a" as ThreadId, "fresh")],
     });
-    (store as unknown as {
-      detailsRevision: { update: (next: (revision: number) => number) => void };
-    }).detailsRevision.update((revision) => revision + 1);
   };
 
   const Control = (props: { id: string; onPress: () => void }) => (

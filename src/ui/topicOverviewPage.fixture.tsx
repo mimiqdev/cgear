@@ -335,11 +335,7 @@ export default function TopicOverviewPageFixture() {
       workspaceNotes: [],
       latestReviewSummary: null,
     } as never);
-    (
-      store as unknown as {
-        detailsRevision: { update: (fn: (revision: number) => number) => void };
-      }
-    ).detailsRevision.update((revision) => revision + 1);
+    store.setThreadDetail(LEAD_ID, store.threadDetails.get(LEAD_ID) ?? null);
     // Force reactive bump on threads list so computed dependencies re-read threadDetails.
     store.threads.set([
       lead,

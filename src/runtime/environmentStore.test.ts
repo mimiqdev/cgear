@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { Storage } from "nsh";
+import { computed, Storage } from "nsh";
 
 import type {
   EnvironmentDescriptor,
@@ -1188,4 +1188,193 @@ test("itemUpserted appends missing promoted user message on truncated snapshot a
     "asst-a2",
     "user-b",
   ]);
+});
+
+test("per-thread detail signals isolate textDelta from unrelated threads and lifecycle observers", () => {
+  const store = new EnvironmentStore("env-1");
+  const tA = makeThread("tA");
+  const tB = makeThread("tB");
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [tA, tB] });
+  store.applyThreadMessage("tA", { type: "snapshot", seq: 1, detail: makeDetail(tA) });
+  store.applyThreadMessage("tB", { type: "snapshot", seq: 1, detail: makeDetail(tB) });
+
+  let computesA = 0;
+  let computesB = 0;
+  let computesLifecycle = 0;
+  const viewA = computed(() => {
+    computesA += 1;
+    return store.getThreadDetail("tA");
+  });
+  const viewB = computed(() => {
+    computesB += 1;
+    return store.getThreadDetail("tB");
+  });
+  const viewLife = computed(() => {
+    computesLifecycle += 1;
+    return store.getThreadDetailForLifecycle("tA");
+  });
+
+  viewA();
+  viewB();
+  viewLife();
+  expect(computesA).toBe(1);
+  expect(computesB).toBe(1);
+  expect(computesLifecycle).toBe(1);
+
+  for (let i = 0; i < 20; i += 1) {
+    store.applyThreadMessage("tA", {
+      type: "textDelta",
+      seq: 1,
+      threadId: "tA",
+      runId: "r1",
+      itemId: "iA",
+      delta: `tok-${i} `,
+      isReasoning: false,
+    });
+    viewA();
+    viewB();
+    viewLife();
+  }
+
+  expect(computesA).toBe(21);
+  expect(computesB).toBe(1);
+  expect(computesLifecycle).toBe(1);
+
+  // Lifecycle updates (runUpdated) still wake the lifecycle observer without waking thread B.
+  store.applyThreadMessage("tA", {
+    type: "runUpdated",
+    seq: 2,
+    run: {
+      id: "r1",
+      threadId: "tA",
+      ordinal: 1,
+      status: "running",
+      providerInstanceId: "pi",
+      modelSelection: { instanceId: "pi", model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdBy: "user",
+      creationSource: "client",
+      requestedAt: "2026-01-01T00:00:00Z",
+      startedAt: "2026-01-01T00:00:01Z",
+      completedAt: null,
+      error: null,
+      attachments: [],
+      followsThreadSelection: true,
+    },
+  });
+  viewB();
+  viewLife();
+  expect(computesLifecycle).toBe(2);
+  expect(computesB).toBe(1);
+});
+
+test("enqueueThreadMessage coalesces textDeltas and flushes in exact order before non-delta events", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.applyThreadMessage("t1", { type: "snapshot", seq: 5, detail: makeDetail(t1) });
+
+  let computes = 0;
+  const view = computed(() => {
+    computes += 1;
+    const detail = store.getThreadDetail("t1");
+    const first = detail?.items[0];
+    return first?.type === "assistant_message" ? first.text : "";
+  });
+
+  expect(view()).toBe("");
+  expect(computes).toBe(1);
+
+  // Rapid deltas are coalesced until flushed: view stays untouched with 0 recomputes.
+  for (const part of ["He", "ll", "o", " ", "wo", "rld"]) {
+    store.enqueueThreadMessage("t1", {
+      type: "textDelta",
+      seq: 5,
+      threadId: "t1",
+      runId: "r1",
+      itemId: "i1",
+      delta: part,
+      isReasoning: false,
+    });
+  }
+  expect(view()).toBe("");
+  expect(computes).toBe(1);
+
+  store.flushPendingTextDeltas();
+  expect(view()).toBe("Hello world");
+  expect(computes).toBe(2);
+
+  // Deltas queued immediately before itemUpserted flush in exact order inside one batch.
+  store.enqueueThreadMessage("t1", {
+    type: "textDelta",
+    seq: 5,
+    threadId: "t1",
+    runId: "r1",
+    itemId: "i1",
+    delta: "!",
+    isReasoning: false,
+  });
+  store.enqueueThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 6,
+    item: {
+      type: "assistant_message",
+      id: "i1",
+      threadId: "t1",
+      runId: "r1",
+      text: "Hello world! (final)",
+      streaming: false,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:02Z",
+    },
+  });
+  expect(view()).toBe("Hello world! (final)");
+  expect(computes).toBe(3);
+
+  const finalItem = store.getThreadDetail("t1")?.items[0];
+  expect(finalItem?.type).toBe("assistant_message");
+  if (finalItem?.type === "assistant_message") {
+    expect(finalItem.streaming).toBe(false);
+  }
+
+  // Stale deltas queued before a flush are ignored, while newer seq applies cleanly.
+  store.enqueueThreadMessage("t1", {
+    type: "textDelta",
+    seq: 5,
+    threadId: "t1",
+    runId: "r1",
+    itemId: "i2",
+    delta: "stale",
+    isReasoning: false,
+  });
+  store.enqueueThreadMessage("t1", {
+    type: "textDelta",
+    seq: 6,
+    threadId: "t1",
+    runId: "r1",
+    itemId: "i2",
+    delta: "fresh",
+    isReasoning: false,
+  });
+  store.flushPendingTextDeltas();
+  const secondItem = store.getThreadDetail("t1")?.items[1];
+  expect(secondItem?.type).toBe("assistant_message");
+  if (secondItem?.type === "assistant_message") {
+    expect(secondItem.text).toBe("fresh");
+  }
+});
+
+test("getThreadById and isThreadUnread stay consistent across shell updates and direct threads.set", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1: ThreadShell = { ...makeThread("t1"), lastActivityAt: "2026-01-01T00:00:05Z" };
+  const t2: ThreadShell = { ...makeThread("t2") };
+  store.threads.set([t1, t2]);
+  expect(store.getThreadById("t1")?.id).toBe("t1");
+  expect(store.isThreadUnread("t1")).toBe(true);
+  expect(store.isThreadUnread("t2")).toBe(false);
+  expect(store.isThreadUnread("missing")).toBe(false);
+
+  store.setActiveThread("t1");
+  expect(store.isThreadUnread("t1")).toBe(false);
 });

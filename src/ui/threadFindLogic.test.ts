@@ -128,3 +128,45 @@ test("blank or unmatched query returns empty matches and null active match", () 
   expect(nextMatch(missing).activeIndex).toBe(0);
   expect(prevMatch(missing).activeIndex).toBe(0);
 });
+
+test("indexTurnItems caches unchanged tool call extraction by object reference", () => {
+  let serializeCalls = 0;
+  const toolInput = {
+    title: "Run check",
+    toJSON() {
+      serializeCalls += 1;
+      return { title: "Run check", payload: "cached" };
+    },
+  };
+  const toolItem: TurnItem = {
+    type: "tool_call",
+    id: "tc-cache",
+    threadId: "t1",
+    runId: "r1",
+    toolName: "shell",
+    input: toolInput,
+    output: "ok",
+    status: "completed",
+    startedAt: NOW,
+    completedAt: NOW,
+    updatedAt: NOW,
+  };
+  const streamingA: TurnItem = {
+    type: "assistant_message",
+    id: "a-stream",
+    threadId: "t1",
+    runId: "r1",
+    text: "Hel",
+    streaming: true,
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+  const streamingB: TurnItem = { ...streamingA, text: "Hello" };
+
+  const first = indexTurnItems([toolItem, streamingA]);
+  const second = indexTurnItems([toolItem, streamingB]);
+
+  expect(serializeCalls).toBe(1);
+  expect(first[0]?.normalizedText).toBe(second[0]?.normalizedText);
+  expect(second[1]?.normalizedText).toBe("hello");
+});
