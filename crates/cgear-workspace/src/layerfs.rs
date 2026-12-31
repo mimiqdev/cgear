@@ -715,20 +715,54 @@ impl LayerfsBackend {
             &sys_caller,
             self.config.command_timeout,
         ) {
-            Ok(_) => Ok(()),
+            Ok(val) => self.validate_store_engine(&val),
             Err(err) if err.is_not_found() => {
                 match self.run_raw_cli(
                     &["store", "create", &self.config.store_name],
                     &sys_caller,
                     self.config.command_timeout,
                 ) {
-                    Ok(_) => Ok(()),
-                    Err(create_err) if create_err.is_already_exists() => Ok(()),
+                    Ok(val) => {
+                        if val.get("engine").is_some() {
+                            self.validate_store_engine(&val)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(create_err) if create_err.is_already_exists() => {
+                        let val = self
+                            .run_raw_cli(
+                                &["store", "get", &self.config.store_name],
+                                &sys_caller,
+                                self.config.command_timeout,
+                            )
+                            .map_err(|e| e.into_workspace_error(None))?;
+                        self.validate_store_engine(&val)
+                    }
                     Err(create_err) => Err(create_err.into_workspace_error(None)),
                 }
             }
             Err(err) => Err(err.into_workspace_error(None)),
         }
+    }
+
+    fn validate_store_engine(&self, store_val: &serde_json::Value) -> Result<(), WorkspaceBackendError> {
+        let engine = store_val.get("engine").and_then(|v| v.as_str());
+        let expected = match self.config.store_kind {
+            LayerfsStoreKind::Sqlite => "sqlite",
+            LayerfsStoreKind::Postgres => "postgres",
+        };
+        if engine != Some(expected) {
+            return Err(WorkspaceBackendError::Unsupported {
+                backend: WorkspaceBackendKind::Layerfs,
+                operation: format!(
+                    "LayerFS store '{}' engine '{}' does not match configured store kind '{expected}'",
+                    self.config.store_name,
+                    engine.unwrap_or("<missing>")
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn ensure_project_initialized_blocking(
@@ -983,28 +1017,30 @@ impl LayerfsBackend {
         let base_commit = resolve_base_commit(&canonical, base_ref)?;
         let named_ref = base_ref.map(str::trim).filter(|s| !s.is_empty());
 
+        let branch_ref = format!("refs/heads/{branch}");
+        if git_succeeds(&canonical, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "branch {branch} already exists in {}",
+                canonical.display()
+            )));
+        }
+
         let caller = LayerfsCaller::Thread(thread_id.clone()).as_caller_string()?;
         let (mount_dir, meta) =
             self.fork_and_mount(&project_ref, "main", None, thread_id, "thread", &caller)?;
 
         let git_result = (|| -> Result<(String, String), WorkspaceBackendError> {
             sync_host_commit_into_mount(&canonical, &mount_dir, &base_commit, named_ref)?;
-            let branch_ref = format!("refs/heads/{branch}");
-            if git_succeeds(&mount_dir, &["show-ref", "--verify", "--quiet", &branch_ref]) {
-                return Err(WorkspaceBackendError::CommandFailed(format!(
-                    "branch {branch} already exists in LayerFS workspace {}",
-                    mount_dir.display()
-                )));
-            }
+            // Host namespace is authoritative; `-B` handles stale refs left in the imported snapshot.
             let out = run_git_output(
                 &mount_dir,
-                &["checkout", "--no-track", "-b", &branch, &base_commit],
+                &["checkout", "--no-track", "-B", &branch, &base_commit],
             )
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
             if !out.status.success() {
                 let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 return Err(WorkspaceBackendError::CommandFailed(format!(
-                    "git checkout -b {branch} failed in LayerFS mount: {detail}"
+                    "git checkout -B {branch} failed in LayerFS mount: {detail}"
                 )));
             }
             verify_checked_out_branch_and_head(&mount_dir, &branch, &base_commit)?;
@@ -1565,19 +1601,18 @@ impl LayerfsBackend {
                         remediation: Some("remount the LayerFS workspace".to_owned()),
                     });
                 }
-                if let (Some(expected_id), Some(live_id)) = (
-                    meta.workspace_id.as_deref(),
-                    item.get("id").and_then(|v| v.as_str()),
-                ) && live_id != expected_id
-                {
-                    return Err(WorkspaceBackendError::MountUnavailable {
-                        path: root_path.to_owned(),
-                        reason: format!(
-                            "live LayerFS workspace '{}' has id '{live_id}', expected '{expected_id}'",
-                            meta.workspace_handle
-                        ),
-                        remediation: Some("remount the LayerFS workspace".to_owned()),
-                    });
+                if let Some(expected_id) = meta.workspace_id.as_deref() {
+                    let live_id = item.get("id").and_then(|v| v.as_str());
+                    if live_id != Some(expected_id) {
+                        return Err(WorkspaceBackendError::MountUnavailable {
+                            path: root_path.to_owned(),
+                            reason: format!(
+                                "live LayerFS workspace '{}' has id {:?}, expected '{expected_id}'",
+                                meta.workspace_handle, live_id
+                            ),
+                            remediation: Some("remount the LayerFS workspace".to_owned()),
+                        });
+                    }
                 }
                 return Ok(());
             }
@@ -2905,6 +2940,7 @@ else:
             ("wrong_path", "workspace_mount_unavailable"),
             ("wrong_branch", "workspace_mount_unavailable"),
             ("wrong_id", "workspace_mount_unavailable"),
+            ("missing_id", "workspace_mount_unavailable"),
         ] {
             let script = format!(
                 r#"#!/usr/bin/env python3
@@ -2922,8 +2958,9 @@ elif args[:2] == ["workspace", "list"]:
         "path": {wrong_path:?} if case == "wrong_path" else {expected_path:?},
         "project": "cgear/p1",
         "branch": "other-branch" if case == "wrong_branch" else "thread-b1",
-        "id": "id-other" if case == "wrong_id" else "id-1",
     }}
+    if case != "missing_id":
+        item["id"] = "id-other" if case == "wrong_id" else "id-1"
     print(json.dumps({{"items": [item]}}))
 else:
     print(json.dumps({{"error": "InvalidInput", "message": "unexpected"}}))
@@ -2942,6 +2979,76 @@ else:
             let err = backend.ensure_ready(&binding).unwrap_err();
             assert_eq!(err.code(), expected_code, "case={case} err={err}");
         }
+
+        // Store engine mismatch or missing engine must fail closed with Unsupported.
+        let repo = base.join("repo");
+        init_git_repo(&repo, false);
+        for (case, store_resp) in [
+            ("pg_engine", r#"{"engine":"postgresql","state":"ready"}"#),
+            ("missing_engine", r#"{"state":"ready"}"#),
+        ] {
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["home", "init"]:
+    print(json.dumps({{"home": "/h", "unchanged": False}}))
+elif args[:2] == ["store", "get"]:
+    print({store_resp:?})
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": "unexpected"}}))
+    sys.exit(125)
+"#,
+                store_resp = store_resp,
+            );
+            let bin = write_script(&base, &format!("layerfs-{case}"), &script);
+            let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+                &bin,
+                base.join("lfs"),
+                base.join("mnt"),
+            ));
+            let err = rt
+                .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &ThreadId::new("t_eng"), None, None))
+                .unwrap_err();
+            assert!(
+                matches!(err, WorkspaceBackendError::Unsupported { .. }),
+                "case={case} expected Unsupported, got: {err}"
+            );
+        }
+
+        // Also validate engine after `store create` returns AlreadyExists.
+        let create_race_script = r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+state_flag = sys.argv[0] + ".seen"
+if args[:2] == ["home", "init"]:
+    print(json.dumps({"home": "/h", "unchanged": False}))
+elif args[:2] == ["store", "get"]:
+    if not os.path.exists(state_flag):
+        open(state_flag, "w").close()
+        print(json.dumps({"error": "NotFound", "message": "missing"}))
+        sys.exit(125)
+    print(json.dumps({"engine": "postgresql", "state": "ready"}))
+elif args[:2] == ["store", "create"]:
+    print(json.dumps({"error": "AlreadyExists", "message": "exists"}))
+    sys.exit(125)
+else:
+    print(json.dumps({"error": "InvalidInput", "message": "unexpected"}))
+    sys.exit(125)
+"#;
+        let race_bin = write_script(&base, "layerfs-create-race", create_race_script);
+        let race_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &race_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let err = rt
+            .block_on(race_backend.prepare_worktree(repo.to_str().unwrap(), &ThreadId::new("t_race"), None, None))
+            .unwrap_err();
+        assert!(
+            matches!(err, WorkspaceBackendError::Unsupported { .. }),
+            "create race expected Unsupported, got: {err}"
+        );
 
         // Repeated cursor must return Err; exceeding MAX_PAGINATION_PAGES sets truncated=true.
         let repeat_script = r#"#!/usr/bin/env python3
