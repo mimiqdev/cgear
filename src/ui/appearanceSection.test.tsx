@@ -40,6 +40,7 @@ describe("AppearanceSection", () => {
       expect(cgearCard).not.toBeNull();
 
       if (colorModeRow && autoSeg && lightSeg && darkSeg && cleanCard && cgearCard) {
+        expect(cleanCard.y).toBeLessThan(colorModeRow.y);
         expect(colorModeRow.height).toBeLessThan(100);
         expect(Math.abs(autoSeg.y - lightSeg.y)).toBeLessThanOrEqual(2);
         expect(Math.abs(lightSeg.y - darkSeg.y)).toBeLessThanOrEqual(2);

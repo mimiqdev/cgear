@@ -33,10 +33,23 @@ export function AppearanceSection(props: AppearanceSectionProps) {
     <View class="gap-5" testID="settings-section-appearance">
       <SettingsSectionHeading
         title="Appearance"
-        description="Color mode, theme, and notifications stored locally on this device."
+        description="Theme, color mode, and notifications stored locally on this device."
       />
 
       <SettingsGroup label="Appearance">
+        <SettingsRow
+          targetId="theme-style"
+          scope="device"
+          highlighted={props.highlightedTargetId === "theme-style"}
+          onTargetRef={props.onTargetRef}
+          title="Theme"
+          description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows, and chamfered chrome."
+        >
+          <ThemeStyleSettings
+            registry={props.registry}
+            colorMode={props.currentTheme}
+          />
+        </SettingsRow>
         <SettingsRow
           targetId="theme"
           scope="device"
@@ -61,19 +74,6 @@ export function AppearanceSection(props: AppearanceSectionProps) {
               onRetry={props.onRetryTheme}
             />
           </If>
-        </SettingsRow>
-        <SettingsRow
-          targetId="theme-style"
-          scope="device"
-          highlighted={props.highlightedTargetId === "theme-style"}
-          onTargetRef={props.onTargetRef}
-          title="Theme"
-          description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows, and chamfered chrome."
-        >
-          <ThemeStyleSettings
-            registry={props.registry}
-            colorMode={props.currentTheme}
-          />
         </SettingsRow>
       </SettingsGroup>
 
