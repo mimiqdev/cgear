@@ -505,6 +505,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 200,
             cache_write_tokens: 0,
             total_tokens: 350,
+            context_tokens: None,
         }),
     );
     seed_run(
@@ -524,6 +525,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 300,
+            context_tokens: None,
         }),
     );
     seed_run(
@@ -570,6 +572,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 600,
+            context_tokens: None,
         }),
     );
 
@@ -591,6 +594,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 450,
             cache_write_tokens: 0,
             total_tokens: 0, // Fallback to component sum = 1000.
+            context_tokens: None,
         }),
     );
     seed_run(
@@ -635,6 +639,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 10000,
+            context_tokens: None,
         }),
     );
     seed_run(
@@ -668,6 +673,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 5500,
+            context_tokens: None,
         }),
     );
     // - nested sub-subagent
@@ -688,6 +694,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 2200,
+            context_tokens: None,
         }),
     );
     // - unrelated thread in shared bound project
@@ -708,6 +715,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 5000,
+            context_tokens: None,
         }),
     );
     // - Topic B Lead & Worker
@@ -728,6 +736,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 3500,
+            context_tokens: None,
         }),
     );
     seed_run(
@@ -747,6 +756,7 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 7500,
+            context_tokens: None,
         }),
     );
 
@@ -899,6 +909,7 @@ async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_inval
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 500,
+            context_tokens: None,
         }),
     );
     // Future-dated run and remote delegation must be excluded from bounded ranges, included in All.
@@ -920,6 +931,7 @@ async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_inval
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 250,
+            context_tokens: None,
         }),
     );
     seed_remote_delegation(

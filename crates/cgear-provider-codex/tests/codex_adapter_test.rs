@@ -295,6 +295,58 @@ for line in sys.stdin:
                     "delta": "Working...",
                 },
             })
+        elif text == "MULTI_STEP_TOKEN_USAGE":
+            send({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "tokenUsage": {
+                        "total": {
+                            "inputTokens": 50000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 10000,
+                            "totalTokens": 60000,
+                        },
+                        "last": {
+                            "inputTokens": 50000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 10000,
+                            "totalTokens": 60000,
+                        },
+                        "modelContextWindow": 100000,
+                    },
+                },
+            })
+            send({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "tokenUsage": {
+                        "total": {
+                            "inputTokens": 110000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 20000,
+                            "totalTokens": 130000,
+                        },
+                        "last": {
+                            "inputTokens": 60000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 10000,
+                            "totalTokens": 70000,
+                        },
+                        "modelContextWindow": 100000,
+                    },
+                },
+            })
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turn": {"id": active_turn_id, "status": "completed"},
+                },
+            })
         elif text == "TOKEN_USAGE":
             send({
                 "method": "thread/tokenUsage/updated",
@@ -843,6 +895,7 @@ async fn open_session_wires_custom_mcp_servers_and_emits_token_usage() {
             cache_read_tokens: 4,
             cache_write_tokens: 0,
             total_tokens: 22,
+            context_tokens: Some(22),
         })
     );
 
@@ -850,7 +903,7 @@ async fn open_session_wires_custom_mcp_servers_and_emits_token_usage() {
     adapter
         .start_turn(ProviderStartTurnInput {
             session_id: session_id.clone(),
-            thread_id,
+            thread_id: thread_id.clone(),
             run_id: run_id2,
             model_selection: ModelSelection {
                 instance_id: adapter.instance_id().clone(),
@@ -877,6 +930,42 @@ async fn open_session_wires_custom_mcp_servers_and_emits_token_usage() {
             cache_read_tokens: 2,
             cache_write_tokens: 0,
             total_tokens: 12,
+            context_tokens: None,
+        })
+    );
+
+    let run_id3 = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: run_id3,
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::Auto),
+            message: turn_message("MULTI_STEP_TOKEN_USAGE"),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start_turn 3");
+
+    let usage3 = loop {
+        if let ProviderEvent::TurnSettled { usage, .. } = recv_event(&mut rx).await {
+            break usage;
+        }
+    };
+    assert_eq!(
+        usage3,
+        Some(TokenUsage {
+            input_tokens: 110_000,
+            output_tokens: 20_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 130_000,
+            context_tokens: Some(70_000),
         })
     );
 

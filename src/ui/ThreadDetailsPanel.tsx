@@ -1408,43 +1408,47 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
               )}
             </If>
           </View>
-          <If when={info().usedTokens !== null}>
+          <If when={info().usedTokens !== null || info().usage !== null || info().threadUsage !== null}>
             <View class="gap-1 pl-5.5">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-xs text-muted-foreground">Context</Text>
-                <Text
-                  class="font-mono text-xs font-medium"
-                  classList={{
-                    "text-red-600 dark:text-red-400": (info().usedPercent ?? 0) >= 90,
-                    "text-amber-600 dark:text-amber-400":
-                      (info().usedPercent ?? 0) >= 80 && (info().usedPercent ?? 0) < 90,
-                    "text-foreground": (info().usedPercent ?? 0) < 80,
-                  }}
-                >
-                  {info().maxTokens !== null
-                    ? `${formatTokenCount(info().usedTokens ?? 0)} / ${formatTokenCount(info().maxTokens!)}`
-                    : `${formatTokenCount(info().usedTokens ?? 0)} tok`}
-                </Text>
-              </View>
-              <If when={info().usedPercent !== null}>
-                <Progress
-                  value={Math.max(0, Math.min(100, info().usedPercent ?? 0))}
-                  accessibilityLabel="Context window usage"
-                  class="h-1 w-full overflow-hidden rounded-full bg-muted"
-                  trackClass="h-full w-full"
-                  indicatorClass={
-                    (info().usedPercent ?? 0) >= 90
-                      ? "h-full rounded-full bg-red-500"
-                      : (info().usedPercent ?? 0) >= 80
-                        ? "h-full rounded-full bg-amber-500"
-                        : "h-full rounded-full bg-muted-foreground"
-                  }
-                  indicatorStyle={
-                    (info().usedPercent ?? 0) > 0 && (info().usedPercent ?? 0) < 4
-                      ? { minWidth: 4 }
-                      : undefined
-                  }
-                />
+              <If when={info().usedTokens !== null}>
+                <View class="gap-1">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-xs text-muted-foreground">Context</Text>
+                    <Text
+                      class="font-mono text-xs font-medium"
+                      classList={{
+                        "text-red-600 dark:text-red-400": (info().usedPercent ?? 0) >= 90,
+                        "text-amber-600 dark:text-amber-400":
+                          (info().usedPercent ?? 0) >= 80 && (info().usedPercent ?? 0) < 90,
+                        "text-foreground": (info().usedPercent ?? 0) < 80,
+                      }}
+                    >
+                      {info().maxTokens !== null
+                        ? `${formatTokenCount(info().usedTokens ?? 0)} / ${formatTokenCount(info().maxTokens!)}`
+                        : `${formatTokenCount(info().usedTokens ?? 0)} tok`}
+                    </Text>
+                  </View>
+                  <If when={info().usedPercent !== null}>
+                    <Progress
+                      value={Math.max(0, Math.min(100, info().usedPercent ?? 0))}
+                      accessibilityLabel="Context window usage"
+                      class="h-1 w-full overflow-hidden rounded-full bg-muted"
+                      trackClass="h-full w-full"
+                      indicatorClass={
+                        (info().usedPercent ?? 0) >= 90
+                          ? "h-full rounded-full bg-red-500"
+                          : (info().usedPercent ?? 0) >= 80
+                            ? "h-full rounded-full bg-amber-500"
+                            : "h-full rounded-full bg-muted-foreground"
+                      }
+                      indicatorStyle={
+                        (info().usedPercent ?? 0) > 0 && (info().usedPercent ?? 0) < 4
+                          ? { minWidth: 4 }
+                          : undefined
+                      }
+                    />
+                  </If>
+                </View>
               </If>
               <If when={info().usage}>
                 {(usage) => {

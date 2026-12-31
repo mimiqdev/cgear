@@ -297,6 +297,7 @@ async fn auto_title_goal_compact_and_token_usage_flow() {
         cache_read_tokens: 3,
         cache_write_tokens: 2,
         total_tokens: 23,
+        context_tokens: None,
     };
     settle_run(&orch, &thread_id, &run1, Some("Hello there"), Some(usage1)).await;
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();

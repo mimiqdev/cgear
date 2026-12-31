@@ -994,6 +994,7 @@ async fn auto_compaction_on_settle_and_idle_tick() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 1_200,
+            context_tokens: None,
         }),
         completed_at: IsoDateTime::now(),
     })
@@ -1854,6 +1855,7 @@ async fn maybe_idle_compact_honors_idle_window_and_pending_requests() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 1_200,
+            context_tokens: None,
         }),
         completed_at: IsoDateTime::now(),
     })
@@ -2825,6 +2827,7 @@ async fn idle_compaction_skips_snoozed_settled_and_active_delegated_child_thread
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     total_tokens: 800,
+                    context_tokens: None,
                 }),
                 completed_at: IsoDateTime::now(),
             })

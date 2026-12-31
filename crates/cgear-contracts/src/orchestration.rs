@@ -673,6 +673,27 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Adds cumulative token counts from `next` while keeping the latest known
+    /// single-request `context_tokens` snapshot (never summed).
+    pub fn accumulate(self, next: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(next.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(next.output_tokens),
+            cache_read_tokens: self
+                .cache_read_tokens
+                .saturating_add(next.cache_read_tokens),
+            cache_write_tokens: self
+                .cache_write_tokens
+                .saturating_add(next.cache_write_tokens),
+            total_tokens: self.total_tokens.saturating_add(next.total_tokens),
+            context_tokens: next.context_tokens.or(self.context_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]

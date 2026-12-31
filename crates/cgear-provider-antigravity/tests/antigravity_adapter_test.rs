@@ -484,6 +484,45 @@ while True:
         elif text == "HOLD":
             pending_prompt_id = msg_id
             pending_prompt_mode = "HOLD"
+        elif text == "USAGE_MULTI_STEP":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 50000,
+                        "outputTokens": 10000,
+                        "totalTokens": 60000,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 60000,
+                        "outputTokens": 10000,
+                        "totalTokens": 70000,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 110000,
+                        "outputTokens": 20000,
+                        "totalTokens": 130000,
+                    },
+                },
+            })
         elif text == "USAGE_NOTIFY":
             send({
                 "jsonrpc": "2.0",
@@ -1695,20 +1734,21 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
             cache_read_tokens: 3,
             cache_write_tokens: 0,
             total_tokens: 18,
+            context_tokens: Some(18),
         })
     );
 
     adapter
         .start_turn(ProviderStartTurnInput {
             session_id: session_id.clone(),
-            thread_id,
+            thread_id: thread_id.clone(),
             run_id: RunId::generate(),
             model_selection: ModelSelection {
-                instance_id,
+                instance_id: instance_id.clone(),
                 model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
                 options: Vec::new(),
             },
-            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
             message: test_message("USAGE_RESULT"),
             attachments: Vec::new(),
         })
@@ -1730,6 +1770,43 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
             cache_read_tokens: 4,
             cache_write_tokens: 0,
             total_tokens: 31,
+            context_tokens: None,
+        })
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("USAGE_MULTI_STEP"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let usage3 = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled { usage, .. } => break usage,
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        usage3,
+        Some(TokenUsage {
+            input_tokens: 110_000,
+            output_tokens: 20_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 130_000,
+            context_tokens: Some(70_000),
         })
     );
 
@@ -1982,6 +2059,7 @@ async fn steer_turn_waits_for_in_flight_tool_call_and_settles_after_steer_prompt
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             total_tokens: 45,
+            context_tokens: Some(15),
         })
     );
 

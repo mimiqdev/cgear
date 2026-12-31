@@ -1345,6 +1345,7 @@ export interface TokenUsage {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   totalTokens: number;
+  contextTokens?: number;
 }
 
 export type ThreadContextPolicy = "normal" | "blind";
