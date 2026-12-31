@@ -194,9 +194,6 @@ jobs:
           - target: macos-aarch64
             os: macos-latest
             rust_target: aarch64-apple-darwin
-          - target: macos-x86_64
-            os: macos-latest
-            rust_target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -247,7 +244,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Cache NSH CLI
         id: nsh-cli-cache
@@ -294,11 +291,10 @@ jobs:
             target/describe/nsh-app-*-describe
             target/runner/nsh-app-*
             target/aarch64-apple-darwin/runner/nsh-app-*
-            target/x86_64-apple-darwin/runner/nsh-app-*
-          key: ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-arm64-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-
-            ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-macos-arm64-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-macos-arm64-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Import macOS signing certificate (optional)
         env:
@@ -320,7 +316,7 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Package universal macOS app bundle
+      - name: Package Apple Silicon macOS app bundle
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -341,7 +337,7 @@ jobs:
             PACKAGE_ARGS+=(--app-version "$APP_VERSION" --build "$APP_BUILD")
           fi
 
-          nsh package . --target macos --arch universal --sign "$SIGN_ARG" "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" -o dist/macos-raw
+          nsh package . --target macos --arch arm64 --sign "$SIGN_ARG" "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" -o dist/macos-raw
 
           shopt -s nullglob
           APPS=(dist/macos-raw/*.app)
@@ -383,31 +379,16 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: server-bin-macos-x86_64
-          path: dist/server-bins/x86_64
-
-      - uses: actions/download-artifact@v4
-        with:
           name: macos-app-raw
           path: dist/macos-raw-artifact
 
-      - name: Build universal macOS sidecar binary
+      - name: Stage Apple Silicon macOS sidecar binary
         run: |
           mkdir -p assets/bin
-          lipo -create \
-            dist/server-bins/arm64/cgear \
-            dist/server-bins/x86_64/cgear \
-            -output assets/bin/cgear
+          cp dist/server-bins/arm64/cgear assets/bin/cgear
           chmod 0755 assets/bin/cgear
-          lipo -info assets/bin/cgear
+          file assets/bin/cgear
           ls -lh assets/bin/cgear
-
-      - name: Upload universal macOS server binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-bin-macos-universal
-          path: assets/bin/cgear
-          if-no-files-found: error
 
       - name: Import macOS signing certificate (optional)
         env:
@@ -446,13 +427,13 @@ jobs:
           fi
           APP_PATH="${APPS[0]}"
           APP_NAME="$(basename "$APP_PATH")"
-          DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-universal.dmg"
+          DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-arm64.dmg"
 
           ARCHIVE_PATH=""
           ARCHIVE_ARGS=()
           if [ -n "$MACOS_SIGN_IDENTITY" ]; then
             SIGN_ARG="$MACOS_SIGN_IDENTITY"
-            ARCHIVE_PATH="dist/macos/c-gear-${APP_VERSION}-macos-universal.tar.gz"
+            ARCHIVE_PATH="dist/macos/c-gear-${APP_VERSION}-macos-aarch64.tar.gz"
             ARCHIVE_ARGS=(--archive "$ARCHIVE_PATH")
           else
             echo "::warning::MACOS_SIGN_IDENTITY is unset; building ad-hoc signed macOS app without update archive."
@@ -490,7 +471,7 @@ jobs:
             echo "Unsigned/ad-hoc build; skipping notarization."
             exit 0
           fi
-          DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-universal.dmg"
+          DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-arm64.dmg"
           if [ -n "$APPLE_NOTARY_KEY" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
             KEY_FILE="$RUNNER_TEMP/apple-notary-key.p8"
             echo "$APPLE_NOTARY_KEY" | base64 --decode > "$KEY_FILE"
@@ -606,6 +587,19 @@ jobs:
             "${ARCHIVES[@]}"
           test -f dist/manifest/latest.json
           test -f dist/manifest/latest.json.sig
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("dist/manifest/latest.json", "utf8"));
+            const platforms = manifest.platforms || {};
+            if (!platforms["macos-aarch64"]) {
+              console.error("latest.json is missing platforms[\"macos-aarch64\"]:", Object.keys(platforms));
+              process.exit(1);
+            }
+            if (Object.prototype.hasOwnProperty.call(platforms, "macos-universal")) {
+              console.error("latest.json must not include platforms[\"macos-universal\"]:", Object.keys(platforms));
+              process.exit(1);
+            }
+          '
           ls -la dist/manifest
           rm -f "$KEY_PATH"
 
@@ -659,8 +653,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: server-bin-macos-universal
-          path: dist/bins/macos-universal
+          name: server-bin-macos-aarch64
+          path: dist/bins/macos-aarch64
 
       - uses: actions/download-artifact@v4
         with:
@@ -676,7 +670,7 @@ jobs:
         run: |
           mkdir -p dist/publish dist/stage
           test -f dist/stage/web/index.html
-          for target in linux-x86_64 linux-aarch64 macos-universal; do
+          for target in linux-x86_64 linux-aarch64 macos-aarch64; do
             cp "dist/bins/${target}/cgear" dist/stage/cgear
             chmod 0755 dist/stage/cgear
             ARCHIVE="cgear-${RELEASE_VERSION}-${target}.tar.gz"
@@ -752,7 +746,7 @@ jobs:
 
           ## Mac App
 
-          Download \`C-Gear-${RELEASE_VERSION}-universal.dmg\`, open it, and drag **c-gear** into **Applications**.
+          Download \`C-Gear-${RELEASE_VERSION}-arm64.dmg\` (Apple Silicon), open it, and drag **c-gear** into **Applications**.
           EOF
           else
             TITLE="C-Gear ${RELEASE_TAG}"
@@ -769,7 +763,7 @@ jobs:
 
           ## Mac App
 
-          Download \`C-Gear-${RELEASE_VERSION}-universal.dmg\`, open it, and drag **c-gear** into **Applications**.
+          Download \`C-Gear-${RELEASE_VERSION}-arm64.dmg\` (Apple Silicon), open it, and drag **c-gear** into **Applications**.
           EOF
           fi
 

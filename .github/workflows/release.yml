@@ -1,6 +1,6 @@
 name: Release
 
-# Stable release workflow for C-Gear Server (Linux x86_64/aarch64 + macOS universal)
+# Stable release workflow for C-Gear Server (Linux x86_64/aarch64 + macOS arm64)
 # and C-Gear Mac App (.dmg with bundled sidecar).
 
 on:

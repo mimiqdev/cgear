@@ -2,8 +2,8 @@
 
 C-Gear ships v0.1 releases directly through **GitHub Releases** (`mimiqdev/cgear`):
 
-- **Server (Linux `x86_64`, Linux `aarch64`, macOS `universal`)**: Release tarballs (`cgear-<ver>-<target>.tar.gz`) bundling `cgear` + `web/`, a `SHA256SUMS` manifest, and the one-line installer `scripts/install.sh`. `cgear serve` auto-detects the bundled `web/` directory when `--web-dir` is omitted.
-- **Mac App (direct download, outside the Mac App Store)**: `C-Gear-<ver>-universal.dmg` bundling the universal `cgear` server binary as `asset:/bin/cgear`. Builds run ad-hoc signed today and automatically upgrade to Developer ID signing, notarization, and **NSH 0.12.0** `nsh/updater` manifests (`latest.json`) once signing secrets are configured.
+- **Server (Linux `x86_64`, Linux `aarch64`, macOS `aarch64` / Apple Silicon)**: Release tarballs (`cgear-<ver>-<target>.tar.gz`) bundling `cgear` + `web/`, a `SHA256SUMS` manifest, and the one-line installer `scripts/install.sh`. `cgear serve` auto-detects the bundled `web/` directory when `--web-dir` is omitted.
+- **Mac App (Apple Silicon only, direct download outside the Mac App Store)**: `C-Gear-<ver>-arm64.dmg` bundling the Apple Silicon `cgear` server binary as `asset:/bin/cgear`. Builds run ad-hoc signed today and automatically upgrade to Developer ID signing, notarization, and **NSH 0.12.0** `nsh/updater` manifests (`latest.json`) once signing secrets are configured.
 
 > **Note:** `nsh.json` ships the production `updater.publicKey` along with the `stable` and `nightly` release channels. In web or unconfigured development builds, `shellInfo().version` is `null` and `checkForUpdate()` resolves to `null` (reported cleanly as **Unavailable** in the desktop UI).
 
@@ -25,7 +25,7 @@ Common flags: `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--syste
 
 ### Mac App
 
-Download `C-Gear-<ver>-universal.dmg` from GitHub Releases, open the disk image, and drag **c-gear** into **Applications**.
+Download `C-Gear-<ver>-arm64.dmg` (Apple Silicon) from GitHub Releases, open the disk image, and drag **c-gear** into **Applications**.
 
 ## 1. Generate a Release Signing Keypair
 
@@ -67,21 +67,21 @@ On macOS with NSH 0.12.0 installed and a Developer ID Application certificate im
 ```bash
 nsh package . \
   --target macos \
-  --arch universal \
+  --arch arm64 \
   --sign "Developer ID Application: <Your Team Name> (<TEAM_ID>)" \
   -o dist/macos
 ```
 
 Omitting `--sign` (or passing `--sign -`) produces an unsigned/ad-hoc `.app` bundle without an update archive.
 
-Assemble the distributable `.dmg` with an `/Applications` symlink (and optionally inject a universal `cgear` sidecar at `Contents/Resources/nsh/assets/bin/cgear`):
+Assemble the distributable `.dmg` with an `/Applications` symlink (and optionally inject an Apple Silicon `cgear` sidecar at `Contents/Resources/nsh/assets/bin/cgear`):
 
 ```bash
 scripts/package-macos-dmg.sh \
   --app dist/macos/c-gear.app \
-  --out dist/macos/C-Gear-0.1.0-universal.dmg \
-  --archive dist/macos/c-gear-0.1.0-macos-universal.tar.gz \
-  --sidecar /path/to/cgear-universal \
+  --out dist/macos/C-Gear-0.1.0-arm64.dmg \
+  --archive dist/macos/c-gear-0.1.0-macos-aarch64.tar.gz \
+  --sidecar /path/to/cgear-macos-aarch64 \
   --sign "Developer ID Application: <Your Team Name> (<TEAM_ID>)"
 ```
 
@@ -111,9 +111,9 @@ See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.y
 
 1. `prepare` — computes release metadata (`version`, `app_version`, `app_build`, `commit_sha`, `short_sha`, `published_at`) from a shallow checkout. For `nightly`, `app_version` is `${version}-nightly.${GITHUB_RUN_NUMBER}` and `app_build` is `${GITHUB_RUN_NUMBER}` so each nightly Mac App compares strictly newer than the previous one.
 2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/wasm32-unknown-unknown/web/nsh_app_*_web.wasm`, `target/describe/nsh-app-*-describe`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_WEB_LTO=thin` and `CARGO_PROFILE_WEB_CODEGEN_UNITS=16`; stable releases keep `[profile.web]` defaults.
-3. `server-build` *(parallel matrix)* — builds `cgear` concurrently for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64` with per-target/channel `rust-cache`. Nightly builds set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster iteration; stable releases use `Cargo.toml`'s `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
-4. `macos-app-build` *(parallel)* — packages the universal macOS `.app` bundle (`nsh package . --target macos --arch universal`, passing `--app-version` and `--build` on `nightly`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/describe/nsh-app-*-describe`, `target/runner/nsh-app-*`, `target/aarch64-apple-darwin/runner/nsh-app-*`, `target/x86_64-apple-darwin/runner/nsh-app-*`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_RUNNER_LTO=false` and `CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16`; stable releases keep `[profile.runner]` defaults.
-5. `macos-package` — combines the two macOS server binaries with `lipo`, injects and signs the universal sidecar into the `.app`, builds `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh` and `c-gear-<app_version>-macos-universal.tar.gz`, and optionally notarizes and generates signed `latest.json` + `latest.json.sig` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured, and syncing `nsh.json` to `app_version` / `app_build` on `nightly`).
+3. `server-build` *(parallel matrix)* — builds `cgear` concurrently for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), and `macos-aarch64` with per-target/channel `rust-cache`. Nightly builds set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster iteration; stable releases use `Cargo.toml`'s `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
+4. `macos-app-build` *(parallel)* — packages the Apple Silicon macOS `.app` bundle (`nsh package . --target macos --arch arm64`, passing `--app-version` and `--build` on `nightly`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/describe/nsh-app-*-describe`, `target/runner/nsh-app-*`, `target/aarch64-apple-darwin/runner/nsh-app-*`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_RUNNER_LTO=false` and `CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16`; stable releases keep `[profile.runner]` defaults.
+5. `macos-package` — injects and signs the Apple Silicon `cgear` sidecar into the `.app`, builds `C-Gear-<ver>-arm64.dmg` via `scripts/package-macos-dmg.sh` and `c-gear-<app_version>-macos-aarch64.tar.gz`, and optionally notarizes and generates signed `latest.json` + `latest.json.sig` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured, syncing `nsh.json` to `app_version` / `app_build` on `nightly`, and asserting `platforms["macos-aarch64"]` is present without `platforms["macos-universal"]`).
 6. `publish` — assembles `cgear-<ver>-<target>.tar.gz` (`cgear` + `web/`), collects the Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `latest.json.sig` / `notes*.md` / `.tar.gz`, generates `SHA256SUMS` and `release-manifest.json`, and publishes the GitHub Release (`cancel-in-progress: false` so uploads are never interrupted; manifests and metadata upload after payload archives).
 
 ### Optional Signing, Notarization & Updater Secrets
@@ -125,7 +125,7 @@ Without secrets, the workflow still builds and publishes all Server tarballs, `S
 
 ## 6. Local Sidecar Bundling & Startup Flow
 
-`nsh.json` grants `"asset:/bin/cgear"` in `capabilities.process.execute`, and release builds bundle the compiled universal `cgear` server binary at `Contents/Resources/nsh/assets/bin/cgear` inside `c-gear.app`.
+`nsh.json` grants `"asset:/bin/cgear"` in `capabilities.process.execute`, and release builds bundle the compiled Apple Silicon `cgear` server binary at `Contents/Resources/nsh/assets/bin/cgear` inside `c-gear.app`.
 
 - **Binary resolution order:** `LocalBackendManager` tries `asset:/bin/cgear` first and falls back to `/opt/homebrew/bin/cgear`, `/usr/local/bin/cgear`, and `/usr/bin/cgear` on `ENOENT` or `ERR_ACCESS_DENIED` (for example in dev builds without a bundled sidecar). Once a binary resolves, that exact path is pinned for both `cgear serve` and `cgear invite --json`.
 - **Readiness handshake (`--ready-json`):** `LocalBackendManager` launches `cgear serve --host 127.0.0.1 --port <port> --ready-json`. With `--ready-json`, tracing logs are routed to `stderr` and `cgear serve` emits a single flushed JSON line on `stdout` once the socket is bound and `cgear.lock` is updated:
