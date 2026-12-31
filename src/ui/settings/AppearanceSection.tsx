@@ -38,9 +38,7 @@ export interface AppearanceSectionProps {
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
-  onPreviewTheme: (candidate: ThemePreference) => void;
   onSelectTheme: (mode: ThemePreference) => void;
-  onRevertTheme: () => void;
   onUndoTheme: () => void;
   onResetTheme: () => void;
   onRetryTheme: () => void;
@@ -63,7 +61,7 @@ export function AppearanceSection(props: AppearanceSectionProps) {
           highlighted={props.highlightedTargetId === "theme"}
           onTargetRef={props.onTargetRef}
           title="Theme"
-          description="Preview a mode live before applying. Persisted on this device only."
+          description="Choose your color mode. Persisted on this device only."
           control={
             <UiSelect
               items={THEME_ITEMS}
@@ -84,9 +82,7 @@ export function AppearanceSection(props: AppearanceSectionProps) {
             systemScheme={props.systemScheme}
             environmentName={props.environmentName}
             scopedProjectTitle={props.scopedProjectTitle}
-            onPreview={props.onPreviewTheme}
             onApply={props.onSelectTheme}
-            onRevert={props.onRevertTheme}
             onUndo={props.onUndoTheme}
             onReset={props.onResetTheme}
             onRetry={props.onRetryTheme}
