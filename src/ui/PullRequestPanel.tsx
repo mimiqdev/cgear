@@ -974,7 +974,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       <If when={viewingLinkedPr() && (targetLoading() || targetError() !== null)}>
         <View
           testID="pr-linked-banner"
-          class="shrink-0 gap-1.5 border-b border-border/60 bg-muted/35 px-4 py-2"
+          class="min-h-9 shrink-0 justify-center gap-1.5 border-b border-border/60 bg-muted/35 px-3 py-1.5"
         >
           <View class="flex-row items-center justify-between gap-2">
             <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -1050,7 +1050,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 {/* Row 1: PullRequestDetailCrumbs + Primary Action + Actions Menu */}
                 <View
                   testID={viewingLinkedPr() ? "pr-linked-banner" : undefined}
-                  class="flex-row items-center justify-between gap-2 px-4 pt-2.5 pb-1"
+                  class="min-h-9 flex-row items-center justify-between gap-2 px-3 py-1"
                 >
                   <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                     <If when={viewingLinkedPr()}>
@@ -1266,7 +1266,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 <If
                   when={!condensed()}
                   else={
-                    <View class="flex-row items-center justify-between gap-2 px-4 pt-0.5 pb-2">
+                    <View class="flex-row items-center justify-between gap-2 px-3 pt-0.5 pb-2">
                       <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                         <If when={Boolean(pr().author)}>
                           <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
@@ -1305,7 +1305,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     </View>
                   }
                 >
-                  <View class="px-4 pt-1 pb-3.5">
+                  <View class="px-3 pt-1 pb-3.5">
                     <Text class="text-base font-semibold leading-snug text-foreground select-text">
                       {pr().title}
                     </Text>
@@ -1426,7 +1426,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
                 <If when={reviewTarget()}>
                   {(review) => (
-                    <View class="flex-row items-center gap-2 border-t border-border/60 px-4 py-1.5">
+                    <View class="min-h-9 flex-row items-center gap-2 border-t border-border/60 px-3 py-1">
                       <Text
                         role="status"
                         testID="pr-review-local"
@@ -1463,7 +1463,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 <If when={unseenHead()}>
                   <View
                     testID="pr-new-head"
-                    class="flex-row items-center gap-2 border-t border-border/60 bg-amber-500/10 px-4 py-1.5"
+                    class="min-h-9 flex-row items-center gap-2 border-t border-border/60 bg-amber-500/10 px-3 py-1"
                   >
                     <Text role="status" class="flex-1 min-w-0 text-xs text-amber-800 dark:text-amber-200">
                       New commits were pushed.
@@ -1480,7 +1480,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </If>
 
                 <If when={prActionError() !== null || prActionFeedback() !== null}>
-                  <View class="gap-1.5 border-t border-border/60 px-4 py-1.5">
+                  <View class="gap-1.5 border-t border-border/60 px-3 py-1.5">
                     <UiErrorBanner message={prActionError()} />
                     <If when={prActionFeedback()}>
                       {(fb) => (
@@ -1494,7 +1494,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </If>
 
                 {/* Row 3: T3 PullRequestDetailTabBar (Summary | Timeline | Code | Artifacts) */}
-                <View class="flex-row items-center justify-between gap-2 border-t border-border/60 px-4 py-2">
+                <View class="min-h-9 flex-row items-center justify-between gap-2 border-t border-border/60 px-3 py-1">
                   <View
                     role="tablist"
                     accessibilityLabel="Pull request sections"
@@ -1694,7 +1694,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </If>
 
                 <If when={effectiveMainTab() === "artifacts" && artifactsAvailable()}>
-                  <View class="flex-1 min-h-0 flex-col px-4 py-3">
+                  <View class="flex-1 min-h-0 flex-col px-3 py-3">
                     <PullRequestActivityList
                       registry={props.registry}
                       pr={pr()}
@@ -1733,7 +1733,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
       <If when={!showTopicPrList() && pullRequest() === null && !targetLoading() && targetError() === null}>
         <If when={prActionError() !== null || prActionFeedback() !== null}>
-          <View class="shrink-0 gap-1.5 border-b border-border/60 px-4 py-2">
+          <View class="shrink-0 gap-1.5 border-b border-border/60 px-3 py-2">
             <UiErrorBanner message={prActionError()} />
             <If when={prActionFeedback()}>
               {(fb) => (
@@ -1748,7 +1748,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         <If
           when={needsBoundProject()}
           else={
-            <Empty class="flex-1 border-0 p-6">
+            <Empty class="flex-1 border-0 px-3 py-6">
               <EmptyHeader class="gap-2">
                 <EmptyMedia variant="icon" class="size-9 rounded-md">
                   <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
@@ -1773,7 +1773,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
             </Empty>
           }
         >
-          <Empty class="flex-1 border-0 p-6" testID="pr-topic-unbound-empty">
+          <Empty class="flex-1 border-0 px-3 py-6" testID="pr-topic-unbound-empty">
             <EmptyHeader class="gap-2">
               <EmptyMedia variant="icon" class="size-9 rounded-md">
                 <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />

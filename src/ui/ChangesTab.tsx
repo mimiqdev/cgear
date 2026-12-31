@@ -2544,7 +2544,7 @@ export function ChangesTab(props: ChangesTabProps) {
       <If when={!needsBoundProject() && !notAGitRepo()}>
         {/* T3 DiffPanel single-row top bar */}
         <View
-          class="shrink-0 h-10 border-b border-border/60 px-3 flex-row items-center justify-between gap-2"
+          class="shrink-0 h-9 border-b border-border/60 px-3 flex-row items-center justify-between gap-2"
           testID="vcs-diff-toolbar"
         >
           <View class="min-w-0 flex-1 flex-row items-center gap-2">
@@ -3748,7 +3748,7 @@ export function ChangesTab(props: ChangesTabProps) {
               >
                 <If when={fileTreeOpen()}>
                   <View class="flex-1 min-h-0 flex-col">
-                    <View class="h-8 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-2.5">
+                    <View class="h-9 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-3">
                       <Text class="text-xs font-medium text-muted-foreground">Files</Text>
                       <If when={builtTree().dirIds.length > 0}>
                         <UiTooltip
@@ -3768,7 +3768,7 @@ export function ChangesTab(props: ChangesTabProps) {
                         />
                       </If>
                     </View>
-                    <View class="shrink-0 border-b border-border/50 px-2 py-1.5">
+                    <View class="shrink-0 border-b border-border/50 px-3 py-1.5">
                       <Input
                         testID="vcs-tree-filter"
                         value={fileTreeFilterQuery()}
