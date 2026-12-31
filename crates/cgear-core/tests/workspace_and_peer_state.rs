@@ -2105,4 +2105,49 @@ async fn layerfs_prewarm_runs_outside_command_lock() {
     });
     let receipt = result.expect("dispatch should succeed");
     assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Fenced remote peer ThreadCreate must also prewarm outside command_lock.
+    let fenced_origin = LinkOrigin {
+        source_environment_id: EnvironmentId::new("env_peer_prewarm"),
+        link_id: PeerLinkId::new("peer_prewarm"),
+        fenced: true,
+        source_topic_id: None,
+    };
+    let fenced_cmd = OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: ThreadId::new("thr_prewarm_lfs_fenced"),
+        project_id: Some(project_id),
+        title: "Fenced slow LayerFS init".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+        link_origin: None,
+        output_schema: None,
+    };
+    let (fenced_result, ()) = tokio::join!(
+        orch.dispatch_with_origin(fenced_cmd, RuntimeMode::FullAccess, Some(fenced_origin)),
+        async {
+            tokio::time::timeout(Duration::from_secs(2), backend.entered.notified())
+                .await
+                .expect("fenced ThreadCreate should prewarm outside command_lock");
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                create_project(&orch, "proj_concurrent_fenced", "/repo/concurrent-fenced"),
+            )
+            .await
+            .expect("unrelated command must not wait for fenced LayerFS prewarm");
+            backend.release.notify_one();
+        }
+    );
+    let fenced_receipt = fenced_result.expect("fenced dispatch should succeed");
+    assert_eq!(fenced_receipt.status, CommandReceiptStatus::Accepted);
 }

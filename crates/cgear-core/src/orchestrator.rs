@@ -2122,9 +2122,7 @@ impl Orchestrator {
                 _ => None,
             };
             let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
-            let skip_fenced_create = pre_lock_fencing_origin.is_some()
-                && matches!(command, OrchestrationCommand::ThreadCreate { .. });
-            if requested_backend == WorkspaceBackendKind::Layerfs && !skip_fenced_create {
+            if requested_backend == WorkspaceBackendKind::Layerfs {
                 let command_id = command.command_id();
                 if let Some(existing) = self.with_read_connection(|conn| {
                     if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
