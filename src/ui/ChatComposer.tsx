@@ -3,7 +3,7 @@ import type { Bounds } from "nsh";
 import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from "nsh";
 import { Alert, AlertDescription, Card, CardContent, Spinner } from "nsh-shadcn";
 
-import type { EnvironmentId, RuntimeMode, ThreadId } from "../contracts";
+import type { EnvironmentId, ProjectId, RuntimeMode, ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { AssistantCitationCommentEditor } from "./AssistantCitation";
 import type { AssistantCitation } from "./assistantCitations";
@@ -86,6 +86,9 @@ export interface ChatComposerProps {
   onEditorFocus?: (editor: { focus: () => void; blur?: () => void } | null) => void;
   onVimHandle?: (handle: ComposerVimHandle | null) => void;
   onUserInputActivity?: (environmentId: EnvironmentId, threadId: ThreadId) => void;
+  onChangeThreadServer?: (nextEnvironmentId: EnvironmentId) => void;
+  onChangeThreadProject?: (nextProjectId: ProjectId | null) => void;
+  retargetingThread?: boolean;
 }
 
 export function ChatComposer(props: ChatComposerProps) {
@@ -1111,7 +1114,12 @@ export function ChatComposer(props: ChatComposerProps) {
         </View>
 
         <If when={props.embedded !== true}>
-          <BranchToolbar registry={props.registry} />
+          <BranchToolbar
+            registry={props.registry}
+            onChangeServer={props.onChangeThreadServer}
+            onChangeProject={props.onChangeThreadProject}
+            retargeting={props.retargetingThread}
+          />
         </If>
       </View>
 

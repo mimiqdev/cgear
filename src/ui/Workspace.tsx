@@ -17,6 +17,7 @@ import {
   EmptyMedia,
   EmptyTitle,
   Spinner,
+  toast,
 } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TopicId, TurnItemId } from "../contracts";
@@ -55,6 +56,11 @@ import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { NewTopicDialog } from "./NewTopicDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
+import {
+  isSessionOperable,
+  isThreadTargetMutable,
+  resolveRetargetModelSelection,
+} from "./threadTargetStripLogic";
 import { resolveTopicBoundProjectId } from "./topicUiLogic";
 import {
   computeTitleBarInsets,
@@ -538,6 +544,7 @@ export function Workspace(props: WorkspaceProps) {
     if (scriptPreviewRequest(registry, raw)?.key !== key) panelJump.handled(request.nonce);
   });
   const sideChatErrorBanner = signal<string | null>(null);
+  const retargetingThread = signal(false);
   const createPrRequestNonce = signal(0);
   let citationInsertNonce = 0;
   const plainQuote = signal<QuotedSnippet | null>(null);
@@ -956,6 +963,122 @@ export function Workspace(props: WorkspaceProps) {
       registry.selectEnvironmentProjectThread(target.environmentId, target.projectId, threadId);
     } catch (error) {
       initError.set(describeError(error));
+    }
+  };
+
+  const retargetEmptyThread = async (target: {
+    environmentId: EnvironmentId;
+    projectId: ProjectId | null;
+  }) => {
+    const sourceEnvId = registry.activeEnvironmentId();
+    const sourceThreadId = registry.activeThreadId();
+    const sourceStore = sourceEnvId !== null ? registry.getStore(sourceEnvId) : null;
+    const targetStore = registry.getStore(target.environmentId);
+    if (
+      sourceEnvId === null ||
+      sourceThreadId === null ||
+      sourceStore === null ||
+      targetStore === null ||
+      retargetingThread()
+    ) {
+      return;
+    }
+    if (targetStore.connectionState() !== "connected") return;
+    if (!isSessionOperable(targetStore.sessionScopes())) return;
+    if (
+      target.projectId !== null &&
+      !targetStore.projects().some((project) => project.id === target.projectId)
+    ) {
+      return;
+    }
+    const detail = sourceStore.activeThreadDetail();
+    const sourceThread =
+      detail !== null && detail.thread.id === sourceThreadId
+        ? detail.thread
+        : (sourceStore.threads().find((thread) => thread.id === sourceThreadId) ?? null);
+    if (sourceThread === null) return;
+    if (target.environmentId === sourceEnvId && target.projectId === sourceThread.projectId) {
+      return;
+    }
+    const topic = registry.getTopicForThread(sourceEnvId, sourceThreadId);
+    const mutable = isThreadTargetMutable({
+      thread: sourceThread,
+      detail,
+      activeThreadId: sourceThreadId,
+      isTopicLead: topic !== null && topic.leadThreadId === sourceThreadId,
+      isTopicWorker: topic !== null && topic.leadThreadId !== sourceThreadId,
+      isSideChat: sourceThread.sideChat === true,
+      readOnly: !isSessionOperable(sourceStore.sessionScopes()),
+      busy: false,
+    });
+    if (!mutable) return;
+
+    const nextThreadId = crypto.randomUUID();
+    const modelSelection = resolveRetargetModelSelection({
+      sameServer: target.environmentId === sourceEnvId,
+      currentModelSelection: sourceThread.modelSelection,
+      preferredTargetModel:
+        target.projectId !== null
+          ? registry.getPreferredModelForProject(target.environmentId, target.projectId)
+          : null,
+      fallbackTargetModel: resolvePiModelSelection(targetStore),
+    });
+
+    retargetingThread.set(true);
+    try {
+      await dispatchChecked(registry, target.environmentId, {
+        type: "threadCreate",
+        threadId: nextThreadId,
+        projectId: target.projectId,
+        title: "New thread",
+        modelSelection,
+        runtimeMode: sourceThread.runtimeMode ?? "full-access",
+        interactionMode: sourceThread.interactionMode ?? "default",
+        createdBy: "user",
+        creationSource: "client",
+        ...(target.projectId !== null ? { workspaceMode: "shared" as const } : {}),
+      });
+      if (
+        registry.activeEnvironmentId() !== sourceEnvId ||
+        registry.activeThreadId() !== sourceThreadId
+      ) {
+        void registry
+          .deleteThread(target.environmentId, nextThreadId, { onlyIfUnused: true })
+          .catch(() => undefined);
+        return;
+      }
+      const unsentDraft = registry.getDraft(sourceEnvId, sourceThreadId);
+      let draftCopied = true;
+      if (unsentDraft !== "") {
+        draftCopied = await registry
+          .setDraft(target.environmentId, nextThreadId, unsentDraft)
+          .then(() => true)
+          .catch(() => false);
+      }
+      if (
+        registry.activeEnvironmentId() !== sourceEnvId ||
+        registry.activeThreadId() !== sourceThreadId
+      ) {
+        void registry
+          .deleteThread(target.environmentId, nextThreadId, { onlyIfUnused: true })
+          .catch(() => undefined);
+        return;
+      }
+      registry.selectEnvironmentProjectThread(
+        target.environmentId,
+        target.projectId,
+        nextThreadId,
+      );
+      if (unsentDraft !== "" && draftCopied) {
+        void registry.clearDraft(sourceEnvId, sourceThreadId).catch(() => undefined);
+      }
+      void registry
+        .deleteThread(sourceEnvId, sourceThreadId, { onlyIfUnused: true })
+        .catch(() => undefined);
+    } catch (error) {
+      toast.error(describeError(error));
+    } finally {
+      retargetingThread.set(false);
     }
   };
 
@@ -2179,6 +2302,21 @@ export function Workspace(props: WorkspaceProps) {
                     sideChatAvailable={sideChatAvailable()}
                     sideChatDisabledReason={sideChatDisabledReason()}
                     sendRequestNonce={composerSendNonce()}
+                    onChangeThreadServer={(nextEnvironmentId) => {
+                      void retargetEmptyThread({
+                        environmentId: nextEnvironmentId,
+                        projectId: null,
+                      });
+                    }}
+                    onChangeThreadProject={(nextProjectId) => {
+                      const envId = registry.activeEnvironmentId();
+                      if (envId === null) return;
+                      void retargetEmptyThread({
+                        environmentId: envId,
+                        projectId: nextProjectId,
+                      });
+                    }}
+                    retargetingThread={retargetingThread()}
                   />
                 </View>
 
@@ -2584,17 +2722,17 @@ export function resolveOperableThreadEnvironment(registry: ClientRegistry): Envi
   const activeEnvId = registry.activeEnvironmentId();
   if (activeEnvId !== null) {
     const store = registry.getStore(activeEnvId);
-    if (store !== null && store.connectionState() === "connected") {
-      const scopes = store.sessionScopes();
-      if (scopes.length === 0 || scopes.includes("orchestration:operate")) {
-        return activeEnvId;
-      }
+    if (
+      store !== null &&
+      store.connectionState() === "connected" &&
+      isSessionOperable(store.sessionScopes())
+    ) {
+      return activeEnvId;
     }
   }
   for (const entry of registry.allEnvironmentEntries()) {
     if (entry.store.connectionState() !== "connected") continue;
-    const scopes = entry.store.sessionScopes();
-    if (scopes.length === 0 || scopes.includes("orchestration:operate")) {
+    if (isSessionOperable(entry.store.sessionScopes())) {
       return entry.environmentId;
     }
   }
