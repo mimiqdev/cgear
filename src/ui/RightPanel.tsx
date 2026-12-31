@@ -267,9 +267,11 @@ export function RightPanel(props: RightPanelProps) {
   let loadedKey = contextKey();
   let loadedHadPersistedState = loadedKey !== null && sessionCache.has(loadedKey);
   let hasUserMutatedTabs = false;
+  let suppressNextHydrationSave = false;
   let loadedIsTopicLead = isTopicLead();
   const markTabsMutated = () => {
     hasUserMutatedTabs = true;
+    suppressNextHydrationSave = false;
   };
   const initial = loadState(loadedKey);
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
@@ -281,6 +283,7 @@ export function RightPanel(props: RightPanelProps) {
         if (hasUserMutatedTabs || loadedKey === null || !sessionCache.has(loadedKey)) return;
         const next = untracked(() => loadState(loadedKey));
         loadedHadPersistedState = true;
+        suppressNextHydrationSave = true;
         surfaces.set(next.surfaces);
         activeSurfaceId.set(next.activeSurfaceId);
         closedSurfaces.set(next.closedSurfaces);
@@ -405,6 +408,10 @@ export function RightPanel(props: RightPanelProps) {
         activeSurfaceId.set(fallback.id);
         closedSurfaces.set([]);
       }
+      return;
+    }
+    if (suppressNextHydrationSave) {
+      suppressNextHydrationSave = false;
       return;
     }
     if (!action.shouldSave || key === null) return;
