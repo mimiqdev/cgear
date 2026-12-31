@@ -53,13 +53,17 @@ fn should_fallback_after_prune_recheck(cursor: u64, head: u64, pruned_after: u64
     cursor < head && cursor < pruned_after
 }
 
+fn unwrap_arc<T: Clone>(msg: Arc<T>) -> T {
+    Arc::try_unwrap(msg).unwrap_or_else(|arc| (*arc).clone())
+}
+
 /// Live shell stream subscription that replays missed events (or falls back to an
 /// authoritative snapshot) before delivering live deltas with sequence deduplication.
 pub struct ShellSubscription {
     db: Arc<Mutex<Database>>,
     read_pool: ReadPool,
     initial: VecDeque<ShellStreamMessage>,
-    live: broadcast::Receiver<ShellStreamMessage>,
+    live: broadcast::Receiver<Arc<ShellStreamMessage>>,
     head_seq: u64,
     needs_resync: bool,
 }
@@ -101,6 +105,7 @@ impl ShellSubscription {
             }
             match self.live.recv().await {
                 Ok(msg) => {
+                    let msg = unwrap_arc(msg);
                     let seq = shell_msg_seq(&msg);
                     let is_attention = matches!(msg, ShellStreamMessage::AttentionUpdated { .. });
                     if if is_attention {
@@ -129,6 +134,7 @@ impl ShellSubscription {
         loop {
             match self.live.try_recv() {
                 Ok(msg) => {
+                    let msg = unwrap_arc(msg);
                     let seq = shell_msg_seq(&msg);
                     let is_attention = matches!(msg, ShellStreamMessage::AttentionUpdated { .. });
                     if if is_attention {
@@ -158,7 +164,7 @@ pub struct ThreadSubscription {
     read_pool: ReadPool,
     thread_id: ThreadId,
     initial: VecDeque<ThreadStreamMessage>,
-    live: broadcast::Receiver<ThreadStreamMessage>,
+    live: broadcast::Receiver<Arc<ThreadStreamMessage>>,
     head_seq: u64,
     needs_resync: bool,
     closed: bool,
@@ -221,7 +227,7 @@ impl ThreadSubscription {
                     if !self.should_forward(&msg) {
                         continue;
                     }
-                    return Some(msg);
+                    return Some(unwrap_arc(msg));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => self.needs_resync = true,
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -245,7 +251,7 @@ impl ThreadSubscription {
                     if !self.should_forward(&msg) {
                         continue;
                     }
-                    return Some(msg);
+                    return Some(unwrap_arc(msg));
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     self.needs_resync = true;

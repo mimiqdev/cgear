@@ -196,6 +196,11 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_merge_fork_note
     WHERE item_type = 'system_note'
       AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork ';
 
+CREATE INDEX IF NOT EXISTS idx_turn_items_active_tool
+    ON turn_items(thread_id, run_id, ordinal DESC)
+    WHERE item_type = 'tool_call'
+      AND json_extract(payload_json, '$.status') IN ('inProgress', 'pending');
+
 CREATE TABLE IF NOT EXISTS runtime_requests (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -310,6 +315,10 @@ CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent_active
 CREATE INDEX IF NOT EXISTS idx_delegated_tasks_child
     ON delegated_tasks(child_thread_id);
 
+CREATE INDEX IF NOT EXISTS idx_delegated_tasks_child_run
+    ON delegated_tasks(child_run_id)
+    WHERE child_run_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS notification_mailbox (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -377,7 +386,8 @@ CREATE TABLE IF NOT EXISTS effect_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim
-    ON effect_outbox(lane, status, available_at, lease_expires_at, created_at);
+    ON effect_outbox(lane, status, available_at, created_at)
+    WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
     ON effect_outbox(command_id, effect_id);

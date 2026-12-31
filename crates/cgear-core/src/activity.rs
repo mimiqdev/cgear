@@ -711,7 +711,7 @@ pub fn derive_thread_active_activity(
     let mut stmt = if active_run_id.is_some() {
         conn.prepare_cached(
             "SELECT id, payload_json
-             FROM turn_items
+             FROM turn_items INDEXED BY idx_turn_items_active_tool
              WHERE thread_id = ?1
                AND item_type = 'tool_call'
                AND run_id = ?2
@@ -724,7 +724,7 @@ pub fn derive_thread_active_activity(
     } else {
         conn.prepare_cached(
             "SELECT id, payload_json
-             FROM turn_items
+             FROM turn_items INDEXED BY idx_turn_items_active_tool
              WHERE thread_id = ?1
                AND item_type = 'tool_call'
                AND json_extract(payload_json, '$.status') IN ('inProgress', 'pending')
@@ -761,15 +761,16 @@ pub fn derive_thread_active_activity(
 
     // If no tool call is running, check whether the latest item in the active run is streaming reasoning.
     let reasoning_streaming: Option<i64> = if let Some(run_id) = active_run_id {
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT CASE WHEN item_type = 'reasoning' AND json_extract(payload_json, '$.streaming') = 1 THEN 1 ELSE 0 END
              FROM turn_items
              WHERE thread_id = ?1 AND run_id = ?2
              ORDER BY ordinal DESC
              LIMIT 1",
-            params![thread_id.as_str(), run_id.as_str()],
-            |row| row.get(0),
-        )
+        )?;
+        stmt.query_row(params![thread_id.as_str(), run_id.as_str()], |row| {
+            row.get(0)
+        })
         .optional()?
     } else {
         None
@@ -780,6 +781,113 @@ pub fn derive_thread_active_activity(
     }
 
     Ok(None)
+}
+
+/// Batch-hydrates `active_activity` for a slice of threads.
+///
+/// Executes zero SQL queries when no thread is `Running`. For running threads, performs
+/// one partial-index query across active tool calls (`idx_turn_items_active_tool`) and
+/// only checks streaming reasoning for running threads that have no active tool call.
+pub fn derive_threads_active_activities(
+    conn: &Connection,
+    threads: &mut [cgear_contracts::ThreadShell],
+) -> Result<()> {
+    let mut running_by_thread: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, thread) in threads.iter_mut().enumerate() {
+        thread.active_activity = None;
+        if thread.status == ThreadStatus::Running {
+            running_by_thread
+                .entry(thread.id.as_str().to_owned())
+                .or_default()
+                .push(idx);
+        }
+    }
+    if running_by_thread.is_empty() {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT thread_id, run_id, payload_json
+         FROM turn_items INDEXED BY idx_turn_items_active_tool
+         WHERE item_type = 'tool_call'
+           AND json_extract(payload_json, '$.status') IN ('inProgress', 'pending')
+         ORDER BY
+           thread_id ASC,
+           CASE json_extract(payload_json, '$.status') WHEN 'inProgress' THEN 0 ELSE 1 END ASC,
+           ordinal DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (thread_id, run_id, payload_json) = row?;
+        let Some(indices) = running_by_thread.get(&thread_id) else {
+            continue;
+        };
+        let needs_match = indices.iter().any(|&idx| {
+            let thread = &threads[idx];
+            thread.active_activity.is_none()
+                && match thread.active_run_id.as_ref() {
+                    Some(active_run_id) => run_id.as_deref() == Some(active_run_id.as_str()),
+                    None => true,
+                }
+        });
+        if !needs_match {
+            continue;
+        }
+        let Ok(TurnItem::ToolCall {
+            tool_name, input, ..
+        }) = serde_json::from_str::<TurnItem>(&payload_json)
+        else {
+            continue;
+        };
+        let activity = classify_tool_call_activity(&tool_name, &input);
+        for &idx in indices {
+            let thread = &mut threads[idx];
+            if thread.active_activity.is_none()
+                && match thread.active_run_id.as_ref() {
+                    Some(active_run_id) => run_id.as_deref() == Some(active_run_id.as_str()),
+                    None => true,
+                }
+            {
+                thread.active_activity = Some(activity);
+            }
+        }
+    }
+
+    let mut reasoning_stmt = conn.prepare_cached(
+        "SELECT CASE WHEN item_type = 'reasoning' AND json_extract(payload_json, '$.streaming') = 1 THEN 1 ELSE 0 END
+         FROM turn_items
+         WHERE thread_id = ?1 AND run_id = ?2
+         ORDER BY ordinal DESC
+         LIMIT 1",
+    )?;
+    for indices in running_by_thread.into_values() {
+        for idx in indices {
+            let thread = &mut threads[idx];
+            if thread.active_activity.is_some() {
+                continue;
+            }
+            let Some(run_id) = thread.active_run_id.as_ref() else {
+                continue;
+            };
+            let reasoning_streaming: Option<i64> = reasoning_stmt
+                .query_row(params![thread.id.as_str(), run_id.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if reasoning_streaming == Some(1) {
+                thread.active_activity = Some(ThreadActivityKind::Thinking);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1033,5 +1141,247 @@ mod tests {
             classify_tool_call_activity("custom_mystery_op", &json!({"foo": "bar"})),
             ThreadActivityKind::Tool
         );
+    }
+
+    #[test]
+    fn derive_threads_active_activities_matches_single_thread_derivation() {
+        use cgear_contracts::{
+            Actor, CreationSource, InteractionMode, IsoDateTime, ModelSelection, ProjectId,
+            ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, ThreadId, ThreadLineage,
+            ThreadShell, TurnItemId,
+        };
+
+        let mut db = crate::persistence::Database::open_in_memory().expect("open db");
+        let ts = IsoDateTime::new("2026-12-31T00:00:00.000Z");
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("pi"),
+            model: "default".to_owned(),
+            options: Vec::new(),
+        };
+        let make_thread = |id: &str, status: ThreadStatus, active_run: Option<&str>| ThreadShell {
+            id: ThreadId::new(id),
+            project_id: None::<ProjectId>,
+            title: id.to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            lineage: ThreadLineage {
+                parent_thread_id: None,
+                relationship_to_parent: None,
+                root_thread_id: ThreadId::new(id),
+                side_chat_context_thread_id: None,
+            },
+            forked_from_thread_id: None,
+            forked_from_run_id: None,
+            status,
+            active_run_id: active_run.map(RunId::new),
+            latest_run_id: active_run.map(RunId::new),
+            active_provider_thread_id: None,
+            pending_request_count: 0,
+            item_count: 0,
+            last_error: None,
+            latest_message_preview: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            archived_at: None,
+            workspace: None,
+            link_origin: None,
+            handoff: None,
+            pinned_at: None,
+            goal: None,
+            queue_held: false,
+            limit_recovery: None,
+            settled_override: None,
+            settled_at: None,
+            unsettled_at: None,
+            snoozed_until: None,
+            last_visited_at: None,
+            last_activity_at: None,
+            unread_override: false,
+            tags: Vec::new(),
+            group: None,
+            side_chat: false,
+            session_epoch: 1,
+            attached_topic_id: None,
+            context_policy: cgear_contracts::ThreadContextPolicy::Normal,
+            issues: Vec::new(),
+            pull_requests: Vec::new(),
+            active_activity: None,
+        };
+        let make_run = |id: &str, tid: &str, status: RunStatus| RunRecord {
+            id: RunId::new(id),
+            thread_id: ThreadId::new(tid),
+            ordinal: 1,
+            status,
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            parent_run_id: None,
+            delegated_task_id: None,
+            requested_at: ts.clone(),
+            started_at: Some(ts.clone()),
+            completed_at: None,
+            error: None,
+            attachments: Vec::new(),
+            usage: None,
+            queue_order: None,
+            follows_thread_selection: false,
+            output_schema: None,
+            structured_output: None,
+            fresh_context: false,
+            delegation_grant: None,
+        };
+
+        let mut threads = vec![
+            make_thread("t-idle", ThreadStatus::Idle, None),
+            make_thread("t-tools", ThreadStatus::Running, Some("r-tools")),
+            make_thread("t-reasoning", ThreadStatus::Running, Some("r-reasoning")),
+            make_thread("t-quiet", ThreadStatus::Running, Some("r-quiet")),
+        ];
+
+        db.transaction(|tx| {
+            for t in &threads {
+                crate::ProjectionStore::upsert_thread(tx, t)?;
+            }
+            crate::ProjectionStore::upsert_run(tx, &make_run("r-tools", "t-tools", RunStatus::Running))?;
+            crate::ProjectionStore::upsert_run(
+                tx,
+                &make_run("r-reasoning", "t-reasoning", RunStatus::Running),
+            )?;
+            crate::ProjectionStore::upsert_run(tx, &make_run("r-quiet", "t-quiet", RunStatus::Running))?;
+            crate::ProjectionStore::upsert_run(
+                tx,
+                &RunRecord {
+                    ordinal: 2,
+                    ..make_run("r-old", "t-reasoning", RunStatus::Completed)
+                },
+            )?;
+
+            // Idle thread has a stale inProgress tool call — must remain None.
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::ToolCall {
+                    id: TurnItemId::new("tc-idle"),
+                    thread_id: ThreadId::new("t-idle"),
+                    run_id: None,
+                    native_item_id: None,
+                    tool_name: "bash".to_owned(),
+                    input: json!({"command": "cargo test"}),
+                    output: None,
+                    status: ToolCallStatus::InProgress,
+                    exit_code: None,
+                    details_truncated: false,
+                    started_at: Some(ts.clone()),
+                    completed_at: None,
+                    updated_at: ts.clone(),
+                },
+            )?;
+            // Running thread has newer pending read and older inProgress cargo tool — inProgress wins.
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::ToolCall {
+                    id: TurnItemId::new("tc-inprog"),
+                    thread_id: ThreadId::new("t-tools"),
+                    run_id: Some(RunId::new("r-tools")),
+                    native_item_id: None,
+                    tool_name: "bash".to_owned(),
+                    input: json!({"command": "cargo check"}),
+                    output: None,
+                    status: ToolCallStatus::InProgress,
+                    exit_code: None,
+                    details_truncated: false,
+                    started_at: Some(ts.clone()),
+                    completed_at: None,
+                    updated_at: ts.clone(),
+                },
+            )?;
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::ToolCall {
+                    id: TurnItemId::new("tc-pending"),
+                    thread_id: ThreadId::new("t-tools"),
+                    run_id: Some(RunId::new("r-tools")),
+                    native_item_id: None,
+                    tool_name: "read_file".to_owned(),
+                    input: json!({"Path": "/tmp/a.rs"}),
+                    output: None,
+                    status: ToolCallStatus::Pending,
+                    exit_code: None,
+                    details_truncated: false,
+                    started_at: Some(ts.clone()),
+                    completed_at: None,
+                    updated_at: ts.clone(),
+                },
+            )?;
+            // Reasoning thread has an active tool call on a *different* run, plus streaming reasoning on active run.
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::ToolCall {
+                    id: TurnItemId::new("tc-wrong-run"),
+                    thread_id: ThreadId::new("t-reasoning"),
+                    run_id: Some(RunId::new("r-old")),
+                    native_item_id: None,
+                    tool_name: "bash".to_owned(),
+                    input: json!({"command": "git status"}),
+                    output: None,
+                    status: ToolCallStatus::InProgress,
+                    exit_code: None,
+                    details_truncated: false,
+                    started_at: Some(ts.clone()),
+                    completed_at: None,
+                    updated_at: ts.clone(),
+                },
+            )?;
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::Reasoning {
+                    id: TurnItemId::new("rs-active"),
+                    thread_id: ThreadId::new("t-reasoning"),
+                    run_id: Some(RunId::new("r-reasoning")),
+                    text: "thinking".to_owned(),
+                    streaming: true,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                },
+            )?;
+            // Quiet running thread has non-streaming reasoning only.
+            crate::ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::Reasoning {
+                    id: TurnItemId::new("rs-done"),
+                    thread_id: ThreadId::new("t-quiet"),
+                    run_id: Some(RunId::new("r-quiet")),
+                    text: "done".to_owned(),
+                    streaming: false,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                },
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("seed db");
+
+        derive_threads_active_activities(db.connection(), &mut threads).expect("batch hydrate");
+        for thread in &threads {
+            let expected = derive_thread_active_activity(
+                db.connection(),
+                &thread.id,
+                thread.status,
+                thread.active_run_id.as_ref(),
+                None,
+            )
+            .expect("single hydrate");
+            assert_eq!(thread.active_activity, expected, "mismatch for {}", thread.id);
+        }
+        assert_eq!(threads[0].active_activity, None);
+        assert_eq!(threads[1].active_activity, Some(ThreadActivityKind::Cargo));
+        assert_eq!(threads[2].active_activity, Some(ThreadActivityKind::Thinking));
+        assert_eq!(threads[3].active_activity, None);
     }
 }
