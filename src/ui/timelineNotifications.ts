@@ -1,5 +1,6 @@
 import { projectDelegatedNotification } from "../runtime/delegatedNotification";
 import type { Tone } from "./logic";
+import { isTopicHandoffNotification } from "./topicHandoffLogic";
 import type {
   ChatAttachment,
   IsoDateTime,
@@ -35,12 +36,7 @@ export interface TimelineDelegationNotificationGroup {
  * `creationSource: "mcp"`, so they stay regular task messages.
  */
 export function isSubagentReturnMessage(item: TurnItem): item is SubagentReturnMessage {
-  if (
-    item.type === "user_message" &&
-    (item.notification?.kind === "topic_handoff_outgoing" ||
-      item.notification?.kind === "topic_handoff_incoming" ||
-      item.notification?.kind === "topic_handoff_reply")
-  ) {
+  if (item.type === "user_message" && isTopicHandoffNotification(item.notification)) {
     return false;
   }
   return (
@@ -50,6 +46,22 @@ export function isSubagentReturnMessage(item: TurnItem): item is SubagentReturnM
     (!!item.senderThreadId?.trim() ||
       (item.notification?.kind === "delegated_task" && item.notification.taskIds.length > 1))
   );
+}
+
+/**
+ * Whether a server-authored notification item stays visible in the timeline even
+ * while its associated wake run is still queued or cancelled before starting.
+ */
+export function isVisibleWhileRunQueued(item: TurnItem): boolean {
+  if (
+    item.type === "user_message" &&
+    item.createdBy === "agent" &&
+    item.creationSource === "server" &&
+    isTopicHandoffNotification(item.notification)
+  ) {
+    return true;
+  }
+  return isSubagentReturnMessage(item);
 }
 
 export function delegationNotificationPreview(text: string): string {

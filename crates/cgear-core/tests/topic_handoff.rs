@@ -1377,3 +1377,442 @@ async fn queued_handoff_cancelled_for_revoked_grant_settles_source_card_failed()
     });
     assert_eq!(outgoing_status, Some(TopicHandoffStatus::Failed));
 }
+
+#[tokio::test]
+async fn approval_required_handoff_narrows_full_coordinator_target_run_runtime_mode() {
+    let db = Database::open_in_memory().unwrap();
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+
+    let (topic_a, lead_a) = create_topic(&orch, "Approval Source", "approval-src", 10).await;
+    let rev_a = orch.get_topic_shell(&topic_a).unwrap().unwrap().revision;
+
+    let topic_b = TopicId::generate();
+    let lead_b = ThreadId::generate();
+    let create_b = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            slug: "full-target".to_owned(),
+            title: "Full Target".to_owned(),
+            brief_md: "# Full Target\nBrief".to_owned(),
+            lead_thread_id: lead_b.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::Full,
+            strict_enforcement: true,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(10),
+            projects: Vec::<TopicProjectLinkInput>::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_b.status, CommandReceiptStatus::Accepted);
+
+    let session_id = "sess_approval_only";
+    let run_a_granted = RunId::generate();
+    let run_a_direct = RunId::generate();
+    {
+        let now = IsoDateTime::now();
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            let mut shell_b = ProjectionStore::get_thread_shell(tx, &lead_b)?.unwrap();
+            shell_b.runtime_mode = RuntimeMode::FullAccess;
+            shell_b.updated_at = now.clone();
+            ProjectionStore::upsert_thread(tx, &shell_b)?;
+
+            tx.execute(
+                "INSERT INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+                 VALUES (?1, 'hash', 'approval-device', '[\"orchestration:operate\"]', 'approval-required', ?2, ?3, NULL)",
+                rusqlite::params![session_id, now.as_str(), expires],
+            )?;
+
+            for (run_id, grant) in [
+                (
+                    &run_a_granted,
+                    Some(DelegationGrant {
+                        runtime_ceiling: RuntimeMode::ApprovalRequired,
+                        granted_by_session_id: Some(session_id.to_owned()),
+                        peer_ceiling: None,
+                        topic_revision: Some(rev_a),
+                    }),
+                ),
+                (&run_a_direct, None),
+            ] {
+                let ord = ProjectionStore::next_run_ordinal(tx, &lead_a)?;
+                ProjectionStore::upsert_run(
+                    tx,
+                    &cgear_contracts::RunRecord {
+                        id: run_id.clone(),
+                        thread_id: lead_a.clone(),
+                        ordinal: ord,
+                        status: RunStatus::Running,
+                        provider_instance_id: ProviderInstanceId::new("pi"),
+                        model_selection: test_model(),
+                        runtime_mode: RuntimeMode::ApprovalRequired,
+                        interaction_mode: InteractionMode::Default,
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                        parent_run_id: None,
+                        delegated_task_id: None,
+                        requested_at: now.clone(),
+                        started_at: Some(now.clone()),
+                        completed_at: None,
+                        error: None,
+                        attachments: Vec::new(),
+                        usage: None,
+                        queue_order: None,
+                        follows_thread_selection: true,
+                        fresh_context: false,
+                        output_schema: None,
+                        structured_output: None,
+                        delegation_grant: grant,
+                    },
+                )?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    orch.create_topic_handoff_grant(&topic_a, &topic_b, TopicHandoffGrantScope::Always)
+        .unwrap();
+
+    // 1. Immediate dispatch from approval-required session grant narrows target run mode.
+    let immediate = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a.clone(),
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a_granted.clone(),
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Immediate granted handoff".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched, got {other:?}"),
+    };
+    let immediate_run_id = immediate.target_run_id.clone().expect("target run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &immediate_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.runtime_mode, RuntimeMode::ApprovalRequired);
+        assert_eq!(
+            run.delegation_grant.unwrap().runtime_ceiling,
+            RuntimeMode::ApprovalRequired
+        );
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: immediate_run_id,
+        native_turn_id: None,
+        summary: Some("Done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // 2. Immediate dispatch from ungranted approval-required human run also narrows target run mode.
+    let direct = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a.clone(),
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a_direct,
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Immediate direct human handoff".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched, got {other:?}"),
+    };
+    let direct_run_id = direct.target_run_id.clone().expect("target run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &direct_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.runtime_mode, RuntimeMode::ApprovalRequired);
+        assert_eq!(
+            run.delegation_grant.unwrap().runtime_ceiling,
+            RuntimeMode::ApprovalRequired
+        );
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: direct_run_id,
+        native_turn_id: None,
+        summary: Some("Done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // 3. Paused-target resume dispatches with narrowed ApprovalRequired runtime_mode.
+    let pause = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+
+    let paused_handoff = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a.clone(),
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a_granted.clone(),
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Paused target handoff".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched {
+            handoff,
+            target_paused,
+        } => {
+            assert!(target_paused);
+            handoff
+        }
+        other => panic!("expected Dispatched while paused, got {other:?}"),
+    };
+    assert!(paused_handoff.target_run_id.is_none());
+
+    let resume = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(false),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resume.status, CommandReceiptStatus::Accepted);
+
+    let resumed = orch.get_topic_handoff(&paused_handoff.id).unwrap().unwrap();
+    let resumed_run_id = resumed
+        .target_run_id
+        .clone()
+        .expect("resumed handoff should create target run");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &resumed_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.runtime_mode, RuntimeMode::ApprovalRequired);
+        assert_eq!(
+            run.delegation_grant.unwrap().runtime_ceiling,
+            RuntimeMode::ApprovalRequired
+        );
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: resumed_run_id,
+        native_turn_id: None,
+        summary: Some("Done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // 4. Busy-target queued promotion preserves narrowed ApprovalRequired runtime_mode
+    //    and keeps target Lead's configured FullAccess mode intact.
+    let busy_run_b = RunId::generate();
+    {
+        let now = IsoDateTime::now();
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            let ord = ProjectionStore::next_run_ordinal(tx, &lead_b)?;
+            ProjectionStore::upsert_run(
+                tx,
+                &cgear_contracts::RunRecord {
+                    id: busy_run_b.clone(),
+                    thread_id: lead_b.clone(),
+                    ordinal: ord,
+                    status: RunStatus::Running,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: Some(now.clone()),
+                    completed_at: None,
+                    error: None,
+                    attachments: Vec::new(),
+                    usage: None,
+                    queue_order: None,
+                    follows_thread_selection: true,
+                    fresh_context: false,
+                    output_schema: None,
+                    structured_output: None,
+                    delegation_grant: None,
+                },
+            )?;
+            let mut shell_b = ProjectionStore::get_thread_shell(tx, &lead_b)?.unwrap();
+            shell_b.status = cgear_contracts::ThreadStatus::Running;
+            shell_b.active_run_id = Some(busy_run_b.clone());
+            shell_b.latest_run_id = Some(busy_run_b.clone());
+            shell_b.runtime_mode = RuntimeMode::FullAccess;
+            shell_b.updated_at = now;
+            ProjectionStore::upsert_thread(tx, &shell_b)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    let queued_handoff = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a.clone(),
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a_granted.clone(),
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Queued while target busy".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched (queued), got {other:?}"),
+    };
+    let queued_run_id = queued_handoff.target_run_id.clone().expect("queued run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &queued_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+        assert_eq!(run.runtime_mode, RuntimeMode::ApprovalRequired);
+    }
+
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: busy_run_b,
+        native_turn_id: None,
+        summary: Some("Busy turn done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let promoted = ProjectionStore::get_run(db.connection(), &queued_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.runtime_mode, RuntimeMode::ApprovalRequired);
+        let shell_b = ProjectionStore::get_thread_shell(db.connection(), &lead_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shell_b.active_run_id.as_ref(), Some(&queued_run_id));
+        assert_eq!(shell_b.status, cgear_contracts::ThreadStatus::Running);
+        assert_eq!(
+            shell_b.runtime_mode,
+            RuntimeMode::FullAccess,
+            "promoting a narrower handoff run must not downgrade target Lead runtime_mode"
+        );
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b.clone(),
+        run_id: queued_run_id,
+        native_turn_id: None,
+        summary: Some("Done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // 5. Revoked source session fails closed with no grant AND ApprovalRequired runtime_mode.
+    {
+        let now = IsoDateTime::now();
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2",
+                rusqlite::params![now.as_str(), session_id],
+            )?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+    let revoked = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a,
+            source_thread_id: lead_a,
+            source_run_id: run_a_granted,
+            target_topic_id: topic_b,
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Revoked session handoff".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched, got {other:?}"),
+    };
+    let revoked_run_id = revoked.target_run_id.clone().expect("revoked run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let run = ProjectionStore::get_run(db.connection(), &revoked_run_id)
+            .unwrap()
+            .unwrap();
+        assert!(run.delegation_grant.is_none());
+        assert_eq!(run.runtime_mode, RuntimeMode::ApprovalRequired);
+    }
+}

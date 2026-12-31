@@ -9,7 +9,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import { formatAttentionKindLabel, isHighAttentionKind } from "./needsYouLogic";
-import { isSubagentReturnMessage } from "./timelineNotifications";
+import { isSubagentReturnMessage, isVisibleWhileRunQueued } from "./timelineNotifications";
 import {
   deriveTopicHandoffCard,
   formatDeliverableAttribution,
@@ -59,6 +59,7 @@ describe("topicHandoffLogic", () => {
     expect(outCard?.statusBadge.label).toBe("Dispatched");
     expect(outCard?.jumpTargetTopicId).toBe(DST_TOPIC);
     expect(isSubagentReturnMessage(outgoing)).toBe(false);
+    expect(isVisibleWhileRunQueued(outgoing)).toBe(true);
 
     const incoming: TurnItem = {
       ...outgoing,
@@ -87,6 +88,7 @@ describe("topicHandoffLogic", () => {
     expect(inCard?.sourceTopicId).toBe(SRC_TOPIC);
     expect(inCard?.jumpTargetTopicId).toBe(SRC_TOPIC);
     expect(isSubagentReturnMessage(incoming)).toBe(false);
+    expect(isVisibleWhileRunQueued(incoming)).toBe(true);
 
     const reply: TurnItem = {
       ...outgoing,
@@ -121,6 +123,17 @@ describe("topicHandoffLogic", () => {
     expect(repCard?.deliverables.length).toBe(1);
     expect(formatDeliverableAttribution(repCard!.deliverables[0]!, "Beta")).toBe("From Alpha");
     expect(isSubagentReturnMessage(reply)).toBe(false);
+    expect(isVisibleWhileRunQueued(reply)).toBe(true);
+
+    const humanMessage: TurnItem = {
+      ...outgoing,
+      id: "item_human" as TurnItemId,
+      createdBy: "user",
+      creationSource: "client",
+      senderThreadId: undefined,
+      notification: undefined,
+    };
+    expect(isVisibleWhileRunQueued(humanMessage)).toBe(false);
   });
 
   test("formats all handoff statuses and trims long previews", () => {

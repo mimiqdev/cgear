@@ -23,7 +23,7 @@ use cgear_contracts::{
     RunStatus, RuntimeMode, SystemNoteLevel, ThreadId, ThreadStatus, TopicHandoffApprovalSummary,
     TopicHandoffDeliverable, TopicHandoffGrant, TopicHandoffGrantId, TopicHandoffGrantScope,
     TopicHandoffId, TopicHandoffRecord, TopicHandoffStatus, TopicId, TopicShell, TopicStatus,
-    TurnItem, TurnItemId,
+    TurnItem, TurnItemId, narrow_runtime_mode,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -833,6 +833,13 @@ pub(crate) fn dispatch_handoff_to_target_tx(
         max_mode,
         session_active_check,
     )?;
+    let effective_ceiling = narrow_runtime_mode(
+        max_mode,
+        delegation_grant
+            .as_ref()
+            .map_or(RuntimeMode::ApprovalRequired, |g| g.runtime_ceiling),
+    );
+    let run_runtime_mode = narrow_runtime_mode(target_lead.runtime_mode, effective_ceiling);
     let run = RunRecord {
         id: run_id.clone(),
         thread_id: target_lead.id.clone(),
@@ -844,7 +851,7 @@ pub(crate) fn dispatch_handoff_to_target_tx(
         },
         provider_instance_id: target_lead.provider_instance_id.clone(),
         model_selection: target_lead.model_selection.clone(),
-        runtime_mode: target_lead.runtime_mode,
+        runtime_mode: run_runtime_mode,
         interaction_mode: target_lead.interaction_mode,
         created_by: Actor::Agent,
         creation_source: CreationSource::Server,

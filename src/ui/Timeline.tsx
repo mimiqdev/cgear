@@ -134,6 +134,7 @@ import {
   deriveDelegationNotification,
   planWakeFolds,
   isSubagentReturnMessage,
+  isVisibleWhileRunQueued,
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
 import { TimelineMinimap } from "./TimelineMinimap";
@@ -1189,7 +1190,7 @@ export function Timeline(props: TimelineProps) {
       const unsent =
         (run?.status === "queued" && run.id !== activeRunId) ||
         (run?.status === "cancelled" && run.startedAt === null);
-      return !unsent || isSubagentReturnMessage(item);
+      return !unsent || isVisibleWhileRunQueued(item);
     });
   });
 

@@ -5870,7 +5870,11 @@ impl Orchestrator {
                         thread.latest_run_id = Some(next_run.id.clone());
                         thread.provider_instance_id = effective_selection.instance_id.clone();
                         thread.model_selection = effective_selection;
-                        thread.runtime_mode = effective_mode;
+                        if effective_mode == thread.runtime_mode
+                            || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &next_run.id)?
+                        {
+                            thread.runtime_mode = effective_mode;
+                        }
                         thread.status = ThreadStatus::Running;
                         let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
                             .unwrap_or_default();
@@ -10930,7 +10934,11 @@ fn build_command(
                 thread.latest_run_id = Some(next_run.id.clone());
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
-                thread.runtime_mode = effective_mode;
+                if effective_mode == thread.runtime_mode
+                    || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &next_run.id)?
+                {
+                    thread.runtime_mode = effective_mode;
+                }
                 thread.status = ThreadStatus::Running;
                 thread.last_error = None;
                 effects.push(PendingEffect::new(
@@ -11080,7 +11088,11 @@ fn build_command(
             thread.latest_run_id = Some(run_id.clone());
             thread.provider_instance_id = effective_selection.instance_id.clone();
             thread.model_selection = effective_selection;
-            thread.runtime_mode = effective_mode;
+            if effective_mode == thread.runtime_mode
+                || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &run_id)?
+            {
+                thread.runtime_mode = effective_mode;
+            }
             thread.status = ThreadStatus::Running;
             thread.last_error = None;
             thread.updated_at = now.clone();
@@ -11456,7 +11468,11 @@ fn build_command(
                 thread.latest_run_id = Some(run_id.clone());
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
-                thread.runtime_mode = effective_mode;
+                if effective_mode == thread.runtime_mode
+                    || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &run_id)?
+                {
+                    thread.runtime_mode = effective_mode;
+                }
                 thread.latest_message_preview = Some(preview_text(&prompt_text));
                 thread.last_error = None;
                 thread.updated_at = now;
@@ -13789,7 +13805,15 @@ fn build_command(
                         cand_thread.provider_instance_id =
                             effective_selection.instance_id.clone();
                         cand_thread.model_selection = effective_selection;
-                        cand_thread.runtime_mode = effective_mode;
+                        if effective_mode == cand_thread.runtime_mode
+                            || !topic_handoffs::is_topic_handoff_run(
+                                tx,
+                                &cand_tid,
+                                &next_run.id,
+                            )?
+                        {
+                            cand_thread.runtime_mode = effective_mode;
+                        }
                         cand_thread.status = ThreadStatus::Running;
                         cand_thread.last_error = None;
                         cand_thread.updated_at = now.clone();
@@ -14104,17 +14128,22 @@ fn effective_queued_runtime_mode(
     max_mode: RuntimeMode,
 ) -> Result<RuntimeMode> {
     let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
+    if let Some(ref grant) = queued_run.delegation_grant {
+        ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
+    }
     if let Some(ref parent_id) = thread.lineage.parent_thread_id {
         if !thread.side_chat
             && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
         {
             ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
-            if let Some(ref grant) = queued_run.delegation_grant {
-                ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
-            }
         } else if let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)? {
             ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
         }
+    }
+    if queued_run.delegation_grant.is_none()
+        && topic_handoffs::is_topic_handoff_run(tx, &thread.id, &queued_run.id)?
+    {
+        ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
     }
     Ok(narrow_runtime_mode(ceiling, queued_run.runtime_mode))
 }
@@ -14339,6 +14368,7 @@ pub(crate) fn mint_handoff_delegation_grant_tx(
     if let Some(src_ceiling) = source_topic_ceiling {
         ceiling = narrow_runtime_mode(ceiling, src_ceiling);
     }
+    ceiling = narrow_runtime_mode(ceiling, source_run.runtime_mode);
     Ok(Some(cgear_contracts::DelegationGrant {
         runtime_ceiling: ceiling,
         granted_by_session_id: None,
