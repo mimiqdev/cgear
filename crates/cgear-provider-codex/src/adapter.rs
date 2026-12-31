@@ -519,6 +519,7 @@ struct ActiveTurnState {
     delta_items: HashSet<String>,
     open_tools: HashMap<String, OpenToolCall>,
     usage: Option<TokenUsage>,
+    usage_is_cumulative: bool,
 }
 
 impl ActiveTurnState {
@@ -534,6 +535,29 @@ impl ActiveTurnState {
             delta_items: HashSet::new(),
             open_tools: HashMap::new(),
             usage: None,
+            usage_is_cumulative: false,
+        }
+    }
+
+    fn record_usage(&mut self, mut usage: TokenUsage, is_single_step: bool) {
+        if is_single_step {
+            self.usage = Some(match self.usage {
+                Some(existing) if self.usage_is_cumulative => existing.accumulate(usage),
+                Some(existing) => {
+                    if usage.context_tokens.is_none() {
+                        usage.context_tokens = existing.context_tokens;
+                    }
+                    usage
+                }
+                None => usage,
+            });
+            self.usage_is_cumulative = true;
+        } else {
+            if usage.context_tokens.is_none() {
+                usage.context_tokens = self.usage.and_then(|u| u.context_tokens);
+            }
+            self.usage = Some(usage);
+            self.usage_is_cumulative = false;
         }
     }
 
@@ -1921,10 +1945,11 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
             }
         }
         "thread/tokenUsage/updated" => {
-            if let Some(usage) = extract_codex_notification_usage(method, params) {
+            if let Some((usage, is_single_step)) = extract_codex_notification_usage(method, params)
+            {
                 let mut st = handle.state.lock().await;
                 if let Some(turn) = st.active_turn.as_mut() {
-                    turn.usage = Some(usage);
+                    turn.record_usage(usage, is_single_step);
                 }
             }
         }
@@ -1954,10 +1979,11 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
             }
         }
         "turn/completed" => {
-            if let Some(usage) = extract_codex_notification_usage(method, params) {
+            if let Some((usage, is_single_step)) = extract_codex_notification_usage(method, params)
+            {
                 let mut st = handle.state.lock().await;
                 if let Some(turn) = st.active_turn.as_mut() {
-                    turn.usage = Some(usage);
+                    turn.record_usage(usage, is_single_step);
                 }
             }
             let turn_obj = params.get("turn");
@@ -2375,10 +2401,16 @@ fn parse_codex_usage_object(value: &Value) -> Option<TokenUsage> {
         cache_read_tokens,
         cache_write_tokens,
         total_tokens,
+        context_tokens: None,
     })
 }
 
-fn extract_codex_notification_usage(method: &str, params: &Value) -> Option<TokenUsage> {
+fn mark_codex_single_step_usage(mut usage: TokenUsage) -> (TokenUsage, bool) {
+    usage.context_tokens = (usage.total_tokens > 0).then_some(usage.total_tokens);
+    (usage, true)
+}
+
+fn extract_codex_notification_usage(method: &str, params: &Value) -> Option<(TokenUsage, bool)> {
     match method {
         "thread/tokenUsage/updated" => {
             if let Some(root) = params
@@ -2390,35 +2422,38 @@ fn extract_codex_notification_usage(method: &str, params: &Value) -> Option<Toke
                     .or_else(|| root.get("lastTokenUsage"))
                     .or_else(|| root.get("last_token_usage"));
                 if let Some(usage) = preferred.and_then(parse_codex_usage_object) {
-                    return Some(usage);
+                    return Some(mark_codex_single_step_usage(usage));
                 }
                 let cumulative = root
                     .get("total")
                     .or_else(|| root.get("totalTokenUsage"))
                     .or_else(|| root.get("total_token_usage"));
                 if let Some(usage) = cumulative.and_then(parse_codex_usage_object) {
-                    return Some(usage);
+                    return Some((usage, false));
                 }
                 if let Some(usage) = parse_codex_usage_object(root) {
-                    return Some(usage);
+                    return Some((usage, false));
                 }
             }
             params
-                .get("usage")
+                .get("lastTokenUsage")
+                .or_else(|| params.get("last_token_usage"))
                 .and_then(parse_codex_usage_object)
+                .map(mark_codex_single_step_usage)
                 .or_else(|| {
                     params
-                        .get("lastTokenUsage")
-                        .or_else(|| params.get("last_token_usage"))
+                        .get("usage")
                         .and_then(parse_codex_usage_object)
+                        .map(|usage| (usage, false))
                 })
                 .or_else(|| {
                     params
                         .get("totalTokenUsage")
                         .or_else(|| params.get("total_token_usage"))
                         .and_then(parse_codex_usage_object)
+                        .map(|usage| (usage, false))
                 })
-                .or_else(|| parse_codex_usage_object(params))
+                .or_else(|| parse_codex_usage_object(params).map(|usage| (usage, false)))
         }
         "turn/completed" => params
             .get("usage")
@@ -2428,7 +2463,8 @@ fn extract_codex_notification_usage(method: &str, params: &Value) -> Option<Toke
                     .get("turn")
                     .and_then(|turn| turn.get("usage"))
                     .and_then(parse_codex_usage_object)
-            }),
+            })
+            .map(|usage| (usage, false)),
         _ => None,
     }
 }

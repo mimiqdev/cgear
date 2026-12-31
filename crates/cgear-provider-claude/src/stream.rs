@@ -457,6 +457,7 @@ impl Stream {
                         ]
                         .into_iter()
                         .fold(0u64, u64::saturating_add),
+                        context_tokens: None,
                     }
                 });
                 self.emit(ProviderEvent::TurnSettled {

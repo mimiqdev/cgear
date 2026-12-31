@@ -1804,40 +1804,43 @@ fn parse_pi_usage(value: &Value) -> Option<TokenUsage> {
     let output_tokens = output.unwrap_or(0);
     let cache_read_tokens = cache_read.unwrap_or(0);
     let cache_write_tokens = cache_write.unwrap_or(0);
-    let total_tokens = total
-        .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+    let component_sum = input_tokens
+        .saturating_add(output_tokens)
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    let total_tokens = total.unwrap_or(component_sum);
+    let context_tokens = if component_sum > 0 {
+        Some(component_sum)
+    } else {
+        total.filter(|&t| t > 0)
+    };
     Some(TokenUsage {
         input_tokens,
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
         total_tokens,
+        context_tokens,
     })
 }
 
 fn accumulate_pi_usage(accumulator: &mut Option<TokenUsage>, delta: &TokenUsage) {
-    match accumulator {
-        Some(existing) => {
-            existing.input_tokens += delta.input_tokens;
-            existing.output_tokens += delta.output_tokens;
-            existing.cache_read_tokens += delta.cache_read_tokens;
-            existing.cache_write_tokens += delta.cache_write_tokens;
-            existing.total_tokens += delta.total_tokens;
-        }
-        None => *accumulator = Some(*delta),
-    }
+    *accumulator = Some(match accumulator {
+        Some(existing) => existing.accumulate(*delta),
+        None => *delta,
+    });
 }
 
 fn extract_pi_agent_end_usage(record: &Value) -> Option<TokenUsage> {
+    if let Some(mut usage) = record.get("usage").and_then(parse_pi_usage) {
+        // Top-level agent_end usage may be turn-cumulative rather than a single request.
+        usage.context_tokens = None;
+        return Some(usage);
+    }
     if let Some(usage) = record
-        .get("usage")
+        .get("message")
+        .and_then(|message| message.get("usage"))
         .and_then(parse_pi_usage)
-        .or_else(|| {
-            record
-                .get("message")
-                .and_then(|message| message.get("usage"))
-                .and_then(parse_pi_usage)
-        })
     {
         return Some(usage);
     }

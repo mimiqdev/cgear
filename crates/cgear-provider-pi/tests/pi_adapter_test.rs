@@ -209,6 +209,27 @@ function handleRecord(msg) {
       return;
     }
 
+    if (text === "MULTI_STEP_CONTEXT_USAGE") {
+      send({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          usage: { input: 50000, output: 10000, cacheRead: 0, cacheWrite: 0, totalTokens: 60000 },
+        },
+      });
+      send({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 60000, output: 10000, cacheRead: 0, cacheWrite: 0, totalTokens: 70000 },
+        },
+      });
+      send({ type: "agent_end" });
+      return;
+    }
+
     if (text === "TOKEN_USAGE") {
       send({
         type: "message_end",
@@ -965,7 +986,7 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
     adapter
         .start_turn(ProviderStartTurnInput {
             session_id: session_id.clone(),
-            thread_id,
+            thread_id: thread_id.clone(),
             run_id,
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi-test"),
@@ -1007,6 +1028,56 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
             cache_read_tokens: 33,
             cache_write_tokens: 5,
             total_tokens: 170,
+            context_tokens: Some(15),
+        })
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::new("run-usage-multistep"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-test"),
+                model: "default".to_owned(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                cwd: None,
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+                lead_gating: None,
+                isolate_external_mcp: false,
+            },
+            message: ProviderTurnMessage {
+                text: "MULTI_STEP_CONTEXT_USAGE".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start multi-step turn");
+
+    let multi_usage = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled { usage, .. } => break usage,
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        multi_usage,
+        Some(TokenUsage {
+            input_tokens: 110_000,
+            output_tokens: 20_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 130_000,
+            context_tokens: Some(70_000),
         })
     );
 

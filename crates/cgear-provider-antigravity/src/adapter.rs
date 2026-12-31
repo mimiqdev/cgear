@@ -927,6 +927,16 @@ impl AcpSessionHandle {
                     failed_at: now,
                 });
             } else {
+                let latest_context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
+                let usage = match turn.prompt_usage.take() {
+                    Some(mut prompt_usage) => {
+                        if latest_context_tokens.is_some() {
+                            prompt_usage.context_tokens = latest_context_tokens;
+                        }
+                        Some(prompt_usage)
+                    }
+                    None => turn.usage.take(),
+                };
                 out.push(ProviderEvent::TurnSettled {
                     thread_id: turn.thread_id,
                     run_id: turn.run_id,
@@ -936,7 +946,7 @@ impl AcpSessionHandle {
                     } else {
                         None
                     },
-                    usage: turn.prompt_usage.take().or_else(|| turn.usage.take()),
+                    usage,
                     completed_at: now,
                 });
             }
@@ -988,16 +998,15 @@ fn extract_initialize_version(init_response: &Value) -> Option<String> {
 fn add_token_usage(existing: Option<TokenUsage>, next: TokenUsage) -> TokenUsage {
     match existing {
         None => next,
-        Some(prev) => TokenUsage {
-            input_tokens: prev.input_tokens.saturating_add(next.input_tokens),
-            output_tokens: prev.output_tokens.saturating_add(next.output_tokens),
-            cache_read_tokens: prev.cache_read_tokens.saturating_add(next.cache_read_tokens),
-            cache_write_tokens: prev
-                .cache_write_tokens
-                .saturating_add(next.cache_write_tokens),
-            total_tokens: prev.total_tokens.saturating_add(next.total_tokens),
-        },
+        Some(prev) => prev.accumulate(next),
     }
+}
+
+fn record_antigravity_usage_update(turn: &mut ActiveTurnState, mut usage: TokenUsage) {
+    usage.context_tokens = (usage.total_tokens > 0)
+        .then_some(usage.total_tokens)
+        .or_else(|| turn.usage.as_ref().and_then(|u| u.context_tokens));
+    turn.usage = Some(usage);
 }
 
 async fn rollback_failed_steer(
@@ -2125,7 +2134,7 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 if let Some(usage) = parse_antigravity_usage(update) {
                     let mut st = handle.state.lock().await;
                     if let Some(turn) = st.active_turn.as_mut() {
-                        turn.usage = Some(usage);
+                        record_antigravity_usage_update(turn, usage);
                     }
                 }
             } else {
@@ -2341,6 +2350,7 @@ fn parse_antigravity_usage_object(value: &Value) -> Option<TokenUsage> {
         cache_read_tokens,
         cache_write_tokens,
         total_tokens,
+        context_tokens: None,
     })
 }
 
@@ -2413,7 +2423,7 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
             let mut st = handle.state.lock().await;
             if let Some(turn) = st.active_turn.as_mut() {
                 if let Some(usage) = parsed_usage {
-                    turn.usage = Some(usage);
+                    record_antigravity_usage_update(turn, usage);
                 }
                 match turn.steer_boundary.on_usage_update(turn.pending_steers > 0) {
                     SteerUpdateDecision::MarkReplyComplete => {

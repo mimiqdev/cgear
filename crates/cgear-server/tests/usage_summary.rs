@@ -382,6 +382,7 @@ async fn usage_summary_aggregates_and_filters() {
             cache_read_tokens: 900,
             cache_write_tokens: 200,
             total_tokens: 1240,
+            context_tokens: None,
         }),
     );
     // Run 2: today, Alpha/thr-a1, Claude with total_tokens=0 (fallback sum).
@@ -400,6 +401,7 @@ async fn usage_summary_aggregates_and_filters() {
             cache_read_tokens: 100,
             cache_write_tokens: 0,
             total_tokens: 0,
+            context_tokens: None,
         }),
     );
     // Run 3: today, NULL usage (skipped).
@@ -451,6 +453,7 @@ async fn usage_summary_aggregates_and_filters() {
             cache_read_tokens: 400,
             cache_write_tokens: 0,
             total_tokens: 800,
+            context_tokens: None,
         }),
     );
     // Run 6: 20 days ago, Beta/thr-b1, Claude (excluded by days=7).
@@ -469,6 +472,7 @@ async fn usage_summary_aggregates_and_filters() {
             cache_read_tokens: 2000,
             cache_write_tokens: 100,
             total_tokens: 3600,
+            context_tokens: None,
         }),
     );
 

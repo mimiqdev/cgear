@@ -223,7 +223,7 @@ test("resolveLatestRunUsage returns usage from the highest ordinal run with usag
   ).toBe(second);
 });
 
-test("resolveContextWindowUsage computes rounded clamped percentages and handles missing window", () => {
+test("resolveContextWindowUsage reads contextTokens exclusively and handles unknown telemetry", () => {
   expect(resolveContextWindowUsage([], 1_000_000)).toEqual({
     usage: null,
     usedTokens: null,
@@ -231,7 +231,7 @@ test("resolveContextWindowUsage computes rounded clamped percentages and handles
     usedPercent: null,
   });
 
-  const active = usage({ totalTokens: 450_000 });
+  const active = usage({ totalTokens: 450_000, contextTokens: 450_000 });
   expect(resolveContextWindowUsage([{ ordinal: 1, usage: active }], 1_000_000)).toEqual({
     usage: active,
     usedTokens: 450_000,
@@ -246,6 +246,32 @@ test("resolveContextWindowUsage computes rounded clamped percentages and handles
     usedPercent: null,
   });
 
-  const overflow = usage({ totalTokens: 1_500_000 });
-  expect(resolveContextWindowUsage([{ ordinal: 2, usage: overflow }], 1_000_000).usedPercent).toBe(100);
+  // Multi-step turn: cumulative totalTokens (130K) exceeds the 100K window, but latest single request was 70K.
+  const multiStep = usage({ totalTokens: 130_000, contextTokens: 70_000 });
+  expect(resolveContextWindowUsage([{ ordinal: 2, usage: multiStep }], 100_000)).toEqual({
+    usage: multiStep,
+    usedTokens: 70_000,
+    maxTokens: 100_000,
+    usedPercent: 70,
+  });
+
+  // Unknown single-request context telemetry must NOT fall back to cumulative totalTokens.
+  const noContext = usage({ totalTokens: 130_000 });
+  expect(resolveContextWindowUsage([{ ordinal: 3, usage: noContext }], 100_000)).toEqual({
+    usage: noContext,
+    usedTokens: null,
+    maxTokens: 100_000,
+    usedPercent: null,
+  });
+
+  const zeroContext = usage({ totalTokens: 130_000, contextTokens: 0 });
+  expect(resolveContextWindowUsage([{ ordinal: 4, usage: zeroContext }], 100_000)).toEqual({
+    usage: zeroContext,
+    usedTokens: null,
+    maxTokens: 100_000,
+    usedPercent: null,
+  });
+
+  const overflow = usage({ totalTokens: 1_500_000, contextTokens: 1_500_000 });
+  expect(resolveContextWindowUsage([{ ordinal: 5, usage: overflow }], 1_000_000).usedPercent).toBe(100);
 });

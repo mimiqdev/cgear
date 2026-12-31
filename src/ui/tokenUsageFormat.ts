@@ -186,7 +186,13 @@ export function resolveContextWindowUsage(
       ? contextWindow
       : null;
   const usage = resolveLatestRunUsage(runs);
-  const usedTokens = usage ? usage.totalTokens : null;
+  const usedTokens =
+    usage !== null &&
+    typeof usage.contextTokens === "number" &&
+    Number.isFinite(usage.contextTokens) &&
+    usage.contextTokens > 0
+      ? usage.contextTokens
+      : null;
   const usedPercent =
     maxTokens !== null && usedTokens !== null
       ? Math.round(Math.max(0, Math.min(100, (usedTokens / maxTokens) * 100)))
