@@ -598,6 +598,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     git_ref TEXT NOT NULL,
     tree_sha TEXT,
+    layerfs_commit_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending', 'captured', 'failed')),
     error TEXT,
     created_at TEXT NOT NULL

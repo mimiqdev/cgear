@@ -2151,3 +2151,680 @@ async fn layerfs_prewarm_runs_outside_command_lock() {
     let fenced_receipt = fenced_result.expect("fenced dispatch should succeed");
     assert_eq!(fenced_receipt.status, CommandReceiptStatus::Accepted);
 }
+
+#[derive(Clone, Default)]
+struct RecordingCommitBackend {
+    commits: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for RecordingCommitBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/lfs-commit/{thread_id}"),
+            branch: Some(format!("branch/{thread_id}")),
+            base_commit: Some("abc123".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: format!("thread-{thread_id}"),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: format!("host:cgear-{thread_id}"),
+                workspace_id: Some("ws-1".to_owned()),
+                caller: Some(format!("thread:{thread_id}")),
+                base_layerfs_commit: Some("c0".to_owned()),
+                last_commit_id: Some("c0".to_owned()),
+            }),
+        })
+    }
+
+    async fn prepare_worktree_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        base_ref: Option<&str>,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if backend == WorkspaceBackendKind::Layerfs {
+            return self
+                .prepare_worktree(repo_root, thread_id, base_ref, new_branch)
+                .await;
+        }
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::GitWorktree,
+            root_path: format!("/tmp/git-commit/{thread_id}"),
+            branch: Some(format!("mmq/{thread_id}")),
+            base_commit: Some("abc123".to_owned()),
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+
+    async fn commit_workspace_state(
+        &self,
+        binding: &WorkspaceBinding,
+        message: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.commits.lock().unwrap().push((
+            binding.root_path.clone(),
+            message.to_owned(),
+            caller.to_owned(),
+        ));
+        Ok(Some("lfs-turn-commit-1".to_owned()))
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: path.to_owned(),
+            branch: None,
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn turn_boundary_commits_layerfs_workspace_with_caller_and_skips_git_worktree() {
+    let orch = make_orchestrator();
+    let backend = RecordingCommitBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_turn_lfs", "/repo/turn-lfs").await;
+
+    // 1. LayerFS thread: turn completion commits workspace state and persists last_commit_id.
+    let lfs_tid = ThreadId::new("thr_turn_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: lfs_tid.clone(),
+            project_id: Some(project_id.clone()),
+            title: "LayerFS turn commit".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("make a change".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create layerfs thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(5), || {
+        !backend.commits.lock().unwrap().is_empty()
+    })
+    .await;
+
+    wait_until(Duration::from_secs(5), || {
+        orch.get_thread_shell(&lfs_tid)
+            .ok()
+            .flatten()
+            .and_then(|t| t.workspace)
+            .and_then(|w| w.layerfs)
+            .and_then(|m| m.last_commit_id)
+            .as_deref()
+            == Some("lfs-turn-commit-1")
+    })
+    .await;
+
+    let commits = backend.commits.lock().unwrap().clone();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].0, "/tmp/lfs-commit/thr_turn_lfs");
+    assert!(commits[0].1.contains("checkpoint"), "msg={}", commits[0].1);
+    assert_eq!(commits[0].2, "thread:thr_turn_lfs");
+
+    // 2. GitWorktree thread: turn completion captures Git checkpoint only, never calls LayerFS commit.
+    let git_tid = ThreadId::new("thr_turn_git");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: git_tid.clone(),
+            project_id: Some(project_id),
+            title: "GitWorktree turn".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("git change".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::GitWorktree),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create git thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(5), || {
+        cp_engine
+            .state
+            .lock()
+            .unwrap()
+            .captures
+            .iter()
+            .any(|(_, tid, _)| tid == &git_tid)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        backend.commits.lock().unwrap().len(),
+        1,
+        "GitWorktree thread must not trigger commit_workspace_state"
+    );
+
+    worker.shutdown().await;
+}
+
+#[derive(Clone, Default)]
+struct FailOnceCommitBackend {
+    commits: Arc<Mutex<Vec<String>>>,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for FailOnceCommitBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/lfs-retry/{thread_id}"),
+            branch: Some(format!("branch/{thread_id}")),
+            base_commit: Some("abc123".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: format!("thread-{thread_id}"),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: format!("host:cgear-{thread_id}"),
+                workspace_id: Some("ws-1".to_owned()),
+                caller: Some(format!("thread:{thread_id}")),
+                base_layerfs_commit: Some("c0".to_owned()),
+                last_commit_id: Some("c0".to_owned()),
+            }),
+        })
+    }
+
+    async fn commit_workspace_state(
+        &self,
+        _binding: &WorkspaceBinding,
+        message: &str,
+        _caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.commits.lock().unwrap().push(message.to_owned());
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend: WorkspaceBackendKind::Layerfs,
+                reason: "simulated transient commit failure".to_owned(),
+            });
+        }
+        Ok(Some("lfs-retry-commit-2".to_owned()))
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: path.to_owned(),
+            branch: None,
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn turn_boundary_retries_layerfs_commit_without_redoing_git_capture() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_retry_lfs", "/repo/retry-lfs").await;
+    let tid = ThreadId::new("thr_retry_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Retry LayerFS commit".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("first turn".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Wait for first attempt: Git capture succeeds, LayerFS commit fails once.
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(cp_engine.state.lock().unwrap().captures.len(), 1);
+    let cp = {
+        let db = orch.db().lock().unwrap();
+        let list = ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, CheckpointStatus::Captured);
+        assert_eq!(
+            ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &list[0].id).unwrap(),
+            None,
+            "failed paired LayerFS commit must leave layerfs_commit_id NULL"
+        );
+        list[0].clone()
+    };
+
+    // Do NOT manually re-enqueue: let the real outbox retry loop retry with backoff automatically.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &cp.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+
+    assert_eq!(
+        cp_engine.state.lock().unwrap().captures.len(),
+        1,
+        "retry must skip redoing Git checkpoint capture"
+    );
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    assert_eq!(
+        orch.get_thread_shell(&tid)
+            .unwrap()
+            .unwrap()
+            .workspace
+            .unwrap()
+            .layerfs
+            .unwrap()
+            .last_commit_id
+            .as_deref(),
+        Some("lfs-retry-commit-2")
+    );
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_superseded_lfs", "/repo/superseded-lfs").await;
+    let tid = ThreadId::new("thr_superseded_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Superseded LayerFS commit".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Wait for run 1's first LayerFS commit attempt (fails transiently, schedules 250ms retry).
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run1_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Start run 2 immediately while run 1's retry is in backoff.
+    let run2_id = RunId::generate();
+    let receipt2 = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            run_id: run2_id.clone(),
+            text: "turn 2".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send turn 2");
+    assert_eq!(receipt2.status, CommandReceiptStatus::Accepted);
+
+    // Wait until run 2's checkpoint commits AND past run 1's 250ms backoff window.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &format!("cp_{run2_id}"))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let commits = backend.commits.lock().unwrap().clone();
+    let run1_msg = format!("cgear: turn {} checkpoint", run1_cp.run_id);
+    assert_eq!(
+        commits.iter().filter(|m| *m == &run1_msg).count(),
+        1,
+        "superseded run 1 must not retry commit_workspace_state: {commits:?}"
+    );
+    let db = orch.db().lock().unwrap();
+    assert_eq!(
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run1_cp.id).unwrap(),
+        None,
+        "superseded run 1 checkpoint must leave layerfs_commit_id NULL"
+    );
+    drop(db);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_boundary_ignores_queued_or_never_started_cancelled_run_when_retrying_commit() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_queued_lfs", "/repo/queued-lfs").await;
+    let tid = ThreadId::new("thr_queued_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Queued run does not supersede".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Wait for run 1's first LayerFS commit attempt (fails transiently, schedules 250ms retry).
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run1_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Insert a higher-ordinal queued-then-cancelled run with started_at = NULL.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id,
+                    model_selection_json, runtime_mode, interaction_mode,
+                    created_by, creation_source, requested_at, started_at
+                 ) VALUES (
+                    'run_never_started', ?1, 99, 'cancelled', 'pi-mock',
+                    ?2, 'auto', 'default', 'user', 'client', ?3, NULL
+                 )",
+                rusqlite::params![
+                    tid.as_str(),
+                    serde_json::to_string(&model_selection("pi-mock")).unwrap(),
+                    IsoDateTime::now().as_str(),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Run 1's retry must NOT be suppressed by the never-started cancelled run.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run1_cp.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    assert_eq!(cp_engine.state.lock().unwrap().captures.len(), 1);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_boundary_uses_started_at_order_for_reordered_queued_runs() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_reorder_lfs", "/repo/reorder-lfs").await;
+    let tid = ThreadId::new("thr_reorder_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Reordered queued runs".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("run 2".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run2_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Simulate a reordered queued run (Run 3): higher ordinal, but earlier started_at than Run 2.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id,
+                    model_selection_json, runtime_mode, interaction_mode,
+                    created_by, creation_source, requested_at, started_at, completed_at
+                 ) VALUES (
+                    'run_3_earlier', ?1, 99, 'completed', 'pi-mock',
+                    ?2, 'auto', 'default', 'user', 'client',
+                    '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:01.000Z', '2020-01-01T00:00:02.000Z'
+                 )",
+                rusqlite::params![
+                    tid.as_str(),
+                    serde_json::to_string(&model_selection("pi-mock")).unwrap(),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Run 2 executed later than Run 3, so Run 2's retry must NOT be treated as superseded.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run2_cp.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    assert_eq!(cp_engine.state.lock().unwrap().captures.len(), 1);
+
+    worker.shutdown().await;
+}

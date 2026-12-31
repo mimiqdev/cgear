@@ -1247,6 +1247,45 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    /// Update only `workspace_json` on `threads` without overwriting unrelated columns.
+    pub fn update_thread_workspace(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        workspace: &WorkspaceBinding,
+    ) -> Result<bool> {
+        let workspace_json = serde_json::to_string(workspace)?;
+        let changed = execute_cached(
+            conn,
+            "UPDATE threads SET workspace_json = ?2 WHERE id = ?1",
+            params![thread_id.as_str(), workspace_json],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Derive deterministic LayerFS `--caller` provenance identity for `thread`.
+    /// Provenance is strictly for audit/history, never for authorization.
+    pub fn layerfs_caller_for_thread(
+        conn: &Connection,
+        thread: &ThreadShell,
+    ) -> Result<String> {
+        let tid = sanitize_layerfs_caller_segment(thread.id.as_str());
+        if let Some(topic) = Self::get_topic_by_lead_thread_id(conn, &thread.id)? {
+            let topic_id = sanitize_layerfs_caller_segment(topic.id.as_str());
+            return Ok(format!("topic:{topic_id}:lead:{tid}"));
+        }
+        if let Some(ref topic_id) = thread.attached_topic_id {
+            let topic_id = sanitize_layerfs_caller_segment(topic_id.as_str());
+            return Ok(format!("topic:{topic_id}:worker:{tid}"));
+        }
+        if let Some(ref parent_id) = thread.lineage.parent_thread_id
+            && let Some(topic) = Self::get_topic_by_lead_thread_id(conn, parent_id)?
+        {
+            let topic_id = sanitize_layerfs_caller_segment(topic.id.as_str());
+            return Ok(format!("topic:{topic_id}:worker:{tid}"));
+        }
+        Ok(format!("thread:{tid}"))
+    }
+
     pub fn upsert_thread(tx: &Transaction<'_>, thread: &ThreadShell) -> Result<()> {
         let model_json = serde_json::to_string(&thread.model_selection)?;
         let created_by = enum_to_str(&thread.created_by)?;
@@ -1653,6 +1692,51 @@ impl ProjectionStore {
         )
         .optional()
         .context("failed to query checkpoint")
+    }
+
+    pub fn get_checkpoint_layerfs_commit(
+        conn: &Connection,
+        checkpoint_id: &str,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints WHERE id = ?1",
+            [checkpoint_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to query checkpoint layerfs commit")
+        .map(Option::flatten)
+    }
+
+    /// Record the paired LayerFS commit on the checkpoint and advance the thread's
+    /// `workspace.layerfs.last_commit_id` in the same transaction when the handle still matches.
+    pub fn record_checkpoint_layerfs_commit(
+        tx: &Transaction<'_>,
+        checkpoint_id: &str,
+        thread_id: &ThreadId,
+        expected_handle: Option<&str>,
+        layerfs_commit_id: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE checkpoints SET layerfs_commit_id = ?2 WHERE id = ?1",
+            params![checkpoint_id, layerfs_commit_id],
+        )?;
+        let Some(current_thread) = Self::get_thread_shell(tx, thread_id)? else {
+            return Ok(());
+        };
+        let Some(mut current_ws) = current_thread.workspace else {
+            return Ok(());
+        };
+        if current_ws.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+            return Ok(());
+        }
+        if let Some(ref mut meta) = current_ws.layerfs
+            && expected_handle == Some(meta.workspace_handle.as_str())
+        {
+            meta.last_commit_id = Some(layerfs_commit_id.to_owned());
+            Self::update_thread_workspace(tx, thread_id, &current_ws)?;
+        }
+        Ok(())
     }
 
     pub fn upsert_checkpoint(tx: &Transaction<'_>, checkpoint: &CheckpointRecord) -> Result<()> {
@@ -5512,6 +5596,22 @@ fn map_thread_issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadIssue
         source,
         linked_at: IsoDateTime::new(row.get::<_, String>(10)?),
     })
+}
+
+fn sanitize_layerfs_caller_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
 }
 
 pub fn enum_to_str<T: Serialize>(value: &T) -> Result<String> {

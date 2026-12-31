@@ -436,6 +436,42 @@ pub trait WorkspaceBackend: Send + Sync {
         binding: &WorkspaceBinding,
     ) -> Result<(), WorkspaceBackendError>;
 
+    /// Persist a backend-native snapshot commit at a turn boundary.
+    /// Backends without separate filesystem commits return `Ok(None)`.
+    async fn commit_workspace_state(
+        &self,
+        _binding: &WorkspaceBinding,
+        _message: &str,
+        _caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        Ok(None)
+    }
+
+    /// Safely recover and remount an existing isolated workspace binding.
+    async fn remount_workspace(
+        &self,
+        _binding: &WorkspaceBinding,
+        _caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "remount_workspace".to_owned(),
+        })
+    }
+
+    /// Non-destructively refresh the project's shared base snapshot so new threads
+    /// see the latest clean commit without mutating active thread branches.
+    async fn refresh_project_base(
+        &self,
+        _repo_root: &str,
+        _caller: &str,
+    ) -> Result<String, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "refresh_project_base".to_owned(),
+        })
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
