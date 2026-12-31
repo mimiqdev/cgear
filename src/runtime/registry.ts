@@ -442,6 +442,41 @@ export type OrchestrationCommandInput = WithoutCommandId<OrchestrationCommand> &
   commandId?: CommandId;
 };
 
+export interface PendingAttentionEntry {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string;
+  readonly stale: boolean;
+  readonly item: PendingAttentionItem;
+  readonly topicTitle?: string;
+  readonly threadTitle?: string;
+  readonly projectTitle?: string;
+}
+
+export interface PendingAttentionIndex {
+  readonly all: readonly PendingAttentionEntry[];
+  readonly byTopicKey: ReadonlyMap<string, readonly PendingAttentionEntry[]>;
+  readonly byThreadKey: ReadonlyMap<string, readonly PendingAttentionEntry[]>;
+}
+
+const EMPTY_PENDING_ATTENTION: readonly PendingAttentionEntry[] = [];
+
+/** Collision-free map key for per-Topic pending attention lookups. */
+export function pendingAttentionTopicKey(
+  environmentId: EnvironmentId,
+  topicId: TopicId,
+): string {
+  return JSON.stringify([environmentId, topicId]);
+}
+
+/** Collision-free map key for per-Thread pending attention lookups. */
+export function pendingAttentionThreadKey(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): string {
+  return JSON.stringify([environmentId, threadId]);
+}
+
 export interface ClientRegistryOptions {
   /** WebSocket path on the target server; defaults to `DEFAULT_WS_PATH`. */
   wsPath?: string;
@@ -684,6 +719,8 @@ export class ClientRegistry {
   readonly draftRevision: Signal<number> = signal<number>(0);
   /** Attention identities whose resolution by this client the server accepted. */
   readonly locallyResolvedAttention = signal<ReadonlySet<string>>(new Set());
+  /** Computed attention snapshot indexed by `(environmentId, topicId)` and `(environmentId, threadId)`. */
+  readonly pendingAttentionIndex: Accessor<PendingAttentionIndex>;
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   /** Open threads with a visit report scheduled or in flight, keyed by environment and thread. */
@@ -735,6 +772,67 @@ export class ClientRegistry {
     });
     this.canGoBack = computed(() => this.findHistoryStep("back") !== null);
     this.canGoForward = computed(() => this.findHistoryStep("forward") !== null);
+    this.pendingAttentionIndex = computed<PendingAttentionIndex>(() => {
+      this.environments();
+      this.connectionsRevision();
+      const all: PendingAttentionEntry[] = [];
+      for (const [envId, conn] of this.connections) {
+        const store = conn.store;
+        const items = store.pendingAttention();
+        if (items.length === 0) continue;
+        const stale = store.connectionState() !== "connected";
+        const envName = conn.saved.displayName || conn.saved.host;
+        const topicsById = new Map<TopicId, TopicShell>();
+        for (const topic of store.topics()) {
+          topicsById.set(topic.id, topic);
+        }
+        const threadsById = new Map<ThreadId, ThreadShell>();
+        for (const thread of store.threads()) {
+          threadsById.set(thread.id, thread);
+        }
+        const projectsById = new Map<ProjectId, string>();
+        for (const project of store.projects()) {
+          projectsById.set(project.id, project.title);
+        }
+        for (const item of items) {
+          const topic = item.topicId !== undefined ? topicsById.get(item.topicId) : undefined;
+          const thread = threadsById.get(item.threadId);
+          const projectTitle =
+            topic !== undefined &&
+            (topic.projects?.length ?? 0) >= 2 &&
+            thread !== undefined &&
+            thread.projectId !== null
+              ? projectsById.get(thread.projectId)
+              : undefined;
+          all.push({
+            key: attentionItemKey(envId, item),
+            environmentId: envId,
+            environmentName: envName,
+            stale,
+            item,
+            ...(topic !== undefined ? { topicTitle: topic.title } : {}),
+            ...(thread !== undefined ? { threadTitle: thread.title } : {}),
+            ...(projectTitle !== undefined ? { projectTitle } : {}),
+          });
+        }
+      }
+      all.sort((a, b) => a.item.createdAt.localeCompare(b.item.createdAt));
+      const byTopicKey = new Map<string, PendingAttentionEntry[]>();
+      const byThreadKey = new Map<string, PendingAttentionEntry[]>();
+      for (const entry of all) {
+        if (entry.item.topicId !== undefined) {
+          const topicKey = pendingAttentionTopicKey(entry.environmentId, entry.item.topicId);
+          const list = byTopicKey.get(topicKey);
+          if (list !== undefined) list.push(entry);
+          else byTopicKey.set(topicKey, [entry]);
+        }
+        const threadKey = pendingAttentionThreadKey(entry.environmentId, entry.item.threadId);
+        const threadList = byThreadKey.get(threadKey);
+        if (threadList !== undefined) threadList.push(entry);
+        else byThreadKey.set(threadKey, [entry]);
+      }
+      return { all, byTopicKey, byThreadKey };
+    });
   }
 
   /** Loads persisted environments, drafts, and selection, then starts supervisors. */
@@ -5045,78 +5143,41 @@ export class ClientRegistry {
     };
   }
 
-  getAllPendingAttention(): Array<{
-    key: string;
-    environmentId: EnvironmentId;
-    environmentName: string;
-    stale: boolean;
-    item: PendingAttentionItem;
-    topicTitle?: string;
-    threadTitle?: string;
-    projectTitle?: string;
-  }> {
-    this.environments();
-    const out: Array<{
-      key: string;
-      environmentId: EnvironmentId;
-      environmentName: string;
-      stale: boolean;
-      item: PendingAttentionItem;
-      topicTitle?: string;
-      threadTitle?: string;
-      projectTitle?: string;
-    }> = [];
-    for (const [envId, conn] of this.connections) {
-      const store = conn.store;
-      const items = store.pendingAttention();
-      if (items.length === 0) continue;
-      const stale = store.connectionState() !== "connected";
-      const envName = conn.saved.displayName || conn.saved.host;
-      const topicsById = new Map(store.topics().map((t) => [t.id, t]));
-      const threadsById = new Map(store.threads().map((t) => [t.id, t]));
-      const projectsById = new Map(store.projects().map((p) => [p.id, p.title]));
-      for (const item of items) {
-        const topic = item.topicId !== undefined ? topicsById.get(item.topicId) : undefined;
-        const thread = threadsById.get(item.threadId);
-        const projectTitle =
-          topic !== undefined &&
-          (topic.projects?.length ?? 0) >= 2 &&
-          thread !== undefined &&
-          thread.projectId !== null
-            ? projectsById.get(thread.projectId)
-            : undefined;
-        out.push({
-          key: attentionItemKey(envId, item),
-          environmentId: envId,
-          environmentName: envName,
-          stale,
-          item,
-          ...(topic !== undefined ? { topicTitle: topic.title } : {}),
-          ...(thread !== undefined ? { threadTitle: thread.title } : {}),
-          ...(projectTitle !== undefined ? { projectTitle } : {}),
-        });
-      }
-    }
-    out.sort((a, b) => a.item.createdAt.localeCompare(b.item.createdAt));
-    return out;
+  /** O(1) lookup for pending attention items belonging to a Topic. */
+  pendingAttentionByTopicKey(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+  ): readonly PendingAttentionEntry[] {
+    return (
+      this.pendingAttentionIndex().byTopicKey.get(
+        pendingAttentionTopicKey(environmentId, topicId),
+      ) ?? EMPTY_PENDING_ATTENTION
+    );
+  }
+
+  /** O(1) lookup for pending attention items belonging to a Thread. */
+  pendingAttentionByThreadKey(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): readonly PendingAttentionEntry[] {
+    return (
+      this.pendingAttentionIndex().byThreadKey.get(
+        pendingAttentionThreadKey(environmentId, threadId),
+      ) ?? EMPTY_PENDING_ATTENTION
+    );
+  }
+
+  getAllPendingAttention(): PendingAttentionEntry[] {
+    const all = this.pendingAttentionIndex().all;
+    return all.length === 0 ? [] : all.slice();
   }
 
   getTopicPendingAttention(
     environmentId: EnvironmentId,
     topicId: TopicId,
-  ): Array<{
-    key: string;
-    environmentId: EnvironmentId;
-    environmentName: string;
-    stale: boolean;
-    item: PendingAttentionItem;
-    topicTitle?: string;
-    threadTitle?: string;
-    projectTitle?: string;
-  }> {
-    return this.getAllPendingAttention().filter(
-      (entry) => entry.environmentId === environmentId && entry.item.topicId === topicId,
-    );
+  ): PendingAttentionEntry[] {
+    const bucket = this.pendingAttentionByTopicKey(environmentId, topicId);
+    return bucket.length === 0 ? [] : bucket.slice();
   }
 
   async listTopics(environmentId: EnvironmentId): Promise<TopicShell[]> {

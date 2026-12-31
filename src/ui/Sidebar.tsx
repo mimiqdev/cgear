@@ -39,6 +39,7 @@ import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtim
 import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   loadCollapsedProjects,
+  pendingAttentionTopicKey,
   saveCollapsedProjects,
 } from "../runtime";
 import {
@@ -126,10 +127,12 @@ import {
   type SidebarSnoozeContext,
 } from "./sidebarRows";
 import {
+  buildSidebarEnvironmentThreadIndex,
   buildSidebarListRows,
   buildTopicTreeRows,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
+  type SidebarEnvironmentThreadIndex,
   type SidebarListEnvironmentInput,
   type SidebarListRow,
   type SidebarTopicsSectionInput,
@@ -445,6 +448,22 @@ export function Sidebar(props: SidebarProps) {
     }
     return map;
   });
+  const envThreadIndexesByEnv = computed(() => {
+    const map = new Map<EnvironmentId, SidebarEnvironmentThreadIndex>();
+    const currentThreads = threadsByEnv();
+    const currentTopics = topicsByEnv();
+    for (const entry of entries()) {
+      map.set(
+        entry.environmentId,
+        buildSidebarEnvironmentThreadIndex(
+          currentThreads.get(entry.environmentId) ?? [],
+          currentTopics.get(entry.environmentId) ?? [],
+        ),
+      );
+    }
+    return map;
+  });
+  const allPendingAttention = computed(() => props.registry.pendingAttentionIndex().all);
   const topicThreadIdsByEnv = computed(() =>
     collectTopicThreadIdsByEnv(topicsByEnv(), threadsByEnv()),
   );
@@ -485,6 +504,8 @@ export function Sidebar(props: SidebarProps) {
     const collapsedKeys = collapsedThreadKeys();
     const activeEnvId = props.registry.activeEnvironmentId();
     const activeTid = props.registry.activeThreadId();
+    const attentionByTopicKey = props.registry.pendingAttentionIndex().byTopicKey;
+    const threadIndexes = envThreadIndexesByEnv();
     const rows: ReturnType<typeof buildTopicTreeRows> = [];
     let visibleTopicCount = 0;
     for (const entry of currentEntries) {
@@ -492,14 +513,13 @@ export function Sidebar(props: SidebarProps) {
         filterVisibleTopics(entry.store.topics(), showArchived),
       );
       const envThreads = entry.store.threads();
+      const envIndex = threadIndexes.get(entry.environmentId);
       const envName = entry.saved.displayName;
       const connectionState = entry.store.connectionState();
       const selectedThreadId = entry.environmentId === activeEnvId ? activeTid : null;
       for (const topic of envTopics) {
-        const attentionItems = props.registry.getTopicPendingAttention(
-          entry.environmentId,
-          topic.id,
-        );
+        const attentionItems =
+          attentionByTopicKey.get(pendingAttentionTopicKey(entry.environmentId, topic.id)) ?? [];
         const attentionThreadIds = new Set<ThreadId>();
         let actionableAttentionCount = 0;
         for (const attention of attentionItems) {
@@ -524,6 +544,7 @@ export function Sidebar(props: SidebarProps) {
           collapsedThreadKeys: collapsedKeys,
           attentionThreadIds,
           selectedThreadId,
+          envIndex,
         });
         if (treeRows.length > 0) {
           visibleTopicCount += 1;
@@ -577,9 +598,9 @@ export function Sidebar(props: SidebarProps) {
     permission: notificationPermission } = notifications;
   const openNotificationTarget = (target: NotificationTarget) => {
     if (target.attentionKey !== null) {
-      const entry = props.registry
-        .getAllPendingAttention()
-        .find((candidate) => candidate.key === target.attentionKey);
+      const entry = allPendingAttention().find(
+        (candidate) => candidate.key === target.attentionKey,
+      );
       if (entry !== undefined && props.onOpenAttentionItem !== undefined) {
         props.onOpenAttentionItem(entry, entry.key);
         return;
@@ -620,6 +641,20 @@ export function Sidebar(props: SidebarProps) {
         entry.environmentId,
         entry.store.threads().filter((thread) => isListedNonTopicThread(entry.environmentId, thread)),
       );
+    }
+    return map;
+  });
+  const listedEnvIndexesByEnv = computed(() => {
+    const map = new Map<EnvironmentId, SidebarEnvironmentThreadIndex>();
+    for (const [envId, threads] of listedThreadsByEnv()) {
+      map.set(envId, buildSidebarEnvironmentThreadIndex(threads));
+    }
+    return map;
+  });
+  const listedThreadsByProjectByEnv = computed(() => {
+    const map = new Map<EnvironmentId, ReadonlyMap<ProjectId, readonly ThreadShell[]>>();
+    for (const [envId, index] of listedEnvIndexesByEnv()) {
+      map.set(envId, index.threadsByProjectId);
     }
     return map;
   });
@@ -689,6 +724,7 @@ export function Sidebar(props: SidebarProps) {
     buildSidebarProjectGroups({
       entries: allProjectEntries(),
       threadsByEnv: listedThreadsByEnv(),
+      threadsByProjectByEnv: listedThreadsByProjectByEnv(),
       preferences: orgPrefs(),
       activeEnvironmentId: props.registry.activeEnvironmentId(),
     }),
@@ -729,6 +765,7 @@ export function Sidebar(props: SidebarProps) {
     const q = searchQuery().trim();
     const filter = threadFilter();
     const envThreads = listedThreadsByEnv();
+    const threadsByProject = listedThreadsByProjectByEnv();
     return groupedProjects().filter((group) => {
       if (
         scoped !== null &&
@@ -750,6 +787,7 @@ export function Sidebar(props: SidebarProps) {
           group.displayName,
           effectiveSnoozedKeys(),
           collapsedThreadKeys(),
+          threadsByProject,
         ).length > 0
       );
     });
@@ -783,8 +821,7 @@ export function Sidebar(props: SidebarProps) {
     // section of the main list, never duplicated inside the Projects/Threads list.
     if (topicThreadIdsByEnv().get(envId)?.has(threadId) === true) return null;
     if (props.registry.getTopicForThread(envId, threadId) !== null) return null;
-    const entry = entries().find((item) => item.environmentId === envId);
-    const thread = entry?.store.threads().find((item) => item.id === threadId);
+    const thread = envThreadIndexesByEnv().get(envId)?.byId.get(threadId);
     if (thread === undefined || !isSubagentChildThread(thread)) return null;
     return threadIdentityKey(envId, threadId);
   });
@@ -1148,6 +1185,7 @@ export function Sidebar(props: SidebarProps) {
                 threadsByEnv(),
                 current.projectSortOrder,
                 current.manualProjectOrder,
+                listedThreadsByProjectByEnv(),
               ).map((item) => item.identityKey),
             )
           : groupedProjects().flatMap((group) => group.members.map((m) => m.identityKey));
@@ -1383,19 +1421,21 @@ export function Sidebar(props: SidebarProps) {
         });
       }
     }
-    list.sort((a, b) => {
-      const aWake = Date.parse(
-        resolveEffectiveSnoozedUntil(a.thread, stateEntries[a.key], snoozeNowMs()) ?? "",
+    const nowMs = snoozeNowMs();
+    const decorated = list.map((item) => {
+      const wake = Date.parse(
+        resolveEffectiveSnoozedUntil(item.thread, stateEntries[item.key], nowMs) ?? "",
       );
-      const bWake = Date.parse(
-        resolveEffectiveSnoozedUntil(b.thread, stateEntries[b.key], snoozeNowMs()) ?? "",
-      );
-      const aValid = Number.isFinite(aWake) ? aWake : Number.POSITIVE_INFINITY;
-      const bValid = Number.isFinite(bWake) ? bWake : Number.POSITIVE_INFINITY;
-      if (aValid !== bValid) return aValid - bValid;
-      return a.thread.title.localeCompare(b.thread.title);
+      return {
+        item,
+        wakeMs: Number.isFinite(wake) ? wake : Number.POSITIVE_INFINITY,
+      };
     });
-    return list;
+    decorated.sort((a, b) => {
+      if (a.wakeMs !== b.wakeMs) return a.wakeMs - b.wakeMs;
+      return a.item.thread.title.localeCompare(b.item.thread.title);
+    });
+    return decorated.map((entry) => entry.item);
   });
 
   const showSnoozedShelf = computed(
@@ -1985,6 +2025,8 @@ export function Sidebar(props: SidebarProps) {
       visibleProjectGroups: visibleProjectGroups(),
       visibleGroupKeyRows: visibleGroupKeyRows(),
       threadsByEnv: listedThreadsByEnv(),
+      envIndexesByEnv: listedEnvIndexesByEnv(),
+      threadsByProjectByEnv: listedThreadsByProjectByEnv(),
       collapsedProjects: collapsedProjects(),
       collapsedThreadKeys: collapsedThreadKeys(),
       topicsSection: topicsSection(),
@@ -2963,7 +3005,7 @@ export function Sidebar(props: SidebarProps) {
       <If
         when={
           props.onOpenPage !== undefined &&
-          (props.registry.getAllPendingAttention().length > 0 ||
+          (allPendingAttention().length > 0 ||
             props.activePage?.() === "needs-you")
         }
       >
@@ -2984,7 +3026,7 @@ export function Sidebar(props: SidebarProps) {
               <UiIcon
                 name="bell"
                 class={
-                  props.registry.getAllPendingAttention().length > 0
+                  allPendingAttention().length > 0
                     ? "size-3.5 shrink-0 tint-destructive"
                     : "size-3.5 shrink-0 tint-muted-foreground"
                 }
@@ -2992,7 +3034,7 @@ export function Sidebar(props: SidebarProps) {
               <Text class="truncate text-xs font-medium text-foreground">Needs You</Text>
             </View>
             <If
-              when={props.registry.getAllPendingAttention().length > 0}
+              when={allPendingAttention().length > 0}
               else={
                 <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">0</Text>
               }
@@ -3000,7 +3042,7 @@ export function Sidebar(props: SidebarProps) {
               <Badge
                 variant="outline"
                 class={SOFT_DANGER_BADGE_CLASS}
-                label={`${props.registry.getAllPendingAttention().length}`}
+                label={`${allPendingAttention().length}`}
               />
             </If>
           </HoverView>
