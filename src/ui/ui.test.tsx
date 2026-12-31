@@ -164,14 +164,16 @@ test("pairing dialog parses invite payloads, toggles manual fields, and confirms
     expect(app.texts()).toContain("http://127.0.0.1:7319");
     expect(app.texts()).toContain("Waiting for server…");
 
-    // Clicking the Servers button when paired navigates straight to Settings → Servers & Access.
+    // Clicking the Servers button when paired navigates straight to Settings → CLIENT → Paired Servers.
     await app.press("id:open-pairing");
     await app.waitFor("id:settings-paired-servers-list");
-    expect(app.texts()).toContain("Servers & Access");
+    expect(app.texts()).toContain("Paired Servers");
     expect(app.texts()).toContain("Paired Servers (1)");
     expect(app.texts()).toContain("Reconnect");
     expect(app.texts()).toContain("Forget");
-    expect(app.texts()).toContain("Peer Links (0)");
+    // Server-scoped controls stay out of CLIENT → Paired Servers.
+    expect(app.texts()).not.toContain("Peer Links (0)");
+    expect(app.shows("id:settings-server-scope-bar")).toBe(false);
     // Forgetting requires confirmation before removing the environment.
     await app.press("id:pairing-env-forget-env-test-1");
     await app.waitFor("text:Confirm forget");

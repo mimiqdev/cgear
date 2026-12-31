@@ -57,7 +57,7 @@ import {
   resolvePiModelSelection,
 } from "../logic";
 import { McpSettingsPanel } from "../McpSettingsPanel";
-import { UiBadge, UiButton, UiSelect } from "../primitives";
+import { UiButton } from "../primitives";
 import { createScheduledTasksSettings } from "../scheduledTasksSettings";
 import { ScheduledTasksSettingsPanel } from "../ScheduledTasksSettingsPanel";
 import { SecretsSettingsPanel } from "../SecretsSettingsPanel";
@@ -65,12 +65,13 @@ import { isSessionInactive } from "../sessionsUiLogic";
 import {
   ALL_MACHINES_SCOPE_VALUE,
   allMachinesSelectLabel,
-  computeMixedSettingKeys,
+  computeAllServersSettingsSyncStatus,
+  effectiveScopeToStorageScope,
   environmentAxisSelectValue,
   hasMixedSettingKey,
   initialSettingsScope,
   resolveEffectiveSettingsScope,
-  scopeToStorageScope,
+  sectionSupportsAllMachines,
   sectionSupportsProjectScope,
   storageScopeToSettingsScope,
   type SettingsScope,
@@ -97,20 +98,21 @@ import { UsagePanel } from "../UsagePanel";
 import type { VimModeStore } from "../vimMode";
 import { WorkerPresetsPanel } from "../WorkerPresetsPanel";
 import { AppearanceSection } from "./AppearanceSection";
+import { AppUpdatesSection } from "./AppUpdatesSection";
 import { DiagnosticsSection } from "./DiagnosticsSection";
 import { GeneralSection } from "./GeneralSection";
 import { KeybindingsSection } from "./KeybindingsSection";
-import {
-  SettingsScopeBanner,
-  SettingsScopeNotice,
-  settingsNavMeta,
-} from "./navMeta";
+import { settingsNavMeta } from "./navMeta";
+import { PairedServersSection } from "./PairedServersSection";
 import { ProjectsSection } from "./ProjectsSection";
 import { ProvidersSection } from "./ProvidersSection";
+import { ServerScopeBar } from "./ServerScopeBar";
 import { ServersAccessSection } from "./ServersAccessSection";
 import {
   DEFAULT_SERVER_SETTINGS,
+  createSettingsEpochTracker,
   createSettingsWriteQueue,
+  loadSettingsAcrossMachines,
   normalizeOptionalString,
   resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
@@ -267,9 +269,24 @@ export function SettingsPage(props: SettingsPageProps) {
     () => effectiveScope().effectiveKind === "all_machines",
   );
   const settingsByEnv = signal<Record<string, ServerSettings | null>>({});
-  const mixedSettingKeys = computed(() =>
-    isAllMachinesEffective() ? computeMixedSettingKeys(settingsByEnv()) : [],
+  const allSettingsLoading = signal(false);
+  const failedAllSettingsIds = signal<ReadonlySet<EnvironmentId>>(new Set());
+  const allServersSyncStatus = computed(() =>
+    isAllMachinesEffective()
+      ? computeAllServersSettingsSyncStatus({
+          settingsByEnv: settingsByEnv(),
+          connectedEnvironmentIds: connectedEnvironments().map((entry) => entry.environmentId),
+          loading: allSettingsLoading(),
+          failedEnvironmentIds: failedAllSettingsIds(),
+        })
+      : {
+          state: "synced" as const,
+          loadedCount: 0,
+          totalCount: 0,
+          mixedKeys: [] as (keyof ServerSettings)[],
+        },
   );
+  const mixedSettingKeys = computed(() => allServersSyncStatus().mixedKeys);
   const activeEnvironment = computed(() => {
     const id = activeEnvironmentId();
     if (id === null) return null;
@@ -377,6 +394,7 @@ export function SettingsPage(props: SettingsPageProps) {
   let allSettingsGeneration = 0;
   let lastLoadKey = "";
   let lastAllSettingsKey = "";
+  const settingsEpochs = createSettingsEpochTracker();
   const enqueueSettingsWrite = createSettingsWriteQueue();
   let generalSaveSeq = 0;
   let instructionsSaveSeq = 0;
@@ -424,13 +442,21 @@ export function SettingsPage(props: SettingsPageProps) {
   };
 
   const loadSettings = async (envId: EnvironmentId, gen: number) => {
+    const capturedEpoch = settingsEpochs.epochOf(envId);
     settingsLoading.set(true);
     settingsError.set(null);
     try {
       const loaded = await props.registry.getServerSettings(envId);
       if (gen !== loadGeneration) return;
+      if (!settingsEpochs.canApplyRead(envId, capturedEpoch)) return;
       applySettingsToForm(loaded);
       settingsByEnv.update((prev) => ({ ...prev, [envId]: loaded }));
+      failedAllSettingsIds.update((prev) => {
+        if (!prev.has(envId)) return prev;
+        const next = new Set(prev);
+        next.delete(envId);
+        return next;
+      });
     } catch (error) {
       if (gen !== loadGeneration) return;
       settingsError.set(describeError(error));
@@ -441,24 +467,34 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const loadAllConnectedSettings = async (envIds: readonly EnvironmentId[]) => {
     const gen = ++allSettingsGeneration;
-    if (envIds.length === 0) return;
-    const settled = await Promise.allSettled(
-      envIds.map(async (id) => ({
-        id,
-        settings: await props.registry.getServerSettings(id),
-      })),
-    );
+    if (envIds.length === 0) {
+      allSettingsLoading.set(false);
+      return;
+    }
+    allSettingsLoading.set(true);
+    const result = await loadSettingsAcrossMachines({
+      registry: props.registry,
+      targets: envIds,
+      epochs: settingsEpochs,
+    });
     if (gen !== allSettingsGeneration) return;
     settingsByEnv.update((prev) => {
-      const next = { ...prev };
-      for (let i = 0; i < settled.length; i++) {
-        const result = settled[i]!;
-        if (result.status === "fulfilled") {
-          next[result.value.id] = result.value.settings;
-        }
+      const next: Record<string, ServerSettings | null> = { ...prev };
+      for (const [id, loaded] of Object.entries(result.applied)) {
+        next[id] = loaded;
+      }
+      for (const id of result.failedIds) {
+        next[id] = null;
       }
       return next;
     });
+    failedAllSettingsIds.update((prev) => {
+      const next = new Set(prev);
+      for (const id of result.succeededIds) next.delete(id);
+      for (const id of result.failedIds) next.add(id);
+      return next;
+    });
+    allSettingsLoading.set(false);
   };
 
   const loadMcpServers = async (envId: EnvironmentId, gen: number) => {
@@ -574,12 +610,16 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   });
 
-  // Load settings across connected machines when viewing General in All machines scope.
+  // Load settings across connected machines when viewing any All-servers-capable section.
   effect(() => {
     const allMode = isAllMachinesEffective();
     const sec = section();
     const key = connectedEnvKey();
-    if (!allMode || sec !== "general" || key === "") return;
+    if (!allMode || key === "") {
+      lastAllSettingsKey = "";
+      return;
+    }
+    if (!sectionSupportsAllMachines(sec)) return;
     if (key === lastAllSettingsKey) return;
     lastAllSettingsKey = key;
     const ids = connectedEnvironments().map((entry) => entry.environmentId);
@@ -858,6 +898,9 @@ export function SettingsPage(props: SettingsPageProps) {
   };
 
   const navBadgeFor = (id: SettingsSection): string | null => {
+    if (id === "paired-servers") {
+      return environments().length > 0 ? String(environments().length) : null;
+    }
     if (activeEnvironmentId() === null) return null;
     switch (id) {
       case "projects":
@@ -866,7 +909,7 @@ export function SettingsPage(props: SettingsPageProps) {
         return providers().length > 0 ? String(providers().length) : null;
       case "mcp":
         return mcpServers().length > 0 ? String(mcpServers().length) : null;
-      case "environments": {
+      case "access": {
         const activeCount = sessions().filter((entry) => !isSessionInactive(entry)).length;
         return activeCount > 0 ? String(activeCount) : null;
       }
@@ -876,6 +919,7 @@ export function SettingsPage(props: SettingsPageProps) {
           : null;
       case "appearance":
       case "keybindings":
+      case "app":
       case "general":
       case "secrets":
       case "workers":
@@ -949,16 +993,40 @@ export function SettingsPage(props: SettingsPageProps) {
       currentEnvironmentId: activeEnvironmentId(),
     });
 
+  const recordSavedEnvironmentSettings = (envId: EnvironmentId, saved: ServerSettings) => {
+    settingsEpochs.bumpEnv(envId);
+    settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
+    failedAllSettingsIds.update((prev) => {
+      if (!prev.has(envId)) return prev;
+      const next = new Set(prev);
+      next.delete(envId);
+      return next;
+    });
+  };
+
   const recordMultiMachineSettings = (
     gen: number,
     savedByEnv: ReadonlyArray<{ targetId: EnvironmentId; saved: ServerSettings }>,
     onActiveSaved?: (saved: ServerSettings) => void,
   ) => {
+    if (savedByEnv.length > 0) {
+      settingsEpochs.bumpMany(savedByEnv.map((entry) => entry.targetId));
+    }
     settingsByEnv.update((prev) => {
       const next = { ...prev };
       for (const entry of savedByEnv) next[entry.targetId] = entry.saved;
       return next;
     });
+    if (savedByEnv.length > 0) {
+      failedAllSettingsIds.update((prev) => {
+        const next = new Set(prev);
+        let changed = false;
+        for (const entry of savedByEnv) {
+          if (next.delete(entry.targetId)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
     const activeId = activeEnvironmentId();
     if (gen !== loadGeneration || activeId === null) return;
     const match = savedByEnv.find((entry) => entry.targetId === activeId);
@@ -976,6 +1044,11 @@ export function SettingsPage(props: SettingsPageProps) {
     const seq = ++generalSaveSeq;
     const sameEnvironment = () => isSameEnvironment(gen, envId);
     const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
+    if (allMode && allTargets.length > 0) {
+      settingsEpochs.bumpMany(allTargets);
+    } else if (envId !== null) {
+      settingsEpochs.bumpEnv(envId);
+    }
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
@@ -992,11 +1065,11 @@ export function SettingsPage(props: SettingsPageProps) {
         if (seq !== generalSaveSeq || gen !== loadGeneration) return;
         if (result.failures.length > 0) {
           generalError.set(
-            `Saved on ${result.savedByEnv.length}/${result.total} machines. ${result.failures[0]}`,
+            `Saved on ${result.savedByEnv.length}/${result.total} servers. ${result.failures[0]}`,
           );
         } else {
           flashSavedPill();
-          toast.success(`Settings saved on ${result.total} connected machines`);
+          toast.success(`Settings saved on ${result.total} connected servers`);
         }
         return;
       }
@@ -1015,7 +1088,7 @@ export function SettingsPage(props: SettingsPageProps) {
           baseline,
           patch,
         });
-        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
+        recordSavedEnvironmentSettings(envId, saved);
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
         if (seq === generalSaveSeq) {
@@ -1056,6 +1129,11 @@ export function SettingsPage(props: SettingsPageProps) {
       customInstructions: normalizeOptionalString(customInstructions()),
     };
     const allTargets = allMode ? connectedEnvironments().map((entry) => entry.environmentId) : [];
+    if (allMode && allTargets.length > 0) {
+      settingsEpochs.bumpMany(allTargets);
+    } else if (envId !== null) {
+      settingsEpochs.bumpEnv(envId);
+    }
     instructionsSaving.set(true);
     generalError.set(null);
     generalSuccess.set(null);
@@ -1077,12 +1155,12 @@ export function SettingsPage(props: SettingsPageProps) {
           if (seq !== instructionsSaveSeq || gen !== loadGeneration) return;
           if (result.failures.length > 0) {
             generalError.set(
-              `Saved instructions on ${result.savedByEnv.length}/${result.total} machines. ${result.failures[0]}`,
+              `Saved instructions on ${result.savedByEnv.length}/${result.total} servers. ${result.failures[0]}`,
             );
           } else {
-            generalSuccess.set(`Custom instructions saved on ${result.total} machines.`);
+            generalSuccess.set(`Custom instructions saved on ${result.total} servers.`);
             flashSavedPill();
-            toast.success("Custom instructions saved on all machines");
+            toast.success("Custom instructions saved on all servers");
           }
           return;
         }
@@ -1100,7 +1178,7 @@ export function SettingsPage(props: SettingsPageProps) {
           baseline,
           patch,
         });
-        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
+        recordSavedEnvironmentSettings(envId, saved);
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
         if (seq === instructionsSaveSeq) {
@@ -1170,6 +1248,7 @@ export function SettingsPage(props: SettingsPageProps) {
       agyBin: normalizeOptionalString(agyBin()),
       agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
     };
+    settingsEpochs.bumpEnv(envId);
     pathsSaving.set(true);
     pathsError.set(null);
     pathsSuccess.set(null);
@@ -1189,7 +1268,7 @@ export function SettingsPage(props: SettingsPageProps) {
           baseline,
           patch,
         });
-        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
+        recordSavedEnvironmentSettings(envId, saved);
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
         if (seq === pathsSaveSeq) {
@@ -1233,120 +1312,54 @@ export function SettingsPage(props: SettingsPageProps) {
       }}
       navBadgeFor={navBadgeFor}
       footerHostLabel={
-        activeEnvironment() !== null ? formatHostPort(activeEnvironment()!) : null
+        !isDeviceSection() && activeEnvironment() !== null
+          ? formatHostPort(activeEnvironment()!)
+          : null
       }
       fullWidth={fullWidth}
     />
   );
 
-  const renderHeaderScope = () => (
-    <If
-      when={isDeviceSection()}
-      else={
-        <View class="shrink-0 flex-row items-center gap-2">
-          <If
-            when={environments().length > 1}
-            else={
-              <If when={activeEnvironment() !== null}>
-                <View class="flex-row items-center gap-1.5 rounded-md bg-muted/60 px-2.5 py-1">
-                  <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
-                  <Text class="max-w-[160px] truncate text-xs font-medium text-foreground">
-                    {activeEnvironment()?.displayName ?? "No server"}
-                  </Text>
-                  <UiBadge
-                    label={connectionStatus().label}
-                    tone={connectionStatus().tone}
-                  />
-                </View>
-              </If>
-            }
-          >
-            <UiSelect
-              items={environmentScopeItems()}
-              value={environmentAxisSelectValue(requestedScope(), effectiveScope())}
-              size="sm"
-              onValueChange={({ value }) => {
-                if (value !== null) {
-                  selectScopeFromAxis(value);
-                }
-              }}
-              placeholder="Select server"
-              accessibilityLabel="Server scope"
-              testID="settings-scope-environment"
-              class="w-[180px]"
-            />
-          </If>
-
-          <If
-            when={
+  const renderDetailContent = () => (
+    <Scroll class="flex-1 min-w-0 min-h-0 bg-background" smoothWheel contentClass="p-6">
+      <View class="mx-auto w-full max-w-3xl gap-5">
+        <If when={!isDeviceSection()}>
+          <ServerScopeBar
+            hasServers={environments().length > 0}
+            serverCount={environments().length}
+            selectedServerName={activeEnvironment()?.displayName ?? null}
+            selectedServerConnected={connectionState() === "connected"}
+            connectionLabel={connectionStatus().label}
+            connectionTone={connectionStatus().tone}
+            environmentItems={environmentScopeItems()}
+            selectedEnvironmentValue={environmentAxisSelectValue(
+              requestedScope(),
+              effectiveScope(),
+            )}
+            isAllServers={isAllMachinesEffective()}
+            allServersCount={connectedEnvironmentCount()}
+            syncState={allServersSyncStatus().state}
+            loadedServersCount={allServersSyncStatus().loadedCount}
+            mixedCount={mixedSettingKeys().length}
+            fallbackNotice={effectiveScope().fallbackNotice}
+            showProjectScope={
               !isCompact() &&
               sectionSupportsProjectScope(section()) &&
               effectiveScope().environmentId !== null &&
               !isAllMachinesEffective()
             }
-          >
-            <UiSelect
-              items={projectScopeItems()}
-              value={scopedProject()?.id ?? ALL_PROJECTS_SCOPE_VALUE}
-              size="sm"
-              onValueChange={({ value }) => {
-                if (value === null || value === ALL_PROJECTS_SCOPE_VALUE) {
-                  selectProjectScope(null);
-                } else {
-                  selectProjectScope(value as ProjectId);
-                }
-              }}
-              placeholder={projectScopeLabel()}
-              accessibilityLabel="Project scope"
-              testID="settings-scope-project"
-              class="w-[160px]"
-            />
-          </If>
-        </View>
-      }
-    >
-      <UiBadge
-        label="This device"
-        tone="neutral"
-        testID="settings-scope-device-badge"
-      />
-    </If>
-  );
-
-  const renderDetailContent = () => (
-    <Scroll class="flex-1 min-w-0 min-h-0 bg-background" smoothWheel contentClass="p-6">
-      <View class="mx-auto w-full max-w-3xl gap-5">
-        <If when={!isDeviceSection() && effectiveScope().fallbackNotice !== null}>
-          <SettingsScopeNotice
-            message={effectiveScope().fallbackNotice!}
-            items={machineOnlyScopeItems()}
-            value={effectiveScope().environmentId}
-            onSelectMachine={selectEnvironmentScope}
-          />
-        </If>
-        <If
-          when={
-            !isDeviceSection() &&
-            effectiveScope().fallbackNotice === null &&
-            activeEnvironmentId() !== null &&
-            section() !== "projects" &&
-            section() !== "diagnostics" &&
-            section() !== "storage"
-          }
-        >
-          <SettingsScopeBanner
-            environmentName={activeEnvironment()?.displayName ?? "active server"}
+            projectItems={projectScopeItems()}
+            selectedProjectValue={scopedProject()?.id ?? ALL_PROJECTS_SCOPE_VALUE}
+            selectedProjectPlaceholder={projectScopeLabel()}
             scopedProject={scopedProject()}
-            section={section()}
-            allMachinesCount={
-              isAllMachinesEffective() ? connectedEnvironmentCount() : undefined
-            }
-            mixedCount={isAllMachinesEffective() ? mixedSettingKeys().length : undefined}
+            allProjectsValue={ALL_PROJECTS_SCOPE_VALUE}
+            onSelectEnvironmentValue={selectScopeFromAxis}
+            onSelectProject={selectProjectScope}
             onOpenProjectProfile={() => {
               const project = scopedProject();
               if (project !== null) openProjectInProjects(project.id);
             }}
-            onClearProjectScope={() => selectProjectScope(null)}
+            onOpenPairedServers={() => selectSection("paired-servers")}
           />
         </If>
 
@@ -1380,6 +1393,12 @@ export function SettingsPage(props: SettingsPageProps) {
           <KeybindingsSection
             keybindings={props.keybindings}
             vimMode={props.vimMode}
+            followUpBehavior={props.registry.followUpBehavior()}
+            onChangeFollowUpBehavior={(mode) => {
+              void props.registry.setFollowUpBehavior(mode).catch((error) => {
+                toast.error(`Could not save follow-up behavior: ${describeError(error)}`);
+              });
+            }}
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}
             registerEscapeCancel={(cancel) => {
@@ -1388,11 +1407,28 @@ export function SettingsPage(props: SettingsPageProps) {
           />
         </If>
 
+        <If when={section() === "app"}>
+          <AppUpdatesSection
+            localBackendManager={props.localBackendManager}
+            updater={props.updater}
+            highlightedTargetId={highlightedTargetId()}
+            onTargetRef={registerTargetRef}
+          />
+        </If>
+
+        <If when={section() === "paired-servers"}>
+          <PairedServersSection
+            registry={props.registry}
+            highlightedTargetId={highlightedTargetId()}
+            onTargetRef={registerTargetRef}
+            onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+          />
+        </If>
+
         <If when={section() === "general"}>
           <GeneralSection
             activeEnvironmentId={activeEnvironmentId()}
             scopedProject={scopedProject()}
-            followUpBehavior={props.registry.followUpBehavior()}
             settingsLoading={settingsLoading()}
             settingsError={settingsError()}
             generalError={generalError()}
@@ -1423,11 +1459,6 @@ export function SettingsPage(props: SettingsPageProps) {
                 resetPendingSettingsSaves();
                 void loadSettings(envId, ++loadGeneration);
               }
-            }}
-            onChangeFollowUpBehavior={(mode) => {
-              void props.registry.setFollowUpBehavior(mode).catch((error) => {
-                toast.error(`Could not save follow-up behavior: ${describeError(error)}`);
-              });
             }}
             onChangeRuntimeMode={(mode) => {
               defaultRuntimeMode.set(mode);
@@ -1603,14 +1634,12 @@ export function SettingsPage(props: SettingsPageProps) {
           />
         </If>
 
-        <If when={section() === "environments"}>
+        <If when={section() === "access"}>
           <ServersAccessSection
             registry={props.registry}
             activeEnvironmentId={activeEnvironmentId()}
             currentSessionId={activeEnvironment()?.sessionId ?? null}
-            localBackendManager={props.localBackendManager}
-            updater={props.updater}
-            open={section() === "environments"}
+            open={section() === "access"}
             endpoints={endpoints()}
             endpointsLoading={endpointsLoading()}
             endpointsError={endpointsError()}
@@ -1655,7 +1684,7 @@ export function SettingsPage(props: SettingsPageProps) {
             environmentId={effectiveScope().environmentId}
             hostEnvironmentId={hostEnvironmentId()}
             open={section() === "storage"}
-            scope={scopeToStorageScope(requestedScope())}
+            scope={effectiveScopeToStorageScope(effectiveScope())}
             onScopeChange={(next) => {
               const nextScope = storageScopeToSettingsScope(next);
               requestedScope.set(nextScope);
@@ -1773,9 +1802,6 @@ export function SettingsPage(props: SettingsPageProps) {
               class="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300"
               testID="settings-saved-pill"
             />
-          </If>
-          <If when={!isCompact() || mobileShowDetail()}>
-            {renderHeaderScope()}
           </If>
         </View>
       </View>

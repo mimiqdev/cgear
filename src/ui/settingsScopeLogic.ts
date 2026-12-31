@@ -10,7 +10,7 @@ import { ALL_MACHINES_SCOPE, type StorageScope } from "./storageSettingsLogic";
 // - apps/web/src/components/settings/scopedSettings.ts
 
 export const ALL_MACHINES_SCOPE_VALUE = ALL_MACHINES_SCOPE;
-export const MIXED_SETTING_LABEL = "Mixed across selected machines";
+export const MIXED_SETTING_LABEL = "Mixed across selected servers";
 
 export type SettingsScope =
   | { readonly kind: "all_machines" }
@@ -58,25 +58,27 @@ export type EffectiveSettingsScope =
     };
 
 /**
- * Sections that can operate across all paired machines (or include device-only controls).
- * Single-machine-only sections fall back to one representative machine with a notice.
+ * Sections that can operate across all connected servers.
+ * Single-server-only sections fall back to one representative server with a notice.
  */
 export function sectionSupportsAllMachines(section: SettingsSection): boolean {
   switch (section) {
-    case "storage":
-    case "usage":
     case "general":
+    case "storage":
       return true;
     case "appearance":
     case "keybindings":
+    case "app":
+    case "paired-servers":
     case "providers":
     case "mcp":
     case "secrets":
     case "workers":
     case "projects":
-    case "environments":
+    case "access":
     case "scheduler":
     case "diagnostics":
+    case "usage":
       return false;
   }
 }
@@ -90,11 +92,13 @@ export function sectionSupportsProjectScope(section: SettingsSection): boolean {
       return true;
     case "appearance":
     case "keybindings":
+    case "app":
+    case "paired-servers":
     case "providers":
     case "mcp":
     case "secrets":
     case "workers":
-    case "environments":
+    case "access":
     case "storage":
     case "usage":
     case "diagnostics":
@@ -108,19 +112,26 @@ function pickRepresentativeEnvironment(
 ): SettingsScopeEnvironment | null {
   if (environments.length === 0) return null;
   if (activeEnvironmentId !== null) {
+    const activeConnected = environments.find(
+      (env) => env.environmentId === activeEnvironmentId && env.connected !== false,
+    );
+    if (activeConnected) return activeConnected;
+  }
+  const connected = environments.find((env) => env.connected !== false);
+  if (connected) return connected;
+  if (activeEnvironmentId !== null) {
     const active = environments.find((env) => env.environmentId === activeEnvironmentId);
     if (active) return active;
   }
-  const connected = environments.find((env) => env.connected !== false);
-  return connected ?? environments[0] ?? null;
+  return environments[0] ?? null;
 }
 
 export function singleMachineFallbackNotice(displayName: string): string {
-  return `Showing ${displayName} — this section applies to one machine at a time.`;
+  return `Showing ${displayName} — this section applies to one server at a time.`;
 }
 
 export function allMachinesSelectLabel(connectedCount: number): string {
-  return `All machines (${connectedCount} connected)`;
+  return `All servers (${connectedCount} connected)`;
 }
 
 export function resolveEffectiveSettingsScope(
@@ -139,7 +150,7 @@ export function resolveEffectiveSettingsScope(
     };
   }
 
-  // When only one environment is paired, resolve directly to it without All machines chrome.
+  // When only one environment is paired, resolve directly to it without All servers chrome.
   if (environments.length === 1) {
     const only = environments[0]!;
     if (
@@ -165,9 +176,11 @@ export function resolveEffectiveSettingsScope(
   }
 
   const representative = pickRepresentativeEnvironment(environments, activeEnvironmentId)!;
+  const connectedCount = environments.filter((env) => env.connected !== false).length;
+  const canShowAllServers = sectionSupportsAllMachines(section) && connectedCount >= 2;
 
   if (requestedScope.kind === "all_machines") {
-    if (sectionSupportsAllMachines(section)) {
+    if (canShowAllServers) {
       return {
         effectiveKind: "all_machines",
         environmentId: representative.environmentId,
@@ -180,10 +193,11 @@ export function resolveEffectiveSettingsScope(
       effectiveKind: "machine",
       environmentId: representative.environmentId,
       projectId: null,
-      fallbackNotice: isDeviceLocalSection(section)
-        ? null
-        : singleMachineFallbackNotice(representative.displayName),
-      showAllMachinesOption: true,
+      fallbackNotice:
+        isDeviceLocalSection(section) || sectionSupportsAllMachines(section)
+          ? null
+          : singleMachineFallbackNotice(representative.displayName),
+      showAllMachinesOption: false,
     };
   }
 
@@ -202,7 +216,7 @@ export function resolveEffectiveSettingsScope(
       environmentId: targetEnv.environmentId,
       projectId: requestedScope.projectId,
       fallbackNotice: null,
-      showAllMachinesOption: true,
+      showAllMachinesOption: canShowAllServers,
     };
   }
 
@@ -211,7 +225,7 @@ export function resolveEffectiveSettingsScope(
     environmentId: targetEnv.environmentId,
     projectId: null,
     fallbackNotice: null,
-    showAllMachinesOption: true,
+    showAllMachinesOption: canShowAllServers,
   };
 }
 
@@ -276,6 +290,13 @@ export function scopeFromEnvironmentAxisValue(value: string): SettingsScope {
 export function scopeToStorageScope(scope: SettingsScope): StorageScope {
   if (scope.kind === "all_machines") return ALL_MACHINES_SCOPE;
   return scope.environmentId;
+}
+
+export function effectiveScopeToStorageScope(
+  effectiveScope: EffectiveSettingsScope,
+): StorageScope {
+  if (effectiveScope.effectiveKind === "all_machines") return ALL_MACHINES_SCOPE;
+  return effectiveScope.environmentId ?? ALL_MACHINES_SCOPE;
 }
 
 export function storageScopeToSettingsScope(scope: StorageScope): SettingsScope {
@@ -346,4 +367,51 @@ export function hasMixedSettingKey(
   key: keyof ServerSettings,
 ): boolean {
   return mixedKeys.includes(key);
+}
+
+export interface AllServersSettingsSyncStatus {
+  readonly state: "loading" | "partial" | "synced" | "mixed";
+  readonly loadedCount: number;
+  readonly totalCount: number;
+  readonly mixedKeys: (keyof ServerSettings)[];
+}
+
+/**
+ * Computes sync/mixed status strictly across currently connected environments
+ * whose latest read succeeded, ignoring offline and failed entries.
+ */
+export function computeAllServersSettingsSyncStatus(params: {
+  readonly settingsByEnv: Readonly<Record<string, ServerSettings | null | undefined>>;
+  readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  readonly loading: boolean;
+  readonly failedEnvironmentIds?: ReadonlySet<EnvironmentId>;
+}): AllServersSettingsSyncStatus {
+  const connectedSettings: Record<string, ServerSettings> = {};
+  let loadedCount = 0;
+  let failedCount = 0;
+  for (const envId of params.connectedEnvironmentIds) {
+    if (params.failedEnvironmentIds?.has(envId)) {
+      failedCount += 1;
+      continue;
+    }
+    const entry = params.settingsByEnv[envId];
+    if (entry !== null && entry !== undefined) {
+      connectedSettings[envId] = entry;
+      loadedCount += 1;
+    }
+  }
+  const totalCount = params.connectedEnvironmentIds.length;
+  const mixedKeys = computeMixedSettingKeys(connectedSettings);
+  if (mixedKeys.length > 0) {
+    return { state: "mixed", loadedCount, totalCount, mixedKeys };
+  }
+  if (loadedCount < totalCount) {
+    return {
+      state: params.loading && failedCount === 0 ? "loading" : "partial",
+      loadedCount,
+      totalCount,
+      mixedKeys,
+    };
+  }
+  return { state: "synced", loadedCount, totalCount, mixedKeys };
 }

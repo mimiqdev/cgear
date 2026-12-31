@@ -6,7 +6,9 @@ import {
   ALL_MACHINES_SCOPE_VALUE,
   MIXED_SETTING_LABEL,
   allMachinesSelectLabel,
+  computeAllServersSettingsSyncStatus,
   computeMixedSettingKeys,
+  effectiveScopeToStorageScope,
   environmentAxisSelectValue,
   hasMixedSettingKey,
   initialSettingsScope,
@@ -19,7 +21,11 @@ import {
   storageScopeToSettingsScope,
   type SettingsScopeEnvironment,
 } from "./settingsScopeLogic";
-import { ALL_MACHINES_SCOPE } from "./storageSettingsLogic";
+import {
+  ALL_MACHINES_SCOPE,
+  resolveEffectiveStorageScope,
+  type MachineStorageState,
+} from "./storageSettingsLogic";
 
 const BASE_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
@@ -57,21 +63,24 @@ const ENV_C: SettingsScopeEnvironment = {
 };
 
 describe("settingsScopeLogic", () => {
-  test("classifies all-machines support for every SettingsSection", () => {
-    const allMachines: SettingsSection[] = ["storage", "usage", "general"];
+  test("classifies all-servers support for every SettingsSection", () => {
+    const allServers: SettingsSection[] = ["storage", "general"];
     const singleOnly: SettingsSection[] = [
       "appearance",
       "keybindings",
+      "app",
+      "paired-servers",
       "providers",
       "workers",
       "mcp",
       "secrets",
       "projects",
-      "environments",
+      "access",
       "scheduler",
       "diagnostics",
+      "usage",
     ];
-    for (const section of allMachines) {
+    for (const section of allServers) {
       expect(sectionSupportsAllMachines(section)).toBe(true);
     }
     for (const section of singleOnly) {
@@ -85,11 +94,13 @@ describe("settingsScopeLogic", () => {
     expect(sectionSupportsProjectScope("scheduler")).toBe(true);
     expect(sectionSupportsProjectScope("appearance")).toBe(false);
     expect(sectionSupportsProjectScope("keybindings")).toBe(false);
+    expect(sectionSupportsProjectScope("app")).toBe(false);
+    expect(sectionSupportsProjectScope("paired-servers")).toBe(false);
     expect(sectionSupportsProjectScope("providers")).toBe(false);
     expect(sectionSupportsProjectScope("workers")).toBe(false);
     expect(sectionSupportsProjectScope("mcp")).toBe(false);
     expect(sectionSupportsProjectScope("secrets")).toBe(false);
-    expect(sectionSupportsProjectScope("environments")).toBe(false);
+    expect(sectionSupportsProjectScope("access")).toBe(false);
     expect(sectionSupportsProjectScope("storage")).toBe(false);
     expect(sectionSupportsProjectScope("usage")).toBe(false);
     expect(sectionSupportsProjectScope("diagnostics")).toBe(false);
@@ -157,8 +168,8 @@ describe("settingsScopeLogic", () => {
     });
   });
 
-  test("resolves all_machines on multi-machine capable sections with representative env", () => {
-    for (const section of ["storage", "usage", "general"] as const) {
+  test("resolves all_machines on multi-server capable sections with >= 2 connected servers", () => {
+    for (const section of ["storage", "general"] as const) {
       const result = resolveEffectiveSettingsScope(
         { kind: "all_machines" },
         section,
@@ -176,16 +187,35 @@ describe("settingsScopeLogic", () => {
         ALL_MACHINES_SCOPE_VALUE,
       );
     }
+
+    // Fewer than 2 connected servers hides the All servers option and resolves to a single server.
+    const oneConnected = resolveEffectiveSettingsScope(
+      { kind: "all_machines" },
+      "general",
+      [ENV_A, ENV_C],
+      "env-a",
+    );
+    expect(oneConnected).toEqual({
+      effectiveKind: "machine",
+      environmentId: "env-a",
+      projectId: null,
+      fallbackNotice: null,
+      showAllMachinesOption: false,
+    });
+    expect(environmentAxisSelectValue({ kind: "all_machines" }, oneConnected)).toBe("env-a");
   });
 
-  test("falls back to single machine with notice when all_machines is active on single-machine-only section", () => {
+  test("falls back to single server with notice when all_machines is active on single-server-only section", () => {
     const sections: SettingsSection[] = [
       "providers",
+      "workers",
       "mcp",
+      "secrets",
       "projects",
-      "environments",
+      "access",
       "scheduler",
       "diagnostics",
+      "usage",
     ];
     for (const section of sections) {
       const result = resolveEffectiveSettingsScope(
@@ -199,19 +229,17 @@ describe("settingsScopeLogic", () => {
         environmentId: "env-a",
         projectId: null,
         fallbackNotice: singleMachineFallbackNotice("Studio Mac"),
-        showAllMachinesOption: true,
+        showAllMachinesOption: false,
       });
       expect(result.fallbackNotice).toBe(
-        "Showing Studio Mac — this section applies to one machine at a time.",
+        "Showing Studio Mac — this section applies to one server at a time.",
       );
-      // Sidebar still reflects the user's requested All machines scope.
-      expect(environmentAxisSelectValue({ kind: "all_machines" }, result)).toBe(
-        ALL_MACHINES_SCOPE_VALUE,
-      );
+      // Picker displays the resolved single server instead of All servers.
+      expect(environmentAxisSelectValue({ kind: "all_machines" }, result)).toBe("env-a");
     }
 
-    // Device-local sections never emit a single-machine fallback notice.
-    for (const section of ["appearance", "keybindings"] as const) {
+    // Device-local CLIENT sections never emit a single-server fallback notice.
+    for (const section of ["appearance", "keybindings", "app", "paired-servers"] as const) {
       const result = resolveEffectiveSettingsScope(
         { kind: "all_machines" },
         section,
@@ -219,10 +247,11 @@ describe("settingsScopeLogic", () => {
         null,
       );
       expect(result.fallbackNotice).toBeNull();
+      expect(result.showAllMachinesOption).toBe(false);
     }
   });
 
-  test("prefers activeEnvironmentId for single-machine fallback even when listed second", () => {
+  test("prefers activeEnvironmentId for single-server fallback even when listed second", () => {
     const result = resolveEffectiveSettingsScope(
       { kind: "all_machines" },
       "providers",
@@ -232,7 +261,7 @@ describe("settingsScopeLogic", () => {
     expect(result.effectiveKind).toBe("machine");
     expect(result.environmentId).toBe("env-b");
     expect(result.fallbackNotice).toBe(
-      "Showing Linux Box — this section applies to one machine at a time.",
+      "Showing Linux Box — this section applies to one server at a time.",
     );
   });
 
@@ -248,7 +277,7 @@ describe("settingsScopeLogic", () => {
       environmentId: "env-b",
       projectId: null,
       fallbackNotice: null,
-      showAllMachinesOption: true,
+      showAllMachinesOption: false,
     });
 
     const staleProject = resolveEffectiveSettingsScope(
@@ -262,7 +291,7 @@ describe("settingsScopeLogic", () => {
       environmentId: "env-a",
       projectId: null,
       fallbackNotice: null,
-      showAllMachinesOption: true,
+      showAllMachinesOption: false,
     });
   });
 
@@ -278,7 +307,7 @@ describe("settingsScopeLogic", () => {
       environmentId: "env-b",
       projectId: "proj-42",
       fallbackNotice: null,
-      showAllMachinesOption: true,
+      showAllMachinesOption: false,
     });
 
     const onMcp = resolveEffectiveSettingsScope(
@@ -292,7 +321,7 @@ describe("settingsScopeLogic", () => {
       environmentId: "env-b",
       projectId: null,
       fallbackNotice: null,
-      showAllMachinesOption: true,
+      showAllMachinesOption: false,
     });
   });
 
@@ -341,7 +370,7 @@ describe("settingsScopeLogic", () => {
     expect(mixed).toEqual(["automaticGitFetchInterval", "defaultRuntimeMode"]);
     expect(hasMixedSettingKey(mixed, "defaultRuntimeMode")).toBe(true);
     expect(hasMixedSettingKey(mixed, "autoTitleEnabled")).toBe(false);
-    expect(MIXED_SETTING_LABEL).toBe("Mixed across selected machines");
+    expect(MIXED_SETTING_LABEL).toBe("Mixed across selected servers");
   });
 
   test("selects initial settings scope and converts cleanly with StorageScope", () => {
@@ -381,7 +410,7 @@ describe("settingsScopeLogic", () => {
       }),
     ).toEqual({ kind: "machine", environmentId: "env-a" });
 
-    expect(allMachinesSelectLabel(2)).toBe("All machines (2 connected)");
+    expect(allMachinesSelectLabel(2)).toBe("All servers (2 connected)");
     expect(scopeFromEnvironmentAxisValue(ALL_MACHINES_SCOPE_VALUE)).toEqual({
       kind: "all_machines",
     });
@@ -398,6 +427,144 @@ describe("settingsScopeLogic", () => {
     expect(storageScopeToSettingsScope("env-a")).toEqual({
       kind: "machine",
       environmentId: "env-a",
+    });
+  });
+
+  test("aligns displayed target and Storage cleanup target when active server is offline under All servers", () => {
+    const offlineA: SettingsScopeEnvironment = {
+      environmentId: "env-a",
+      displayName: "Studio Mac",
+      connected: false,
+    };
+    const onlineB: SettingsScopeEnvironment = {
+      environmentId: "env-b",
+      displayName: "Linux Box",
+      connected: true,
+    };
+
+    const effective = resolveEffectiveSettingsScope(
+      { kind: "all_machines" },
+      "storage",
+      [offlineA, onlineB],
+      "env-a",
+    );
+    expect(effective).toEqual({
+      effectiveKind: "machine",
+      environmentId: "env-b",
+      projectId: null,
+      fallbackNotice: null,
+      showAllMachinesOption: false,
+    });
+
+    const storageMachines: MachineStorageState[] = [
+      {
+        environmentId: "env-a",
+        displayName: "Studio Mac",
+        hostPort: "http://127.0.0.1:7319",
+        connected: false,
+        status: "offline",
+        summary: null,
+        error: null,
+      },
+      {
+        environmentId: "env-b",
+        displayName: "Linux Box",
+        hostPort: "http://127.0.0.1:7320",
+        connected: true,
+        status: "ready",
+        summary: null,
+        error: null,
+      },
+    ];
+    const scopePassedToStorage = effectiveScopeToStorageScope(effective);
+    expect(scopePassedToStorage).toBe("env-b");
+    expect(resolveEffectiveStorageScope(scopePassedToStorage, storageMachines)).toBe("env-b");
+    expect(resolveEffectiveStorageScope(ALL_MACHINES_SCOPE, storageMachines)).toBe("env-b");
+
+    // When two servers remain online and the active server is offline, All servers stays active
+    // and the representative online server is still preferred over the offline host.
+    const onlineC: SettingsScopeEnvironment = {
+      environmentId: "env-c",
+      displayName: "Build VPS",
+      connected: true,
+    };
+    const effectiveMulti = resolveEffectiveSettingsScope(
+      { kind: "all_machines" },
+      "storage",
+      [offlineA, onlineB, onlineC],
+      "env-a",
+    );
+    expect(effectiveMulti.effectiveKind).toBe("all_machines");
+    expect(effectiveMulti.environmentId).toBe("env-b");
+    expect(effectiveScopeToStorageScope(effectiveMulti)).toBe(ALL_MACHINES_SCOPE);
+  });
+
+  test("computes All servers sync status only across online succeeded reads", () => {
+    // Loading before both connected servers respond does not report synced.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: { "env-a": BASE_SETTINGS },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: true,
+      }),
+    ).toEqual({
+      state: "loading",
+      loadedCount: 1,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // A failed read is reported as partial instead of synced, even if a stale cache value exists.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS, autoTitleEnabled: false },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+        failedEnvironmentIds: new Set(["env-b"]),
+      }),
+    ).toEqual({
+      state: "partial",
+      loadedCount: 1,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // Stale offline entries do not trigger mixed status when connected servers match.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS },
+          "env-c": { ...BASE_SETTINGS, defaultRuntimeMode: "full-access" },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+      }),
+    ).toEqual({
+      state: "synced",
+      loadedCount: 2,
+      totalCount: 2,
+      mixedKeys: [],
+    });
+
+    // Connected succeeded servers with differing values report mixed.
+    expect(
+      computeAllServersSettingsSyncStatus({
+        settingsByEnv: {
+          "env-a": BASE_SETTINGS,
+          "env-b": { ...BASE_SETTINGS, autoTitleEnabled: false },
+        },
+        connectedEnvironmentIds: ["env-a", "env-b"],
+        loading: false,
+      }),
+    ).toEqual({
+      state: "mixed",
+      loadedCount: 2,
+      totalCount: 2,
+      mixedKeys: ["autoTitleEnabled"],
     });
   });
 });

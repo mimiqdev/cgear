@@ -228,7 +228,7 @@ export function PairingDialog(props: PairingDialogProps) {
             <DialogDescription
               text={
                 props.prefill
-                  ? `Paste a one-time invite from ${props.prefill.label}'s Settings → Servers & Access.`
+                  ? `Paste a one-time invite from ${props.prefill.label}'s Settings → Access & Sessions.`
                   : "Connect directly to a cgear-server by invite payload or IP address."
               }
             />

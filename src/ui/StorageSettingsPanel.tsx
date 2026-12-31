@@ -979,7 +979,16 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                         ? "Cleaning…"
                         : isAllScope()
                           ? "Clean Up All"
-                          : "Clean Up Now"
+                          : machines().length > 1 && selectedMachine() !== null
+                            ? `Clean Up ${selectedMachine()!.displayName}`
+                            : "Clean Up Now"
+                    }
+                    accessibilityLabel={
+                      isAllScope()
+                        ? "Clean up all connected servers"
+                        : selectedMachine() !== null
+                          ? `Clean up ${selectedMachine()!.displayName}`
+                          : "Clean up now"
                     }
                     disabled={!anySelected() || running() !== null || targetMachines().length === 0}
                     leading={running() === "cleanup" ? <Spinner class="size-3.5" /> : undefined}

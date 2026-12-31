@@ -3,7 +3,9 @@ import { describe, expect, test } from "nsh/test";
 import type { EnvironmentId, ServerSettings } from "../../contracts";
 import {
   DEFAULT_SERVER_SETTINGS,
+  createSettingsEpochTracker,
   createSettingsWriteQueue,
+  loadSettingsAcrossMachines,
   resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
   saveSettingsPatchOnEnvironment,
@@ -233,5 +235,112 @@ describe("settingsSaveHelpers", () => {
     });
 
     expect(fetched).toEqual(savedA);
+  });
+
+  test("does not let an older in-flight bulk read overwrite newer saves or revert a subsequent save", async () => {
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true, customInstructions: null },
+      [ENV_B]: { ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true, customInstructions: null },
+    };
+    const remoteState = new Map<EnvironmentId, ServerSettings>([
+      [ENV_A, settingsByEnv[ENV_A]!],
+      [ENV_B, settingsByEnv[ENV_B]!],
+    ]);
+
+    const deferredReads = new Map<EnvironmentId, (value: ServerSettings) => void>();
+    const registry = {
+      getServerSettings: (envId: EnvironmentId) =>
+        new Promise<ServerSettings>((resolve) => {
+          deferredReads.set(envId, resolve);
+        }),
+      saveServerSettings: async (envId: EnvironmentId, settings: ServerSettings) => {
+        await Promise.resolve();
+        remoteState.set(envId, settings);
+        return settings;
+      },
+    };
+
+    // Start an initial bulk read that stays in flight while a save runs.
+    const bulkReadPromise = loadSettingsAcrossMachines({
+      registry,
+      targets: [ENV_A, ENV_B],
+      epochs,
+    });
+
+    // Save autoTitleEnabled=false across both servers while bulk read is still pending.
+    epochs.bumpMany([ENV_A, ENV_B]);
+    const firstSave = await saveSettingsPatchAcrossMachines({
+      registry,
+      targets: [ENV_A, ENV_B],
+      baselineByEnv: settingsByEnv,
+      patch: { autoTitleEnabled: false },
+    });
+    epochs.bumpMany(firstSave.savedByEnv.map((entry) => entry.targetId));
+    settingsByEnv = {
+      ...settingsByEnv,
+      ...Object.fromEntries(firstSave.savedByEnv.map((entry) => [entry.targetId, entry.saved])),
+    };
+
+    // Now the older in-flight bulk read resolves with stale autoTitleEnabled=true.
+    deferredReads.get(ENV_A)!({ ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true });
+    deferredReads.get(ENV_B)!({ ...DEFAULT_SERVER_SETTINGS, autoTitleEnabled: true });
+    const bulkResult = await bulkReadPromise;
+
+    expect(bulkResult.applied).toEqual({});
+    expect(bulkResult.succeededIds).toEqual([]);
+    expect(bulkResult.failedIds).toEqual([]);
+    expect(bulkResult.staleIds).toEqual([ENV_A, ENV_B]);
+
+    // Applying bulkResult mirrors SettingsPage: only applied entries overwrite cache.
+    settingsByEnv = { ...settingsByEnv, ...bulkResult.applied };
+    expect(settingsByEnv[ENV_A]!.autoTitleEnabled).toBe(false);
+    expect(settingsByEnv[ENV_B]!.autoTitleEnabled).toBe(false);
+
+    // A subsequent save preserves autoTitleEnabled=false instead of reverting it.
+    epochs.bumpMany([ENV_A, ENV_B]);
+    const secondSave = await saveSettingsPatchAcrossMachines({
+      registry,
+      targets: [ENV_A, ENV_B],
+      baselineByEnv: settingsByEnv,
+      patch: { customInstructions: "Keep concise" },
+    });
+    expect(secondSave.failures).toEqual([]);
+    expect(remoteState.get(ENV_A)!.autoTitleEnabled).toBe(false);
+    expect(remoteState.get(ENV_A)!.customInstructions).toBe("Keep concise");
+    expect(remoteState.get(ENV_B)!.autoTitleEnabled).toBe(false);
+    expect(remoteState.get(ENV_B)!.customInstructions).toBe("Keep concise");
+  });
+
+  test("ignores stale bulk read failures after a save bumps the environment epoch", async () => {
+    const epochs = createSettingsEpochTracker();
+    let rejectA!: (err: unknown) => void;
+    let resolveB!: (settings: ServerSettings) => void;
+
+    const bulkReadPromise = loadSettingsAcrossMachines({
+      registry: {
+        getServerSettings: (envId) =>
+          envId === ENV_A
+            ? new Promise<ServerSettings>((_, reject) => {
+                rejectA = reject;
+              })
+            : new Promise<ServerSettings>((resolve) => {
+                resolveB = resolve;
+              }),
+      },
+      targets: [ENV_A, ENV_B],
+      epochs,
+    });
+
+    // ENV_A gets saved while the read is in flight.
+    epochs.bumpEnv(ENV_A);
+    rejectA(new Error("timeout"));
+    resolveB({ ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/pi" });
+
+    const result = await bulkReadPromise;
+    expect(result.staleIds).toEqual([ENV_A]);
+    expect(result.failedIds).toEqual([]);
+    expect(result.succeededIds).toEqual([ENV_B]);
+    expect(result.applied[ENV_B]!.piBin).toBe("/opt/pi");
   });
 });

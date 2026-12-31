@@ -11,7 +11,6 @@ import type {
   ServerSettings,
   WorkspaceMode,
 } from "../../contracts";
-import type { FollowUpBehavior } from "../../runtime";
 import { UiIcon } from "../icons";
 import { RUNTIME_MODES, runtimeModeDescription } from "../logic";
 import { UiButton, UiSelect } from "../primitives";
@@ -35,11 +34,6 @@ import {
   badgeToneClass,
   badgeVariantForTone,
 } from "../SettingsPrimitives";
-
-const FOLLOW_UP_BEHAVIOR_ITEMS = [
-  { value: "steer", title: "Steer" },
-  { value: "queue", title: "Queue" },
-];
 
 const AUTO_COMPACT_ITEMS = [
   { value: "off", title: "Off" },
@@ -70,7 +64,6 @@ function autoCompactIdleValue(minutes: number | null): string {
 export interface GeneralSectionProps {
   activeEnvironmentId: EnvironmentId | null;
   scopedProject: ProjectShell | null;
-  followUpBehavior: FollowUpBehavior;
   settingsLoading: boolean;
   settingsError: string | null;
   generalError: string | null;
@@ -100,7 +93,6 @@ export interface GeneralSectionProps {
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
   onControlRef: (id: SettingsTargetId, el: { focus: () => void } | null) => void;
   onRetryLoadSettings: () => void;
-  onChangeFollowUpBehavior: (mode: FollowUpBehavior) => void;
   onChangeRuntimeMode: (mode: RuntimeMode) => void;
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   onToggleAutoTitle: (checked: boolean) => void;
@@ -124,34 +116,8 @@ export function GeneralSection(props: GeneralSectionProps) {
     <View class="gap-5" testID="settings-section-general">
       <SettingsSectionHeading
         title="General"
-        description="Default follow-up behavior, runtime behavior, compaction, git polling, and instructions."
+        description="Server-wide defaults for runtime mode, workspace isolation, compaction, git polling, and instructions."
       />
-
-      <SettingsGroup label="Follow-ups">
-        <SettingsRow
-          targetId="follow-up-behavior"
-          scope="device"
-          showScopeBadge
-          highlighted={props.highlightedTargetId === "follow-up-behavior"}
-          onTargetRef={props.onTargetRef}
-          title="Follow-up behavior"
-          description="Choose whether messages sent while a run is active steer the current run or queue for next."
-          control={
-            <UiSelect
-              items={FOLLOW_UP_BEHAVIOR_ITEMS}
-              value={props.followUpBehavior}
-              onValueChange={({ value }) => {
-                if (value === "steer" || value === "queue") {
-                  props.onChangeFollowUpBehavior(value);
-                }
-              }}
-              accessibilityLabel="Follow-up behavior"
-              testID="settings-follow-up-behavior"
-              class="w-[140px]"
-            />
-          }
-        />
-      </SettingsGroup>
 
       <If
         when={props.activeEnvironmentId !== null}
