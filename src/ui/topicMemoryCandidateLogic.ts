@@ -108,7 +108,7 @@ export function buildCandidateConfirmPayload(
     kind: draft.kind,
     content: draft.content.trim(),
     ...(trimmedProjectId !== "" ? { projectId: trimmedProjectId } : {}),
-    clearProjectId: trimmedProjectId === "",
+    clearProjectId: trimmedProjectId === "" && candidate.projectId !== undefined,
     ...(!slugChanged && candidate.expectedRevision !== undefined
       ? { expectedRevision: candidate.expectedRevision }
       : {}),

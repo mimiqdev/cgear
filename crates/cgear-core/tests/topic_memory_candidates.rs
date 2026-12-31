@@ -633,3 +633,172 @@ async fn discard_leaves_memory_unchanged_and_blind_or_cross_topic_are_rejected()
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn collision_preserves_existing_project_scope_unless_cleared() {
+    let (orch, tmp) = setup();
+    let proj = create_project(
+        &orch,
+        "proj_scope_1",
+        "ScopedRepo",
+        &tmp.path().join("repo-scope").to_string_lossy(),
+    )
+    .await;
+    let (topic_id, lead_id) =
+        create_topic(&orch, "topic_scope_1", "scope-one", "thread_lead_s1", proj.clone()).await;
+
+    // Seed a project-scoped entry.
+    let seed = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "scoped-deploy-rule".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Run migrations before deploy.".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(false),
+            expected_revision: None,
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+            project_id: Some(proj.clone()),
+        })
+        .await
+        .expect("seed scoped memory");
+    assert_eq!(seed.status, CommandReceiptStatus::Accepted);
+
+    // Propose a colliding candidate — it should inherit the existing entry's project_id.
+    let msg_1 = insert_assistant_message(
+        &orch,
+        &lead_id,
+        "scoped-deploy-rule\nAlways run migrations before deploying API.",
+        "2026-12-31T09:20:00.000Z",
+    );
+    let cand_1 = TopicMemoryCandidateId::new("tmemc_scope_1");
+    let propose_1 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryCandidatePropose {
+            command_id: CommandId::generate(),
+            candidate_id: cand_1.clone(),
+            topic_id: topic_id.clone(),
+            source_thread_id: lead_id.clone(),
+            source_message_id: msg_1,
+        })
+        .await
+        .expect("propose colliding");
+    assert_eq!(propose_1.status, CommandReceiptStatus::Accepted);
+
+    let detail = orch
+        .get_topic_detail(&topic_id)
+        .expect("detail")
+        .expect("exists");
+    let cand = &detail.memory_candidates[0];
+    assert_eq!(cand.slug, "scoped-deploy-rule");
+    assert_eq!(cand.project_id.as_ref(), Some(&proj));
+
+    // Confirm without specifying project_id or clear_project_id — existing project_id is preserved.
+    let confirm_1 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryCandidateConfirm {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            candidate_id: cand_1,
+            slug: None,
+            kind: None,
+            content: None,
+            project_id: None,
+            clear_project_id: false,
+            locked: None,
+            expected_revision: Some(1),
+        })
+        .await
+        .expect("confirm preserve");
+    assert_eq!(confirm_1.status, CommandReceiptStatus::Accepted);
+
+    let after_1 = orch
+        .get_topic_detail(&topic_id)
+        .expect("after 1")
+        .expect("exists");
+    assert_eq!(after_1.memory_entries[0].project_id.as_ref(), Some(&proj));
+
+    // A candidate proposed with a non-colliding slug (project_id: None) that is renamed on confirm
+    // to collide with the project-scoped entry also preserves existing.project_id when clear_project_id is false.
+    let msg_2 = insert_assistant_message(
+        &orch,
+        &lead_id,
+        "unrelated-note\nUpdated deploy rule text.",
+        "2026-12-31T09:21:00.000Z",
+    );
+    let cand_2 = TopicMemoryCandidateId::new("tmemc_scope_2");
+    orch.dispatch(OrchestrationCommand::TopicMemoryCandidatePropose {
+        command_id: CommandId::generate(),
+        candidate_id: cand_2.clone(),
+        topic_id: topic_id.clone(),
+        source_thread_id: lead_id.clone(),
+        source_message_id: msg_2,
+    })
+    .await
+    .expect("propose non-colliding");
+
+    let confirm_2 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryCandidateConfirm {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            candidate_id: cand_2,
+            slug: Some("scoped-deploy-rule".to_owned()),
+            kind: None,
+            content: None,
+            project_id: None,
+            clear_project_id: false,
+            locked: None,
+            expected_revision: Some(2),
+        })
+        .await
+        .expect("confirm renamed collide");
+    assert_eq!(confirm_2.status, CommandReceiptStatus::Accepted);
+
+    let after_2 = orch
+        .get_topic_detail(&topic_id)
+        .expect("after 2")
+        .expect("exists");
+    assert_eq!(after_2.memory_entries[0].project_id.as_ref(), Some(&proj));
+
+    // Explicit clear_project_id: true still widens to Topic-wide (None).
+    let msg_3 = insert_assistant_message(
+        &orch,
+        &lead_id,
+        "scoped-deploy-rule\nTopic-wide deploy rule.",
+        "2026-12-31T09:22:00.000Z",
+    );
+    let cand_3 = TopicMemoryCandidateId::new("tmemc_scope_3");
+    orch.dispatch(OrchestrationCommand::TopicMemoryCandidatePropose {
+        command_id: CommandId::generate(),
+        candidate_id: cand_3.clone(),
+        topic_id: topic_id.clone(),
+        source_thread_id: lead_id,
+        source_message_id: msg_3,
+    })
+    .await
+    .expect("propose clear");
+
+    let confirm_3 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryCandidateConfirm {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            candidate_id: cand_3,
+            slug: None,
+            kind: None,
+            content: None,
+            project_id: None,
+            clear_project_id: true,
+            locked: None,
+            expected_revision: Some(3),
+        })
+        .await
+        .expect("confirm clear");
+    assert_eq!(confirm_3.status, CommandReceiptStatus::Accepted);
+
+    let after_3 = orch
+        .get_topic_detail(&topic_id)
+        .expect("after 3")
+        .expect("exists");
+    assert_eq!(after_3.memory_entries[0].project_id, None);
+}

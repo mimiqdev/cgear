@@ -182,6 +182,18 @@ describe("topicMemoryCandidateLogic", () => {
     expect(renamed.expectedRevision).toBeUndefined();
     expect(renamed.clearProjectId).toBe(false);
     expect(renamed.projectId).toBe("proj_2");
+
+    // When the candidate has no pre-populated projectId and the user leaves scope blank,
+    // clearProjectId stays false so the backend can preserve an existing entry's scope on slug match.
+    const unscopedCand = makeCandidate({ projectId: undefined });
+    const draft = initialCandidateDraft(unscopedCand);
+    expect(draft.projectId).toBe("");
+    const unscopedPayload = buildCandidateConfirmPayload(unscopedCand, {
+      ...draft,
+      slug: "scoped-existing-slug",
+    });
+    expect(unscopedPayload.projectId).toBeUndefined();
+    expect(unscopedPayload.clearProjectId).toBe(false);
   });
 
   test("computeLineDiff reports unchanged, removed, and added lines", () => {

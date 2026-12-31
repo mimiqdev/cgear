@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Field, FieldLabel, Textarea } from "nsh-shadcn";
 
@@ -192,25 +192,32 @@ function CandidateCard(props: {
       <If when={diffRows().length > 0}>
         <View
           testID={`topic-memory-candidate-diff-${props.candidate().candidateId}`}
-          class="flex flex-col gap-0.5 rounded border border-border/60 bg-background p-2"
+          class="flex flex-col rounded border border-border/60 bg-background"
         >
-          <Text class="pb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+          <Text class="shrink-0 border-b border-border/40 px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
             Changes vs current entry
           </Text>
-          <Each of={diffRows()} key={(_row, idx) => idx}>
-            {(row) => (
-              <Text
-                class="font-mono text-[11px] leading-snug select-text"
-                classList={{
-                  "bg-destructive/10 text-destructive": row().kind === "remove",
-                  "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400": row().kind === "add",
-                  "text-muted-foreground": row().kind === "same",
-                }}
-              >
-                {`${row().kind === "remove" ? "- " : row().kind === "add" ? "+ " : "  "}${row().text}`}
-              </Text>
-            )}
-          </Each>
+          <Scroll
+            testID={`topic-memory-candidate-diff-scroll-${props.candidate().candidateId}`}
+            style={{ maxHeight: 160 }}
+            class="max-h-40"
+            contentClass="gap-0.5 p-2"
+          >
+            <Each of={diffRows()} key={(_row, idx) => idx}>
+              {(row) => (
+                <Text
+                  class="font-mono text-[11px] leading-snug select-text"
+                  classList={{
+                    "bg-destructive/10 text-destructive": row().kind === "remove",
+                    "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400": row().kind === "add",
+                    "text-muted-foreground": row().kind === "same",
+                  }}
+                >
+                  {`${row().kind === "remove" ? "- " : row().kind === "add" ? "+ " : "  "}${row().text}`}
+                </Text>
+              )}
+            </Each>
+          </Scroll>
         </View>
       </If>
 
@@ -260,7 +267,12 @@ export function TopicMemoryCandidatesPanel(props: TopicMemoryCandidatesPanelProp
             Review before adding to authoritative Topic Memory.
           </Text>
         </View>
-        <View class="flex flex-col gap-2.5">
+        <Scroll
+          testID="topic-memory-candidates-scroll"
+          class="max-h-[320px]"
+          style={{ maxHeight: 320 }}
+          contentClass="gap-2.5 pr-1"
+        >
           <Each of={props.candidates()} key={(c) => c.candidateId}>
             {(cand) => (
               <CandidateCard
@@ -278,7 +290,7 @@ export function TopicMemoryCandidatesPanel(props: TopicMemoryCandidatesPanelProp
               />
             )}
           </Each>
-        </View>
+        </Scroll>
       </View>
     </If>
   );

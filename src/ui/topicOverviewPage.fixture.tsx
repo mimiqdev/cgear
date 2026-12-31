@@ -12,6 +12,7 @@ import type {
   ThreadShell,
   TopicAskGrant,
   TopicDetail,
+  TopicMemoryCandidate,
   TopicMemoryEntry,
   TopicShell,
   TopicUsageSummaryResponse,
@@ -299,6 +300,7 @@ export default function TopicOverviewPageFixture() {
   let hasResultCard = false;
   let leadWaiting = false;
   let fixtureMemories: TopicMemoryEntry[] = [...MEMORIES];
+  let fixtureCandidates: TopicMemoryCandidate[] = [];
 
   const store = new EnvironmentStore(ENV_ID);
   store.projects.set(PROJECTS);
@@ -394,6 +396,7 @@ export default function TopicOverviewPageFixture() {
   registry.fetchTopicDetail = async (): Promise<TopicDetail> => ({
     topic: store.topics()[0] ?? INITIAL_TOPIC,
     memoryEntries: fixtureMemories,
+    memoryCandidates: fixtureCandidates,
   });
 
   let fixtureGrants: TopicAskGrant[] = [
@@ -800,6 +803,54 @@ export default function TopicOverviewPageFixture() {
           }}
         >
           <Text class="text-[10px]">Set Default Model</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-long-candidates"
+          onPress={() => {
+            if (fixtureCandidates.length > 0) {
+              fixtureCandidates = [];
+            } else {
+              const longLines = Array.from({ length: 100 }, (_, i) => `Rule line ${i + 1}: keep layout flat.`).join("\n");
+              fixtureCandidates = [
+                {
+                  candidateId: "tmemc-long",
+                  topicId: INITIAL_TOPIC.id,
+                  sourceThreadId: LEAD_ID,
+                  sourceMessageId: "item-cand-1",
+                  slug: "flat-hairline-layout",
+                  kind: "decision",
+                  content: longLines,
+                  projectId: PROJECT_A_ID,
+                  existingEntryId: "mem-1",
+                  expectedRevision: 2,
+                  existingContent: MEMORIES[0]!.content,
+                  existingKind: "decision",
+                  existingLocked: true,
+                  status: "pending",
+                  createdAt: "2026-12-31T09:00:00Z",
+                  updatedAt: "2026-12-31T09:00:00Z",
+                },
+                {
+                  candidateId: "tmemc-second",
+                  topicId: INITIAL_TOPIC.id,
+                  sourceThreadId: LEAD_ID,
+                  sourceMessageId: "item-cand-2",
+                  slug: "second-candidate-rule",
+                  kind: "fact",
+                  content: "Second pending candidate for scroll bounds verification.",
+                  status: "pending",
+                  createdAt: "2026-12-31T09:01:00Z",
+                  updatedAt: "2026-12-31T09:01:00Z",
+                },
+              ];
+            }
+            const cur = store.topics()[0]!;
+            store.topics.set([{ ...cur, revision: cur.revision + 1 }]);
+          }}
+        >
+          <Text class="text-[10px]">Toggle Long Candidates</Text>
         </View>
         <View
           role="button"

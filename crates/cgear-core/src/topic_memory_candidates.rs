@@ -302,17 +302,24 @@ pub(crate) fn handle_propose_candidate(
     }];
 
     let existing = ProjectionStore::get_topic_memory_entry_by_slug(tx, &topic_id, &slug)?;
-    let (existing_entry_id, expected_revision, existing_content, existing_kind, existing_locked) =
-        match existing {
-            Some(entry) => (
-                Some(entry.id),
-                Some(entry.revision),
-                Some(entry.content),
-                Some(entry.kind),
-                entry.locked,
-            ),
-            None => (None, None, None, None, false),
-        };
+    let (
+        default_project_id,
+        existing_entry_id,
+        expected_revision,
+        existing_content,
+        existing_kind,
+        existing_locked,
+    ) = match existing {
+        Some(entry) => (
+            entry.project_id,
+            Some(entry.id),
+            Some(entry.revision),
+            Some(entry.content),
+            Some(entry.kind),
+            entry.locked,
+        ),
+        None => (None, None, None, None, None, false),
+    };
 
     let candidate = TopicMemoryCandidate {
         candidate_id,
@@ -322,7 +329,7 @@ pub(crate) fn handle_propose_candidate(
         slug,
         kind,
         content,
-        project_id: None,
+        project_id: default_project_id,
         source_anchors,
         existing_entry_id,
         expected_revision,
@@ -478,6 +485,11 @@ pub(crate) fn handle_confirm_candidate(
                 ));
             }
         }
+        let updated_project_id = if clear_project_id {
+            None
+        } else {
+            final_project_id.or(existing.project_id)
+        };
         // User confirmation explicitly authorizes overwriting even `locked: true` entries.
         let merged_anchors = merge_source_anchors(existing.source_anchors, &candidate.source_anchors);
         let updated = TopicMemoryEntry {
@@ -493,7 +505,7 @@ pub(crate) fn handle_confirm_candidate(
             source_anchors: merged_anchors,
             event_date: existing.event_date,
             review_after: existing.review_after,
-            project_id: final_project_id,
+            project_id: updated_project_id,
             created_at: existing.created_at,
             updated_at: now.clone(),
         };
