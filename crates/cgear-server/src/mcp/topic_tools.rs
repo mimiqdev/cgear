@@ -262,7 +262,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cgear_task_context_get",
-            "description": "Read the delegation context C-Gear attached to this Worker's task: the user's messages behind it and the Topic constraints it must follow, at the revisions used. Without itemId, slug or brief it returns an index with byte sizes and any requirements that changed since (stale). With one of them it returns that text in full, paged by offset. Only reads this thread's own tasks.",
+            "description": "Read the delegation context C-Gear attached to this Worker's task: the user's messages behind it and the Topic constraints it must follow, at the revisions used. Without itemId, slug or brief it returns an index with byte sizes, retention-cap truncation info (`omittedCorrectionCount`, `sourcesTruncated`), and any requirements that changed since (stale). With one of them it returns that retained text in full, paged by offset. Only reads this thread's own tasks.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -965,6 +965,8 @@ pub(super) fn delegation_context_index(context: &cgear_contracts::DelegationCont
             "sentAt": s.sent_at,
             "bytes": s.text.len(),
         })).collect::<Vec<_>>(),
+        "omittedCorrectionCount": context.omitted_correction_count.unwrap_or(0),
+        "sourcesTruncated": context.omitted_correction_count.unwrap_or(0) > 0,
         "constraints": context.constraints.iter().map(|c| json!({
             "slug": c.slug,
             "kind": c.kind,
