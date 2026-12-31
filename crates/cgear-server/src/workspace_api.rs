@@ -367,6 +367,124 @@ pub(crate) async fn get_workspace_backends(
     }))
 }
 
+pub(crate) async fn post_thread_workspace_remount(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<Value> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not remount thread workspaces.",
+            false,
+        ));
+    }
+    let tid = ThreadId::new(thread_id);
+    let (_write, thread) = writable_thread(&state, &tid)?;
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workspace remount is not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    let Some(binding) = thread.workspace.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} does not have an isolated LayerFS workspace."),
+            false,
+        ));
+    };
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} uses {:?}, not LayerFS.", binding.backend),
+            false,
+        ));
+    }
+    let caller = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        ProjectionStore::layerfs_caller_for_thread(db.connection(), &thread)
+            .unwrap_or_else(|_| format!("thread:{}", tid.as_str()))
+    };
+    let expected_handle = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone());
+    let updated = cgear_contracts::WorkspaceBackend::remount_workspace(
+        state.workspace_router.as_ref(),
+        &binding,
+        &caller,
+    )
+    .await
+    .map_err(map_workspace_backend_err)?;
+
+    {
+        let mut db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let Some(current_thread) = ProjectionStore::get_thread_shell(tx, &tid)? else {
+                return Ok(());
+            };
+            let current_handle = current_thread
+                .workspace
+                .as_ref()
+                .and_then(|w| w.layerfs.as_ref())
+                .map(|m| m.workspace_handle.clone());
+            if current_handle != expected_handle {
+                return Ok(());
+            }
+            ProjectionStore::update_thread_workspace(tx, &tid, &updated)?;
+            Ok(())
+        })
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+
+    Ok(Json(json!({ "workspace": updated })))
+}
+
+pub(crate) async fn post_project_layerfs_refresh_base(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> ApiResult<Value> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not refresh project LayerFS bases.",
+            false,
+        ));
+    }
+    let pid = ProjectId::new(project_id);
+    let project = state
+        .orchestrator
+        .get_project_shell(&pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+    let commit = cgear_contracts::WorkspaceBackend::refresh_project_base(
+        state.workspace_router.as_ref(),
+        &project.workspace_root,
+        "system:cgear",
+    )
+    .await
+    .map_err(map_workspace_backend_err)?;
+    Ok(Json(json!({
+        "projectId": pid.as_str(),
+        "commit": commit,
+    })))
+}
+
 /// Resolves the authoritative workspace root for `thread_id`.
 ///
 /// Prefers `thread.workspace.root_path`, otherwise falls back to the effective

@@ -2890,6 +2890,10 @@ fn build_inner_router(state: AppState) -> Router {
             "/api/threads/{thread_id}/create-project",
             post(workspace_api::post_create_project_from_thread),
         )
+        .route(
+            "/api/threads/{thread_id}/workspace/remount",
+            post(workspace_api::post_thread_workspace_remount),
+        )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
         .route(
             "/api/threads/{thread_id}/items/{item_id}",
@@ -2959,6 +2963,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/projects/{project_id}/folders/scan",
             get(workspace_api::get_project_folders),
+        )
+        .route(
+            "/api/projects/{project_id}/layerfs/refresh-base",
+            post(workspace_api::post_project_layerfs_refresh_base),
         )
         .route(
             "/api/projects/{project_id}/pull-request",

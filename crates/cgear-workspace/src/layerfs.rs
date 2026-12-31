@@ -824,6 +824,10 @@ impl LayerfsBackend {
     }
 
     fn prepare_mount_dir(&self, thread_id: &ThreadId) -> Result<PathBuf, WorkspaceBackendError> {
+        self.prepare_named_mount_dir(&worktree_directory_name(thread_id))
+    }
+
+    fn prepare_named_mount_dir(&self, name: &str) -> Result<PathBuf, WorkspaceBackendError> {
         fs::create_dir_all(&self.config.mounts_root).map_err(|err| {
             WorkspaceBackendError::Io(format!(
                 "failed to create LayerFS mounts root {}: {err}",
@@ -836,7 +840,7 @@ impl LayerfsBackend {
                 self.config.mounts_root.display()
             ))
         })?;
-        let target = canonical_root.join(worktree_directory_name(thread_id));
+        let target = canonical_root.join(name);
         if !lexical_is_strict_child(&target, &canonical_root) {
             return Err(WorkspaceBackendError::CommandFailed(format!(
                 "computed mount path {} escapes mounts root {}",
@@ -1327,6 +1331,7 @@ impl LayerfsBackend {
         caller: &str,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         self.ensure_supported_store_kind()?;
+        let caller = validate_caller_value(caller)?;
         let meta = require_layerfs_meta(binding)?;
         let ws_name = meta
             .workspace_handle
@@ -1345,6 +1350,24 @@ impl LayerfsBackend {
                 mount_path.display()
             )));
         }
+
+        if matches!(
+            self.check_workspace_health(meta, &binding.root_path, &caller),
+            LayerfsWorkspaceHealth::Broken { .. }
+        ) {
+            if let Err(err) = self.run_raw_cli(
+                &["workspace", "unmount", &meta.workspace_handle, "--force"],
+                &caller,
+                self.config.command_timeout,
+            ) {
+                tracing::warn!(
+                    workspace = %meta.workspace_handle,
+                    error = %err.formatted_message(),
+                    "best-effort force unmount of broken LayerFS workspace failed before remount"
+                );
+            }
+        }
+
         fs::create_dir_all(&mount_path).map_err(|err| {
             WorkspaceBackendError::Io(format!(
                 "failed to ensure mount dir {}: {err}",
@@ -1364,7 +1387,7 @@ impl LayerfsBackend {
                 "--name",
                 ws_name,
             ],
-            caller,
+            &caller,
             self.config.command_timeout,
             Some(&mount_str),
         )?;
@@ -1381,11 +1404,253 @@ impl LayerfsBackend {
             .or_else(|| meta.workspace_id.clone());
         if let Some(commit) = val.get("commit").and_then(|v| v.as_str()) {
             updated_meta.base_layerfs_commit = Some(commit.to_owned());
+            updated_meta.last_commit_id = Some(commit.to_owned());
         }
-        updated_meta.caller = Some(validate_caller_value(caller)?);
+        updated_meta.caller = Some(caller.clone());
+        self.verify_live_workspace_binding(&updated_meta, &mount_str, &caller)?;
         let mut updated = binding.clone();
         updated.layerfs = Some(updated_meta);
         Ok(updated)
+    }
+
+    fn refresh_project_base_blocking(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<String, WorkspaceBackendError> {
+        self.ensure_supported_store_kind()?;
+        let caller = validate_caller_value(caller)?;
+        let canonical = preflight_repository_not_linked_worktree(Path::new(repo_root))?;
+        let slug = derive_project_slug(&canonical);
+        let project_ref = self.project_ref(&slug);
+
+        self.ensure_home_and_store_blocking()?;
+
+        let lock = self.project_lock(&project_ref);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        preflight_clean_working_tree(&canonical)?;
+
+        let project_val = match self.run_raw_cli(
+            &["project", "get", &project_ref],
+            &caller,
+            self.config.command_timeout,
+        ) {
+            Ok(val) => Some(val),
+            Err(err) if err.is_not_found() => None,
+            Err(err) => return Err(err.into_workspace_error(None)),
+        };
+
+        let Some(proj_val) = project_val else {
+            let folder = canonical.to_string_lossy().into_owned();
+            let init_val = self.run_json_command(
+                &["project", "init", &project_ref, &folder],
+                &caller,
+                self.config.init_timeout,
+                None,
+            )?;
+            if let Err(err) = preflight_clean_working_tree(&canonical) {
+                let _ = self.run_raw_cli(
+                    &["project", "delete", &project_ref],
+                    &caller,
+                    self.config.command_timeout,
+                );
+                return Err(err);
+            }
+            if let Some(commit) = init_val.get("commit").and_then(|v| v.as_str()) {
+                return Ok(commit.to_owned());
+            }
+            let get_val = self.run_json_command(
+                &["project", "get", &project_ref],
+                &caller,
+                self.config.command_timeout,
+                None,
+            )?;
+            return get_val
+                .get("commit")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    WorkspaceBackendError::CommandFailed(
+                        "layerfs project init/get response missing `commit` field".to_owned(),
+                    )
+                });
+        };
+
+        let main_head = match proj_val.get("commit").and_then(|v| v.as_str()) {
+            Some(c) if !c.trim().is_empty() => c.to_owned(),
+            _ => {
+                let br_val = self.run_json_command(
+                    &["branch", "get", &project_ref, "main"],
+                    &caller,
+                    self.config.command_timeout,
+                    None,
+                )?;
+                br_val
+                    .get("commit")
+                    .and_then(|v| v.as_str())
+                    .filter(|c| !c.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        WorkspaceBackendError::CommandFailed(
+                            "layerfs main branch response missing `commit` field".to_owned(),
+                        )
+                    })?
+            }
+        };
+
+        let head_sha = run_git_stdout(&canonical, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        let head_branch =
+            run_git_stdout(&canonical, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+        let named_ref = head_branch.as_deref().map(|b| format!("refs/heads/{b}"));
+
+        let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let refresh_branch = format!("refresh-{nonce}");
+        let ws_name = format!("cgear-refresh-{nonce}");
+        let expected_handle = format!("host:{ws_name}");
+
+        self.run_json_command(
+            &[
+                "branch",
+                "fork",
+                &project_ref,
+                &refresh_branch,
+                "main",
+                "--at",
+                &main_head,
+            ],
+            &caller,
+            self.config.command_timeout,
+            None,
+        )?;
+
+        let mount_dir = match self.prepare_named_mount_dir(&format!(".refresh-{nonce}")) {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.cleanup_failed_prepare(&project_ref, &refresh_branch, None, None);
+                return Err(err);
+            }
+        };
+
+        struct RefreshGuard<'a> {
+            backend: &'a LayerfsBackend,
+            project_ref: &'a str,
+            branch: &'a str,
+            handle: String,
+            mount_dir: PathBuf,
+        }
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                self.backend.cleanup_failed_prepare(
+                    self.project_ref,
+                    self.branch,
+                    Some(&self.handle),
+                    Some(&self.mount_dir),
+                );
+            }
+        }
+
+        let mut guard = RefreshGuard {
+            backend: self,
+            project_ref: &project_ref,
+            branch: &refresh_branch,
+            handle: expected_handle,
+            mount_dir: mount_dir.clone(),
+        };
+
+        let mount_str = mount_dir.to_string_lossy().into_owned();
+        let mount_val = self.run_json_command(
+            &[
+                "workspace",
+                "mount",
+                &project_ref,
+                &refresh_branch,
+                "--host",
+                "--path",
+                &mount_str,
+                "--name",
+                &ws_name,
+            ],
+            &caller,
+            self.config.command_timeout,
+            Some(&mount_str),
+        )?;
+        if let Some(handle) = mount_val.get("workspace").and_then(|v| v.as_str()) {
+            guard.handle = handle.to_owned();
+        }
+
+        sync_host_commit_into_mount(&canonical, &mount_dir, &head_sha, named_ref.as_deref())?;
+        let checkout_args: Vec<&str> = if let Some(ref b) = head_branch {
+            vec!["checkout", "--no-track", "-B", b.as_str(), &head_sha]
+        } else {
+            vec!["checkout", "--detach", &head_sha]
+        };
+        let out = run_git_output(&mount_dir, &checkout_args)
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        if !out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "git checkout failed during LayerFS base refresh: {detail}"
+            )));
+        }
+        let reset = run_git_output(&mount_dir, &["reset", "--hard", &head_sha])
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        if !reset.status.success() {
+            let detail = String::from_utf8_lossy(&reset.stderr).trim().to_owned();
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "git reset --hard failed during LayerFS base refresh: {detail}"
+            )));
+        }
+        // Keep ignored warm caches intact (omit -x).
+        let clean = run_git_output(&mount_dir, &["clean", "-fd"])
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        if !clean.status.success() {
+            let detail = String::from_utf8_lossy(&clean.stderr).trim().to_owned();
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "git clean -fd failed during LayerFS base refresh: {detail}"
+            )));
+        }
+        sync_ignored_entries(&canonical, &mount_dir)?;
+
+        let short_sha: String = head_sha.chars().take(12).collect();
+        let commit_msg = format!("cgear: refresh base from {short_sha}");
+        let commit_val = self.run_json_command(
+            &["workspace", "commit", &guard.handle, "-m", &commit_msg],
+            &caller,
+            self.config.init_timeout,
+            Some(&mount_str),
+        )?;
+        let commit_id = commit_val
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                WorkspaceBackendError::CommandFailed(
+                    "layerfs workspace commit response missing `commit` field".to_owned(),
+                )
+            })?
+            .to_owned();
+
+        let publish_val = self.run_json_command(
+            &[
+                "branch",
+                "publish",
+                &project_ref,
+                &refresh_branch,
+                "--at",
+                &commit_id,
+                "--expected",
+                &main_head,
+            ],
+            &caller,
+            self.config.command_timeout,
+            None,
+        )?;
+        let published_commit = publish_val
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or(commit_id);
+        Ok(published_commit)
     }
 
     fn file_history_provenance_blocking(
@@ -1956,6 +2221,38 @@ impl WorkspaceBackend for LayerfsBackend {
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
     }
 
+    async fn commit_workspace_state(
+        &self,
+        binding: &WorkspaceBinding,
+        message: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.commit_workspace(binding, message, caller)
+            .await
+            .map(|res| Some(res.commit))
+    }
+
+    async fn remount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        LayerfsBackend::remount_workspace(self, binding, caller).await
+    }
+
+    async fn refresh_project_base(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<String, WorkspaceBackendError> {
+        let backend = self.clone();
+        let repo_root = repo_root.to_owned();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || backend.refresh_project_base_blocking(&repo_root, &caller))
+            .await
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -2073,6 +2370,198 @@ fn preflight_clean_working_tree(canonical_repo: &Path) -> Result<(), WorkspaceBa
         return Err(WorkspaceBackendError::CommandFailed(format!(
             "working tree has uncommitted or untracked changes; commit or stash before initializing a clean LayerFS base ({preview})"
         )));
+    }
+    let lww_path = canonical_repo.join(".lww");
+    match fs::symlink_metadata(&lww_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(WorkspaceBackendError::CommandFailed(format!(
+                    "repository {} has non-regular /.lww entry; only regular ignored-only /.lww files are permitted",
+                    canonical_repo.display()
+                )));
+            }
+            let content = fs::read_to_string(&lww_path).map_err(|err| {
+                WorkspaceBackendError::Io(format!("failed to read {}: {err}", lww_path.display()))
+            })?;
+            validate_ignored_only_lww_policy(&content)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(WorkspaceBackendError::Io(format!(
+                "failed to inspect {}: {err}",
+                lww_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sync_ignored_entries(host_repo: &Path, mount_dir: &Path) -> Result<(), WorkspaceBackendError> {
+    let out = run_git_output(
+        host_repo,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )
+    .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(WorkspaceBackendError::CommandFailed(format!(
+            "git ls-files ignored scan failed during LayerFS base refresh: {detail}"
+        )));
+    }
+    for raw in out.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw);
+        let rel_trimmed = rel.trim_end_matches('/');
+        if rel_trimmed.is_empty() || rel_trimmed == ".git" || rel_trimmed.starts_with(".git/") {
+            continue;
+        }
+        let rel_path = Path::new(rel_trimmed);
+        if rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        let src = host_repo.join(rel_path);
+        let dst = mount_dir.join(rel_path);
+        copy_entry_if_changed(&src, &dst)?;
+    }
+    Ok(())
+}
+
+fn copy_entry_if_changed(src: &Path, dst: &Path) -> Result<(), WorkspaceBackendError> {
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(WorkspaceBackendError::Io(format!(
+                "failed to stat ignored entry {}: {err}",
+                src.display()
+            )));
+        }
+    };
+    let file_type = src_meta.file_type();
+    if file_type.is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src).map_err(|err| {
+                WorkspaceBackendError::Io(format!("failed to read symlink {}: {err}", src.display()))
+            })?;
+            if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+                if dst_meta.file_type().is_symlink()
+                    && fs::read_link(dst).ok().as_ref() == Some(&target)
+                {
+                    return Ok(());
+                }
+                if dst_meta.is_dir() {
+                    fs::remove_dir_all(dst).map_err(|err| {
+                        WorkspaceBackendError::Io(format!(
+                            "failed to replace dir {} with symlink: {err}",
+                            dst.display()
+                        ))
+                    })?;
+                } else {
+                    fs::remove_file(dst).map_err(|err| {
+                        WorkspaceBackendError::Io(format!(
+                            "failed to replace file {} with symlink: {err}",
+                            dst.display()
+                        ))
+                    })?;
+                }
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    WorkspaceBackendError::Io(format!(
+                        "failed to create parent dir {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            std::os::unix::fs::symlink(&target, dst).map_err(|err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to create symlink {}: {err}",
+                    dst.display()
+                ))
+            })?;
+        }
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        if let Ok(dst_meta) = fs::symlink_metadata(dst)
+            && !dst_meta.is_dir()
+        {
+            fs::remove_file(dst).map_err(|err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to replace non-dir {} with dir: {err}",
+                    dst.display()
+                ))
+            })?;
+        }
+        fs::create_dir_all(dst).map_err(|err| {
+            WorkspaceBackendError::Io(format!("failed to create dir {}: {err}", dst.display()))
+        })?;
+        let entries = fs::read_dir(src).map_err(|err| {
+            WorkspaceBackendError::Io(format!("failed to read dir {}: {err}", src.display()))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to read dir entry in {}: {err}",
+                    src.display()
+                ))
+            })?;
+            copy_entry_if_changed(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if file_type.is_file() {
+        if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+            if dst_meta.file_type().is_file()
+                && dst_meta.len() == src_meta.len()
+                && dst_meta.modified().ok() == src_meta.modified().ok()
+            {
+                return Ok(());
+            }
+            if dst_meta.is_dir() {
+                fs::remove_dir_all(dst).map_err(|err| {
+                    WorkspaceBackendError::Io(format!(
+                        "failed to replace dir {} with file: {err}",
+                        dst.display()
+                    ))
+                })?;
+            } else if dst_meta.file_type().is_symlink() {
+                fs::remove_file(dst).map_err(|err| {
+                    WorkspaceBackendError::Io(format!(
+                        "failed to replace symlink {} with file: {err}",
+                        dst.display()
+                    ))
+                })?;
+            }
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to create parent dir {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::copy(src, dst).map_err(|err| {
+            WorkspaceBackendError::Io(format!(
+                "failed to copy ignored file {} -> {}: {err}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -3470,6 +3959,385 @@ print(json.dumps({"items": [{"commit": f"c{cur}"}], "next_cursor": nxt}))
             !Path::new(&lead_binding.root_path).exists(),
             "lead mount dir should be removed"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_preflight_rejects_disallowed_lww_policy() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-lww-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let log = base.join("calls.log");
+        init_git_repo(&repo, false);
+
+        fs::write(repo.join(".lww"), "%include .gitignore\nsrc/lib.rs\n").unwrap();
+        assert!(run_git_output(&repo, &["add", ".lww"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["commit", "-m", "bad lww"]).unwrap().status.success());
+
+        let fake_bin = write_script(
+            &base,
+            "layerfs-lww",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> '{}'
+case "$1 $2" in
+  "home init") echo '{{"home":"/h","unchanged":false}}' ;;
+  "store get") echo '{{"engine":"sqlite","state":"ready"}}' ;;
+  "project get") echo '{{"error":"NotFound","message":"missing"}}'; exit 125 ;;
+  *) echo '{{"error":"InvalidInput","message":"unexpected"}}'; exit 125 ;;
+esac
+"#,
+                log.display()
+            ),
+        );
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &fake_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &ThreadId::new("t_lww"), None, None))
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing disallowed /.lww rule"), "got: {err}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("project init"), "must not call project init with bad /.lww");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_remount_unmounts_broken_and_verifies_live_binding() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-remount-{}", uuid::Uuid::new_v4()));
+        let mounts_root = base.join("mnt");
+        let mount_path = mounts_root.join("t-remount");
+        let state_dir = base.join("state");
+        let log = base.join("calls.log");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&mounts_root).unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+ws_file = os.path.join({state_dir:?}, "ws.json")
+if args[:2] == ["workspace", "status"]:
+    print(json.dumps({{"state": "broken", "reason": "transport endpoint not connected"}}))
+elif args[:2] == ["workspace", "unmount"]:
+    if os.path.exists(ws_file):
+        os.remove(ws_file)
+    print(json.dumps({{"ok": True, "outcome": "unmounted"}}))
+elif args[:2] == ["workspace", "mount"]:
+    pi = args.index("--path")
+    ni = args.index("--name")
+    item = {{
+        "workspace": f"host:{{args[ni + 1]}}",
+        "path": args[pi + 1],
+        "project": args[2],
+        "branch": args[3],
+        "id": "ws-new-id",
+        "commit": "c-remounted",
+    }}
+    json.dump([item], open(ws_file, "w"))
+    print(json.dumps(item))
+elif args[:2] == ["workspace", "list"]:
+    items = json.load(open(ws_file)) if os.path.exists(ws_file) else []
+    print(json.dumps({{"items": items}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": f"unexpected {{args}}"}}))
+    sys.exit(125)
+"#,
+            log = log.display().to_string(),
+            state_dir = state_dir.display().to_string(),
+        );
+        let fake_bin = write_script(&base, "layerfs-remount", &script);
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &fake_bin,
+            base.join("lfs"),
+            &mounts_root,
+        ));
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: mount_path.to_string_lossy().into_owned(),
+            branch: Some("feat".to_owned()),
+            base_commit: Some("abc".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: "thread-b1".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: "host:cgear-t1".to_owned(),
+                workspace_id: Some("ws-old-id".to_owned()),
+                caller: Some("thread:t1".to_owned()),
+                base_layerfs_commit: Some("c0".to_owned()),
+                last_commit_id: Some("c1".to_owned()),
+            }),
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let updated = rt
+            .block_on(WorkspaceBackend::remount_workspace(&backend, &binding, "thread:t1"))
+            .expect("remount broken workspace");
+        let meta = updated.layerfs.expect("layerfs meta");
+        assert_eq!(meta.workspace_id.as_deref(), Some("ws-new-id"));
+        assert_eq!(meta.last_commit_id.as_deref(), Some("c-remounted"));
+        assert_eq!(meta.base_layerfs_commit.as_deref(), Some("c-remounted"));
+        assert!(mount_path.is_dir(), "mount dir should be recreated");
+
+        let calls = fs::read_to_string(&log).unwrap();
+        let unmount_pos = calls.find("workspace unmount host:cgear-t1 --force").expect("force unmount");
+        let mount_pos = calls.find("workspace mount cgear/p1 thread-b1").expect("mount after unmount");
+        let list_pos = calls.find("workspace list --project cgear/p1").expect("verify live binding");
+        assert!(unmount_pos < mount_pos && mount_pos < list_pos, "wrong call order:\n{calls}");
+        assert!(!calls.contains("--discard"), "recovery unmount must not pass --discard:\n{calls}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_refresh_project_base_publishes_with_expected_commit() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-refresh-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let state_dir = base.join("state");
+        let log = base.join("calls.log");
+        fs::create_dir_all(&state_dir).unwrap();
+        init_git_repo(&repo, true);
+
+        let snap = state_dir.join("snap");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, shutil, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+snap = {snap:?}
+if args[:2] == ["home", "init"]:
+    print(json.dumps({{"home": {state_dir:?}, "unchanged": False}}))
+elif args[:2] == ["store", "get"]:
+    print(json.dumps({{"engine": "sqlite", "state": "ready"}}))
+elif args[:2] == ["project", "get"]:
+    if not os.path.exists(snap):
+        print(json.dumps({{"error": "NotFound", "message": "missing"}}))
+        sys.exit(125)
+    print(json.dumps({{"store": "cgear", "state": "ready", "commit": "c-main-0"}}))
+elif args[:2] == ["project", "init"]:
+    shutil.copytree(args[3], snap)
+    print(json.dumps({{"commit": "c-main-0", "outcome": "created"}}))
+elif args[:2] == ["branch", "fork"]:
+    print(json.dumps({{"commit": "c-main-0", "outcome": "forked", "branch": args[3]}}))
+elif args[:2] == ["workspace", "mount"]:
+    mp = args[args.index("--path") + 1]
+    name = args[args.index("--name") + 1]
+    for entry in os.listdir(snap):
+        s = os.path.join(snap, entry)
+        d = os.path.join(mp, entry)
+        if os.path.isdir(s):
+            shutil.copytree(s, d)
+        else:
+            shutil.copy2(s, d)
+    print(json.dumps({{"workspace": f"host:{{name}}", "path": mp, "commit": "c-main-0"}}))
+elif args[:2] == ["workspace", "commit"]:
+    print(json.dumps({{"commit": "c-refresh-1", "unchanged": False}}))
+elif args[:2] == ["branch", "publish"]:
+    print(json.dumps({{"commit": "c-main-1", "unchanged": False}}))
+elif args[:2] == ["workspace", "unmount"]:
+    print(json.dumps({{"ok": True}}))
+elif args[:2] == ["branch", "remove"]:
+    print(json.dumps({{"ok": True}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": f"unexpected {{args}}"}}))
+    sys.exit(125)
+"#,
+            log = log.display().to_string(),
+            snap = snap.display().to_string(),
+            state_dir = state_dir.display().to_string(),
+        );
+        let fake_bin = write_script(&base, "layerfs-refresh", &script);
+        let mounts_root = base.join("mnt");
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &fake_bin,
+            base.join("lfs"),
+            &mounts_root,
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // First call initializes the project base.
+        let c0 = rt
+            .block_on(WorkspaceBackend::refresh_project_base(&backend, repo.to_str().unwrap(), "system:cgear"))
+            .expect("init base");
+        assert_eq!(c0, "c-main-0");
+
+        // Advance host repo and refresh.
+        fs::write(repo.join("README.md"), "updated\n").unwrap();
+        assert!(run_git_output(&repo, &["add", "README.md"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["commit", "-m", "v2"]).unwrap().status.success());
+
+        let c1 = rt
+            .block_on(WorkspaceBackend::refresh_project_base(&backend, repo.to_str().unwrap(), "system:cgear"))
+            .expect("refresh base");
+        assert_eq!(c1, "c-main-1");
+
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--at c-main-0"), "expected fork --at c-main-0:\n{calls}");
+        assert!(calls.contains("branch publish"), "expected branch publish:\n{calls}");
+        assert!(calls.contains("--at c-refresh-1 --expected c-main-0"), "expected optimistic publish:\n{calls}");
+        assert!(calls.contains("workspace unmount host:cgear-refresh-"), "expected temp unmount:\n{calls}");
+        assert!(calls.contains("branch remove "), "expected temp branch removal:\n{calls}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linux_fuse_remount_and_non_destructive_refresh_base() {
+        struct CleanupGuard<'a> {
+            backend: &'a LayerfsBackend,
+            rt: &'a tokio::runtime::Runtime,
+            base: PathBuf,
+            bindings: Vec<WorkspaceBinding>,
+            active: bool,
+        }
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                for binding in self.bindings.iter().rev() {
+                    let _ = self.rt.block_on(self.backend.remove_worktree(binding));
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let cap = crate::layerfs_probe::probe_layerfs_capability(None);
+        if !cap.available {
+            eprintln!("skipping real_linux_fuse_remount_and_non_destructive_refresh_base: {:?}", cap.reason);
+            return;
+        }
+        let Some(binary_path) = cap.binary_path.map(PathBuf::from) else {
+            return;
+        };
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let cache_root = home.join(".cache");
+        let _ = fs::create_dir_all(&cache_root);
+        let is_supported_fs = run_command_with_timeout(
+            Command::new("df").args(["-T", cache_root.to_str().unwrap()]),
+            Duration::from_secs(5),
+            4096,
+            "df -T",
+        )
+        .ok()
+        .is_some_and(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            text.contains("ext4") || text.contains("xfs") || text.contains("btrfs")
+        });
+        if !is_supported_fs {
+            eprintln!("skipping real_linux_fuse_remount_and_non_destructive_refresh_base: ~/.cache is not ext4/xfs/btrfs");
+            return;
+        }
+
+        let base = cache_root.join(format!("cgear-lfs-e2e-p3a-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        let lfs_root = base.join("layerfs");
+        let mounts_root = base.join("mounts");
+        init_git_repo(&repo, true);
+        fs::write(repo.join("OLD.md"), "old file\n").unwrap();
+        assert!(run_git_output(&repo, &["add", "OLD.md"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["commit", "-m", "add old"]).unwrap().status.success());
+
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            binary_path,
+            lfs_root,
+            mounts_root,
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut guard = CleanupGuard {
+            backend: &backend,
+            rt: &rt,
+            base: base.clone(),
+            bindings: Vec::new(),
+            active: true,
+        };
+
+        // 1. Create active thread t1 at v1.
+        let t1_id = ThreadId::new("thread_p3a_t1");
+        let t1 = rt
+            .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &t1_id, None, None))
+            .expect("prepare t1");
+        guard.bindings.push(t1.clone());
+        fs::write(Path::new(&t1.root_path).join("LOCAL.md"), "t1-local\n").unwrap();
+
+        // 2. Advance host repo to v2 (modify README, add NEW.md, delete OLD.md, update ignored cache).
+        fs::write(repo.join("README.md"), "v2 content\n").unwrap();
+        fs::write(repo.join("NEW.md"), "new file\n").unwrap();
+        fs::remove_file(repo.join("OLD.md")).unwrap();
+        fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 99;\n").unwrap();
+        assert!(run_git_output(&repo, &["add", "-A"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["commit", "-m", "v2"]).unwrap().status.success());
+        let v2_sha = run_git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        // 3. Non-destructive base refresh advances main without mutating active thread t1.
+        let refreshed_commit = rt
+            .block_on(WorkspaceBackend::refresh_project_base(&backend, repo.to_str().unwrap(), "system:cgear"))
+            .expect("refresh_project_base");
+        assert!(!refreshed_commit.is_empty());
+
+        assert_eq!(fs::read_to_string(Path::new(&t1.root_path).join("README.md")).unwrap(), "initial\n");
+        assert!(Path::new(&t1.root_path).join("OLD.md").is_file(), "active thread must keep OLD.md");
+        assert!(!Path::new(&t1.root_path).join("NEW.md").exists(), "active thread must not see NEW.md");
+        assert_eq!(fs::read_to_string(Path::new(&t1.root_path).join("LOCAL.md")).unwrap(), "t1-local\n");
+
+        // 4. New thread t2 created after refresh receives updated v2 base and warm ignored cache.
+        let t2_id = ThreadId::new("thread_p3a_t2");
+        let t2 = rt
+            .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &t2_id, None, None))
+            .expect("prepare t2");
+        guard.bindings.push(t2.clone());
+        assert_eq!(t2.base_commit.as_deref(), Some(v2_sha.as_str()));
+        assert_eq!(fs::read_to_string(Path::new(&t2.root_path).join("README.md")).unwrap(), "v2 content\n");
+        assert!(Path::new(&t2.root_path).join("NEW.md").is_file());
+        assert!(!Path::new(&t2.root_path).join("OLD.md").exists());
+        assert!(
+            fs::read_to_string(Path::new(&t2.root_path).join("node_modules/pkg/index.js"))
+                .unwrap()
+                .contains("99"),
+            "expected refreshed warm ignored cache in new thread"
+        );
+
+        // 5. Commit t1, unmount externally, then remount via WorkspaceBackend::remount_workspace.
+        let t1_commit = rt
+            .block_on(WorkspaceBackend::commit_workspace_state(&backend, &t1, "t1 turn checkpoint", "thread:p3a_t1"))
+            .expect("commit t1")
+            .expect("layerfs commit id");
+        let handle = t1.layerfs.as_ref().unwrap().workspace_handle.clone();
+        backend
+            .run_json_command(&["workspace", "unmount", &handle], "thread:p3a_t1", backend.config.command_timeout, Some(&t1.root_path))
+            .expect("unmount t1");
+        assert!(backend.ensure_ready(&t1).is_err(), "unmounted t1 must fail closed");
+
+        let t1_remounted = rt
+            .block_on(WorkspaceBackend::remount_workspace(&backend, &t1, "thread:p3a_t1"))
+            .expect("remount t1");
+        backend.ensure_ready(&t1_remounted).expect("remounted t1 must be ready");
+        assert_eq!(
+            t1_remounted.layerfs.as_ref().unwrap().last_commit_id.as_deref(),
+            Some(t1_commit.as_str())
+        );
+        assert_eq!(fs::read_to_string(Path::new(&t1_remounted.root_path).join("LOCAL.md")).unwrap(), "t1-local\n");
+        assert_eq!(fs::read_to_string(Path::new(&t1_remounted.root_path).join("README.md")).unwrap(), "initial\n");
+
+        guard.active = false;
+        rt.block_on(backend.remove_worktree(&t2)).expect("remove t2");
+        rt.block_on(backend.remove_worktree(&t1_remounted)).expect("remove t1");
         let _ = fs::remove_dir_all(&base);
     }
 }

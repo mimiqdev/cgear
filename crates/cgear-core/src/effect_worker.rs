@@ -4354,7 +4354,7 @@ async fn execute_effect(
                 return Ok(EffectOutcome::Completed);
             };
 
-            let (existing_cp, root_path) = {
+            let (existing_cp, root_path, layerfs_commit_target) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -4374,7 +4374,15 @@ async fn execute_effect(
                     .map(|ws| ws.root_path.clone())
                     .filter(|p| !p.trim().is_empty())
                     .or_else(|| project.map(|p| p.workspace_root));
-                (existing, root_path)
+                let layerfs_commit_target = match thread.workspace.as_ref() {
+                    Some(ws) if ws.backend == cgear_contracts::WorkspaceBackendKind::Layerfs => {
+                        let caller = ProjectionStore::layerfs_caller_for_thread(conn, &thread)
+                            .unwrap_or_else(|_| format!("thread:{}", thread_id.as_str()));
+                        Some((ws.clone(), caller))
+                    }
+                    _ => None,
+                };
+                (existing, root_path, layerfs_commit_target)
             };
 
             if let Some(cp) = existing_cp
@@ -4432,6 +4440,59 @@ async fn execute_effect(
                     }
                     record_checkpoint_evidence(orchestrator, engine.as_ref(), &root_path, &git_ref, tree_sha, run_id)
                         .await?;
+                    if let Some((ws, caller)) = layerfs_commit_target
+                        && let Some(backend) = orchestrator.workspace_backend()
+                    {
+                        let message = format!("cgear: turn {run_id} checkpoint");
+                        match backend.commit_workspace_state(&ws, &message, &caller).await {
+                            Ok(Some(commit_id)) => {
+                                let expected_handle = ws
+                                    .layerfs
+                                    .as_ref()
+                                    .map(|m| m.workspace_handle.clone());
+                                let mut db =
+                                    orchestrator.db().lock().expect("database mutex poisoned");
+                                let _ = db.transaction(|tx| -> Result<()> {
+                                    let Some(current_thread) =
+                                        ProjectionStore::get_thread_shell(tx, thread_id)?
+                                    else {
+                                        return Ok(());
+                                    };
+                                    let Some(mut current_ws) = current_thread.workspace else {
+                                        return Ok(());
+                                    };
+                                    if current_ws.backend
+                                        != cgear_contracts::WorkspaceBackendKind::Layerfs
+                                    {
+                                        return Ok(());
+                                    }
+                                    if let Some(ref mut meta) = current_ws.layerfs {
+                                        if expected_handle.as_deref()
+                                            != Some(meta.workspace_handle.as_str())
+                                        {
+                                            return Ok(());
+                                        }
+                                        meta.last_commit_id = Some(commit_id);
+                                        ProjectionStore::update_thread_workspace(
+                                            tx,
+                                            thread_id,
+                                            &current_ws,
+                                        )?;
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    thread_id = %thread_id,
+                                    run_id = %run_id,
+                                    error = %err,
+                                    "LayerFS turn-boundary commit failed after Git checkpoint capture"
+                                );
+                            }
+                        }
+                    }
                     Ok(EffectOutcome::Completed)
                 }
                 Err(err) => {

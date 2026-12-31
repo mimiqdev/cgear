@@ -226,6 +226,37 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
             .await
     }
 
+    async fn commit_workspace_state(
+        &self,
+        binding: &WorkspaceBinding,
+        message: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .commit_workspace_state(binding, message, caller)
+            .await
+    }
+
+    async fn remount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .remount_workspace(binding, caller)
+            .await
+    }
+
+    async fn refresh_project_base(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<String, WorkspaceBackendError> {
+        self.for_kind(WorkspaceBackendKind::Layerfs)?
+            .refresh_project_base(repo_root, caller)
+            .await
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -429,6 +460,30 @@ mod tests {
         );
         assert_eq!(
             router.remove_worktree(&layerfs_binding).await.unwrap_err().code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .commit_workspace_state(&layerfs_binding, "turn", "thread:t1")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .remount_workspace(&layerfs_binding, "thread:t1")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .refresh_project_base("/repo", "system:cgear")
+                .await
+                .unwrap_err()
+                .code(),
             "workspace_backend_unavailable"
         );
         assert!(git.recorded().is_empty());
