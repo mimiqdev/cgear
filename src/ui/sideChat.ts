@@ -7,6 +7,7 @@
 // - apps/web/src/lib/sideChatPane.ts (resolveThreadOpenRoute)
 
 import type { CommandId, EnvironmentId, ThreadId, ThreadShell } from "../contracts";
+import { uiStorage } from "./nshPersistence";
 
 export type SideThreadKind = "side-chat" | "subagent";
 
@@ -219,28 +220,8 @@ export function sideChatTurnKey(message: {
   return (hash >>> 0).toString(36);
 }
 
-const NOOP_STORAGE: UnconfirmedSideChatForkStorage = {
-  getItem: () => null,
-  setItem: () => undefined,
-  removeItem: () => undefined,
-};
-
 export function defaultSideChatForkStorage(): UnconfirmedSideChatForkStorage {
-  try {
-    const candidate = (globalThis as { sessionStorage?: unknown }).sessionStorage;
-    if (
-      typeof candidate === "object" &&
-      candidate !== null &&
-      typeof (candidate as UnconfirmedSideChatForkStorage).getItem === "function" &&
-      typeof (candidate as UnconfirmedSideChatForkStorage).setItem === "function" &&
-      typeof (candidate as UnconfirmedSideChatForkStorage).removeItem === "function"
-    ) {
-      return candidate as UnconfirmedSideChatForkStorage;
-    }
-  } catch {
-    // Restricted browser or non-browser test environment.
-  }
-  return NOOP_STORAGE;
+  return uiStorage;
 }
 
 function parseUnconfirmedSideChatFork(raw: string): UnconfirmedSideChatFork | null {

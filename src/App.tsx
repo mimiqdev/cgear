@@ -8,10 +8,12 @@ import { bindHostWakeups } from "./runtime/hostWakeups";
 import "./ui/fonts";
 import { setActiveThemeStyle, themeForStyle } from "./ui/cgearTheme";
 import { createDesktopMenuBridge, installDesktopLifecycle } from "./ui/desktopShell";
+import { hydrateUiStorage } from "./ui/nshPersistence";
 import { Workspace } from "./ui/Workspace";
 
 function App() {
   const mainWindowOpen = signal(true);
+  void hydrateUiStorage();
   const localBackendManager = createLocalBackendManager(clientRegistry);
   const menuBridge = createDesktopMenuBridge({
     includeLocalServer: localBackendManager.isSupported,

@@ -5,10 +5,12 @@
 // Workspace creates one controller for its lifetime and wires it into ChatHeader, the chat
 // canvas and ThreadDetailsInlineCard.
 
-import { computed, effect, signal, untracked, windowSize, type Accessor, type Signal } from "nsh";
+import { cleanup, computed, effect, signal, untracked, windowSize, type Accessor, type Signal } from "nsh";
 
 import type { ClientRegistry } from "../runtime";
+import { uiStorage } from "./nshPersistence";
 import {
+  THREAD_DETAILS_VISIBILITY_STORAGE_KEY,
   estimateChatCanvasWidth,
   promotePopoverToInline,
   readPersistedThreadDetailsVisibility,
@@ -52,6 +54,13 @@ export function createThreadDetailsVisibility(
   const threadDetailsVisibilityByContext = signal<Record<string, ThreadDetailsVisibility>>(
     readPersistedThreadDetailsVisibility(storage),
   );
+  if (storage === undefined) {
+    cleanup(
+      uiStorage.subscribe(THREAD_DETAILS_VISIBILITY_STORAGE_KEY, () => {
+        threadDetailsVisibilityByContext.set(readPersistedThreadDetailsVisibility());
+      }),
+    );
+  }
   const measuredChatCanvasSize = signal<{ width: number; height: number } | null>(null);
 
   const activeThreadDetailsKey = computed(() => {

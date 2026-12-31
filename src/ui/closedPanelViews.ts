@@ -1,4 +1,5 @@
 import { signal } from "nsh";
+import { uiStorage } from "./nshPersistence";
 import {
   isBuiltInRightPanelSurface, MAX_CLOSED_SURFACES, resolveWebStorage,
   type AnyRightPanelSurface, type WebStorageLike,
@@ -29,14 +30,22 @@ function load(storage?: WebStorageLike): ClosedPanelView[] {
 }
 
 // The global shortcut follows the original owner. Per-panel menus retain their own local history.
-export function createClosedPanelViews(storage = resolveWebStorage()) {
-  let entries = load(storage);
+export function createClosedPanelViews(storage?: WebStorageLike) {
+  const target = storage ?? resolveWebStorage();
+  let entries = load(target);
   const available = signal(entries.length > 0);
+  const unsubscribe =
+    storage === undefined
+      ? uiStorage.subscribe(storageKey, () => {
+          entries = load(target);
+          available.set(entries.length > 0);
+        })
+      : null;
   function replace(next: ClosedPanelView[]) {
     entries = next.slice(0, MAX_CLOSED_SURFACES);
     available.set(entries.length > 0);
     try {
-      storage?.setItem(storageKey, JSON.stringify(entries.filter(entry =>
+      target?.setItem(storageKey, JSON.stringify(entries.filter(entry =>
         entry.surface.kind !== "thread" && entry.surface.kind !== "preview")));
     } catch {
       // The current window can continue to use its in-memory history.
@@ -44,6 +53,9 @@ export function createClosedPanelViews(storage = resolveWebStorage()) {
   }
   return {
     available,
+    dispose() {
+      unsubscribe?.();
+    },
     remember(views: ClosedPanelView[]) {
       const closed = views.filter(view => view.surface.kind !== "terminal");
       if (closed.length) replace([...closed, ...entries.filter(item => !closed.some(view => sameTarget(item, view)))]);

@@ -4,6 +4,7 @@ import {
   compareDescTimestamps,
   parseSortableTimestamp,
 } from "./logic";
+import { uiStorage } from "./nshPersistence";
 import {
   isPinnedThread,
   matchesThreadFilter,
@@ -70,21 +71,8 @@ export interface SidebarThreadSectionPartition {
   readonly filtered: UnifiedThreadEntry[];
 }
 
-function defaultWebStorage(): WebStorageLike | null {
-  try {
-    const candidate = (globalThis as { localStorage?: unknown }).localStorage;
-    if (
-      typeof candidate === "object" &&
-      candidate !== null &&
-      typeof (candidate as WebStorageLike).getItem === "function" &&
-      typeof (candidate as WebStorageLike).setItem === "function"
-    ) {
-      return candidate as WebStorageLike;
-    }
-  } catch {
-    // Storage access can throw in restricted browser contexts.
-  }
-  return null;
+function defaultWebStorage(): WebStorageLike {
+  return uiStorage;
 }
 
 export function loadSettledShelfExpanded(storage?: WebStorageLike | null): boolean {

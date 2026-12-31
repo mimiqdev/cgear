@@ -19,6 +19,7 @@ import type {
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
 import { TopicOverviewPage } from "./TopicOverviewPage";
+import { uiStorage } from "./nshPersistence";
 
 const ENV_ID = "env-overview-page-test" as EnvironmentId;
 const SCRATCH_PROJECT_ID = "proj-scratch" as ProjectId;
@@ -287,8 +288,7 @@ const RESULT_CARD_TASK: DelegatedTaskRecord = {
 };
 
 export default function TopicOverviewPageFixture() {
-  const ls = (globalThis as { localStorage?: { removeItem?: (k: string) => void } }).localStorage;
-  ls?.removeItem?.("cgear.ui.dismissedTopicAlerts.topic-design-system");
+  uiStorage.removeItem("cgear.ui.dismissedTopicAlerts.topic-design-system");
   const events = signal<string[]>([]);
   const record = (ev: string) => events.update((prev) => [...prev, ev]);
   const activeTopic = signal<TopicShell>(INITIAL_TOPIC);

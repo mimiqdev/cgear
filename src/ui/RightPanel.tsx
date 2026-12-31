@@ -70,12 +70,14 @@ import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
+import { uiStorage } from "./nshPersistence";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
   MAX_CLOSED_SURFACES,
   resolveDefaultRightPanelSurface,
   resolveRightPanelSyncAction,
+  RIGHT_PANEL_SURFACES_STORAGE_KEY,
   rightPanelContextKey,
   type AnyRightPanelSurface,
   type PersistedRightPanelSurface,
@@ -273,6 +275,18 @@ export function RightPanel(props: RightPanelProps) {
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
   const closedSurfaces = signal<RightPanelSurface[]>(initial.closedSurfaces);
+  if (props.storage === undefined) {
+    cleanup(
+      uiStorage.subscribe(RIGHT_PANEL_SURFACES_STORAGE_KEY, () => {
+        if (hasUserMutatedTabs || loadedKey === null || !sessionCache.has(loadedKey)) return;
+        const next = untracked(() => loadState(loadedKey));
+        loadedHadPersistedState = true;
+        surfaces.set(next.surfaces);
+        activeSurfaceId.set(next.activeSurfaceId);
+        closedSurfaces.set(next.closedSurfaces);
+      }),
+    );
+  }
   const pendingSideChatInit = signal<
     Record<string, { initialDraft?: string; initialCitation?: AssistantCitation }>
   >({});

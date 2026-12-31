@@ -68,8 +68,10 @@ import {
 import { ScriptIcon } from "./ProjectScriptEditor";
 import { isPlanModeTurn, proposedPlanTitle, splitAssistantMessagePlanSegments } from "./proposedPlan";
 import { isSubagentStatusActive, summarizeSubagents } from "./subagents";
+import { uiStorage } from "./nshPersistence";
 import {
   THREAD_DETAILS_ITEMS,
+  THREAD_DETAILS_STORAGE_KEY,
   groupVisibleThreadDetailsSections,
   isDefaultThreadDetailsVisibility,
   readThreadDetailsVisibility,
@@ -284,6 +286,11 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
   const compacting = signal(false);
 
   const storedVisibility = signal<ThreadDetailsStoredVisibility>(readThreadDetailsVisibility());
+  cleanup(
+    uiStorage.subscribe(THREAD_DETAILS_STORAGE_KEY, () => {
+      storedVisibility.set(readThreadDetailsVisibility());
+    }),
+  );
   const visibility = computed(() => resolveThreadDetailsVisibility(storedVisibility()));
   const isDefaultVisibility = computed(() => isDefaultThreadDetailsVisibility(visibility()));
 

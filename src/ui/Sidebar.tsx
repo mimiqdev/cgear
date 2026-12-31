@@ -92,6 +92,7 @@ import {
   UiField,
   UiTooltip,
 } from "./primitives";
+import { uiStorage } from "./nshPersistence";
 import {
   buildCrossGroupSameTitleHints,
   buildGroupedThreadRows,
@@ -103,6 +104,7 @@ import {
   projectIdentityKey,
   safeDomToken,
   saveSidebarOrganizationPreferences,
+  SIDEBAR_ORGANIZATION_STORAGE_KEY,
   sortSidebarProjectEntries,
   threadIdentityKey,
   withProjectGroupingOverride,
@@ -138,6 +140,7 @@ import {
   loadSettledShelfExpanded,
   partitionSidebarThreadSections,
   saveSettledShelfExpanded,
+  SETTLED_SHELF_EXPANDED_STORAGE_KEY,
   SETTLED_SHELF_PAGE_SIZE,
   type SidebarThreadSectionEnvironment,
   type UnifiedThreadEntry,
@@ -349,6 +352,18 @@ export function Sidebar(props: SidebarProps) {
     loadSidebarOrganizationPreferences(props.organizationStorage),
   );
   const settledShelfExpanded = signal(loadSettledShelfExpanded(props.organizationStorage));
+  if (props.organizationStorage === undefined) {
+    cleanup(
+      uiStorage.subscribe(SIDEBAR_ORGANIZATION_STORAGE_KEY, () => {
+        orgPrefs.set(loadSidebarOrganizationPreferences());
+      }),
+    );
+    cleanup(
+      uiStorage.subscribe(SETTLED_SHELF_EXPANDED_STORAGE_KEY, () => {
+        settledShelfExpanded.set(loadSettledShelfExpanded());
+      }),
+    );
+  }
   const settledVisibleCount = signal(SETTLED_SHELF_PAGE_SIZE);
   const archivedShelfExpanded = signal(false);
   const scopeMenuOpen = signal(false);

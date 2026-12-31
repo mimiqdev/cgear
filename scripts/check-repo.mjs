@@ -566,6 +566,35 @@ function rel(file) {
   }
 }
 
+// 15. Forbid direct `localStorage` / `sessionStorage` references in non-test `src/ui/` files (issue #401).
+//     Web storage does not exist in the native macOS Desktop App; all UI layout and preference
+//     persistence must go through `src/ui/nshPersistence.ts` (backed by NSH `Storage`).
+{
+  const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".ts", ".tsx"]).filter(
+    (f) => !/\.test\.tsx?$/.test(f),
+  );
+  const rawWebStorageRe = /\b(localStorage|sessionStorage)\b/;
+  for (const file of uiFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const stripped = content
+      .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, " "))
+      .replace(/\/\/[^\n]*/g, "");
+    const lines = stripped.split("\n");
+    lines.forEach((text, idx) => {
+      const m = rawWebStorageRe.exec(text);
+      if (m) {
+        fail(
+          "no-raw-web-storage",
+          rel(file),
+          idx + 1,
+          `Found raw \`${m[1]}\` reference, which does not exist in the native macOS Desktop App.`,
+          "Use `uiStorage` from `src/ui/nshPersistence.ts` (backed by NSH `Storage`).",
+        );
+      }
+    });
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -576,4 +605,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (14 structural checks, 0 violations)");
+console.log("✓ check-repo passed (15 structural checks, 0 violations)");

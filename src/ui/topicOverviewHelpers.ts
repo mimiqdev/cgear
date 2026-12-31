@@ -7,6 +7,7 @@ import type {
 } from "../contracts";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { openExternalUrl } from "./externalUrl";
+import { uiStorage } from "./nshPersistence";
 
 export type TopicOverviewTab = "overview" | "memory" | "workers" | "settings";
 
@@ -141,23 +142,6 @@ function dismissedAlertsStorageKey(topicId: string): string {
   return `${DISMISSED_TOPIC_ALERTS_KEY_PREFIX}${encodeURIComponent(topicId)}`;
 }
 
-function resolveDefaultStorage(): WebStorageLike | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Blocked by privacy settings; use memory fallback.
-  }
-  return undefined;
-}
-
 export function attentionDismissKey(task: DelegatedTaskRecord): string {
   return `${task.taskId}:${task.status}:${task.updatedAt}:${task.acceptance?.state ?? ""}`;
 }
@@ -170,8 +154,8 @@ export function loadDismissedTopicAlerts(
   topicId: string,
   storage?: WebStorageLike | null,
 ): Set<string> {
-  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
-  if (resolved !== undefined && resolved !== null) {
+  const resolved = storage === undefined ? uiStorage : storage;
+  if (resolved !== null) {
     try {
       const raw = resolved.getItem(dismissedAlertsStorageKey(topicId));
       if (raw === null) return new Set();
@@ -196,8 +180,8 @@ export function saveDismissedTopicAlerts(
 ): void {
   const list = [...keys];
   dismissedTopicAlertsMemory.set(topicId, list);
-  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
-  if (resolved !== undefined && resolved !== null) {
+  const resolved = storage === undefined ? uiStorage : storage;
+  if (resolved !== null) {
     try {
       const storageKey = dismissedAlertsStorageKey(topicId);
       if (list.length === 0 && typeof resolved.removeItem === "function") {

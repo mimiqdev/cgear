@@ -1,5 +1,6 @@
 import type { ThreadId } from "../contracts";
 import { TITLE_BAR_CONTROL_GAP } from "./desktopShell";
+import { uiStorage } from "./nshPersistence";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/ui/sidebar.tsx (SIDEBAR_MOBILE_QUERY = max-width: 767px)
@@ -195,20 +196,36 @@ export function resolveRightPanelSyncAction(
 }
 
 export function resolveWebStorage(): WebStorageLike | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Storage may be unavailable or blocked in restricted contexts.
-  }
-  return undefined;
+  return uiStorage;
+}
+
+export function bindWorkspaceLayoutStorage(targets: {
+  setSidebarWidth: (width: number) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setRightPanelWidth: (width: number) => void;
+  setRightPanelOpen: (open: boolean) => void;
+  setPanelAnimationDurationMs: (ms: number) => void;
+}): () => void {
+  const unsubs = [
+    uiStorage.subscribe(SIDEBAR_WIDTH_STORAGE_KEY, () => {
+      targets.setSidebarWidth(readInitialSidebarWidth());
+    }),
+    uiStorage.subscribe(SIDEBAR_OPEN_STORAGE_KEY, () => {
+      targets.setSidebarOpen(readInitialSidebarOpen());
+    }),
+    uiStorage.subscribe(RIGHT_PANEL_WIDTH_STORAGE_KEY, () => {
+      targets.setRightPanelWidth(readInitialRightPanelWidth());
+    }),
+    uiStorage.subscribe(RIGHT_PANEL_OPEN_STORAGE_KEY, () => {
+      targets.setRightPanelOpen(readInitialRightPanelOpen());
+    }),
+    uiStorage.subscribe(PANEL_ANIMATION_DURATION_STORAGE_KEY, () => {
+      targets.setPanelAnimationDurationMs(readInitialPanelAnimationDurationMs());
+    }),
+  ];
+  return () => {
+    for (const unsubscribe of unsubs) unsubscribe();
+  };
 }
 
 function resolveStorage(override?: WebStorageLike): WebStorageLike | undefined {

@@ -37,6 +37,7 @@ import {
   UiButton,
   UiErrorBanner,
 } from "./primitives";
+import { uiStorage } from "./nshPersistence";
 import { mapWorkerStatus } from "./topicDagLogic";
 import {
   attentionDismissKey,
@@ -138,6 +139,7 @@ export interface TopicOverviewSummaryTabProps {
 export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
   const dismissedByTopic = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map());
   const dismissedKeys = computed<ReadonlySet<string>>(() => {
+    uiStorage.revision();
     const tid = props.topic().id;
     return dismissedByTopic().get(tid) ?? loadDismissedTopicAlerts(tid);
   });
