@@ -2738,3 +2738,93 @@ async fn turn_boundary_ignores_queued_or_never_started_cancelled_run_when_retryi
 
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn turn_boundary_uses_started_at_order_for_reordered_queued_runs() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_reorder_lfs", "/repo/reorder-lfs").await;
+    let tid = ThreadId::new("thr_reorder_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Reordered queued runs".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("run 2".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run2_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Simulate a reordered queued run (Run 3): higher ordinal, but earlier started_at than Run 2.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id,
+                    model_selection_json, runtime_mode, interaction_mode,
+                    created_by, creation_source, requested_at, started_at, completed_at
+                 ) VALUES (
+                    'run_3_earlier', ?1, 99, 'completed', 'pi-mock',
+                    ?2, 'auto', 'default', 'user', 'client',
+                    '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:01.000Z', '2020-01-01T00:00:02.000Z'
+                 )",
+                rusqlite::params![
+                    tid.as_str(),
+                    serde_json::to_string(&model_selection("pi-mock")).unwrap(),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Run 2 executed later than Run 3, so Run 2's retry must NOT be treated as superseded.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run2_cp.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    assert_eq!(cp_engine.state.lock().unwrap().captures.len(), 1);
+
+    worker.shutdown().await;
+}

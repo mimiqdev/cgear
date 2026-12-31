@@ -4517,14 +4517,14 @@ fn is_layerfs_checkpoint_run_superseded(
     let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
         return Ok(true);
     };
-    let current_ordinal: Option<i64> = conn
+    let current_started_at: Option<Option<String>> = conn
         .query_row(
-            "SELECT ordinal FROM runs WHERE id = ?1 AND thread_id = ?2",
+            "SELECT started_at FROM runs WHERE id = ?1 AND thread_id = ?2",
             params![run_id.as_str(), thread_id.as_str()],
             |row| row.get(0),
         )
         .optional()?;
-    let Some(ordinal) = current_ordinal else {
+    let Some(current_started_at) = current_started_at else {
         return Ok(true);
     };
     let active_other = thread
@@ -4533,17 +4533,36 @@ fn is_layerfs_checkpoint_run_superseded(
         .map(RunId::as_str)
         .filter(|active| *active != run_id.as_str())
         .unwrap_or("");
-    let newer_started_run: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM runs
-             WHERE thread_id = ?1
-               AND started_at IS NOT NULL
-               AND (ordinal > ?2 OR (?3 != '' AND id = ?3))
-             LIMIT 1",
-            params![thread_id.as_str(), ordinal, active_other],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let newer_started_run: Option<i64> = match current_started_at.as_deref() {
+        Some(started_at) => conn
+            .query_row(
+                "SELECT 1 FROM runs
+                 WHERE thread_id = ?1
+                   AND id != ?2
+                   AND started_at IS NOT NULL
+                   AND (started_at > ?3 OR (?4 != '' AND id = ?4))
+                 LIMIT 1",
+                params![thread_id.as_str(), run_id.as_str(), started_at, active_other],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => {
+            if active_other.is_empty() {
+                None
+            } else {
+                conn.query_row(
+                    "SELECT 1 FROM runs
+                     WHERE thread_id = ?1
+                       AND id = ?2
+                       AND started_at IS NOT NULL
+                     LIMIT 1",
+                    params![thread_id.as_str(), active_other],
+                    |row| row.get(0),
+                )
+                .optional()?
+            }
+        }
+    };
     Ok(newer_started_run.is_some())
 }
 
