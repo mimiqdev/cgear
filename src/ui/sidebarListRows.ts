@@ -860,6 +860,74 @@ function buildGroupMemberChips(group: SidebarProjectGroup): SidebarGroupMemberCh
   });
 }
 
+function pushStandaloneGeneralRows(
+  rows: SidebarListRow[],
+  entries: readonly {
+    readonly environmentId: EnvironmentId;
+    readonly displayName: string;
+    readonly threads: readonly ThreadShell[];
+  }[],
+  input: BuildSidebarListRowsInput,
+  options: {
+    readonly topPadding: boolean;
+    readonly showEnvironmentLabel: boolean;
+    readonly sectionKey: string;
+  },
+): boolean {
+  const standaloneItems: {
+    readonly environmentId: EnvironmentId;
+    readonly environmentName: string;
+    readonly row: ThreadTreeRow;
+  }[] = [];
+
+  for (const entry of entries) {
+    const standaloneThreads = entry.threads.filter((thread) => thread.projectId === null);
+    if (standaloneThreads.length === 0) continue;
+    const standaloneRows = buildSidebarThreadRows(
+      standaloneThreads,
+      input.searchQuery,
+      input.threadFilter,
+      "",
+      (thread) => input.snoozedKeys.has(threadIdentityKey(entry.environmentId, thread.id)),
+      input.collapsedThreadKeys !== undefined
+        ? (thread) =>
+            input.collapsedThreadKeys!.has(threadIdentityKey(entry.environmentId, thread.id))
+        : undefined,
+    );
+    for (const row of standaloneRows) {
+      standaloneItems.push({
+        environmentId: entry.environmentId,
+        environmentName: entry.displayName,
+        row,
+      });
+    }
+  }
+
+  if (standaloneItems.length === 0) return false;
+
+  rows.push({
+    kind: "section_header",
+    key: options.sectionKey,
+    label: "General",
+    icon: null,
+    testID: "sidebar-general-section",
+    topPadding: options.topPadding,
+  });
+  for (const item of standaloneItems) {
+    rows.push({
+      kind: "tree_thread",
+      key: `t:standalone:${item.environmentId}:${item.row.thread.id}`,
+      environmentId: item.environmentId,
+      environmentName: item.environmentName,
+      ...(options.showEnvironmentLabel ? { environmentLabel: item.environmentName } : {}),
+      scopeKey: `standalone:${item.environmentId}`,
+      row: item.row,
+      runningSubagentCount: 0,
+    });
+  }
+  return true;
+}
+
 export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarListRow[] {
   const rows: SidebarListRow[] = [];
   const searching = input.searchQuery.trim() !== "";
@@ -881,7 +949,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   const willShowThreadsHeader =
     topicsHeaderShown &&
     input.isUnifiedMode &&
-    input.allProjectCount > 0 &&
     input.threadFilter === "all" &&
     standaloneCount > 0;
 
@@ -926,7 +993,11 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   }
 
   if (input.isUnifiedMode) {
-    if (input.allProjectCount === 0) {
+    const hasAnyUnifiedThreads =
+      standaloneCount > 0 ||
+      input.unifiedSections.archived.length > 0 ||
+      input.unifiedSections.filtered.length > 0;
+    if (input.allProjectCount === 0 && !hasAnyUnifiedThreads) {
       const loading = input.environments.some(
         (env) => env.shellHydrated === false,
       );
@@ -1129,6 +1200,26 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       }
 
       if (env.projects.length === 0) {
+        if (
+          pushStandaloneGeneralRows(
+            rows,
+            [
+              {
+                environmentId: env.environmentId,
+                displayName: env.displayName,
+                threads: input.threadsByEnv.get(env.environmentId) ?? [],
+              },
+            ],
+            input,
+            {
+              topPadding: false,
+              showEnvironmentLabel: false,
+              sectionKey: `sec:standalone:${env.environmentId}`,
+            },
+          )
+        ) {
+          continue;
+        }
         const loading = env.connectionState === "connected" && env.shellHydrated === false;
         rows.push({
           kind: "empty_state",
@@ -1199,12 +1290,32 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       ).map((item) => item.project);
 
       if (searching && visibleProjects.length === 0) {
-        rows.push({
-          kind: "empty_state",
-          key: `empty:env-search:${env.environmentId}`,
-          variant: "env_no_matches",
-          title: "No matching threads.",
-        });
+        const showedStandalone =
+          scopedId === null &&
+          pushStandaloneGeneralRows(
+            rows,
+            [
+              {
+                environmentId: env.environmentId,
+                displayName: env.displayName,
+                threads: envThreads,
+              },
+            ],
+            input,
+            {
+              topPadding: false,
+              showEnvironmentLabel: false,
+              sectionKey: `sec:standalone:${env.environmentId}`,
+            },
+          );
+        if (!showedStandalone) {
+          rows.push({
+            kind: "empty_state",
+            key: `empty:env-search:${env.environmentId}`,
+            variant: "env_no_matches",
+            title: "No matching threads.",
+          });
+        }
         continue;
       }
 
@@ -1291,28 +1402,32 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           });
         }
       }
+
+      if (scopedId === null) {
+        pushStandaloneGeneralRows(
+          rows,
+          [
+            {
+              environmentId: env.environmentId,
+              displayName: env.displayName,
+              threads: envThreads,
+            },
+          ],
+          input,
+          {
+            topPadding: visibleProjects.length > 0,
+            showEnvironmentLabel: false,
+            sectionKey: `sec:standalone:${env.environmentId}`,
+          },
+        );
+      }
     }
   } else {
     // Grouped projects mode
-    if (input.allProjectCount === 0) {
-      const loading = input.environments.some((env) => env.shellHydrated === false);
-      rows.push({
-        kind: "empty_state",
-        key: "empty:grouped-no-projects",
-        variant: "grouped_no_projects",
-        title: loading ? "Loading workspace…" : "No projects yet",
-        description: loading
-          ? "Syncing projects and threads from connected servers…"
-          : "Add a workspace directory to start a thread.",
-      });
-    } else if (searching && input.visibleProjectGroups.length === 0) {
-      rows.push({
-        kind: "empty_state",
-        key: "empty:grouped-no-matches",
-        variant: "grouped_no_matches",
-        title: "No matching threads.",
-      });
-    } else {
+    const hasProjectGroups =
+      input.allProjectCount > 0 && !(searching && input.visibleProjectGroups.length === 0);
+
+    if (hasProjectGroups) {
       for (let index = 0; index < input.visibleProjectGroups.length; index += 1) {
         const group = input.visibleProjectGroups[index]!;
         const groupRows = buildGroupedThreadRows(
@@ -1401,6 +1516,45 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
             runningSubagentCount: runningSubagentsByThreadKey.get(row.threadKey) ?? 0,
           });
         }
+      }
+    }
+
+    const showedStandalone =
+      input.scopedProject === null &&
+      pushStandaloneGeneralRows(
+        rows,
+        input.visibleEnvironments.map((env) => ({
+          environmentId: env.environmentId,
+          displayName: env.displayName,
+          threads: input.threadsByEnv.get(env.environmentId) ?? [],
+        })),
+        input,
+        {
+          topPadding: input.visibleProjectGroups.length > 0,
+          showEnvironmentLabel: showEnvLabel,
+          sectionKey: "sec:standalone:grouped",
+        },
+      );
+
+    if (!hasProjectGroups && !showedStandalone) {
+      if (input.allProjectCount === 0) {
+        const loading = input.environments.some((env) => env.shellHydrated === false);
+        rows.push({
+          kind: "empty_state",
+          key: "empty:grouped-no-projects",
+          variant: "grouped_no_projects",
+          title: loading ? "Loading workspace…" : "No projects yet",
+          description: loading
+            ? "Syncing projects and threads from connected servers…"
+            : "Add a workspace directory to start a thread.",
+        });
+      } else if (searching && input.visibleProjectGroups.length === 0) {
+        rows.push({
+          kind: "empty_state",
+          key: "empty:grouped-no-matches",
+          variant: "grouped_no_matches",
+          title: "No matching threads.",
+        });
       }
     }
   }

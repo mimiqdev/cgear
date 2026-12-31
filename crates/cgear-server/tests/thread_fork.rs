@@ -52,7 +52,7 @@ async fn seed_source_thread(orch: &Orchestrator) -> (ProjectId, ThreadId, RunId,
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: source_id.clone(),
-        project_id: project_id.clone(),
+        project_id: Some(project_id.clone()),
         title: "Source Thread".to_owned(),
         model_selection: test_model(),
         runtime_mode: RuntimeMode::FullAccess,

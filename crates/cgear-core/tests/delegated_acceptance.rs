@@ -62,7 +62,7 @@ impl Fixture {
             orch.dispatch(OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: parent_thread.clone(),
-                project_id,
+                project_id: Some(project_id),
                 title: "Lead".to_owned(),
                 model_selection: model_selection(),
                 runtime_mode: RuntimeMode::FullAccess,

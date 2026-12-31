@@ -941,7 +941,7 @@ async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: parent_tid.clone(),
-            project_id: user_proj.clone(),
+            project_id: Some(user_proj.clone()),
             title: "Normal Parent".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,

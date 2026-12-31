@@ -121,7 +121,7 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: lead.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Lead".to_owned(),
             model_selection: model_selection(),
             runtime_mode: RuntimeMode::FullAccess,

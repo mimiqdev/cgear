@@ -178,7 +178,7 @@ async fn setup_test_server(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "media-thread".to_owned(),
             model_selection,
             runtime_mode: RuntimeMode::FullAccess,

@@ -371,7 +371,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Worktree thread".to_owned(),
             model_selection: model_selection("pi-mock"),
             runtime_mode: RuntimeMode::Auto,
@@ -487,7 +487,7 @@ async fn checkpoint_capture_and_safe_rollback() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "CP Thread".to_owned(),
         model_selection: model_selection("pi-mock"),
         runtime_mode: RuntimeMode::Auto,
@@ -694,7 +694,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: host_thread.clone(),
-        project_id: project_id.clone(),
+        project_id: Some(project_id.clone()),
         title: "Host thread".to_owned(),
         model_selection: model_selection("pi-mock"),
         runtime_mode: RuntimeMode::Auto,
@@ -798,7 +798,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
             OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: peer_thread.clone(),
-                project_id,
+                project_id: Some(project_id),
                 title: "Peer A thread".to_owned(),
                 model_selection: model_selection("pi-mock"),
                 runtime_mode: RuntimeMode::Auto,
@@ -925,7 +925,7 @@ async fn thread_handoff_state_machine_and_handback() {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: src_project,
+            project_id: Some(src_project),
             title: "Portable thread".to_owned(),
             model_selection: model_selection("pi-mock"),
             runtime_mode: RuntimeMode::FullAccess,
@@ -1330,7 +1330,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
         let command = OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: "Nested repository".into(),
             model_selection: model_selection("pi-mock"),
             runtime_mode: RuntimeMode::Auto,
@@ -1364,7 +1364,7 @@ async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() 
     let command = OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "PR".into(),
         model_selection: model_selection("pi-mock"),
         runtime_mode: RuntimeMode::Auto,

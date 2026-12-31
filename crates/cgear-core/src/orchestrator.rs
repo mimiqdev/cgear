@@ -279,6 +279,15 @@ impl Orchestrator {
         self.effective_topic_cwd_root().join(topic_id.as_str())
     }
 
+    /// Plain on-disk runtime directory for a standalone project-free thread.
+    /// Nested under `effective_topic_cwd_root()` so server-internal path guards apply.
+    /// Never registered in `projects`.
+    pub fn standalone_runtime_cwd(&self, thread_id: &ThreadId) -> std::path::PathBuf {
+        self.effective_topic_cwd_root()
+            .join("_standalone")
+            .join(thread_id.as_str())
+    }
+
     /// Returns true if `path` overlaps the server-internal Topic runtime cwd root.
     pub fn overlaps_topic_cwd_root(&self, path: &str) -> bool {
         let trimmed = path.trim();
@@ -1570,7 +1579,7 @@ impl Orchestrator {
         // A host lookup or git fetch may stall. Only the final local checkout belongs
         // under the global command lock. Recheck the receipt and project afterwards.
         let pr_base = if let OrchestrationCommand::ThreadCreate {
-            command_id, project_id, thread_id, worktree_pull_request: Some(selection),
+            command_id, project_id: Some(project_id), thread_id, worktree_pull_request: Some(selection),
             workspace_mode: Some(WorkspaceMode::Worktree), worktree_base_ref: None,
             worktree_repositories, worktree_branch: None | Some(WorktreeBranch::New { .. }), ..
         } = &command && worktree_repositories.is_empty() {
@@ -1924,7 +1933,7 @@ impl Orchestrator {
             OrchestrationCommand::ThreadCreate {
                 command_id,
                 thread_id,
-                project_id,
+                project_id: Some(project_id),
                 workspace_mode: Some(WorkspaceMode::Worktree),
                 ..
             } => {
@@ -7793,13 +7802,19 @@ fn build_command(
                     error,
                 });
             }
-            let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: thread_id.to_string(),
-                    command_type,
-                    error: format!("project {project_id} not found"),
-                });
+            let project = match project_id {
+                Some(ref pid) => match ProjectionStore::get_project_shell(tx, pid)? {
+                    Some(project) => Some(project),
+                    None => {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!("project {pid} not found"),
+                        });
+                    }
+                },
+                None => None,
             };
             if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
@@ -7811,7 +7826,21 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
-            if (worktree_pull_request.is_some() || worktree_base_ref.is_some() || worktree_branch.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
+            let has_worktree_options = worktree_pull_request.is_some()
+                || worktree_base_ref.is_some()
+                || worktree_branch.is_some()
+                || !worktree_repositories.is_empty();
+            if project.is_none()
+                && (workspace_mode == Some(WorkspaceMode::Worktree) || has_worktree_options)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: "worktree / isolated workspace requires a project".to_owned(),
+                });
+            }
+            if has_worktree_options && prepared_workspace.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
@@ -7827,16 +7856,20 @@ fn build_command(
                     },
                 });
             }
-            let workspace = prepared_workspace.or_else(|| {
-                workspace_mode.map(|mode| WorkspaceBinding {
-                    mode,
-                    backend: WorkspaceBackendKind::GitWorktree,
-                    root_path: project.workspace_root.clone(),
-                    branch: None,
-                    base_commit: None,
-                    repositories: Vec::new(),
+            let workspace = if let Some(ref project) = project {
+                prepared_workspace.or_else(|| {
+                    workspace_mode.map(|mode| WorkspaceBinding {
+                        mode,
+                        backend: WorkspaceBackendKind::GitWorktree,
+                        root_path: project.workspace_root.clone(),
+                        branch: None,
+                        base_commit: None,
+                        repositories: Vec::new(),
+                    })
                 })
-            });
+            } else {
+                None
+            };
             let effective_link_origin = fencing_origin
                 .cloned()
                 .or(link_origin)
@@ -7864,7 +7897,7 @@ fn build_command(
             }
             let thread = ThreadShell {
                 id: thread_id.clone(),
-                project_id: Some(project_id),
+                project_id,
                 title: effective_title,
                 created_by,
                 creation_source,

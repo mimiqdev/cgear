@@ -220,7 +220,7 @@ async fn create_worktree_thread(
         .json(&OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: ThreadId::new(thread_id.clone()),
-            project_id: ProjectId::new(project_id),
+            project_id: Some(ProjectId::new(project_id)),
             title: title.to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

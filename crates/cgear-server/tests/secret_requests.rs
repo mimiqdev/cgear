@@ -110,7 +110,7 @@ async fn setup_harness() -> TestHarness {
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "Secret Test Thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),

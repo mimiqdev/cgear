@@ -956,7 +956,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   return (
-    <If when={!needsBoundProject() && (machineLabel() !== null || activeThread() !== null)}>
+    <If when={!needsBoundProject() && effectiveProjectId() !== null && (machineLabel() !== null || activeThread() !== null)}>
       <View
         testID="branch-toolbar"
         class="w-full self-center flex-row items-center justify-between gap-2 px-2 pt-1.5"

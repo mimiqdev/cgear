@@ -17,7 +17,10 @@ import {
   partitionSidebarThreadSections,
   SETTLED_SHELF_PAGE_SIZE,
 } from "./sidebarThreadSections";
-import type { SidebarVisibleThreadEntry } from "./sidebarSelection";
+import {
+  buildOrderedVisibleThreadEntries,
+  type SidebarVisibleThreadEntry,
+} from "./sidebarSelection";
 
 function makeProject(
   id: string,
@@ -486,4 +489,480 @@ test("unified mode omits archived rows from main list while avoiding false empty
     }),
   );
   expect(searchRows.some((r) => r.key === "empty:search")).toBe(false);
+});
+
+test("buildSidebarListRows keeps standalone project-free threads visible with zero projects", () => {
+  const standalone: ThreadShell = {
+    ...makeThread("t-standalone", "proj-unused", { title: "Standalone chat" }),
+    projectId: null,
+  };
+  const env0: SidebarListEnvironmentInput = {
+    environmentId: "env-0",
+    displayName: "Local",
+    hostPort: "127.0.0.1:7319",
+    connectionState: "connected",
+    isActiveEnvironment: true,
+    shellHydrated: true,
+    projects: [],
+  };
+  const unifiedPartition = partitionSidebarThreadSections({
+    environments: [{ environmentId: "env-0", environmentName: "Local", projects: [], threads: [standalone] }],
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "all",
+    activeThreadKey: null,
+    settledVisibleCount: 20,
+  });
+
+  const unifiedRows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: true,
+      threadsByEnv: new Map([["env-0", [standalone]]]),
+      unifiedSections: unifiedPartition,
+    }),
+  );
+  expect(unifiedRows.some((r) => r.kind === "empty_projects")).toBe(false);
+  expect(
+    unifiedRows.some((r) => r.kind === "unified_thread" && r.entry.thread.id === "t-standalone"),
+  ).toBe(true);
+
+  const separateRows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: false,
+      threadsByEnv: new Map([["env-0", [standalone]]]),
+      orgPrefs: {
+        ...baseInput().orgPrefs,
+        projectGroupingMode: "separate",
+      },
+    }),
+  );
+  expect(separateRows.some((r) => r.kind === "section_header" && r.label === "General")).toBe(true);
+  expect(
+    separateRows.some((r) => r.kind === "tree_thread" && r.row.thread.id === "t-standalone"),
+  ).toBe(true);
+});
+
+test("grouped by path mode shows General section for standalone threads with zero projects", () => {
+  const standalone: ThreadShell = {
+    ...makeThread("t-standalone-path", "proj-unused", { title: "Standalone path chat" }),
+    projectId: null,
+  };
+  const env0 = makeEnvInput("env-0", "Local", [], { shellHydrated: true });
+  const orgPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "repository_path",
+  };
+
+  const rows = buildSidebarListRows(
+    baseInput({
+      environments: [env0],
+      visibleEnvironments: [env0],
+      allProjectCount: 0,
+      isUnifiedMode: false,
+      orgPrefs,
+      threadsByEnv: new Map([[env0.environmentId, [standalone]]]),
+      visibleProjectGroups: [],
+      visibleGroupKeyRows: [],
+    }),
+  );
+
+  assertUniqueKeys(rows);
+  expect(rows.some((r) => r.kind === "empty_state" && r.variant === "grouped_no_projects")).toBe(
+    false,
+  );
+  expect(rows.map((r) => r.kind)).toEqual(["section_header", "tree_thread"]);
+  expect(rows[0]).toMatchObject({
+    kind: "section_header",
+    label: "General",
+    testID: "sidebar-general-section",
+    topPadding: false,
+  });
+  expect(rows[1]).toMatchObject({
+    kind: "tree_thread",
+    environmentId: env0.environmentId,
+    scopeKey: `standalone:${env0.environmentId}`,
+  });
+  expect(
+    rows[1]?.kind === "tree_thread" ? rows[1].row.thread.id : null,
+  ).toBe("t-standalone-path");
+});
+
+test("grouped by path mode shows both project groups and General section for standalone threads", () => {
+  const p1 = makeProject("p1", "Studio", "/shared/studio");
+  const p2 = makeProject("p2", "Studio", "/shared/studio");
+  const env1 = makeEnvInput("env1", "Laptop", [p1], { isActiveEnvironment: true });
+  const env2 = makeEnvInput("env2", "Server", [p2], { isActiveEnvironment: false });
+  const t1 = makeThread("t1", "p1", { title: "Project thread 1" });
+  const t2 = makeThread("t2", "p2", { title: "Project thread 2" });
+  const standalone1: ThreadShell = {
+    ...makeThread("s1", "proj-unused", { title: "Laptop standalone" }),
+    projectId: null,
+  };
+  const standalone2: ThreadShell = {
+    ...makeThread("s2", "proj-unused", { title: "Server standalone" }),
+    projectId: null,
+  };
+  const threadsByEnv = new Map<EnvironmentId, readonly ThreadShell[]>([
+    [env1.environmentId, [t1, standalone1]],
+    [env2.environmentId, [t2, standalone2]],
+  ]);
+  const orgPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "repository_path",
+  };
+  const projectEntries = [
+    makeSidebarProjectEntry(env1.environmentId, env1.displayName, "connected", p1),
+    makeSidebarProjectEntry(env2.environmentId, env2.displayName, "connected", p2),
+  ];
+  const groups = buildSidebarProjectGroups({
+    entries: projectEntries,
+    threadsByEnv,
+    preferences: orgPrefs,
+    activeEnvironmentId: env1.environmentId,
+  });
+
+  const rows = buildSidebarListRows(
+    baseInput({
+      environments: [env1, env2],
+      visibleEnvironments: [env1, env2],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      threadsByEnv,
+      visibleProjectGroups: groups,
+      visibleGroupKeyRows: groups.map((g) => g.members.map((m) => m.identityKey)),
+    }),
+  );
+
+  assertUniqueKeys(rows);
+  expect(rows.map((r) => r.kind)).toEqual([
+    "group_header",
+    "group_member_chips",
+    "tree_thread",
+    "tree_thread",
+    "section_header",
+    "tree_thread",
+    "tree_thread",
+  ]);
+  const generalHeader = rows[4];
+  expect(generalHeader).toMatchObject({
+    kind: "section_header",
+    label: "General",
+    testID: "sidebar-general-section",
+    topPadding: true,
+  });
+  const standaloneRows = rows.slice(5);
+  expect(
+    standaloneRows.map((r) => (r.kind === "tree_thread" ? r.row.thread.id : null)),
+  ).toEqual(["s1", "s2"]);
+  expect(
+    standaloneRows.map((r) => (r.kind === "tree_thread" ? r.environmentLabel : null)),
+  ).toEqual(["Laptop", "Server"]);
+
+  // Search matching only standalone threads should still display General, not grouped_no_matches.
+  const searchRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1, env2],
+      visibleEnvironments: [env1, env2],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      searchQuery: "Laptop standalone",
+      threadsByEnv,
+      visibleProjectGroups: [],
+      visibleGroupKeyRows: [],
+    }),
+  );
+  assertUniqueKeys(searchRows);
+  expect(searchRows.some((r) => r.kind === "empty_state")).toBe(false);
+  expect(searchRows.map((r) => r.kind)).toEqual(["section_header", "tree_thread"]);
+  expect(
+    searchRows[1]?.kind === "tree_thread" ? searchRows[1].row.thread.id : null,
+  ).toBe("s1");
+
+  // Scoping to a project should hide standalone threads.
+  const scopedRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs,
+      scopedProject: { environmentId: env1.environmentId, projectId: p1.id },
+      threadsByEnv,
+      visibleProjectGroups: groups,
+      visibleGroupKeyRows: groups.map((g) => g.members.map((m) => m.identityKey)),
+    }),
+  );
+  assertUniqueKeys(scopedRows);
+  expect(scopedRows.some((r) => r.kind === "section_header" && r.label === "General")).toBe(false);
+});
+
+test("separate mode search matching only standalone threads shows General instead of env_no_matches", () => {
+  const p1 = makeProject("p1", "Alpha");
+  const env1 = makeEnvInput("env1", "Local", [p1]);
+  const projectThread = makeThread("t1", "p1", { title: "Alpha build fix" });
+  const standalone: ThreadShell = {
+    ...makeThread("s1", "proj-unused", { title: "Standalone brainstorm" }),
+    projectId: null,
+  };
+  const threadsByEnv = new Map<EnvironmentId, readonly ThreadShell[]>([
+    [env1.environmentId, [projectThread, standalone]],
+  ]);
+  const orgPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "separate",
+  };
+
+  const rows = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 1,
+      isUnifiedMode: false,
+      orgPrefs,
+      searchQuery: "brainstorm",
+      threadsByEnv,
+    }),
+  );
+
+  assertUniqueKeys(rows);
+  expect(rows.some((r) => r.kind === "empty_state")).toBe(false);
+  expect(rows.map((r) => r.kind)).toEqual(["section_header", "tree_thread"]);
+  expect(rows[0]).toMatchObject({
+    kind: "section_header",
+    label: "General",
+    testID: "sidebar-general-section",
+    topPadding: false,
+  });
+  expect(rows[1]?.kind === "tree_thread" ? rows[1].row.thread.id : null).toBe("s1");
+
+  const noMatchRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 1,
+      isUnifiedMode: false,
+      orgPrefs,
+      searchQuery: "nothing-matches-here",
+      threadsByEnv,
+    }),
+  );
+  assertUniqueKeys(noMatchRows);
+  expect(noMatchRows).toEqual([
+    {
+      kind: "empty_state",
+      key: `empty:env-search:${env1.environmentId}`,
+      variant: "env_no_matches",
+      title: "No matching threads.",
+    },
+  ]);
+
+  const scopedRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 1,
+      isUnifiedMode: false,
+      orgPrefs,
+      searchQuery: "brainstorm",
+      scopedProject: { environmentId: env1.environmentId, projectId: p1.id },
+      threadsByEnv,
+    }),
+  );
+  assertUniqueKeys(scopedRows);
+  expect(scopedRows.some((r) => r.kind === "section_header" && r.label === "General")).toBe(false);
+  expect(scopedRows.some((r) => r.kind === "empty_state" && r.variant === "env_no_matches")).toBe(
+    true,
+  );
+});
+
+test("buildOrderedVisibleThreadEntries includes standalone General threads in sidebar order for separate and by-path modes", () => {
+  const p1 = makeProject("p1", "Studio", "/shared/studio");
+  const p2 = makeProject("p2", "Studio", "/shared/studio");
+  const env1 = makeEnvInput("env1", "Laptop", [p1], { isActiveEnvironment: true });
+  const env2 = makeEnvInput("env2", "Server", [p2], { isActiveEnvironment: false });
+  const t1 = makeThread("t1", "p1", { title: "Laptop project thread" });
+  const t2 = makeThread("t2", "p2", { title: "Server project thread" });
+  const s1: ThreadShell = {
+    ...makeThread("s1", "proj-unused", { title: "Laptop standalone" }),
+    projectId: null,
+  };
+  const s1Snoozed: ThreadShell = {
+    ...makeThread("s1-snz", "proj-unused", {
+      title: "Laptop snoozed standalone",
+      snoozedUntil: "2099-01-01T00:00:00Z",
+    }),
+    projectId: null,
+  };
+  const s2: ThreadShell = {
+    ...makeThread("s2", "proj-unused", { title: "Server standalone" }),
+    projectId: null,
+  };
+  const threadsByEnv = new Map<EnvironmentId, readonly ThreadShell[]>([
+    [env1.environmentId, [t1, s1, s1Snoozed]],
+    [env2.environmentId, [t2, s2]],
+  ]);
+  const snoozedKeys = new Set([threadIdentityKey(env1.environmentId, s1Snoozed.id)]);
+  const navEnvs = [
+    {
+      environmentId: env1.environmentId,
+      environmentName: env1.displayName,
+      connectionState: env1.connectionState,
+      projects: env1.projects,
+    },
+    {
+      environmentId: env2.environmentId,
+      environmentName: env2.displayName,
+      connectionState: env2.connectionState,
+      projects: env2.projects,
+    },
+  ];
+
+  const separatePrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "separate",
+  };
+  const separateEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: separatePrefs,
+    searchQuery: "",
+    threadFilter: "all",
+    scopedProject: null,
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(separateEntries.map((entry) => entry.thread.id)).toEqual(["t1", "s1", "t2", "s2"]);
+  expect(separateEntries[1]).toMatchObject({
+    environmentId: env1.environmentId,
+    projectId: null,
+    scopeKey: `standalone:${env1.environmentId}`,
+  });
+
+  const separateSearchEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: separatePrefs,
+    searchQuery: "Laptop standalone",
+    threadFilter: "all",
+    scopedProject: null,
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(separateSearchEntries.map((entry) => entry.thread.id)).toEqual(["s1"]);
+
+  const separateScopedEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: separatePrefs,
+    searchQuery: "",
+    threadFilter: "all",
+    scopedProject: { environmentId: env1.environmentId, projectId: p1.id },
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(separateScopedEntries.map((entry) => entry.thread.id)).toEqual(["t1"]);
+
+  const byPathPrefs: SidebarOrganizationPreferences = {
+    ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    threadListMode: "projects",
+    projectGroupingMode: "repository_path",
+  };
+  const byPathEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: byPathPrefs,
+    searchQuery: "",
+    threadFilter: "all",
+    scopedProject: null,
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  const byPathListRows = buildSidebarListRows(
+    baseInput({
+      environments: [env1, env2],
+      visibleEnvironments: [env1, env2],
+      allProjectCount: 2,
+      isUnifiedMode: false,
+      orgPrefs: byPathPrefs,
+      threadsByEnv,
+      visibleProjectGroups: buildSidebarProjectGroups({
+        entries: [
+          makeSidebarProjectEntry(env1.environmentId, env1.displayName, "connected", p1),
+          makeSidebarProjectEntry(env2.environmentId, env2.displayName, "connected", p2),
+        ],
+        threadsByEnv,
+        preferences: byPathPrefs,
+        activeEnvironmentId: env1.environmentId,
+      }),
+      visibleGroupKeyRows: [],
+      snoozedKeys,
+    }),
+  );
+  const renderedByPathIds = byPathListRows
+    .filter((row) => row.kind === "tree_thread")
+    .map((row) => row.row.thread.id);
+  expect(byPathEntries.map((entry) => entry.thread.id)).toEqual(renderedByPathIds);
+  expect(byPathEntries.map((entry) => entry.thread.id)).toEqual(["t1", "t2", "s1", "s2"]);
+
+  const byPathSearchEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: byPathPrefs,
+    searchQuery: "Server standalone",
+    threadFilter: "all",
+    scopedProject: null,
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(byPathSearchEntries.map((entry) => entry.thread.id)).toEqual(["s2"]);
+
+  const byPathScopedEntries = buildOrderedVisibleThreadEntries({
+    environments: navEnvs,
+    threadsByEnv,
+    orgPrefs: byPathPrefs,
+    searchQuery: "",
+    threadFilter: "all",
+    scopedProject: { environmentId: env1.environmentId, projectId: p1.id },
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(byPathScopedEntries.map((entry) => entry.thread.id)).toEqual(["t1", "t2"]);
+
+  const zeroProjectEntries = buildOrderedVisibleThreadEntries({
+    environments: [
+      {
+        environmentId: env1.environmentId,
+        environmentName: env1.displayName,
+        connectionState: env1.connectionState,
+        projects: [],
+      },
+    ],
+    threadsByEnv: new Map([[env1.environmentId, [s1]]]),
+    orgPrefs: byPathPrefs,
+    searchQuery: "",
+    threadFilter: "all",
+    scopedProject: null,
+    collapsedProjects: {},
+    activeEnvironmentId: env1.environmentId,
+    snoozedKeys,
+  });
+  expect(zeroProjectEntries.map((entry) => entry.thread.id)).toEqual(["s1"]);
 });

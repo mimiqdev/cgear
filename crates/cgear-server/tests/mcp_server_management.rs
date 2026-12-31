@@ -422,7 +422,7 @@ async fn setup_test_env(can_resume: bool) -> (
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: "Top-level Thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("mock"),
@@ -667,7 +667,7 @@ async fn mcp_server_update_enforces_permissions_and_validation() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: subagent_thread.clone(),
-        project_id: project_id.clone(),
+        project_id: Some(project_id.clone()),
         title: "Subagent Child".to_owned(),
         model_selection: ModelSelection {
             instance_id: ProviderInstanceId::new("mock"),
@@ -720,7 +720,7 @@ async fn mcp_server_update_enforces_permissions_and_validation() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: fenced_thread.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "Fenced Peer".to_owned(),
         model_selection: ModelSelection {
             instance_id: ProviderInstanceId::new("mock"),

@@ -88,7 +88,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: title.to_owned(),
             model_selection: model_selection(),
             runtime_mode: RuntimeMode::FullAccess,
@@ -292,7 +292,7 @@ async fn output_schema_validation_rejects_non_object_and_oversized() {
             .dispatch(OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: ThreadId::generate(),
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 title: "Bad Create".to_owned(),
                 model_selection: model_selection(),
                 runtime_mode: RuntimeMode::FullAccess,
@@ -369,7 +369,7 @@ async fn run_submit_output_validates_and_persists_across_reopen() {
             .dispatch(OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: thread_id.clone(),
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 title: "Output Thread".to_owned(),
                 model_selection: model_selection(),
                 runtime_mode: RuntimeMode::FullAccess,

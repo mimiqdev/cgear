@@ -3213,6 +3213,11 @@ async fn execute_effect(
                         .map(|ws| ws.root_path.clone())
                         .filter(|p| !p.trim().is_empty())
                         .or_else(|| project.map(|p| p.workspace_root))
+                        .or_else(|| {
+                            let dir = orchestrator.standalone_runtime_cwd(thread_id);
+                            let _ = crate::persistence::ensure_private_dir(&dir);
+                            Some(dir.to_string_lossy().into_owned())
+                        })
                 };
 
                 let policy = ProviderRuntimePolicy {
@@ -3244,6 +3249,7 @@ async fn execute_effect(
 
                 if target_enabled
                     && !is_topic_lead
+                    && thread.project_id.is_some()
                     && let Some(ref root_path) = policy.cwd
                     && let Some(engine) = registry
                         .checkpoint_engine()

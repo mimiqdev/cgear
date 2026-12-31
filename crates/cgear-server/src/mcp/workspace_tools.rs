@@ -598,7 +598,7 @@ impl OrchestratorMcpService {
                     } else {
                         parent.project_id.clone().ok_or_else(|| {
                             McpToolError::invalid(
-                                "This Topic has no bound projects. Bind a project or pass `projectId`.",
+                                "This thread has no project. Pass `projectId`.",
                             )
                         })?
                     }
@@ -797,7 +797,7 @@ impl OrchestratorMcpService {
                     OrchestrationCommand::ThreadCreate {
                         command_id: CommandId::generate(),
                         thread_id: new_tid.clone(),
-                        project_id: source_project_id,
+                        project_id: Some(source_project_id),
                         title,
                         model_selection: source.model_selection.clone(),
                         runtime_mode: narrow_runtime_mode(

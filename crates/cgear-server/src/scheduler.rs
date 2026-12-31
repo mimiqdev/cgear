@@ -295,7 +295,7 @@ async fn ensure_target_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: task_project_id,
+            project_id: Some(task_project_id),
             title: task.name.clone(),
             model_selection,
             runtime_mode,

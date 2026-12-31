@@ -1774,7 +1774,7 @@ async fn thread_item_endpoint_hydrates_truncated_tool_call_with_auth_and_thread_
             .dispatch(OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: tid.clone(),
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 title: format!("Thread {tid}"),
                 model_selection: ModelSelection {
                     instance_id: ProviderInstanceId::new("mock"),

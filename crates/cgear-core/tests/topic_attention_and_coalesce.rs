@@ -918,7 +918,7 @@ async fn summary_interrupted_after_ack_reconnect_attention_and_project_delete_cl
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: plain_tid.clone(),
-            project_id: plain_proj.clone(),
+            project_id: Some(plain_proj.clone()),
             title: "Plain".to_owned(),
             model_selection: test_model(),
             runtime_mode: RuntimeMode::ApprovalRequired,

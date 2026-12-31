@@ -735,6 +735,56 @@ export interface BuildOrderedVisibleThreadEntriesInput {
   readonly collapsedThreadKeys?: ReadonlySet<string>;
 }
 
+function appendStandaloneVisibleEntries(
+  result: SidebarVisibleThreadEntry[],
+  environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly environmentName: string;
+  }>,
+  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+  searchQuery: string,
+  threadFilter: SidebarThreadFilter,
+  snoozedKeys: ReadonlySet<string> | undefined,
+  collapsedThreadKeys: ReadonlySet<string> | undefined,
+): void {
+  for (const env of environments) {
+    const standaloneThreads = (threadsByEnv.get(env.environmentId) ?? []).filter(
+      (thread) => thread.projectId === null,
+    );
+    if (standaloneThreads.length === 0) continue;
+    const isSnoozedInEnv =
+      snoozedKeys !== undefined
+        ? (thread: ThreadShell) => snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id))
+        : undefined;
+    const isCollapsedInEnv =
+      collapsedThreadKeys !== undefined
+        ? (thread: ThreadShell) =>
+            collapsedThreadKeys.has(threadIdentityKey(env.environmentId, thread.id))
+        : undefined;
+    const rows = buildSidebarThreadRows(
+      standaloneThreads,
+      searchQuery,
+      threadFilter,
+      "",
+      isSnoozedInEnv,
+      isCollapsedInEnv,
+    );
+    const scopeKey = `standalone:${env.environmentId}`;
+    for (const row of rows) {
+      const key = threadIdentityKey(env.environmentId, row.thread.id);
+      result.push({
+        key,
+        domId: safeDomToken(key),
+        environmentId: env.environmentId,
+        environmentName: env.environmentName,
+        projectId: null,
+        scopeKey,
+        thread: row.thread,
+      });
+    }
+  }
+}
+
 /**
  * Computes the exact list of currently rendered, visible (uncollapsed,
  * filter-matched, search-matched, in-scope) thread rows in sidebar order.
@@ -829,6 +879,18 @@ export function buildOrderedVisibleThreadEntries(
           });
         }
       }
+
+      if (scopedProject === null) {
+        appendStandaloneVisibleEntries(
+          result,
+          [env],
+          threadsByEnv,
+          searchQuery,
+          threadFilter,
+          snoozedKeys,
+          collapsedThreadKeys,
+        );
+      }
     }
     return result;
   }
@@ -889,6 +951,18 @@ export function buildOrderedVisibleThreadEntries(
         thread: row.thread,
       });
     }
+  }
+
+  if (scopedProject === null) {
+    appendStandaloneVisibleEntries(
+      result,
+      environments,
+      threadsByEnv,
+      searchQuery,
+      threadFilter,
+      snoozedKeys,
+      collapsedThreadKeys,
+    );
   }
 
   return result;

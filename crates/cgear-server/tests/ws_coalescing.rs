@@ -140,7 +140,7 @@ async fn create_thread(server: &TestServer, tmp: &Path) -> Result<(ThreadId, u64
         .dispatch(cgear_contracts::OrchestrationCommand::ThreadCreate {
             command_id: cgear_contracts::CommandId::new("cmd-thread-1"),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: Some(project_id),
             title: "coalesce".to_owned(),
             model_selection: cgear_contracts::ModelSelection {
                 instance_id: cgear_contracts::ProviderInstanceId::new("pi"),

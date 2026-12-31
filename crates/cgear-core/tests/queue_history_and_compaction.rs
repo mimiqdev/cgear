@@ -224,7 +224,7 @@ async fn setup_project_and_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: "Main thread".to_owned(),
             model_selection: model_selection(provider, model),
             runtime_mode: RuntimeMode::FullAccess,
@@ -1183,7 +1183,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "Queue Hold Thread".to_owned(),
         model_selection: model_selection("pi", "model-a"),
         runtime_mode: RuntimeMode::Auto,
@@ -1356,7 +1356,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: thread_id.clone(),
-        project_id,
+        project_id: Some(project_id),
         title: "History Policy Thread".to_owned(),
         model_selection: model_selection("pi", "model-a"),
         runtime_mode: RuntimeMode::Auto,
@@ -1444,7 +1444,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
     orch.dispatch(OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
         thread_id: big_thread_id.clone(),
-        project_id: ProjectId::new("p_hist"),
+        project_id: Some(ProjectId::new("p_hist")),
         title: "Big Payload Thread".to_owned(),
         model_selection: model_selection("pi", "model-a"),
         runtime_mode: RuntimeMode::Auto,
@@ -2848,7 +2848,7 @@ async fn idle_compaction_skips_snoozed_settled_and_active_delegated_child_thread
                 .dispatch(OrchestrationCommand::ThreadCreate {
                     command_id: CommandId::generate(),
                     thread_id: tid.clone(),
-                    project_id,
+                    project_id: Some(project_id),
                     title,
                     model_selection: model_selection("mock", "m1"),
                     runtime_mode: RuntimeMode::FullAccess,

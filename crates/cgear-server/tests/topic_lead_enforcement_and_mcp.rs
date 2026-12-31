@@ -752,7 +752,7 @@ impl InterruptedSummary {
             OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(),
                 thread_id: parent.clone(),
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 title: "Parent".into(),
                 model_selection: model.clone(),
                 runtime_mode: RuntimeMode::FullAccess,

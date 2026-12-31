@@ -832,32 +832,34 @@ export function Sidebar(props: SidebarProps) {
   const theme = computed(() => props.registry.theme());
   const themeIcon = computed(() => themeIconName(theme()));
 
-  const newThreadTarget = computed<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(
+  const canOperateOnEntry = (entry: {
+    store: {
+      connectionState: () => ConnectionState;
+      sessionScopes: () => readonly string[];
+    };
+  }): boolean => {
+    if (entry.store.connectionState() !== "connected") return false;
+    const scopes = entry.store.sessionScopes();
+    return scopes.length === 0 || scopes.includes("orchestration:operate");
+  };
+
+  const newThreadTarget = computed<{ environmentId: EnvironmentId; projectId: ProjectId | null } | null>(
     () => {
-      const currentEntries = entries();
-      const activeEnvId = props.registry.activeEnvironmentId();
-      const activeProjId = props.registry.activeProjectId();
-      if (activeEnvId !== null && activeProjId !== null) {
-        const activeEntry = currentEntries.find((e) => e.environmentId === activeEnvId);
-        if (activeEntry?.store.projects().some((p) => p.id === activeProjId) === true) {
-          return { environmentId: activeEnvId, projectId: activeProjId };
-        }
-      }
       const scoped = effectiveScopedProject();
       if (scoped !== null) {
         return { environmentId: scoped.environmentId, projectId: scoped.project.id };
       }
+      const currentEntries = entries();
+      const activeEnvId = props.registry.activeEnvironmentId();
       if (activeEnvId !== null) {
         const activeEntry = currentEntries.find((e) => e.environmentId === activeEnvId);
-        const first = activeEntry?.store.projects()[0];
-        if (first !== undefined) {
-          return { environmentId: activeEnvId, projectId: first.id };
+        if (activeEntry !== undefined && canOperateOnEntry(activeEntry)) {
+          return { environmentId: activeEnvId, projectId: null };
         }
       }
       for (const entry of currentEntries) {
-        const first = entry.store.projects()[0];
-        if (first !== undefined) {
-          return { environmentId: entry.environmentId, projectId: first.id };
+        if (canOperateOnEntry(entry)) {
+          return { environmentId: entry.environmentId, projectId: null };
         }
       }
       return null;
@@ -1187,22 +1189,23 @@ export function Sidebar(props: SidebarProps) {
 
   const createThread = async (
     environmentId: EnvironmentId,
-    projectId: ProjectId,
+    projectId: ProjectId | null,
   ) => {
     const store = props.registry.getStore(environmentId);
     if (store === null) {
       sidebarError.set("Pair and connect a server before creating a thread.");
       return;
     }
-    if (!store.projects().some((p) => p.id === projectId)) {
+    if (projectId !== null && !store.projects().some((p) => p.id === projectId)) {
       sidebarError.set("Selected project no longer exists on this server.");
       return;
     }
     sidebarError.set(null);
     const threadId = crypto.randomUUID();
     const modelSelection =
-      props.registry.getPreferredModelForProject(environmentId, projectId) ??
-      resolvePiModelSelection(store);
+      (projectId !== null
+        ? props.registry.getPreferredModelForProject(environmentId, projectId)
+        : null) ?? resolvePiModelSelection(store);
     try {
       await dispatchChecked(props.registry, environmentId, {
         type: "threadCreate",
@@ -1214,9 +1217,13 @@ export function Sidebar(props: SidebarProps) {
         interactionMode: "default",
         createdBy: "user",
         creationSource: "client",
-        workspaceMode: "shared",
+        ...(projectId !== null ? { workspaceMode: "shared" as const } : {}),
       });
-      clearIncompatibleScope(environmentId, projectId);
+      if (projectId !== null) {
+        clearIncompatibleScope(environmentId, projectId);
+      } else if (scopedProjectTarget() !== null) {
+        scopedProjectTarget.set(null);
+      }
       props.registry.navigate({ page: "chat", environmentId, projectId, threadId });
       props.onOpenPage?.("chat");
     } catch (error) {

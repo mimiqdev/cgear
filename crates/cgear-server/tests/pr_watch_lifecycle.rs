@@ -125,7 +125,7 @@ async fn setup_thread(
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: "Linked PR test thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),
@@ -572,7 +572,7 @@ exit 1
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: quiet_thread_id.clone(),
-            project_id: _project_id.clone(),
+            project_id: Some(_project_id.clone()),
             title: "Quiet settled thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),
