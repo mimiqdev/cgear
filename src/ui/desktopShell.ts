@@ -9,7 +9,7 @@ import {
 } from "nsh/desktop";
 
 export const ZERO_TITLE_BAR: TitleBarArea = { height: 0, left: 0, right: 0 };
-const TITLE_BAR_CONTROL_GAP = 8;
+export const TITLE_BAR_CONTROL_GAP = 8;
 
 export interface TitleBarInsets {
   sidebarLeftInset: number;

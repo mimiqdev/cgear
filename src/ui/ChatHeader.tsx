@@ -1327,6 +1327,12 @@ export function ChatHeader(props: ChatHeaderProps) {
     };
   };
 
+  const titleBarInnerPaddingStyle = () => {
+    const leading = props.titleBarLeadingOffset ?? 0;
+    if (leading <= 0) return undefined;
+    return { paddingLeft: leading };
+  };
+
   const HeaderRow = (rowProps: { children?: JSX.Element }) => (
     <If
       when={isDesktopAvailable}
@@ -1340,13 +1346,10 @@ export function ChatHeader(props: ChatHeaderProps) {
       }
     >
       <TitleBar class="h-11 shrink-0 flex-row items-center">
-        <View class="h-full flex-1 min-w-0 flex-row items-center gap-3 px-4">
-          <If when={(props.titleBarLeadingOffset ?? 0) > 0}>
-            <View
-              class="shrink-0"
-              style={{ width: props.titleBarLeadingOffset }}
-            />
-          </If>
+        <View
+          style={titleBarInnerPaddingStyle()}
+          class="h-full flex-1 min-w-0 flex-row items-center gap-3 px-4"
+        >
           {rowProps.children}
         </View>
       </TitleBar>

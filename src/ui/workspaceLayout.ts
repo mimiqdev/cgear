@@ -1,4 +1,5 @@
 import type { ThreadId } from "../contracts";
+import { TITLE_BAR_CONTROL_GAP } from "./desktopShell";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/ui/sidebar.tsx (SIDEBAR_MOBILE_QUERY = max-width: 767px)
@@ -905,6 +906,43 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
   };
 
   return { has, load, save, clear };
+}
+
+export const SIDEBAR_TOGGLE_BUTTON_SIZE = 28;
+export const SIDEBAR_TOGGLE_LEFT_OFFSET = 12;
+export const SIDEBAR_TOGGLE_CONTENT_GAP = 12;
+
+export interface HeaderSidebarToggleClearance {
+  /** Leading padding for headers positioned from the pane edge (Web and page headers). */
+  titleBarLeftInset: number;
+  /** Leading padding inside desktop `<TitleBar>`'s inner row (after native traffic lights). */
+  titleBarLeadingOffset: number;
+}
+
+/**
+ * Compute leading clearance so headers never overlap the floating collapsed-sidebar
+ * toggle button (`workspace-show-sidebar`).
+ */
+export function resolveHeaderSidebarToggleClearance(
+  sidebarOpen: boolean,
+  headerLeftInset: number,
+): HeaderSidebarToggleClearance {
+  if (sidebarOpen) {
+    return { titleBarLeftInset: 0, titleBarLeadingOffset: 0 };
+  }
+  const inset = Number.isFinite(headerLeftInset) && headerLeftInset > 0 ? headerLeftInset : 0;
+  const trailingClearance = SIDEBAR_TOGGLE_BUTTON_SIZE + SIDEBAR_TOGGLE_CONTENT_GAP;
+  if (inset > 0) {
+    return {
+      titleBarLeftInset: inset + trailingClearance,
+      titleBarLeadingOffset: TITLE_BAR_CONTROL_GAP + trailingClearance,
+    };
+  }
+  const cleared = SIDEBAR_TOGGLE_LEFT_OFFSET + trailingClearance;
+  return {
+    titleBarLeftInset: cleared,
+    titleBarLeadingOffset: cleared,
+  };
 }
 
 export function resolveSettingsToggleAction(settingsOpen: boolean): "open" | "close" {
