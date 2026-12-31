@@ -8,7 +8,7 @@ use cgear_contracts::{GitChangeEntry, GitChangeStatus, GitCommitSummary};
 use serde::Serialize;
 
 use super::{
-    command_failure_from_parts, current_branch, current_head, git_status, git_succeeds,
+    command_failure_from_parts, current_branch, current_head, fast_refs, git_status, git_succeeds,
     normalized_slash_path, run_git_bounded, run_git_output, truncate_patch,
 };
 
@@ -128,6 +128,11 @@ pub fn validate_readonly_repo_path(rel_path: &str) -> Result<String> {
 }
 
 fn ensure_git_work_tree(root: &Path) -> Result<()> {
+    match fast_refs::discover_layout(root) {
+        fast_refs::FastLookup::Value(Some(_)) => return Ok(()),
+        fast_refs::FastLookup::Value(None) => bail!("workspace root is not a git repository"),
+        fast_refs::FastLookup::Fallback => {}
+    }
     let output = run_git_output(root, &["rev-parse", "--is-inside-work-tree"])?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
         bail!("workspace root is not a git repository");
@@ -139,12 +144,23 @@ fn ensure_git_work_tree(root: &Path) -> Result<()> {
 /// returns its normalized repo-relative prefix (e.g. `"frontend"`) so all read-only Git
 /// queries stay strictly scoped to `root` and never leak sibling/parent files or commits.
 fn resolve_subdir_prefix(root: &Path) -> Result<Option<String>> {
-    let output = run_git_output(root, &["rev-parse", "--show-toplevel"])?;
-    if !output.status.success() {
-        bail!("workspace root is not a git repository");
-    }
-    let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let toplevel_canon = std::fs::canonicalize(&toplevel).unwrap_or(toplevel);
+    let toplevel_canon = match fast_refs::discover_layout(root) {
+        fast_refs::FastLookup::Value(Some(layout)) => {
+            if layout.is_at_repository_root {
+                return Ok(None);
+            }
+            layout.toplevel
+        }
+        fast_refs::FastLookup::Value(None) => bail!("workspace root is not a git repository"),
+        fast_refs::FastLookup::Fallback => {
+            let output = run_git_output(root, &["rev-parse", "--show-toplevel"])?;
+            if !output.status.success() {
+                bail!("workspace root is not a git repository");
+            }
+            let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            std::fs::canonicalize(&toplevel).unwrap_or(toplevel)
+        }
+    };
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if root_canon == toplevel_canon {
         return Ok(None);
@@ -162,6 +178,33 @@ fn resolve_subdir_prefix(root: &Path) -> Result<Option<String>> {
 
 fn resolve_verified_commit_sha(root: &Path, raw_ref: &str, label: &str) -> Result<(String, String)> {
     let clean = validate_readonly_git_ref(raw_ref, label)?;
+    if let fast_refs::FastLookup::Value(Some(snap)) = fast_refs::read_repo_snapshot(root) {
+        let fast_oid = if clean == "HEAD" {
+            match snap.read_head() {
+                fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { oid, .. }) => oid,
+                _ => None,
+            }
+        } else {
+            let mut candidates = vec![
+                format!("refs/heads/{clean}"),
+                format!("refs/remotes/{clean}"),
+            ];
+            if clean.starts_with("refs/heads/") || clean.starts_with("refs/remotes/") {
+                candidates.push(clean.clone());
+            }
+            let mut found = None;
+            for cand in candidates {
+                if let fast_refs::FastLookup::Value(Some(oid)) = snap.resolve_ref_oid(&cand) {
+                    found = Some(oid);
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(sha) = fast_oid {
+            return Ok((clean, sha));
+        }
+    }
     let spec = format!("{clean}^{{commit}}");
     let output = run_git_output(root, &["rev-parse", "--verify", "--quiet", &spec])?;
     if !output.status.success() {

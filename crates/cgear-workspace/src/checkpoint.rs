@@ -14,7 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 use cgear_contracts::{CheckpointRollbackSafety, RunId, ThreadId, ThreadTurnRepositoryDiff};
 
 use crate::vcs::{
-    MAX_DIFF_PATCH_BYTES, git_base_command, git_succeeds, run_git_output, run_git_stdout,
+    MAX_DIFF_PATCH_BYTES, fast_refs, git_base_command, git_succeeds,
+    run_git_bounded_with_index_path, run_git_output, run_git_stdout,
 };
 
 /// Ends a checkpoint diff the server cut off at its output size limit.
@@ -61,45 +62,196 @@ pub fn baseline_checkpoint_ref(thread_id: &ThreadId) -> String {
 }
 
 const NESTED_REPO_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".nsh"];
+const NESTED_REPO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_NESTED_REPO_CACHE_ROOTS: usize = 16;
+const MAX_NESTED_REPO_STAT_DIRS: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NestedRepoDirStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn dir_stamp(path: &Path) -> Option<NestedRepoDirStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(NestedRepoDirStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
+}
+
+struct CachedNestedRepos {
+    repos: Vec<(PathBuf, String)>,
+    stamps: Vec<(PathBuf, Option<NestedRepoDirStamp>)>,
+    built_at: std::time::Instant,
+    last_used: std::time::Instant,
+}
+
+fn nested_repos_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedNestedRepos>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, CachedNestedRepos>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn nested_repo_stamps_valid(stamps: &[(PathBuf, Option<NestedRepoDirStamp>)]) -> bool {
+    stamps.iter().all(|(path, expected)| dir_stamp(path) == *expected)
+}
 
 /// Discover nested Git repositories inside `root_path` (excluding `root_path` itself).
 /// Returns `(canonical_repo_path, posix_relative_path)` sorted by `relative_path`.
+/// Respects `.gitignore` / `.git/info/exclude` rules and caches results per canonical root
+/// validated by directory/ignore-file metadata stamps.
 pub fn discover_nested_git_repositories(
     root_path: impl AsRef<Path>,
 ) -> Result<Vec<(PathBuf, String)>> {
+    use crate::filesystem::{IgnoreLayer, IgnoreLayerKind, decide_ignored, read_ignore_rules};
+
     let root = fs::canonicalize(root_path.as_ref())?;
+    if let Ok(mut cache) = nested_repos_cache().lock()
+        && let Some(entry) = cache.get_mut(&root)
+    {
+        if entry.built_at.elapsed() < NESTED_REPO_CACHE_TTL
+            && nested_repo_stamps_valid(&entry.stamps)
+        {
+            entry.last_used = std::time::Instant::now();
+            return Ok(entry.repos.clone());
+        }
+        cache.remove(&root);
+    }
+
     let mut found = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let entries = fs::read_dir(&dir)
+    let mut stamps: Vec<(PathBuf, Option<NestedRepoDirStamp>)> = Vec::new();
+    let mut track_stamps = true;
+    let mut layers = Vec::new();
+
+    if let fast_refs::FastLookup::Value(Some(layout)) = fast_refs::discover_layout(&root) {
+        let exclude = layout.common_dir.join("info").join("exclude");
+        if track_stamps && stamps.len() < MAX_NESTED_REPO_STAT_DIRS {
+            stamps.push((exclude.clone(), dir_stamp(&exclude)));
+        }
+        if let Some(rules) = read_ignore_rules(&exclude)
+            && !rules.is_empty()
+        {
+            layers.push(IgnoreLayer::new(
+                String::new(),
+                IgnoreLayerKind::GitInfoExclude,
+                rules,
+            ));
+        }
+    }
+
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        depth: usize,
+        layers: &mut Vec<IgnoreLayer>,
+        found: &mut Vec<(PathBuf, String)>,
+        stamps: &mut Vec<(PathBuf, Option<NestedRepoDirStamp>)>,
+        track_stamps: &mut bool,
+    ) -> Result<()> {
+        if *track_stamps {
+            if stamps.len() < MAX_NESTED_REPO_STAT_DIRS {
+                stamps.push((dir.to_path_buf(), dir_stamp(dir)));
+            } else {
+                *track_stamps = false;
+            }
+        }
+        let entries = fs::read_dir(dir)
             .with_context(|| format!("scan repositories in {}", dir.display()))?;
+        let mut subdirs = Vec::new();
+        let mut has_gitignore = false;
         for entry in entries {
             let entry = entry?;
+            let fname = entry.file_name();
+            if fname == ".gitignore" {
+                has_gitignore = true;
+                continue;
+            }
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let name = entry
-                .file_name()
+            let name = fname
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 directory under {}", dir.display()))?;
             if NESTED_REPO_SKIP_NAMES.contains(&name.as_str()) {
                 continue;
             }
-            let path = entry.path();
+            subdirs.push(name);
+        }
+        let layer_count = layers.len();
+        if has_gitignore {
+            let gitignore_path = dir.join(".gitignore");
+            if *track_stamps {
+                if stamps.len() < MAX_NESTED_REPO_STAT_DIRS {
+                    stamps.push((gitignore_path.clone(), dir_stamp(&gitignore_path)));
+                } else {
+                    *track_stamps = false;
+                }
+            }
+            if let Some(rules) = read_ignore_rules(&gitignore_path)
+                && !rules.is_empty()
+            {
+                layers.push(IgnoreLayer::new(
+                    rel.to_owned(),
+                    IgnoreLayerKind::GitIgnore,
+                    rules,
+                ));
+            }
+        }
+        for name in subdirs {
             let child_rel = if rel.is_empty() {
-                name
+                name.clone()
             } else {
                 format!("{rel}/{name}")
             };
+            if decide_ignored(&child_rel, true, layers) {
+                continue;
+            }
+            let path = dir.join(&name);
             if path.join(".git").try_exists()? {
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
                 found.push((canonical, child_rel));
             } else {
-                stack.push((path, child_rel));
+                walk(&path, &child_rel, depth + 1, layers, found, stamps, track_stamps)?;
             }
         }
+        layers.truncate(layer_count);
+        Ok(())
     }
+
+    walk(&root, "", 0, &mut layers, &mut found, &mut stamps, &mut track_stamps)?;
     found.sort_by(|a, b| a.1.cmp(&b.1));
+
+    if track_stamps
+        && let Ok(mut cache) = nested_repos_cache().lock()
+    {
+        if !cache.contains_key(&root)
+            && cache.len() >= MAX_NESTED_REPO_CACHE_ROOTS
+            && let Some(lru) = cache
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&lru);
+        }
+        let now = std::time::Instant::now();
+        cache.insert(
+            root,
+            CachedNestedRepos {
+                repos: found.clone(),
+                stamps,
+                built_at: now,
+                last_used: now,
+            },
+        );
+    }
+
     Ok(found)
 }
 
@@ -167,34 +319,66 @@ fn working_tree_tree_sha(root: &Path) -> Result<String> {
     with_working_tree_index(root, |index_path| write_index_tree(root, index_path))
 }
 
+fn copy_real_index_to(root: &Path, dest: &Path) -> bool {
+    let real_index = match fast_refs::discover_layout(root) {
+        fast_refs::FastLookup::Value(Some(layout)) => layout.git_dir.join("index"),
+        _ => {
+            let Ok(path) = run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]) else {
+                return false;
+            };
+            PathBuf::from(path)
+        }
+    };
+    fs::copy(&real_index, dest).is_ok()
+}
+
 /// Capture the working tree into a throwaway index and run `action` against it.
 /// The real Git index, HEAD, and branch history are never modified.
+/// Seeds the throwaway index from the repository's real index when present so Git reuses its
+/// stat cache and avoids re-hashing unchanged tracked files.
 fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let unique = uuid::Uuid::new_v4();
     let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
     let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
     let outcome = (|| -> Result<T> {
-        let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-        let init_args: &[&str] = if has_head {
-            &["read-tree", "HEAD"]
+        let seeded_from_real = copy_real_index_to(root, &index_path);
+        let staged_ok = if seeded_from_real {
+            run_with_index(root, &index_path, &["-c", "core.splitIndex=false", "add", "-A"])
+                .map(|o| o.status.success())
+                .unwrap_or(false)
         } else {
-            &["read-tree", "--empty"]
+            false
         };
-        let init = run_with_index(root, &index_path, init_args)?;
-        if !init.status.success() {
-            bail!(
-                "git {} failed: {}",
-                init_args.join(" "),
-                String::from_utf8_lossy(&init.stderr).trim()
-            );
-        }
+        if !staged_ok {
+            let _ = fs::remove_file(&index_path);
+            let _ = fs::remove_file(&lock_path);
+            let has_head = match fast_refs::read_current_head(root) {
+                fast_refs::FastLookup::Value(head) => head.is_some(),
+                fast_refs::FastLookup::Fallback => {
+                    git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+                }
+            };
+            let init_args: &[&str] = if has_head {
+                &["read-tree", "HEAD"]
+            } else {
+                &["read-tree", "--empty"]
+            };
+            let init = run_with_index(root, &index_path, init_args)?;
+            if !init.status.success() {
+                bail!(
+                    "git {} failed: {}",
+                    init_args.join(" "),
+                    String::from_utf8_lossy(&init.stderr).trim()
+                );
+            }
 
-        let staged = run_with_index(root, &index_path, &["add", "-A"])?;
-        if !staged.status.success() {
-            bail!(
-                "git add -A failed: {}",
-                String::from_utf8_lossy(&staged.stderr).trim()
-            );
+            let staged = run_with_index(root, &index_path, &["add", "-A"])?;
+            if !staged.status.success() {
+                bail!(
+                    "git add -A failed: {}",
+                    String::from_utf8_lossy(&staged.stderr).trim()
+                );
+            }
         }
 
         action(&index_path)
@@ -318,6 +502,43 @@ pub fn capture_checkpoint(
     Ok((git_ref, snapshots[0].1.clone()))
 }
 
+fn batch_check_objects(repo: &Path, specs: &[String]) -> Vec<bool> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let mut stdin_buf = String::new();
+    for spec in specs {
+        stdin_buf.push_str(spec);
+        stdin_buf.push('\n');
+    }
+    let mut command = git_base_command(repo);
+    command
+        .args(["cat-file", "--batch-check=%(objecttype)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return vec![false; specs.len()];
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_buf.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return vec![false; specs.len()];
+    };
+    if !output.status.success() {
+        return vec![false; specs.len()];
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results: Vec<bool> = stdout
+        .lines()
+        .take(specs.len())
+        .map(|line| !line.is_empty() && !line.ends_with(" missing"))
+        .collect();
+    results.resize(specs.len(), false);
+    results
+}
+
 /// Whether each workspace-relative path exists in checkpoint `git_ref` and each commit
 /// exists in one of the checkpointed repositories, in request order. A path inside a
 /// nested repository is looked up in that repository's checkpoint.
@@ -332,37 +553,75 @@ pub fn inspect_checkpoint_evidence(
     let root = fs::canonicalize(root_path.as_ref())
         .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
     let repos = checkpoint_repositories(&root)?;
-    let found_paths = paths
+    let has_ref: Vec<bool> = repos
         .iter()
-        .map(|path| {
-            let path = path.trim_start_matches("./").trim_end_matches('/');
-            let owner = repos
-                .iter()
-                .filter_map(|(repo, label)| {
-                    let rel = if label == "." {
-                        Some(path)
-                    } else {
-                        path.strip_prefix(label.as_str()).and_then(|rest| rest.strip_prefix('/'))
-                    }?;
-                    Some((label.len(), repo, rel))
-                })
-                .max_by_key(|(len, ..)| *len);
-            owner.is_some_and(|(_, repo, rel)| {
-                !rel.is_empty()
-                    && checkpoint_ref_exists(repo, git_ref)
-                    && git_succeeds(repo, &["cat-file", "-e", &format!("{git_ref}:{rel}")])
+        .map(|(repo, _)| checkpoint_ref_exists(repo, git_ref))
+        .collect();
+
+    // Assign each requested path to its owning repo once, then run a single
+    // `git cat-file --batch-check` per repository covering all paths and commits.
+    let mut path_queries: Vec<Vec<(usize, String)>> = vec![Vec::new(); repos.len()];
+    for (idx, path) in paths.iter().enumerate() {
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        let owner = repos
+            .iter()
+            .enumerate()
+            .filter_map(|(repo_idx, (_, label))| {
+                let rel = if label == "." {
+                    Some(path)
+                } else {
+                    path.strip_prefix(label.as_str()).and_then(|rest| rest.strip_prefix('/'))
+                }?;
+                Some((label.len(), repo_idx, rel))
             })
-        })
-        .collect();
-    let found_commits = commits
+            .max_by_key(|(len, ..)| *len);
+        if let Some((_, repo_idx, rel)) = owner
+            && !rel.is_empty()
+            && !rel.contains('\n')
+            && has_ref[repo_idx]
+        {
+            path_queries[repo_idx].push((idx, format!("{git_ref}:{rel}")));
+        }
+    }
+
+    let valid_commits: Vec<(usize, String)> = commits
         .iter()
-        .map(|sha| {
-            !sha.starts_with('-')
-                && repos.iter().any(|(repo, _)| {
-                    git_succeeds(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
-                })
-        })
+        .enumerate()
+        .filter(|(_, sha)| !sha.starts_with('-') && !sha.contains('\n') && !sha.is_empty())
+        .map(|(idx, sha)| (idx, format!("{sha}^{{commit}}")))
         .collect();
+
+    let mut found_paths = vec![false; paths.len()];
+    let mut found_commits = vec![false; commits.len()];
+
+    for (repo_idx, (repo, _)) in repos.iter().enumerate() {
+        let mut specs = Vec::with_capacity(path_queries[repo_idx].len() + valid_commits.len());
+        let p_len = path_queries[repo_idx].len();
+        for (_, spec) in &path_queries[repo_idx] {
+            specs.push(spec.clone());
+        }
+        for (c_idx, spec) in &valid_commits {
+            if !found_commits[*c_idx] {
+                specs.push(spec.clone());
+            }
+        }
+        let batch = batch_check_objects(repo, &specs);
+        for (slot, &(p_idx, _)) in path_queries[repo_idx].iter().enumerate() {
+            if batch[slot] {
+                found_paths[p_idx] = true;
+            }
+        }
+        let mut cursor = p_len;
+        for (c_idx, _) in &valid_commits {
+            if !found_commits[*c_idx] {
+                if batch.get(cursor).copied().unwrap_or(false) {
+                    found_commits[*c_idx] = true;
+                }
+                cursor += 1;
+            }
+        }
+    }
+
     Ok((found_paths, found_commits))
 }
 
@@ -714,8 +973,8 @@ pub fn diff_checkpoint_refs_with_excludes(
             }
         }
         let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let out = run_git_output(&root, &args)?;
-        if !out.status.success() {
+        let out = run_git_bounded_with_index_path(&root, &args, MAX_DIFF_PATCH_BYTES, None)?;
+        if !out.truncated && !out.status.success() {
             bail!(
                 "git {} failed: {}",
                 args.join(" "),
@@ -738,8 +997,13 @@ pub fn diff_checkpoint_refs_with_excludes(
                 }
             }
             let args: Vec<&str> = cached_args.iter().map(String::as_str).collect();
-            let out = run_with_index(&root, index_path, &args)?;
-            if !out.status.success() {
+            let out = run_git_bounded_with_index_path(
+                &root,
+                &args,
+                MAX_DIFF_PATCH_BYTES,
+                Some(index_path),
+            )?;
+            if !out.truncated && !out.status.success() {
                 bail!(
                     "git {} failed: {}",
                     args.join(" "),
@@ -751,7 +1015,7 @@ pub fn diff_checkpoint_refs_with_excludes(
     };
 
     let mut raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    if raw.len() > MAX_DIFF_PATCH_BYTES {
+    if output.truncated || raw.len() > MAX_DIFF_PATCH_BYTES {
         let budget = MAX_DIFF_PATCH_BYTES.saturating_sub(CHECKPOINT_DIFF_TRUNCATED_MARKER.len());
         let mut cut = budget.min(raw.len());
         while cut > 0 && !raw.is_char_boundary(cut) {
@@ -1387,4 +1651,87 @@ fn restore_tree(root: &Path, tree_sha: &str, cleanup: &[PathBuf]) -> Result<()> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn nested_repo_discovery_respects_gitignore_and_refreshes_on_change() {
+        let root =
+            std::env::temp_dir().join(format!("cgear-nested-discover-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("ignored_dir/sub")).unwrap();
+        fs::create_dir_all(root.join("active")).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
+        git_ok(&root.join("ignored_dir/sub"), &["init", "-b", "main"]);
+        git_ok(&root.join("active"), &["init", "-b", "main"]);
+
+        let found = discover_nested_git_repositories(&root).unwrap();
+        let rels: Vec<_> = found.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(rels, vec!["active"]);
+
+        // Adding another non-ignored nested repo must be observed immediately (stat invalidates cache).
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::create_dir_all(root.join("second")).unwrap();
+        git_ok(&root.join("second"), &["init", "-b", "main"]);
+        let found2 = discover_nested_git_repositories(&root).unwrap();
+        let rels2: Vec<_> = found2.iter().map(|(_, r)| r.as_str()).collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rels2, vec!["active", "second"]);
+    }
+
+    #[test]
+    fn batched_checkpoint_evidence_matches_expected_paths_and_commits() {
+        let root =
+            std::env::temp_dir().join(format!("cgear-batch-evidence-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("src/a.txt"), "a\n").unwrap();
+        fs::write(root.join("src/b.txt"), "b\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        let head = git_ok(&root, &["rev-parse", "HEAD"]);
+
+        let thread_id = ThreadId::new("t-evidence");
+        let run_id = RunId::new("r-1");
+        let (git_ref, _) = capture_checkpoint(&root, &thread_id, &run_id).unwrap();
+
+        let paths = vec![
+            "src/a.txt".to_owned(),
+            "src/missing.txt".to_owned(),
+            "./src/b.txt/".to_owned(),
+            "-badflag".to_owned(),
+        ];
+        let commits = vec![
+            head,
+            "0000000000000000000000000000000000000000".to_owned(),
+            "-bad".to_owned(),
+        ];
+        let (found_paths, found_commits) =
+            inspect_checkpoint_evidence(&root, &git_ref, &paths, &commits).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found_paths, vec![true, false, true, false]);
+        assert_eq!(found_commits, vec![true, false, false]);
+    }
 }
