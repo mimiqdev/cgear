@@ -397,4 +397,38 @@ describe("Sidebar shell snapshot hydration", () => {
       app.dispose();
     }
   });
+
+  test("archiving a regular thread shows an Undo toast that restores it", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:thread-thread-normal-1");
+      await app.hover("id:thread-thread-normal-1");
+      await app.waitFor("id:archive-thread-thread-normal-1");
+      await app.press("id:archive-thread-thread-normal-1");
+
+      await app.waitUntil(() => {
+        const raw = app.texts("id:dispatched-commands")[0] ?? "[]";
+        const cmds = JSON.parse(raw) as Array<Record<string, unknown>>;
+        return cmds.some((c) => c.type === "threadArchive" && c.threadId === "thread-normal-1");
+      });
+
+      await app.waitUntil(() =>
+        app.texts().some((text) => text.includes("Archived") && text.includes("Normal thread")),
+      );
+      await app.waitFor("Undo");
+      await app.press("Undo");
+
+      await app.waitUntil(() => {
+        const raw = app.texts("id:dispatched-commands")[0] ?? "[]";
+        const cmds = JSON.parse(raw) as Array<Record<string, unknown>>;
+        return cmds.some((c) => c.type === "threadUnarchive" && c.threadId === "thread-normal-1");
+      });
+    } finally {
+      app.dispose();
+    }
+  });
 });

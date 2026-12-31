@@ -34,6 +34,8 @@ import type { SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { copyTextWithResult, writeTextToClipboard } from "./clipboard";
 import { resolveChevronRotateDeg } from "./iconMotion";
 import { HoverBaseButton, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
+import { SwipeActionRow } from "./SwipeActionRow";
+import { showThreadArchivedUndoToast } from "./threadArchiveToast";
 import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
 import {
   describeError,
@@ -172,6 +174,8 @@ export interface SidebarSelectionContext {
   readonly activePage?: Accessor<WorkspacePage>;
   readonly vimActive?: Accessor<boolean>;
   readonly vimCursorKey?: Accessor<string | null>;
+  readonly openSwipeRowKey?: Accessor<string | null>;
+  readonly onOpenSwipeRowKeyChange?: (key: string | null) => void;
   readonly onThreadPress: (
     entry: SidebarVisibleThreadEntry,
     event?: PressEvent | { modifiers?: PressModifiersLike },
@@ -771,6 +775,16 @@ export function ThreadRow(props: ThreadRowProps) {
   );
   const isAnchor = computed(() => props.selection.selectionState().anchorKey === threadKey());
   const rowBusy = computed(() => busy() || props.selection.bulkBusy());
+  const canOperate = computed(() => {
+    const envId = props.environmentId();
+    const entry = props.registry
+      .allEnvironmentEntries()
+      .find((item) => item.environmentId === envId);
+    if (entry === undefined) return false;
+    if (entry.store.connectionState() !== "connected") return false;
+    const scopes = entry.store.sessionScopes();
+    return scopes.length === 0 || scopes.includes("orchestration:operate");
+  });
   const isSnoozed = computed(() => !isTopicLead() && props.snooze.isKeySnoozed(threadKey()));
   const snoozeRecord = computed(() => props.snooze.recordForKey(threadKey()));
   const snoozeLabel = computed(() => {
@@ -1037,6 +1051,7 @@ export function ThreadRow(props: ThreadRowProps) {
         return;
       }
       const isArchived = thread().archivedAt !== null;
+      const title = thread().title;
       if (isArchived) {
         await dispatchChecked(props.registry, envId, {
           type: "threadUnarchive",
@@ -1046,6 +1061,12 @@ export function ThreadRow(props: ThreadRowProps) {
         await dispatchChecked(props.registry, envId, {
           type: "threadArchive",
           threadId: id,
+        });
+        showThreadArchivedUndoToast({
+          registry: props.registry,
+          environmentId: envId,
+          threadId: id,
+          title,
         });
       }
     } catch (error) {
@@ -1125,8 +1146,7 @@ export function ThreadRow(props: ThreadRowProps) {
     });
   };
 
-  return (
-    <View class="gap-0.5">
+  const RowBody = () => (
       <View
         class="relative rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
@@ -1791,6 +1811,37 @@ export function ThreadRow(props: ThreadRowProps) {
           </If>
         </View>
       </View>
+  );
+
+  return (
+    <View class="gap-0.5">
+      <If when={isTopicLead()}>
+        <RowBody />
+      </If>
+      <If when={!isTopicLead()}>
+        <SwipeActionRow
+          rowId={threadKey}
+          openRowId={props.selection.openSwipeRowKey}
+          onOpenRowIdChange={props.selection.onOpenSwipeRowKeyChange}
+          label={() => (archived() ? "Restore" : "Archive")}
+          icon={() => (archived() ? "rotateCcw" : "archive")}
+          tone={() => (archived() ? "restore" : "archive")}
+          disabled={() => !canOperate() || inSelectionMode() || rowBusy()}
+          actionTestID={() =>
+            archived()
+              ? `swipe-restore-thread-${thread().id}`
+              : `swipe-archive-thread-${thread().id}`
+          }
+          actionAccessibilityLabel={() =>
+            archived()
+              ? `Restore thread ${thread().title}`
+              : `Archive thread ${thread().title}`
+          }
+          onAction={() => void toggleArchive()}
+        >
+          <RowBody />
+        </SwipeActionRow>
+      </If>
       <UiErrorBanner message={rowError()} />
     </View>
   );
