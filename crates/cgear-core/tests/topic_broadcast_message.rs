@@ -691,3 +691,275 @@ async fn topic_broadcast_preserves_auto_turn_budget_when_queued_lead_run_is_prom
     }
     assert_eq!(read_auto_turns_used(&orch, &topic_id), 0);
 }
+
+fn read_broadcast_lead_marker_exists(orch: &Orchestrator, run_id: &RunId) -> bool {
+    let key = format!("topic_broadcast_lead_run:{run_id}");
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .query_row(
+            "SELECT 1 FROM environment_meta WHERE key = ?1",
+            [key.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .is_some()
+}
+
+fn insert_checkpoint_recovery(orch: &Orchestrator, thread_id: &ThreadId, target_run_id: &str) {
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .execute(
+            "INSERT OR REPLACE INTO checkpoint_recovery(thread_id, run_id, files_pending) VALUES (?1, ?2, 0)",
+            rusqlite::params![thread_id.as_str(), target_run_id],
+        )
+        .expect("insert checkpoint_recovery");
+}
+
+fn clear_checkpoint_recovery(orch: &Orchestrator, thread_id: &ThreadId) {
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .execute(
+            "DELETE FROM checkpoint_recovery WHERE thread_id = ?1",
+            [thread_id.as_str()],
+        )
+        .expect("delete checkpoint_recovery");
+}
+
+#[tokio::test]
+async fn topic_broadcast_rejects_atomically_when_lead_or_eligible_worker_has_incomplete_checkpoint_recovery() {
+    let dir = TestTempDir::new();
+    let orch = new_orchestrator(dir.path());
+    let (topic_id, lead_tid, w_idle, w_busy, w_blind, _w_archived, _w_side) =
+        setup_topic_with_workers(&orch, dir.path(), 5).await;
+
+    // Lead has incomplete checkpoint recovery -> rejected atomically without charging budget or creating runs.
+    let (lead_run_id, lead_runs_before) = {
+        let db = orch.db().lock().unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &lead_tid).unwrap();
+        (runs[0].id.to_string(), runs.len())
+    };
+    let (idle_run_id, idle_runs_before) = {
+        let db = orch.db().lock().unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &w_idle).unwrap();
+        (runs[0].id.to_string(), runs.len())
+    };
+    let busy_runs_before = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_runs(db.connection(), &w_busy).unwrap().len()
+    };
+    let blind_run_id = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_runs(db.connection(), &w_blind).unwrap()[0]
+            .id
+            .to_string()
+    };
+    insert_checkpoint_recovery(&orch, &lead_tid, &lead_run_id);
+    let lead_reject = orch
+        .dispatch(OrchestrationCommand::TopicBroadcastMessage {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            run_id: RunId::generate(),
+            text: "Blocked by lead recovery".to_owned(),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(lead_reject.status, CommandReceiptStatus::Rejected);
+    assert_eq!(
+        lead_reject.error.as_deref(),
+        Some(
+            format!(
+                "Checkpoint restoration incomplete. Retry checkpoint {lead_run_id} before continuing."
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 0);
+    {
+        let db = orch.db().lock().unwrap();
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &lead_tid).unwrap().len(), lead_runs_before);
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &w_idle).unwrap().len(), idle_runs_before);
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &w_busy).unwrap().len(), busy_runs_before);
+    }
+    clear_checkpoint_recovery(&orch, &lead_tid);
+
+    // Eligible worker has incomplete checkpoint recovery -> rejected atomically without charging budget or creating runs.
+    insert_checkpoint_recovery(&orch, &w_idle, &idle_run_id);
+    let worker_reject = orch
+        .dispatch(OrchestrationCommand::TopicBroadcastMessage {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            run_id: RunId::generate(),
+            text: "Blocked by worker recovery".to_owned(),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker_reject.status, CommandReceiptStatus::Rejected);
+    assert_eq!(
+        worker_reject.error.as_deref(),
+        Some(
+            format!(
+                "Checkpoint restoration incomplete. Retry checkpoint {idle_run_id} before continuing."
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 0);
+    {
+        let db = orch.db().lock().unwrap();
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &lead_tid).unwrap().len(), lead_runs_before);
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &w_idle).unwrap().len(), idle_runs_before);
+        assert_eq!(ProjectionStore::list_runs(db.connection(), &w_busy).unwrap().len(), busy_runs_before);
+    }
+    clear_checkpoint_recovery(&orch, &w_idle);
+
+    // Ineligible blind worker with incomplete checkpoint recovery MUST NOT block broadcast.
+    insert_checkpoint_recovery(&orch, &w_blind, &blind_run_id);
+    let accepted = orch
+        .dispatch(OrchestrationCommand::TopicBroadcastMessage {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            run_id: RunId::generate(),
+            text: "Blind recovery does not block".to_owned(),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted.status, CommandReceiptStatus::Accepted);
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 2);
+}
+
+#[tokio::test]
+async fn topic_broadcast_lead_marker_is_consumed_on_queue_resume_and_run_start_queued() {
+    let dir = TestTempDir::new();
+    let orch = new_orchestrator(dir.path());
+    let (topic_id, lead_tid, _w_idle, _w_busy, _w_blind, _w_archived, _w_side) =
+        setup_topic_with_workers(&orch, dir.path(), 10).await;
+
+    // Case 1: QueueResume promotes a queued broadcast Lead run -> consumes marker & preserves budget.
+    let active_1 = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+            run_id: active_1.clone(),
+            text: "Active 1".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET queue_held = 1 WHERE id = ?1",
+                [lead_tid.as_str()],
+            )
+            .expect("hold queue");
+    }
+    let bc_resume_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicBroadcastMessage {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            run_id: bc_resume_run.clone(),
+            text: "Broadcast for QueueResume".to_owned(),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert!(read_broadcast_lead_marker_exists(&orch, &bc_resume_run));
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 2);
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_tid.clone(),
+        run_id: active_1,
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::QueueResume {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert!(!read_broadcast_lead_marker_exists(&orch, &bc_resume_run));
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 2);
+
+    // Case 2: RunStartQueued promotes a queued broadcast Lead run -> consumes marker & preserves budget.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET queue_held = 1 WHERE id = ?1",
+                [lead_tid.as_str()],
+            )
+            .expect("hold queue");
+    }
+    let bc_start_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicBroadcastMessage {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            run_id: bc_start_run.clone(),
+            text: "Broadcast for RunStartQueued".to_owned(),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert!(read_broadcast_lead_marker_exists(&orch, &bc_start_run));
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 4);
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_tid.clone(),
+        run_id: bc_resume_run,
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::RunStartQueued {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+            run_id: bc_start_run.clone(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert!(!read_broadcast_lead_marker_exists(&orch, &bc_start_run));
+    assert_eq!(read_auto_turns_used(&orch, &topic_id), 4);
+}

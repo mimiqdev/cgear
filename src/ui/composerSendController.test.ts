@@ -262,7 +262,7 @@ describe("createComposerSendController", () => {
     expect(steerCase.dispatched[0]?.targetRunId).toBe("run-worker-active");
     expect(steerCase.optimisticAdded.length).toBe(0);
 
-    // Steering a busy worker with attachments surfaces an error instead of silently queueing.
+    // Steering a busy worker with text + attachments surfaces an error instead of silently queueing.
     steerCase.draft.set("see file");
     steerCase.attachments.set([{ id: "att-1", name: "x.txt", mimeType: "text/plain" }]);
     steerCase.attachmentStatuses.set({ "att-1": { status: "ready", source: "uploaded" } });
@@ -271,6 +271,24 @@ describe("createComposerSendController", () => {
       "Steering only sends text. Queue the message to include attachments.",
     );
     expect(steerCase.dispatched.length).toBe(1);
+
+    // Attachment-only submission on a busy steer-capable worker resolves to queue
+    // consistently for both Enter and the toolbar button.
+    steerCase.error.set(null);
+    steerCase.draft.set("");
+    expect(steerCase.ctrl.hasContent()).toBe(true);
+    expect(steerCase.ctrl.canSend()).toBe(true);
+    expect(steerCase.ctrl.resolveSubmitAction()).toBe("queue");
+    expect(steerCase.ctrl.sendHint().primaryLabel).toBe("Queue for @backend (Enter)");
+    steerCase.ctrl.submitFromKeyboard();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(steerCase.dispatched.length).toBe(2);
+    expect(steerCase.dispatched[1]?.type).toBe("runSendMessage");
+    expect(steerCase.dispatched[1]?.threadId).toBe(workerId);
+    expect(steerCase.dispatched[1]?.queueIfRunning).toBe(true);
+    expect(steerCase.dispatched[1]?.attachments).toEqual([
+      { id: "att-1", name: "x.txt", mimeType: "text/plain" },
+    ]);
 
     // Worker provider does NOT support steering even though Lead does -> falls back to queue.
     const queueCase = setup({

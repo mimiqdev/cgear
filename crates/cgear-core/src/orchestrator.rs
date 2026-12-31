@@ -5269,6 +5269,7 @@ impl Orchestrator {
                             candidate.queue_order = None;
                             candidate.error = Some(block_reason);
                             candidate.completed_at = Some(completed_at.clone());
+                            let _ = take_topic_broadcast_lead_run(tx, &cancelled_run_id)?;
                             ProjectionStore::upsert_run(tx, &candidate)?;
                             events.push(thread_event(
                                 &thread_id,
@@ -5334,13 +5335,13 @@ impl Orchestrator {
 
                     // Promote next queued run if any, otherwise a goal continuation.
                     if let Some(mut next_run) = promotable_next {
-                        if next_run.created_by == Actor::User
-                            && let Some(ref topic) = topic_for_settled
-                            && thread.id == topic.lead_thread_id
-                            && !take_topic_broadcast_lead_run(tx, &next_run.id)?
-                        {
-                            set_topic_auto_turns_used(tx, &topic.id, 0, &completed_at)?;
-                        }
+                        consume_topic_broadcast_lead_run_on_promote(
+                            tx,
+                            &thread_id,
+                            &next_run,
+                            topic_for_settled.as_ref(),
+                            &completed_at,
+                        )?;
                         let effective_selection = queued_run_model_selection(&thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
@@ -7556,13 +7557,13 @@ fn build_command(
     if let ExpectedAggregate::Exact { kind: AggregateKind::Thread, id } =
         CommandReceiptExpectation::from_command(&command).aggregate
         && !matches!(&command, OrchestrationCommand::ThreadDelete { .. })
-        && let Some((target, _)) = checkpoint_recovery(tx, &ThreadId::new(id.clone()))?
+        && let Some(error) = checkpoint_recovery_error(tx, &ThreadId::new(id.clone()))?
     {
         return Ok(CommandDecision::Reject {
             aggregate_kind: AggregateKind::Thread,
             aggregate_id: id,
             command_type,
-            error: format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing."),
+            error,
         });
     }
 
@@ -10346,6 +10347,7 @@ fn build_command(
                 }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                promote_queued_run_topic_budget(tx, &thread_id, &next_run, &now)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
                 next_run.model_selection = effective_selection.clone();
                 next_run.queue_order = None;
@@ -10501,6 +10503,7 @@ fn build_command(
             }
             let effective_mode =
                 effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
             queued_run.provider_instance_id = effective_selection.instance_id.clone();
             queued_run.model_selection = effective_selection.clone();
             queued_run.queue_order = None;
@@ -10813,6 +10816,7 @@ fn build_command(
                 queued_run.status = RunStatus::Cancelled;
                 queued_run.completed_at = Some(now.clone());
                 queued_run.queue_order = None;
+                let _ = take_topic_broadcast_lead_run(tx, &queued_run.id)?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run: queued_run },
@@ -10870,6 +10874,7 @@ fn build_command(
                 }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+                promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
                 queued_run.queue_order = None;
                 queued_run.runtime_mode = effective_mode;
                 thread.status = ThreadStatus::Running;
@@ -13171,10 +13176,14 @@ fn build_command(
                                     &now,
                                     &mut commit.events,
                                 )?;
-                            } else if next_run.created_by == Actor::User
-                                && !take_topic_broadcast_lead_run(tx, &next_run.id)?
-                            {
-                                set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
+                            } else if next_run.created_by == Actor::User {
+                                consume_topic_broadcast_lead_run_on_promote(
+                                    tx,
+                                    &cand_tid,
+                                    &next_run,
+                                    Some(topic),
+                                    &now,
+                                )?;
                             }
                         }
                         topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
@@ -14446,6 +14455,9 @@ fn plan_topic_broadcast_message(
     if let Some(err) = check_handoff_mutation_lock(&lead) {
         return Ok(reject_topic(err));
     }
+    if let Some(err) = checkpoint_recovery_error(tx, &lead.id)? {
+        return Ok(reject_topic(err));
+    }
     if ProjectionStore::get_run(tx, &lead_run_id)?.is_some() {
         return Ok(reject_topic(format!("run {lead_run_id} already exists")));
     }
@@ -14491,6 +14503,9 @@ fn plan_topic_broadcast_message(
         )));
     }
     for worker in &workers {
+        if let Some(err) = checkpoint_recovery_error(tx, &worker.id)? {
+            return Ok(reject_topic(err));
+        }
         let has_active = worker.active_run_id.is_some()
             && matches!(
                 worker.status,
@@ -14683,6 +14698,38 @@ fn take_topic_broadcast_lead_run(tx: &Transaction<'_>, run_id: &RunId) -> Result
         [topic_broadcast_lead_run_key(run_id)],
     )?;
     Ok(deleted > 0)
+}
+
+fn consume_topic_broadcast_lead_run_on_promote(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    run: &RunRecord,
+    topic: Option<&TopicShell>,
+    now: &IsoDateTime,
+) -> Result<()> {
+    let was_broadcast = take_topic_broadcast_lead_run(tx, &run.id)?;
+    if run.created_by == Actor::User
+        && !was_broadcast
+        && let Some(topic) = topic
+        && *thread_id == topic.lead_thread_id
+    {
+        set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
+    }
+    Ok(())
+}
+
+fn promote_queued_run_topic_budget(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    run: &RunRecord,
+    now: &IsoDateTime,
+) -> Result<()> {
+    let topic = if run.created_by == Actor::User {
+        ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?
+    } else {
+        None
+    };
+    consume_topic_broadcast_lead_run_on_promote(tx, thread_id, run, topic.as_ref(), now)
 }
 
 fn read_topic_auto_turns_used(tx: &Transaction<'_>, topic_id: &TopicId) -> Result<u64> {
@@ -14989,11 +15036,7 @@ fn promote_pending_human_run(
     let Some(prompt) = latest_user_prompt_for_run(tx, &thread.id, &run.id)? else {
         return Ok(false);
     };
-    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)?
-        && !take_topic_broadcast_lead_run(tx, &run.id)?
-    {
-        set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
-    }
+    promote_queued_run_topic_budget(tx, &thread.id, &run, now)?;
     let selection = queued_run_model_selection(thread, &run);
     let mode = effective_queued_runtime_mode(tx, thread, &run, max_mode)?;
     run.provider_instance_id = selection.instance_id.clone();
@@ -15263,6 +15306,12 @@ fn checkpoint_recovery(conn: &Connection, thread: &ThreadId) -> Result<Option<(S
         "SELECT run_id,files_pending FROM checkpoint_recovery WHERE thread_id=?1",
         [thread.as_str()], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?)
+}
+
+fn checkpoint_recovery_error(conn: &Connection, thread: &ThreadId) -> Result<Option<String>> {
+    Ok(checkpoint_recovery(conn, thread)?.map(|(target, _)| {
+        format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing.")
+    }))
 }
 
 fn plan_checkpoint_rewind(

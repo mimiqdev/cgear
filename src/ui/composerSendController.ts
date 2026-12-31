@@ -372,10 +372,19 @@ export function createComposerSendController(
       canPromoteHead: canPromoteHeadQueued(),
     });
     const recipient = getTopicRecipient?.() ?? DEFAULT_TOPIC_RECIPIENT;
-    if (recipient.kind === "lead") return base;
+    if (recipient.kind === "lead") {
+      if (base.primaryAction === "steer" && resolveSubmitAction() === "queue") {
+        return {
+          ...base,
+          primaryAction: "queue" as const,
+          primaryLabel: "Queue message (Enter)",
+        };
+      }
+      return base;
+    }
     const workers = getTopicWorkers?.() ?? [];
     const placeholder = resolveTopicRecipientPlaceholder(recipient, workers);
-    const targetAction = targetRunning() ? targetRunningMode() : "send";
+    const targetAction = resolveSubmitAction();
     const primaryLabel = resolveTopicRecipientPrimaryLabel(recipient, workers, targetAction);
     if (placeholder === null && primaryLabel === null) return base;
     return {

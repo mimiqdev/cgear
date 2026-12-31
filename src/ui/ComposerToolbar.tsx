@@ -11,10 +11,6 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import {
-  deserializeDraftToComposerDoc,
-  hasComposerDocContent,
-} from "./composerRichEditor";
 import type { ComposerAttachmentsController } from "./composerAttachmentsController";
 import type { ComposerQueueController } from "./composerQueueController";
 import type { ComposerSendController } from "./composerSendController";
@@ -50,13 +46,9 @@ export interface ComposerToolbarProps {
 }
 
 export function ComposerToolbar(props: ComposerToolbarProps) {
-  const steerSubmitDisabled = () =>
-    props.send.busyAction() !== null ||
-    props.attachments.pendingImages() > 0 ||
-    props.send.promptLengthValidation().level === "error" ||
-    (props.send.targetRunningMode() === "steer"
-      ? !hasComposerDocContent(deserializeDraftToComposerDoc(props.draft))
-      : !props.send.hasContent());
+  const submitAction = () => props.send.resolveSubmitAction();
+  const isSteerAction = () => submitAction() === "steer";
+  const steerSubmitDisabled = () => !props.send.canSend();
 
   return (
     <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-2" testID="composer-toolbar">
@@ -194,11 +186,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                 disabled={steerSubmitDisabled()}
                 leading={
                   <UiIcon
-                    name={
-                      props.send.targetRunningMode() === "steer"
-                        ? "cornerUpRight"
-                        : "listPlus"
-                    }
+                    name={isSteerAction() ? "cornerUpRight" : "listPlus"}
                     class={
                       steerSubmitDisabled()
                         ? "size-3.5 shrink-0 tint-muted-foreground"
@@ -206,14 +194,10 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
                     }
                   />
                 }
-                label={props.send.targetRunningMode() === "steer" ? "Steer" : "Queue"}
+                label={isSteerAction() ? "Steer" : "Queue"}
                 accessibilityLabel={props.send.sendHint().primaryLabel}
-                onPress={() => void props.send.runAction(props.send.resolveSubmitAction())}
-                testID={
-                  props.send.targetRunningMode() === "steer"
-                    ? "composer-steer"
-                    : "composer-queue"
-                }
+                onPress={() => void props.send.runAction(submitAction())}
+                testID={isSteerAction() ? "composer-steer" : "composer-queue"}
                 class="px-2.5"
               />
             }
