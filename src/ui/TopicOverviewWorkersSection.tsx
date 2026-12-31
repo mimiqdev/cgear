@@ -16,6 +16,7 @@ import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_ITEM_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
+  SOFT_DANGER_BADGE_CLASS,
   UiButton,
 } from "./primitives";
 import {
@@ -117,7 +118,8 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
             </If>
             <If when={showStatus()}>
               <Badge
-                variant={needsYou() || status() === "failed" ? "destructive" : "default"}
+                variant={needsYou() || status() === "failed" ? "outline" : "default"}
+                class={needsYou() || status() === "failed" ? SOFT_DANGER_BADGE_CLASS : undefined}
                 label={needsYou() ? `Needs You (${attnCount()})` : status()}
               />
             </If>
@@ -196,7 +198,10 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
           <If when={showStatus}>
             <View testID={`topic-dag-node-badge-${node.threadId}`} class="shrink-0">
               <Badge
-                variant={node.needsYou || node.status === "failed" ? "destructive" : "default"}
+                variant={node.needsYou || node.status === "failed" ? "outline" : "default"}
+                class={
+                  node.needsYou || node.status === "failed" ? SOFT_DANGER_BADGE_CLASS : undefined
+                }
                 label={node.needsYou ? `Needs You (${node.attentionCount})` : node.status}
               />
             </View>

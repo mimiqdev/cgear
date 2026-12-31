@@ -51,7 +51,7 @@ import { cgearChamferStyle } from "./cgearTheme";
 import { HUD_MEDIUM_FONT_FAMILY } from "./fonts";
 import { type IconName, UiIcon, UiIconButton, HoverDropdownMenuTrigger, HoverView } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
-import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
+import { CompactSelect, SOFT_DANGER_BADGE_CLASS, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
 import type { TopicViewMode } from "../runtime/navigationHistory";
 import { isTopicLeadThread, resolveEffectiveProjectId, resolveTopicBoundProjectId } from "./topicUiLogic";
@@ -1847,9 +1847,9 @@ export function ChatHeader(props: ChatHeaderProps) {
 
             <If when={activeTopicAttentionCount() > 0}>
               <Badge
-                variant="destructive"
+                variant="outline"
                 label={`${activeTopicAttentionCount()} Needs You`}
-                class="shrink-0"
+                class={`shrink-0 ${SOFT_DANGER_BADGE_CLASS}`}
               />
             </If>
 

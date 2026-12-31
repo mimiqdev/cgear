@@ -395,10 +395,9 @@ export function pressureKindLabel(kind: HostPressureKind): string {
 
 export function pressureBadgeVariant(
   level: HostPressureLevel,
-): "secondary" | "outline" | "destructive" {
+): "secondary" | "outline" {
   switch (level) {
     case "severe":
-      return "destructive";
     case "elevated":
       return "outline";
     case "calm":
@@ -424,7 +423,7 @@ export function pressureBadgeToneClass(level: HostPressureLevel): string | undef
     case "calm":
       return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
     case "severe":
-      return undefined;
+      return "rounded-md border border-red-500/25 bg-red-500/12 text-red-700 dark:border-red-400/25 dark:bg-red-500/15 dark:text-red-300 font-medium tabular-nums";
   }
 }
 

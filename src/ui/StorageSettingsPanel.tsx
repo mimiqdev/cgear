@@ -27,7 +27,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
-import { UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
 import { describeError, formatHostPort, type Tone } from "./logic";
 import {
   ALL_MACHINES_SCOPE,
@@ -77,12 +77,11 @@ interface SummaryRecord {
   readonly error: string | null;
 }
 
-function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+function badgeVariantForTone(tone: Tone): "default" | "secondary" | "outline" {
   switch (tone) {
-    case "danger":
-      return "destructive";
     case "accent":
       return "default";
+    case "danger":
     case "success":
     case "warning":
     case "info":
@@ -94,6 +93,8 @@ function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive
 
 function badgeToneClass(tone: Tone): string | undefined {
   switch (tone) {
+    case "danger":
+      return SOFT_DANGER_BADGE_CLASS;
     case "success":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
     case "warning":
@@ -113,6 +114,7 @@ function formatTimestamp(iso: string | undefined): string {
 }
 
 function diskBadgeToneClass(tone: "normal" | "warning" | "critical"): string | undefined {
+  if (tone === "critical") return SOFT_DANGER_BADGE_CLASS;
   if (tone === "warning") {
     return "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300";
   }
@@ -155,16 +157,16 @@ function CleanupReportSection(props: {
                   : `${props.outcome.report.deletedCount} deleted`
             }
             variant={
-              props.outcome.status === "error"
-                ? "destructive"
-                : props.outcome.report?.dryRun
-                  ? "secondary"
-                  : "outline"
+              props.outcome.status === "ok" && props.outcome.report?.dryRun
+                ? "secondary"
+                : "outline"
             }
             class={
-              props.outcome.status === "ok" && props.outcome.report && !props.outcome.report.dryRun
-                ? badgeToneClass("success")
-                : undefined
+              props.outcome.status === "error"
+                ? SOFT_DANGER_BADGE_CLASS
+                : props.outcome.status === "ok" && props.outcome.report && !props.outcome.report.dryRun
+                  ? badgeToneClass("success")
+                  : undefined
             }
           />
         </View>
@@ -686,17 +688,13 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                     </Text>
                     <Badge
                       label={machine.connected ? (machine.status === "error" ? "Error" : "Connected") : "Offline"}
-                      variant={
-                        !machine.connected
-                          ? "secondary"
-                          : machine.status === "error"
-                            ? "destructive"
-                            : "outline"
-                      }
+                      variant={!machine.connected ? "secondary" : "outline"}
                       class={
-                        machine.connected && machine.status !== "error"
-                          ? badgeToneClass("success")
-                          : undefined
+                        !machine.connected
+                          ? undefined
+                          : machine.status === "error"
+                            ? SOFT_DANGER_BADGE_CLASS
+                            : badgeToneClass("success")
                       }
                     />
                   </View>
@@ -786,7 +784,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                   <CardTitle title={diskTitle()} />
                   <Badge
                     label={`${usedPercent().toFixed(1)}% used`}
-                    variant={usedTone() === "critical" ? "destructive" : "outline"}
+                    variant="outline"
                     class={diskBadgeToneClass(usedTone())}
                   />
                 </View>

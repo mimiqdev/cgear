@@ -7,6 +7,7 @@ import { Input } from "nsh/base";
 import { Badge, Tooltip, TooltipContent } from "nsh-shadcn";
 
 import { UiIcon, UiIconButton } from "./icons";
+import { SOFT_DANGER_BADGE_CLASS } from "./primitives";
 import { formatThreadFindCount } from "./threadFindLogic";
 
 export interface ThreadFindBarProps {
@@ -108,10 +109,14 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
         />
         <If when={countLabel() !== ""}>
           <Badge
-            variant={noResults() ? "destructive" : "secondary"}
+            variant={noResults() ? "outline" : "secondary"}
             testID="timeline-search-count"
             label={countLabel()}
-            class="shrink-0 rounded px-1.5 py-0 font-mono text-[10px] font-medium tabular-nums"
+            class={
+              noResults()
+                ? `shrink-0 rounded px-1.5 py-0 font-mono text-[10px] ${SOFT_DANGER_BADGE_CLASS}`
+                : "shrink-0 rounded px-1.5 py-0 font-mono text-[10px] font-medium tabular-nums"
+            }
           />
         </If>
         <If when={countLabel() === ""}>

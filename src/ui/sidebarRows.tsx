@@ -46,7 +46,7 @@ import {
   resolveThreadGroupIcon,
   type ThreadGroupDialogRequest,
 } from "./ThreadGroupDialog";
-import { UiErrorBanner, UiTooltip } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiErrorBanner, UiTooltip } from "./primitives";
 import {
   isPinnedThread,
   safeDomToken,
@@ -1312,7 +1312,11 @@ export function ThreadRow(props: ThreadRowProps) {
                     {(meta) => (
                       <>
                         <If when={meta().attentionCount > 0}>
-                          <Badge variant="destructive" label={`${meta().attentionCount}`} />
+                          <Badge
+                            variant="outline"
+                            class={SOFT_DANGER_BADGE_CLASS}
+                            label={`${meta().attentionCount}`}
+                          />
                         </If>
                         <If when={meta().isStale}>
                           <Badge variant="outline" label="Stale" />

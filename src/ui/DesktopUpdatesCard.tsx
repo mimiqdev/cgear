@@ -19,7 +19,7 @@ import type {
   DesktopUpdater,
 } from "../runtime/desktopUpdater";
 import { UiIcon } from "./icons";
-import { UiButton, UiSelect } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton, UiSelect } from "./primitives";
 import type { Tone } from "./logic";
 
 const UPDATE_CHANNEL_ITEMS: Array<{ value: DesktopUpdateChannel; title: string }> = [
@@ -58,12 +58,11 @@ export function updateStatusBadge(state: DesktopUpdateState): { label: string; t
   }
 }
 
-function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+function badgeVariantForTone(tone: Tone): "default" | "secondary" | "outline" {
   switch (tone) {
-    case "danger":
-      return "destructive";
     case "accent":
       return "default";
+    case "danger":
     case "success":
     case "warning":
     case "info":
@@ -75,6 +74,8 @@ function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive
 
 function badgeToneClass(tone: Tone): string | undefined {
   switch (tone) {
+    case "danger":
+      return SOFT_DANGER_BADGE_CLASS;
     case "success":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
     case "warning":

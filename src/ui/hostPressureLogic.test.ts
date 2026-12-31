@@ -190,7 +190,7 @@ describe("hostPressureLogic", () => {
 
     expect(pressureBadgeVariant("calm")).toBe("secondary");
     expect(pressureBadgeVariant("elevated")).toBe("outline");
-    expect(pressureBadgeVariant("severe")).toBe("destructive");
+    expect(pressureBadgeVariant("severe")).toBe("outline");
     expect(pressureBadgeLabel("calm")).toBe("Healthy");
     expect(pressureIndicatorTitle(makePressure({ level: "severe", kinds: ["disk", "memory"] }))).toBe(
       "Severe Disk & Memory pressure",

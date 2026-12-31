@@ -15,7 +15,7 @@ import {
   resummarizeAction,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
-import { UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
 
 export interface NeedsYouPageProps {
   registry: ClientRegistry;
@@ -121,10 +121,18 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
         }}
       >
         <View class="flex-row items-center gap-2 min-w-0">
-          <UiIcon name="bell" class="size-4 shrink-0 tint-destructive" />
+          <UiIcon
+            name="bell"
+            class={
+              visibleItems().length > 0
+                ? "size-4 shrink-0 tint-destructive"
+                : "size-4 shrink-0 tint-muted-foreground"
+            }
+          />
           <Text class="text-sm font-semibold text-foreground">Needs You</Text>
           <Badge
-            variant={visibleItems().length > 0 ? "destructive" : "secondary"}
+            variant={visibleItems().length > 0 ? "outline" : "secondary"}
+            class={visibleItems().length > 0 ? SOFT_DANGER_BADGE_CLASS : undefined}
             label={`${visibleItems().length}`}
           />
           <If when={props.topicFilter !== null && props.topicFilter !== undefined}>
@@ -206,7 +214,12 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                   <View class="flex-row items-center gap-1.5 min-w-0">
                     <Badge
                       variant={
-                        isHighAttentionKind(entry().item.requestKind) ? "destructive" : "secondary"
+                        isHighAttentionKind(entry().item.requestKind) ? "outline" : "secondary"
+                      }
+                      class={
+                        isHighAttentionKind(entry().item.requestKind)
+                          ? SOFT_DANGER_BADGE_CLASS
+                          : undefined
                       }
                       label={formatAttentionKindLabel(entry().item.requestKind)}
                     />

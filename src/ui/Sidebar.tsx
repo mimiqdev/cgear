@@ -86,6 +86,7 @@ import {
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_TRACK_CLASS,
+  SOFT_DANGER_BADGE_CLASS,
   UiButton,
   UiErrorBanner,
   UiField,
@@ -2936,13 +2937,28 @@ export function Sidebar(props: SidebarProps) {
             }}
           >
             <View class="flex-row items-center gap-1.5 min-w-0">
-              <UiIcon name="bell" class="size-3.5 shrink-0 tint-destructive" />
+              <UiIcon
+                name="bell"
+                class={
+                  props.registry.getAllPendingAttention().length > 0
+                    ? "size-3.5 shrink-0 tint-destructive"
+                    : "size-3.5 shrink-0 tint-muted-foreground"
+                }
+              />
               <Text class="truncate text-xs font-medium text-foreground">Needs You</Text>
             </View>
-            <Badge
-              variant="destructive"
-              label={`${props.registry.getAllPendingAttention().length}`}
-            />
+            <If
+              when={props.registry.getAllPendingAttention().length > 0}
+              else={
+                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">0</Text>
+              }
+            >
+              <Badge
+                variant="outline"
+                class={SOFT_DANGER_BADGE_CLASS}
+                label={`${props.registry.getAllPendingAttention().length}`}
+              />
+            </If>
           </HoverView>
         </View>
       </If>

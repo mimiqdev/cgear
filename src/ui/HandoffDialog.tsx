@@ -39,10 +39,10 @@ import {
   shortCommit,
 } from "./logic";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
 
 function statusBadgeStyle(tone: ReturnType<typeof handoffStatusMeta>["tone"]): {
-  variant: "default" | "secondary" | "destructive" | "outline";
+  variant: "default" | "secondary" | "outline";
   class?: string;
 } {
   if (tone === "success") {
@@ -52,7 +52,9 @@ function statusBadgeStyle(tone: ReturnType<typeof handoffStatusMeta>["tone"]): {
         "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
     };
   }
-  if (tone === "danger") return { variant: "destructive" };
+  if (tone === "danger") {
+    return { variant: "outline", class: SOFT_DANGER_BADGE_CLASS };
+  }
   if (tone === "warning") {
     return {
       variant: "outline",
