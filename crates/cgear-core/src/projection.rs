@@ -764,15 +764,7 @@ impl ProjectionStore {
                     .filter(|e| e.child_run_id.as_str() == current_run_id);
                 let rework = acceptance.rework.as_ref();
                 let stop_reason = rework.and_then(|r| r.stop_reason);
-                let is_escalated = stop_reason.is_some()
-                    && ((acceptance.state == cgear_contracts::DelegatedAcceptanceState::Blocked
-                        && acceptance.decision.is_none())
-                        || (acceptance.state
-                            == cgear_contracts::DelegatedAcceptanceState::ChangesRequested
-                            && acceptance
-                                .decision
-                                .as_ref()
-                                .is_some_and(|d| d.actor != cgear_contracts::DelegatedAcceptor::User)));
+                let is_escalated = crate::acceptance::is_escalated_to_user(&acceptance);
                 if !is_escalated {
                     if status != "completed"
                         || acceptance.state != cgear_contracts::DelegatedAcceptanceState::Pending

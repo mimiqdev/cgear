@@ -3025,8 +3025,12 @@ impl OrchestratorMcpService {
                         ))
                     })?;
                 inherited.rework_of_task_id = Some(prior_id.clone());
-                // Leave max_rework_attempts unset so the chain's cap is inherited unchanged.
+                // Leave max_rework_attempts unset so the chain's cap is inherited unchanged, and
+                // clear request quotes so `inherit_request_criteria` preserves the original bound
+                // provenance instead of rebinding against the current human turn.
                 inherited.max_rework_attempts = None;
+                inherited.from_request = Vec::new();
+                inherited.waive = None;
                 acceptance = Some(inherited);
             }
         }

@@ -76,9 +76,7 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
   const acceptor = acceptance.policy.acceptor;
   const rework = acceptance.rework;
   const escalatedToUser =
-    rework?.stopReason !== undefined &&
-    ((acceptance.state === "blocked" && acceptance.decision === undefined) ||
-      (acceptance.state === "changes_requested" && acceptance.decision?.actor !== "user"));
+    rework?.stopReason !== undefined && acceptance.decision?.actor !== "user";
 
   let headline: string;
   let tone: ResultTone;

@@ -500,15 +500,35 @@ fn apply_progress_entry(
         let drop_count = rework.history.len() - MAX_REWORK_HISTORY;
         rework.history.drain(0..drop_count);
     }
+    let has_user_decision = acceptance
+        .decision
+        .as_ref()
+        .is_some_and(|d| d.actor == DelegatedAcceptor::User);
     if unresolved && rework.stop_reason.is_none() {
         if rework.no_progress_streak >= NO_PROGRESS_STREAK_LIMIT {
             rework.stop_reason = Some(DelegatedReworkStopReason::NoProgress);
-            acceptance.state = DelegatedAcceptanceState::Blocked;
+            if !has_user_decision {
+                acceptance.state = DelegatedAcceptanceState::Blocked;
+            }
         } else if rework.rework_attempts_used >= rework.max_rework_attempts {
             rework.stop_reason = Some(DelegatedReworkStopReason::BudgetExhausted);
-            acceptance.state = DelegatedAcceptanceState::Blocked;
+            if !has_user_decision {
+                acceptance.state = DelegatedAcceptanceState::Blocked;
+            }
         }
     }
+}
+
+/// Whether a halted rework chain still awaits a user-authored escalation decision.
+pub fn is_escalated_to_user(acceptance: &DelegatedAcceptance) -> bool {
+    acceptance
+        .rework
+        .as_ref()
+        .is_some_and(|r| r.stop_reason.is_some())
+        && acceptance
+            .decision
+            .as_ref()
+            .is_none_or(|d| d.actor != DelegatedAcceptor::User)
 }
 
 /// Records progress from `task.acceptance.evidence` into the rework chain and halts

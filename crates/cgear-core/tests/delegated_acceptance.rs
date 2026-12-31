@@ -1254,3 +1254,80 @@ fn failure_fingerprint_normalizes_iso_timestamps_and_uuids() {
     assert_eq!(a, b);
     assert_ne!(a, c);
 }
+
+#[tokio::test]
+async fn lead_blocked_before_evidence_halt_still_escalates_to_user() {
+    let fx = Fixture::new().await;
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(0), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "final attempt").await;
+
+    // Lead records `blocked` while checkpoint verification is still pending (no stop_reason yet).
+    let lead_blocked = fx
+        .lead_decides(&t1, &r1, None, DelegatedAcceptanceState::Blocked)
+        .await;
+    assert_eq!(lead_blocked.status, CommandReceiptStatus::Accepted, "{:?}", lead_blocked.error);
+    let pre_halt = fx.task(&t1).acceptance.unwrap();
+    assert_eq!(pre_halt.state, DelegatedAcceptanceState::Blocked);
+    assert_eq!(pre_halt.decision.as_ref().unwrap().actor, DelegatedAcceptor::Lead);
+    assert_eq!(pre_halt.rework.as_ref().unwrap().stop_reason, None);
+    assert!(!cgear_core::acceptance::is_escalated_to_user(&pre_halt));
+    assert!(pending_acceptance_items(&fx).is_empty());
+
+    // Verification completes with missing artifacts at the rework cap -> chain halts.
+    fx.orch.record_delegated_evidence(&r1, checked("tree_halt", vec![false])).await.unwrap();
+    let halted = fx.task(&t1).acceptance.unwrap();
+    assert_eq!(halted.state, DelegatedAcceptanceState::Blocked);
+    assert_eq!(
+        halted.rework.as_ref().unwrap().stop_reason,
+        Some(DelegatedReworkStopReason::BudgetExhausted)
+    );
+    assert_eq!(halted.decision.as_ref().unwrap().actor, DelegatedAcceptor::Lead);
+    assert!(
+        cgear_core::acceptance::is_escalated_to_user(&halted),
+        "prior Lead decision must not suppress mandatory human escalation"
+    );
+
+    // Needs You surfaces the single actionable escalation item for the user.
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let meta = items[0].acceptance_decision.as_ref().unwrap();
+    assert_eq!(meta.task_id, t1);
+    assert_eq!(meta.stop_reason, Some(DelegatedReworkStopReason::BudgetExhausted));
+    assert!(!meta.can_accept);
+
+    // Further rework and Lead overrides are both rejected while escalated.
+    let rework_try = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            Some(c1),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&rework_try, "Rework budget exhausted");
+    let lead_try = fx
+        .lead_decides(&t1, &r1, Some("tree_halt"), DelegatedAcceptanceState::ChangesRequested)
+        .await;
+    rejected_with(&lead_try, "only the user");
+
+    // Once the user records their decision, escalation clears from Needs You.
+    let user_ok = fx
+        .decide(
+            &t1,
+            &r1,
+            Some("tree_halt"),
+            DelegatedAcceptanceState::Blocked,
+            DelegatedAcceptor::User,
+            None,
+        )
+        .await;
+    assert_eq!(user_ok.status, CommandReceiptStatus::Accepted, "{:?}", user_ok.error);
+    let resolved = fx.task(&t1).acceptance.unwrap();
+    assert!(!cgear_core::acceptance::is_escalated_to_user(&resolved));
+    assert_eq!(resolved.decision.as_ref().unwrap().actor, DelegatedAcceptor::User);
+    assert!(pending_acceptance_items(&fx).is_empty());
+}

@@ -285,5 +285,58 @@ describe("resultCardView", () => {
     expect(resolvedNoProgressView.reworkReason).toBe(
       "Stopped after 3 consecutive attempts with no progress.",
     );
+
+    const priorLeadBlockedView = resultCardView(
+      makeTask({
+        ...userPolicyWithEvidence("run_2", ["Required artifact `docs/report.md` missing."]),
+        policy: { acceptor: "lead", requiredArtifacts: ["docs/report.md"] },
+        state: "blocked",
+        decision: {
+          state: "blocked",
+          actor: "lead",
+          childRunId: "run_2",
+          note: "Lead marked blocked before evidence finished.",
+          decidedAt: "2026-12-28T00:01:02Z",
+        },
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 2,
+          noProgressStreak: 0,
+          stopReason: "budget_exhausted",
+        },
+      }),
+    )!;
+    expect(priorLeadBlockedView.headline).toBe("Rework limit reached — needs your decision");
+    expect(priorLeadBlockedView.tone).toBe("destructive");
+    expect(priorLeadBlockedView.userDecision).toEqual({ canAccept: false });
+    expect(priorLeadBlockedView.note).toBe("Lead marked blocked before evidence finished.");
+
+    const priorLeadChangesRequestedView = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "changes_requested",
+        decision: {
+          state: "changes_requested",
+          actor: "lead",
+          childRunId: "run_2",
+          note: "Lead asked for another pass at the cap.",
+          decidedAt: "2026-12-28T00:01:02Z",
+        },
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 2,
+          noProgressStreak: 2,
+          stopReason: "no_progress",
+        },
+      }),
+    )!;
+    expect(priorLeadChangesRequestedView.headline).toBe(
+      "No progress detected — needs your decision",
+    );
+    expect(priorLeadChangesRequestedView.userDecision).toEqual({ canAccept: false });
   });
 });
