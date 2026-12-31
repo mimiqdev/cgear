@@ -384,3 +384,85 @@ test("closeFile closes clean and error states immediately and guards unsaved dra
   expect(editor.hasEditorPane()).toBe(false);
   expect(editor.closeConfirmOpen()).toBe(false);
 });
+
+test("image viewport supports wheel zoom, pinch zoom, pan clamping, reset, and file-switch reset", async () => {
+  const { editor } = setup();
+  const mods = {
+    shift: false,
+    control: false,
+    alt: false,
+    meta: false,
+    platform: false,
+    altGraph: false,
+  };
+
+  await editor.openFile("assets/logo.png");
+  editor.imageViewportSize.set({ width: 648, height: 488 });
+  editor.imageNaturalSize.set({ width: 600, height: 400 });
+
+  expect(editor.imageZoom()).toBe(1);
+  expect(editor.imagePanX()).toBe(0);
+  expect(editor.imagePanY()).toBe(0);
+  expect(editor.imageZoomLabel()).toBe("100%");
+  expect(editor.imageCanResetViewport()).toBe(false);
+  expect(editor.imageFittedSize()).toEqual({ width: 600, height: 400 });
+
+  // Panning at 100% inside viewport margins enables reset even while zoom is 1.
+  editor.setImagePan(100, -100);
+  expect(editor.imagePanX()).toBe(24);
+  expect(editor.imagePanY()).toBe(-44);
+  expect(editor.imageCanResetViewport()).toBe(true);
+
+  editor.resetImageViewport();
+  expect(editor.imagePanX()).toBe(0);
+  expect(editor.imagePanY()).toBe(0);
+  expect(editor.imageCanResetViewport()).toBe(false);
+
+  // Wheel zoom in anchored right of center shifts pan left.
+  editor.applyImageWheelZoom({
+    position: { x: 524, y: 244 },
+    pagePosition: { x: 524, y: 244 },
+    delta: { x: 0, y: -120 },
+    deltaMode: "points",
+    modifiers: mods,
+  });
+  expect(editor.imageZoom()).toBeGreaterThan(1.3);
+  expect(editor.imagePanX()).toBeLessThan(0);
+  expect(editor.imageCanResetViewport()).toBe(true);
+
+  // Pinch zoom ignores phase="end" and scales on phase="move".
+  const beforePinch = editor.imageZoom();
+  editor.applyImagePinchZoom({
+    position: { x: 324, y: 244 },
+    pagePosition: { x: 324, y: 244 },
+    delta: 0.2,
+    phase: "end",
+    modifiers: mods,
+  });
+  expect(editor.imageZoom()).toBe(beforePinch);
+
+  editor.applyImagePinchZoom({
+    position: { x: 324, y: 244 },
+    pagePosition: { x: 324, y: 244 },
+    delta: 0.2,
+    phase: "move",
+    modifiers: mods,
+  });
+  expect(editor.imageZoom()).toBeCloseTo(beforePinch * 1.2, 5);
+
+  // Button zoom out below 100% works down to 25% and updates percentage label.
+  editor.resetImageViewport();
+  editor.applyImageZoom("out");
+  expect(editor.imageZoom()).toBe(0.67);
+  expect(editor.imageZoomLabel()).toBe("67%");
+  expect(editor.imageCanResetViewport()).toBe(true);
+
+  // Switching files resets zoom and pan back to defaults.
+  editor.setImagePan(80, 40);
+  await editor.openFile("assets/other.png");
+  expect(editor.imageZoom()).toBe(1);
+  expect(editor.imagePanX()).toBe(0);
+  expect(editor.imagePanY()).toBe(0);
+  expect(editor.imageDragging()).toBe(false);
+  expect(editor.imageCanResetViewport()).toBe(false);
+});

@@ -1,7 +1,7 @@
 // Non-source file previews for FilesTab (image/SVG, audio, video, PDF, binary card,
 // markdown preview and CSV/TSV table preview), backed by FilesEditorController.
 
-import { Image, Scroll, Text, untracked, View, WebView } from "nsh";
+import { Image, PanResponder, Scroll, Text, untracked, View, WebView } from "nsh";
 import { DataTable } from "nsh/base";
 import {
   Alert,
@@ -19,12 +19,12 @@ import {
   buildAudioPlayerHtml,
   buildHtmlDataUri,
   buildVideoPlayerHtml,
-  clampPreviewZoom,
-  computeFittedImageSize,
   DELIMITED_TABLE_CLASSES,
-  IMAGE_PREVIEW_MAX_ZOOM,
-  IMAGE_PREVIEW_MIN_ZOOM,
 } from "./AttachmentPreviewDialog";
+import {
+  IMAGE_VIEWPORT_MAX_ZOOM,
+  IMAGE_VIEWPORT_MIN_ZOOM,
+} from "./imageViewportMath";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   MAX_FILES_TABLE_ROWS,
@@ -52,15 +52,41 @@ export interface FilesPreviewViewsProps {
 
 export function FilesPreviewViews(props: FilesPreviewViewsProps) {
   const { editor } = props;
-  const imageDisplaySize = () =>
-    computeFittedImageSize(
-      editor.imageNaturalSize(),
-      {
-        width: Math.max(120, editor.imageViewportSize().width - 48),
-        height: Math.max(120, editor.imageViewportSize().height - 88),
-      },
-      mimeTypeForPreviewPath(editor.openedFile()?.path ?? ""),
-    );
+  const scaledImageSize = () => {
+    const fitted = editor.imageFittedSize();
+    const zoom = editor.imageZoom();
+    return {
+      width: Math.max(1, fitted.width * zoom),
+      height: Math.max(1, fitted.height * zoom),
+    };
+  };
+
+  let dragStartPan = { x: 0, y: 0 };
+  let dragStartGesture = { dx: 0, dy: 0 };
+  const imagePanResponder = PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_event, gesture) =>
+      !editor.imageUnavailable() &&
+      (Math.abs(gesture.dx) > 2 || Math.abs(gesture.dy) > 2),
+    onPanResponderGrant: (_event, gesture) => {
+      dragStartPan = { x: editor.imagePanX(), y: editor.imagePanY() };
+      dragStartGesture = { dx: gesture.dx, dy: gesture.dy };
+      editor.imageDragging.set(true);
+    },
+    onPanResponderMove: (_event, gesture) => {
+      editor.setImagePan(
+        dragStartPan.x + (gesture.dx - dragStartGesture.dx),
+        dragStartPan.y + (gesture.dy - dragStartGesture.dy),
+      );
+    },
+    onPanResponderRelease: () => {
+      editor.imageDragging.set(false);
+    },
+    onPanResponderTerminate: () => {
+      editor.imageDragging.set(false);
+    },
+    onPanResponderTerminationRequest: () => false,
+  });
 
   return (
     <>
@@ -96,6 +122,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
               const current = untracked(() => editor.imageViewportSize());
               if (current.width !== nextW || current.height !== nextH) {
                 editor.imageViewportSize.set({ width: nextW, height: nextH });
+                editor.clampImageViewport();
               }
             }}
           >
@@ -131,32 +158,46 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                   </Alert>
                 }
               >
-                <Scroll
-                  ref={(el) => {
-                    editor.setImageScrollRef(el);
+                <View
+                  {...imagePanResponder.panHandlers}
+                  onWheel={(event) => {
+                    editor.applyImageWheelZoom(event);
                   }}
-                  minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
-                  maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
-                  zoomScale={editor.imageZoom()}
-                  onScroll={({ zoomScale }) => {
-                    if (Number.isFinite(zoomScale)) {
-                      editor.imageZoom.set(clampPreviewZoom(zoomScale));
+                  onPinch={(event) => {
+                    editor.applyImagePinchZoom(event);
+                  }}
+                  onPress={(event) => {
+                    if (event.clickCount === 2) {
+                      editor.resetImageViewport();
                     }
                   }}
-                  zoomable
-                  centerContent
+                  focusable={false}
                   style={{
                     width: editor.imageViewportSize().width,
                     height: editor.imageViewportSize().height,
+                    cursor: editor.imageDragging()
+                      ? "grabbing"
+                      : editor.imageCanPan()
+                        ? "grab"
+                        : "default",
                   }}
-                  testID="files-image-scroll"
+                  class="items-center justify-center overflow-hidden select-none"
+                  classList={{
+                    "cursor-grab": editor.imageCanPan() && !editor.imageDragging(),
+                    "cursor-grabbing": editor.imageDragging(),
+                  }}
+                  testID="files-image-viewport"
                 >
                   <View
+                    class="shrink-0"
                     style={{
-                      width: editor.imageViewportSize().width,
-                      height: editor.imageViewportSize().height,
+                      width: scaledImageSize().width,
+                      height: scaledImageSize().height,
+                      transform: [
+                        { translateX: editor.imagePanX() },
+                        { translateY: editor.imagePanY() },
+                      ],
                     }}
-                    class="items-center justify-center p-6 pb-16"
                   >
                     <Image
                       src={editor.rawFileUrl() ?? ""}
@@ -164,18 +205,19 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       onLoad={({ size }) => {
                         if (size.width > 0 && size.height > 0) {
                           editor.imageNaturalSize.set({ width: size.width, height: size.height });
+                          editor.clampImageViewport();
                         }
                       }}
                       onError={() => editor.imageFailedUrl.set(editor.rawFileUrl())}
                       style={{
-                        width: imageDisplaySize().width,
-                        height: imageDisplaySize().height,
+                        width: scaledImageSize().width,
+                        height: scaledImageSize().height,
                       }}
                       class="object-contain shadow-sm"
                       testID="files-image-img"
                     />
                   </View>
-                </Scroll>
+                </View>
 
                 <View
                   class="absolute bottom-4 z-10 self-center"
@@ -200,7 +242,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       icon="minus"
                       size="xs"
                       accessibilityLabel="Zoom out"
-                      disabled={editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      disabled={editor.imageZoom() <= IMAGE_VIEWPORT_MIN_ZOOM}
                       onPress={() => editor.applyImageZoom("out")}
                       testID="files-image-zoom-out"
                     />
@@ -209,18 +251,18 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       size="xs"
                       mono
                       accessibilityLabel={
-                        editor.imageZoom() > IMAGE_PREVIEW_MIN_ZOOM
-                          ? `Reset zoom from ${editor.imageZoomLabel()} to 100%`
+                        editor.imageCanResetViewport()
+                          ? `Reset zoom and pan from ${editor.imageZoomLabel()} to 100%`
                           : "Zoom level 100%"
                       }
-                      disabled={editor.imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      disabled={!editor.imageCanResetViewport()}
                       onPress={() => editor.applyImageZoom("reset")}
                       testID="files-image-zoom-level"
                       class="min-w-12 justify-center px-1.5"
                     >
                       <Text
                         class={
-                          editor.imageZoom() > IMAGE_PREVIEW_MIN_ZOOM
+                          editor.imageCanResetViewport()
                             ? "font-mono text-[11px] font-medium leading-none tabular-nums text-foreground"
                             : "font-mono text-[11px] font-medium leading-none tabular-nums text-muted-foreground"
                         }
@@ -232,7 +274,7 @@ export function FilesPreviewViews(props: FilesPreviewViewsProps) {
                       icon="plus"
                       size="xs"
                       accessibilityLabel="Zoom in"
-                      disabled={editor.imageZoom() >= IMAGE_PREVIEW_MAX_ZOOM}
+                      disabled={editor.imageZoom() >= IMAGE_VIEWPORT_MAX_ZOOM}
                       onPress={() => editor.applyImageZoom("in")}
                       testID="files-image-zoom-in"
                     />

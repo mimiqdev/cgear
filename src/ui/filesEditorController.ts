@@ -10,9 +10,10 @@ import {
   type Accessor,
   type Bounds,
   type InputRef,
-  type ScrollRef,
+  type PinchEvent,
   type Signal,
   type ViewRef,
+  type WheelEvent,
 } from "nsh";
 import type {
   DataTableSort,
@@ -40,13 +41,20 @@ import {
 import {
   buildDelimitedDataTable,
   computeFittedImageSize,
-  formatPreviewZoomPercent,
-  IMAGE_PREVIEW_MIN_ZOOM,
   parseDelimitedRows,
-  stepPreviewZoom,
   triggerBrowserDownload,
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
+import {
+  applyPinchZoom,
+  applyWheelZoom,
+  applyZoomAtPoint,
+  canPanImage,
+  clampImagePan,
+  formatImageZoomPercent,
+  IMAGE_VIEWPORT_DEFAULT_ZOOM,
+  stepImageZoom,
+} from "./imageViewportMath";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   computeFileConflictDiff,
@@ -149,6 +157,9 @@ export interface FilesEditorController {
   activePreviewMode: Signal<FilePreviewMode>;
   tableSort: Signal<DataTableSort | null>;
   imageZoom: Signal<number>;
+  imagePanX: Signal<number>;
+  imagePanY: Signal<number>;
+  imageDragging: Signal<boolean>;
   imageFailedUrl: Signal<string | null>;
   imageNaturalSize: Signal<{ width: number; height: number } | null>;
   imageViewportSize: Signal<{ width: number; height: number }>;
@@ -186,6 +197,8 @@ export interface FilesEditorController {
   imageUnavailable: Accessor<boolean>;
   imageFittedSize: Accessor<{ width: number; height: number }>;
   imageZoomLabel: Accessor<string>;
+  imageCanResetViewport: Accessor<boolean>;
+  imageCanPan: Accessor<boolean>;
   delimitedTable: Accessor<ReturnType<typeof parseDelimitedRows> | null>;
   delimitedDataTable: Accessor<ReturnType<typeof buildDelimitedDataTable> | null>;
   canSave: Accessor<boolean>;
@@ -196,7 +209,6 @@ export interface FilesEditorController {
   conflictDiffSummary: Accessor<string>;
   conflictDiffActive: Accessor<boolean>;
   setEditorRef: (ref: EditorRef | null) => void;
-  setImageScrollRef: (ref: ScrollRef | undefined) => void;
   setQuoteNoteInputRef: (ref: InputRef | null) => void;
   setConflictReloadCancelRef: (ref: ViewRef | null) => void;
   focusQuoteNoteInput: () => void;
@@ -226,6 +238,11 @@ export interface FilesEditorController {
   handlePreviewModeChange: (value: string) => void;
   restoreEditorFocusAndSelection: (expectedPath?: string) => void;
   applyImageZoom: (direction: "in" | "out" | "reset") => void;
+  applyImageWheelZoom: (event: WheelEvent) => void;
+  applyImagePinchZoom: (event: PinchEvent) => void;
+  setImagePan: (panX: number, panY: number) => void;
+  clampImageViewport: () => void;
+  resetImageViewport: () => void;
   openOrDownloadRawFile: (path: string) => Promise<void>;
   openFile: (
     path: string,
@@ -361,7 +378,10 @@ export function createFilesEditorController(
   const editorValue = signal("");
   const activePreviewMode = signal<FilePreviewMode>("source");
   const tableSort = signal<DataTableSort | null>(null);
-  const imageZoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
+  const imageZoom = signal(IMAGE_VIEWPORT_DEFAULT_ZOOM);
+  const imagePanX = signal(0);
+  const imagePanY = signal(0);
+  const imageDragging = signal(false);
   const imageFailedUrl = signal<string | null>(null);
   const imageNaturalSize = signal<{ width: number; height: number } | null>(null);
   const imageViewportSize = signal({ width: 560, height: 320 });
@@ -471,14 +491,35 @@ export function createFilesEditorController(
     const url = rawFileUrl();
     return url === null || imageFailedUrl() === url;
   });
-  const imageFittedSize = computed(() =>
-    computeFittedImageSize(
+  const imageFittedSize = computed(() => {
+    const viewport = imageViewportSize();
+    return computeFittedImageSize(
       imageNaturalSize(),
-      imageViewportSize(),
+      {
+        width: Math.max(120, viewport.width - 48),
+        height: Math.max(120, viewport.height - 88),
+      },
       mimeTypeForPreviewPath(openedFile()?.path ?? ""),
-    ),
+    );
+  });
+  const imageZoomLabel = computed(() => formatImageZoomPercent(imageZoom()));
+  const imageCanResetViewport = computed(
+    () =>
+      imageZoom() !== IMAGE_VIEWPORT_DEFAULT_ZOOM ||
+      imagePanX() !== 0 ||
+      imagePanY() !== 0,
   );
-  const imageZoomLabel = computed(() => formatPreviewZoomPercent(imageZoom()));
+  const imageCanPan = computed(() => {
+    const fitted = imageFittedSize();
+    const viewport = imageViewportSize();
+    const zoom = imageZoom();
+    return canPanImage({
+      scaledWidth: fitted.width * zoom,
+      scaledHeight: fitted.height * zoom,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+    });
+  });
   const delimitedTable = computed(() => {
     const file = openedFile();
     const resolution = currentPreviewResolution();
@@ -544,7 +585,6 @@ export function createFilesEditorController(
   let quoteGeneration = 0;
   let fileController: AbortController | null = null;
   let editorRef: EditorRef | null = null;
-  let imageScrollRef: ScrollRef | undefined;
   let quoteNoteInputRef: InputRef | null = null;
   let conflictReloadCancelRef: ViewRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
@@ -733,12 +773,14 @@ export function createFilesEditorController(
     editorValue.set("");
     activePreviewMode.set("source");
     tableSort.set(null);
-    imageZoom.set(IMAGE_PREVIEW_MIN_ZOOM);
+    imageZoom.set(IMAGE_VIEWPORT_DEFAULT_ZOOM);
+    imagePanX.set(0);
+    imagePanY.set(0);
+    imageDragging.set(false);
     imageFailedUrl.set(null);
     imageNaturalSize.set(null);
     markdownPreviewImage.set(null);
     markdownHtmlPreview.set(null);
-    imageScrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
     draftRestored.set(false);
     draftDirty.set(false);
     fileLoading.set(false);
@@ -879,24 +921,105 @@ export function createFilesEditorController(
     }
   };
 
+  const resetImageViewport = () => {
+    imageZoom.set(IMAGE_VIEWPORT_DEFAULT_ZOOM);
+    imagePanX.set(0);
+    imagePanY.set(0);
+    imageDragging.set(false);
+  };
+
   const resetImagePreviewState = () => {
-    imageZoom.set(IMAGE_PREVIEW_MIN_ZOOM);
+    resetImageViewport();
     imageFailedUrl.set(null);
     imageNaturalSize.set(null);
     markdownPreviewImage.set(null);
     markdownHtmlPreview.set(null);
-    imageScrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
-    imageScrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+  };
+
+  const setImagePan = (panX: number, panY: number) => {
+    const fitted = imageFittedSize();
+    const viewport = imageViewportSize();
+    const zoom = imageZoom();
+    const clamped = clampImagePan({
+      panX,
+      panY,
+      scaledWidth: fitted.width * zoom,
+      scaledHeight: fitted.height * zoom,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+    });
+    imagePanX.set(clamped.panX);
+    imagePanY.set(clamped.panY);
+  };
+
+  const clampImageViewport = () => {
+    setImagePan(imagePanX(), imagePanY());
   };
 
   const applyImageZoom = (direction: "in" | "out" | "reset") => {
     if (imageUnavailable()) return;
-    const next = stepPreviewZoom(imageZoom(), direction);
-    imageZoom.set(next);
-    imageScrollRef?.zoomTo({ scale: next, animated: false });
-    if (next === IMAGE_PREVIEW_MIN_ZOOM) {
-      imageScrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+    if (direction === "reset") {
+      resetImageViewport();
+      return;
     }
+    const fitted = imageFittedSize();
+    const viewport = imageViewportSize();
+    const next = applyZoomAtPoint({
+      zoom: imageZoom(),
+      nextZoom: stepImageZoom(imageZoom(), direction),
+      panX: imagePanX(),
+      panY: imagePanY(),
+      baseWidth: fitted.width,
+      baseHeight: fitted.height,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+    });
+    imageZoom.set(next.zoom);
+    imagePanX.set(next.panX);
+    imagePanY.set(next.panY);
+  };
+
+  const applyImageWheelZoom = (event: WheelEvent) => {
+    if (imageUnavailable() || event.delta.y === 0) return;
+    const fitted = imageFittedSize();
+    const viewport = imageViewportSize();
+    const next = applyWheelZoom({
+      zoom: imageZoom(),
+      panX: imagePanX(),
+      panY: imagePanY(),
+      deltaY: event.delta.y,
+      deltaMode: event.deltaMode,
+      cursorX: event.position.x,
+      cursorY: event.position.y,
+      baseWidth: fitted.width,
+      baseHeight: fitted.height,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+    });
+    imageZoom.set(next.zoom);
+    imagePanX.set(next.panX);
+    imagePanY.set(next.panY);
+  };
+
+  const applyImagePinchZoom = (event: PinchEvent) => {
+    if (imageUnavailable() || event.phase === "end") return;
+    const fitted = imageFittedSize();
+    const viewport = imageViewportSize();
+    const next = applyPinchZoom({
+      zoom: imageZoom(),
+      panX: imagePanX(),
+      panY: imagePanY(),
+      scaleDelta: event.delta,
+      cursorX: event.position.x,
+      cursorY: event.position.y,
+      baseWidth: fitted.width,
+      baseHeight: fitted.height,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+    });
+    imageZoom.set(next.zoom);
+    imagePanX.set(next.panX);
+    imagePanY.set(next.panY);
   };
 
   const openOrDownloadRawFile = async (path: string) => {
@@ -1727,6 +1850,9 @@ export function createFilesEditorController(
     activePreviewMode,
     tableSort,
     imageZoom,
+    imagePanX,
+    imagePanY,
+    imageDragging,
     imageFailedUrl,
     imageNaturalSize,
     imageViewportSize,
@@ -1764,6 +1890,8 @@ export function createFilesEditorController(
     imageUnavailable,
     imageFittedSize,
     imageZoomLabel,
+    imageCanResetViewport,
+    imageCanPan,
     delimitedTable,
     delimitedDataTable,
     canSave,
@@ -1775,9 +1903,6 @@ export function createFilesEditorController(
     conflictDiffActive,
     setEditorRef: (ref) => {
       editorRef = ref;
-    },
-    setImageScrollRef: (ref) => {
-      imageScrollRef = ref;
     },
     setQuoteNoteInputRef: (ref) => {
       quoteNoteInputRef = ref;
@@ -1813,6 +1938,11 @@ export function createFilesEditorController(
     handlePreviewModeChange,
     restoreEditorFocusAndSelection,
     applyImageZoom,
+    applyImageWheelZoom,
+    applyImagePinchZoom,
+    setImagePan,
+    clampImageViewport,
+    resetImageViewport,
     openOrDownloadRawFile,
     openFile,
     save,
