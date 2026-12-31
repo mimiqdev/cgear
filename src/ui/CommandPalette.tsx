@@ -31,7 +31,11 @@ import type {
   ThreadId,
   TurnItemId,
 } from "../contracts";
-import type { ClientRegistry, ThemePreference } from "../runtime";
+import {
+  isThreadUnreadEffective,
+  type ClientRegistry,
+  type ThemePreference,
+} from "../runtime";
 import { THEME_MODE_OPTIONS, WIREFRAME_PALETTES } from "./appearanceSettingsLogic";
 import { showThreadArchivedUndoToast } from "./threadArchiveToast";
 import {
@@ -1340,6 +1344,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     const items: PaletteThreadItem[] = [];
     for (const entry of environmentEntries()) {
       const environmentName = entry.saved.displayName;
+      const storeActiveThreadId = entry.store.activeThreadId();
       const projectTitles = new Map(
         entry.store.projects().map((project) => [project.id, project.title] as const),
       );
@@ -1371,7 +1376,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           branch,
           status: threadStatusMeta(thread.status),
           pinned: thread.pinnedAt !== undefined && thread.pinnedAt !== null,
-          unread: props.registry.isThreadUnread(entry.environmentId, thread.id),
+          unread: isThreadUnreadEffective(thread, thread.id === storeActiveThreadId),
           isCurrent,
           score: score ?? { quality: 0, score: 0, wholeName: false },
         });

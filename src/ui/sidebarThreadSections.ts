@@ -1,6 +1,5 @@
 import type { EnvironmentId, ProjectId, ProjectShell, ThreadShell } from "../contracts";
 import {
-  activeThreadAnchorTimestampMs,
   compareDescTimestamps,
   parseSortableTimestamp,
 } from "./logic";
@@ -135,65 +134,72 @@ function resolveLifecycleSection(
   return "active";
 }
 
-function compareByAnchor(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  const anchorCmp = compareDescTimestamps(
-    activeThreadAnchorTimestampMs(a.thread),
-    activeThreadAnchorTimestampMs(b.thread),
-  );
-  if (anchorCmp !== 0) return anchorCmp;
-  const createdCmp = compareDescTimestamps(
-    parseSortableTimestamp(a.thread.createdAt),
-    parseSortableTimestamp(b.thread.createdAt),
-  );
-  if (createdCmp !== 0) return createdCmp;
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+function sortEntriesByTimestamp(
+  entries: UnifiedThreadEntry[],
+  resolvePrimaryMs: (entry: UnifiedThreadEntry, createdMs: number | null) => number | null,
+): void {
+  if (entries.length < 2) return;
+  const decorated = entries.map((entry) => {
+    const createdMs = parseSortableTimestamp(entry.thread.createdAt);
+    return {
+      entry,
+      primaryMs: resolvePrimaryMs(entry, createdMs),
+      createdMs,
+    };
+  });
+  decorated.sort((a, b) => {
+    const primaryCmp = compareDescTimestamps(a.primaryMs, b.primaryMs);
+    if (primaryCmp !== 0) return primaryCmp;
+    const createdCmp = compareDescTimestamps(a.createdMs, b.createdMs);
+    if (createdCmp !== 0) return createdCmp;
+    return a.entry.key < b.entry.key ? -1 : a.entry.key > b.entry.key ? 1 : 0;
+  });
+  for (let i = 0; i < decorated.length; i += 1) {
+    entries[i] = decorated[i]!.entry;
+  }
 }
 
-function compareSettled(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  const settledCmp = compareDescTimestamps(
-    parseSortableTimestamp(a.thread.settledAt) ?? parseSortableTimestamp(a.thread.createdAt),
-    parseSortableTimestamp(b.thread.settledAt) ?? parseSortableTimestamp(b.thread.createdAt),
+function sortEntriesByAnchor(entries: UnifiedThreadEntry[]): void {
+  sortEntriesByTimestamp(entries, (entry, createdMs) =>
+    Math.max(createdMs ?? 0, parseSortableTimestamp(entry.thread.unsettledAt) ?? 0),
   );
-  if (settledCmp !== 0) return settledCmp;
-  const createdCmp = compareDescTimestamps(
-    parseSortableTimestamp(a.thread.createdAt),
-    parseSortableTimestamp(b.thread.createdAt),
-  );
-  if (createdCmp !== 0) return createdCmp;
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
-function compareArchived(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  const archivedCmp = compareDescTimestamps(
-    parseSortableTimestamp(a.thread.archivedAt) ?? parseSortableTimestamp(a.thread.createdAt),
-    parseSortableTimestamp(b.thread.archivedAt) ?? parseSortableTimestamp(b.thread.createdAt),
+function sortEntriesSettled(entries: UnifiedThreadEntry[]): void {
+  sortEntriesByTimestamp(entries, (entry, createdMs) =>
+    parseSortableTimestamp(entry.thread.settledAt) ?? createdMs,
   );
-  if (archivedCmp !== 0) return archivedCmp;
-  const createdCmp = compareDescTimestamps(
-    parseSortableTimestamp(a.thread.createdAt),
-    parseSortableTimestamp(b.thread.createdAt),
-  );
-  if (createdCmp !== 0) return createdCmp;
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
-function compareSnoozed(
-  a: UnifiedThreadEntry,
-  b: UnifiedThreadEntry,
+function sortEntriesArchived(entries: UnifiedThreadEntry[]): void {
+  sortEntriesByTimestamp(entries, (entry, createdMs) =>
+    parseSortableTimestamp(entry.thread.archivedAt) ?? createdMs,
+  );
+}
+
+function sortEntriesSnoozed(
+  entries: UnifiedThreadEntry[],
   snoozeEntries?: Readonly<Record<string, { readonly snoozedUntil: string }>>,
-): number {
-  const aWake = Date.parse(
-    a.thread.snoozedUntil ?? snoozeEntries?.[a.key]?.snoozedUntil ?? "",
-  );
-  const bWake = Date.parse(
-    b.thread.snoozedUntil ?? snoozeEntries?.[b.key]?.snoozedUntil ?? "",
-  );
-  const aValid = Number.isFinite(aWake) ? aWake : Number.POSITIVE_INFINITY;
-  const bValid = Number.isFinite(bWake) ? bWake : Number.POSITIVE_INFINITY;
-  if (aValid !== bValid) return aValid - bValid;
-  const titleCmp = a.thread.title.localeCompare(b.thread.title);
-  if (titleCmp !== 0) return titleCmp;
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+): void {
+  if (entries.length < 2) return;
+  const decorated = entries.map((entry) => {
+    const wake = Date.parse(
+      entry.thread.snoozedUntil ?? snoozeEntries?.[entry.key]?.snoozedUntil ?? "",
+    );
+    return {
+      entry,
+      wakeMs: Number.isFinite(wake) ? wake : Number.POSITIVE_INFINITY,
+    };
+  });
+  decorated.sort((a, b) => {
+    if (a.wakeMs !== b.wakeMs) return a.wakeMs - b.wakeMs;
+    const titleCmp = a.entry.thread.title.localeCompare(b.entry.thread.title);
+    if (titleCmp !== 0) return titleCmp;
+    return a.entry.key < b.entry.key ? -1 : a.entry.key > b.entry.key ? 1 : 0;
+  });
+  for (let i = 0; i < decorated.length; i += 1) {
+    entries[i] = decorated[i]!.entry;
+  }
 }
 
 function resolveSettledLimit(rawLimit: number | undefined): number {
@@ -314,20 +320,20 @@ export function partitionSidebarThreadSections(
     }
   }
 
-  pinned.sort(compareByAnchor);
-  active.sort(compareByAnchor);
-  snoozed.sort((a, b) => compareSnoozed(a, b, snoozeEntries));
-  settled.sort(compareSettled);
-  archived.sort(compareArchived);
+  sortEntriesByAnchor(pinned);
+  sortEntriesByAnchor(active);
+  sortEntriesSnoozed(snoozed, snoozeEntries);
+  sortEntriesSettled(settled);
+  sortEntriesArchived(archived);
 
   if (threadFilter === "snoozed") {
-    filtered.sort((a, b) => compareSnoozed(a, b, snoozeEntries));
+    sortEntriesSnoozed(filtered, snoozeEntries);
   } else if (threadFilter === "settled") {
-    filtered.sort(compareSettled);
+    sortEntriesSettled(filtered);
   } else if (threadFilter === "archived") {
-    filtered.sort(compareArchived);
+    sortEntriesArchived(filtered);
   } else if (threadFilter !== "all") {
-    filtered.sort(compareByAnchor);
+    sortEntriesByAnchor(filtered);
   }
 
   const limit = resolveSettledLimit(settledVisibleCount);

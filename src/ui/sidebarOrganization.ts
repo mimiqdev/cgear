@@ -451,16 +451,38 @@ function isThreadRunningOrWaiting(thread: ThreadShell): boolean {
   );
 }
 
+export type ThreadsByProjectByEnv = ReadonlyMap<
+  EnvironmentId,
+  ReadonlyMap<ProjectId, readonly ThreadShell[]>
+>;
+
+/** Pre-indexes threads by `projectId` once per environment for O(1) per-project lookups. */
+export function indexThreadsByProjectIdByEnv(
+  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+): Map<EnvironmentId, Map<ProjectId, ThreadShell[]>> {
+  const result = new Map<EnvironmentId, Map<ProjectId, ThreadShell[]>>();
+  for (const [envId, threads] of threadsByEnv) {
+    const byProject = new Map<ProjectId, ThreadShell[]>();
+    for (const thread of threads) {
+      if (thread.projectId === null) continue;
+      const list = byProject.get(thread.projectId);
+      if (list !== undefined) list.push(thread);
+      else byProject.set(thread.projectId, [thread]);
+    }
+    result.set(envId, byProject);
+  }
+  return result;
+}
+
 function projectActivityTimestamp(
   entry: SidebarProjectEntry,
-  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+  threadsByProjectByEnv: ThreadsByProjectByEnv,
   sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
 ): number {
-  const threads = threadsByEnv.get(entry.environmentId) ?? [];
+  const threads = threadsByProjectByEnv.get(entry.environmentId)?.get(entry.project.id) ?? [];
   let maxThreadTs = Number.NEGATIVE_INFINITY;
   for (const thread of threads) {
     if (
-      thread.projectId !== entry.project.id ||
       thread.archivedAt !== null ||
       thread.lineage.relationshipToParent === "subagent"
     ) {
@@ -508,6 +530,7 @@ export function sortSidebarProjectEntries(
   threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
   sortOrder: SidebarProjectSortOrder,
   manualProjectOrder: readonly string[],
+  threadsByProjectByEnv?: ThreadsByProjectByEnv,
 ): SidebarProjectEntry[] {
   if (entries.length < 2) return [...entries];
   const originalOrder = new Map<string, number>();
@@ -529,21 +552,23 @@ export function sortSidebarProjectEntries(
       return tieBreak(a, b);
     });
   }
-  const scores = new Map<string, number>();
-  for (const entry of entries) {
-    scores.set(entry.identityKey, projectActivityTimestamp(entry, threadsByEnv, sortOrder));
-  }
-  return [...entries].sort((a, b) => {
-    const diff = (scores.get(b.identityKey) ?? Number.NEGATIVE_INFINITY) -
-      (scores.get(a.identityKey) ?? Number.NEGATIVE_INFINITY);
+  const byProject = threadsByProjectByEnv ?? indexThreadsByProjectIdByEnv(threadsByEnv);
+  const decorated = entries.map((entry) => ({
+    entry,
+    score: projectActivityTimestamp(entry, byProject, sortOrder),
+  }));
+  decorated.sort((a, b) => {
+    const diff = b.score - a.score;
     if (diff !== 0) return diff;
-    return tieBreak(a, b);
+    return tieBreak(a.entry, b.entry);
   });
+  return decorated.map((item) => item.entry);
 }
 
 export interface BuildSidebarProjectGroupsInput {
   readonly entries: readonly SidebarProjectEntry[];
   readonly threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>;
+  readonly threadsByProjectByEnv?: ThreadsByProjectByEnv;
   readonly preferences: Pick<
     SidebarOrganizationPreferences,
     "projectGroupingMode" | "projectGroupingOverrides" | "projectSortOrder" | "manualProjectOrder"
@@ -560,8 +585,14 @@ export interface BuildSidebarProjectGroupsInput {
 export function buildSidebarProjectGroups(
   input: BuildSidebarProjectGroupsInput,
 ): SidebarProjectGroup[] {
-  const { entries, threadsByEnv, preferences, activeEnvironmentId, repositoryIdentityByProjectKey } =
-    input;
+  const {
+    entries,
+    threadsByEnv,
+    threadsByProjectByEnv,
+    preferences,
+    activeEnvironmentId,
+    repositoryIdentityByProjectKey,
+  } = input;
   const orderIndices = manualIndexMap(preferences.manualProjectOrder);
   const preSorted =
     preferences.projectSortOrder === "manual"
@@ -632,37 +663,39 @@ export function buildSidebarProjectGroups(
   });
 
   if (preferences.projectSortOrder === "manual") {
-    return groups.sort((a, b) => {
-      const aMin = Math.min(
-        ...a.members.map((m) => orderIndices.get(m.identityKey) ?? Number.POSITIVE_INFINITY),
-      );
-      const bMin = Math.min(
-        ...b.members.map((m) => orderIndices.get(m.identityKey) ?? Number.POSITIVE_INFINITY),
-      );
-      if (Number.isFinite(aMin) && Number.isFinite(bMin)) return aMin - bMin;
-      if (Number.isFinite(aMin)) return -1;
-      if (Number.isFinite(bMin)) return 1;
-      return compareProjectEntriesTieBreak(a.representative, b.representative);
+    const decorated = groups.map((group) => {
+      let minIdx = Number.POSITIVE_INFINITY;
+      for (const m of group.members) {
+        const idx = orderIndices.get(m.identityKey);
+        if (idx !== undefined && idx < minIdx) minIdx = idx;
+      }
+      return { group, minIdx };
     });
+    decorated.sort((a, b) => {
+      if (Number.isFinite(a.minIdx) && Number.isFinite(b.minIdx)) return a.minIdx - b.minIdx;
+      if (Number.isFinite(a.minIdx)) return -1;
+      if (Number.isFinite(b.minIdx)) return 1;
+      return compareProjectEntriesTieBreak(a.group.representative, b.group.representative);
+    });
+    return decorated.map((item) => item.group);
   }
 
   const sortOrder = preferences.projectSortOrder;
-  const scores = new Map<string, number>();
-  for (const group of groups) {
+  const byProject = threadsByProjectByEnv ?? indexThreadsByProjectIdByEnv(threadsByEnv);
+  const decorated = groups.map((group) => {
     let best = Number.NEGATIVE_INFINITY;
     for (const member of group.members) {
-      const ts = projectActivityTimestamp(member, threadsByEnv, sortOrder);
+      const ts = projectActivityTimestamp(member, byProject, sortOrder);
       if (ts > best) best = ts;
     }
-    scores.set(group.groupKey, best);
-  }
-  return groups.sort((a, b) => {
-    const diff =
-      (scores.get(b.groupKey) ?? Number.NEGATIVE_INFINITY) -
-      (scores.get(a.groupKey) ?? Number.NEGATIVE_INFINITY);
-    if (diff !== 0) return diff;
-    return compareProjectEntriesTieBreak(a.representative, b.representative);
+    return { group, score: best };
   });
+  decorated.sort((a, b) => {
+    const diff = b.score - a.score;
+    if (diff !== 0) return diff;
+    return compareProjectEntriesTieBreak(a.group.representative, b.group.representative);
+  });
+  return decorated.map((item) => item.group);
 }
 
 /**
@@ -786,6 +819,37 @@ export function compareSidebarThreads(a: ThreadShell, b: ThreadShell): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+interface DecoratedSidebarThread {
+  readonly pinned: boolean;
+  readonly settled: boolean;
+  readonly primaryMs: number | null;
+  readonly createdMs: number | null;
+  readonly id: ThreadId;
+}
+
+function decorateSidebarThread(thread: ThreadShell): DecoratedSidebarThread {
+  const pinned = isPinnedThread(thread);
+  const settled = thread.settledOverride === "settled";
+  const createdMs = parseSortableTimestamp(thread.createdAt);
+  const primaryMs = settled
+    ? (parseSortableTimestamp(thread.settledAt) ?? createdMs)
+    : Math.max(createdMs ?? 0, parseSortableTimestamp(thread.unsettledAt) ?? 0);
+  return { pinned, settled, primaryMs, createdMs, id: thread.id };
+}
+
+function compareDecoratedSidebarThreads(
+  a: DecoratedSidebarThread,
+  b: DecoratedSidebarThread,
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  if (a.settled !== b.settled) return a.settled ? 1 : -1;
+  const primaryCmp = compareDescTimestamps(a.primaryMs, b.primaryMs);
+  if (primaryCmp !== 0) return primaryCmp;
+  const createdCmp = compareDescTimestamps(a.createdMs, b.createdMs);
+  if (createdCmp !== 0) return createdCmp;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 /**
  * Flattens threads into parent/child delegation rows with pinned threads
  * first within every project, live-filtering by title, preview, branch, or project.
@@ -817,7 +881,16 @@ export function buildSidebarThreadRows(
     else roots.push(node);
   }
   const sortNodes = (nodes: SidebarThreadTreeNode[]): void => {
-    nodes.sort((a, b) => compareSidebarThreads(a.thread, b.thread));
+    if (nodes.length > 1) {
+      const decorated = nodes.map((node) => ({
+        node,
+        key: decorateSidebarThread(node.thread),
+      }));
+      decorated.sort((a, b) => compareDecoratedSidebarThreads(a.key, b.key));
+      for (let i = 0; i < decorated.length; i += 1) {
+        nodes[i] = decorated[i]!.node;
+      }
+    }
     for (const node of nodes) sortNodes(node.children);
   };
   sortNodes(roots);
@@ -873,18 +946,35 @@ export function buildGroupedThreadRows(
   groupTitle: string,
   snoozedKeys?: ReadonlySet<string>,
   collapsedThreadKeys?: ReadonlySet<string>,
+  threadsByProjectByEnv?: ThreadsByProjectByEnv,
 ): SidebarGroupedThreadRow[] {
+  let localByProject: Map<EnvironmentId, Map<ProjectId, ThreadShell[]>> | undefined;
+  if (threadsByProjectByEnv === undefined) {
+    localByProject = new Map();
+    for (const member of members) {
+      if (localByProject.has(member.environmentId)) continue;
+      const byProject = new Map<ProjectId, ThreadShell[]>();
+      for (const thread of threadsByEnv.get(member.environmentId) ?? []) {
+        if (thread.projectId === null) continue;
+        const list = byProject.get(thread.projectId);
+        if (list !== undefined) list.push(thread);
+        else byProject.set(thread.projectId, [thread]);
+      }
+      localByProject.set(member.environmentId, byProject);
+    }
+  }
+  const projectLookup = threadsByProjectByEnv ?? localByProject!;
+
   const memberRows: Array<{
     readonly environmentId: EnvironmentId;
     readonly environmentName: string;
-    readonly rootRow: ThreadTreeRow;
+    readonly sortKey: DecoratedSidebarThread;
     readonly block: SidebarGroupedThreadRow[];
   }> = [];
 
   for (const member of members) {
-    const memberThreads = (threadsByEnv.get(member.environmentId) ?? []).filter(
-      (thread) => thread.projectId === member.project.id,
-    );
+    const memberThreads =
+      projectLookup.get(member.environmentId)?.get(member.project.id) ?? [];
     const flat = buildSidebarThreadRows(
       memberThreads,
       query,
@@ -898,7 +988,6 @@ export function buildGroupedThreadRows(
         : undefined,
     );
     let currentBlock: SidebarGroupedThreadRow[] | null = null;
-    let currentRoot: ThreadTreeRow | null = null;
     for (const row of flat) {
       const decorated: SidebarGroupedThreadRow = {
         ...row,
@@ -907,12 +996,11 @@ export function buildGroupedThreadRows(
         threadKey: threadIdentityKey(member.environmentId, row.thread.id),
       };
       if (row.depth === 0) {
-        currentRoot = row;
         currentBlock = [decorated];
         memberRows.push({
           environmentId: member.environmentId,
           environmentName: member.environmentName,
-          rootRow: currentRoot,
+          sortKey: decorateSidebarThread(row.thread),
           block: currentBlock,
         });
       } else if (currentBlock !== null) {
@@ -922,7 +1010,7 @@ export function buildGroupedThreadRows(
   }
 
   memberRows.sort((a, b) => {
-    const cmp = compareSidebarThreads(a.rootRow.thread, b.rootRow.thread);
+    const cmp = compareDecoratedSidebarThreads(a.sortKey, b.sortKey);
     if (cmp !== 0) return cmp;
     return (
       compareTextStable(a.environmentName, b.environmentName) ||

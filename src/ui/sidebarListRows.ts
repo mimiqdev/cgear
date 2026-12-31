@@ -1,9 +1,11 @@
 import type {
   EnvironmentId,
+  ProjectId,
   ProjectShell,
   ThreadActivityKind,
   ThreadId,
   ThreadShell,
+  TopicId,
   TopicShell,
 } from "../contracts";
 import type { ConnectionState } from "../runtime";
@@ -18,6 +20,7 @@ import { isListedSidebarThread } from "./sideChat";
 import {
   buildGroupedThreadRows,
   buildSidebarThreadRows,
+  indexThreadsByProjectIdByEnv,
   isPinnedThread,
   makeSidebarProjectEntry,
   projectIdentityKey,
@@ -30,6 +33,7 @@ import {
   type SidebarProjectGroupingMode,
   type SidebarProjectSortOrder,
   type SidebarThreadFilter,
+  type ThreadsByProjectByEnv,
 } from "./sidebarOrganization";
 import type { SidebarVisibleThreadEntry } from "./sidebarSelection";
 import {
@@ -341,6 +345,125 @@ export function collectActiveTopicArchivedChildIdsByEnv(
  * Aggregated running/approval state is always computed over all non-archived
  * members regardless of collapse state or search query.
  */
+export interface SidebarEnvironmentThreadIndex {
+  readonly byId: ReadonlyMap<ThreadId, ThreadShell>;
+  readonly listedById: ReadonlyMap<ThreadId, ThreadShell>;
+  readonly childrenByParent: ReadonlyMap<ThreadId, readonly ThreadShell[]>;
+  readonly listedChildrenByParent: ReadonlyMap<ThreadId, readonly ThreadShell[]>;
+  readonly attachedByTopicId: ReadonlyMap<TopicId, readonly ThreadShell[]>;
+  readonly threadsByProjectId: ReadonlyMap<ProjectId, readonly ThreadShell[]>;
+  readonly standaloneThreads: readonly ThreadShell[];
+  readonly threadsByTopicId: ReadonlyMap<TopicId, readonly ThreadShell[]>;
+}
+
+const EMPTY_THREADS: readonly ThreadShell[] = [];
+
+function collectListedTopicMemberIds(
+  topic: TopicShell,
+  listedChildrenByParent: ReadonlyMap<ThreadId, readonly ThreadShell[]>,
+  attachedByTopicId: ReadonlyMap<TopicId, readonly ThreadShell[]>,
+): Set<ThreadId> {
+  const collectedIds = new Set<ThreadId>([topic.leadThreadId]);
+  const queue: ThreadId[] = [topic.leadThreadId];
+  const attached = attachedByTopicId.get(topic.id);
+  if (attached !== undefined) {
+    for (const thread of attached) {
+      if (!collectedIds.has(thread.id)) {
+        collectedIds.add(thread.id);
+        queue.push(thread.id);
+      }
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++]!;
+    const children = listedChildrenByParent.get(current);
+    if (children === undefined) continue;
+    for (const child of children) {
+      if (!collectedIds.has(child.id)) {
+        collectedIds.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  }
+  return collectedIds;
+}
+
+/**
+ * Pre-indexes an environment's threads once so sidebar grouping, Topic trees,
+ * and standalone sections never repeat O(T) scans inside O(P) / O(K) loops.
+ */
+export function buildSidebarEnvironmentThreadIndex(
+  threads: readonly ThreadShell[],
+  topics?: readonly TopicShell[],
+): SidebarEnvironmentThreadIndex {
+  const byId = new Map<ThreadId, ThreadShell>();
+  const listedById = new Map<ThreadId, ThreadShell>();
+  const childrenByParent = new Map<ThreadId, ThreadShell[]>();
+  const listedChildrenByParent = new Map<ThreadId, ThreadShell[]>();
+  const attachedByTopicId = new Map<TopicId, ThreadShell[]>();
+  const threadsByProjectId = new Map<ProjectId, ThreadShell[]>();
+  const standaloneThreads: ThreadShell[] = [];
+
+  for (const thread of threads) {
+    byId.set(thread.id, thread);
+    const parentId = thread.lineage.parentThreadId;
+    if (parentId !== null && parentId !== undefined) {
+      const list = childrenByParent.get(parentId);
+      if (list !== undefined) list.push(thread);
+      else childrenByParent.set(parentId, [thread]);
+    }
+    if (thread.projectId === null) {
+      standaloneThreads.push(thread);
+    } else {
+      const projectList = threadsByProjectId.get(thread.projectId);
+      if (projectList !== undefined) projectList.push(thread);
+      else threadsByProjectId.set(thread.projectId, [thread]);
+    }
+    if (!isListedSidebarThread(thread)) continue;
+    listedById.set(thread.id, thread);
+    if (parentId !== null && parentId !== undefined) {
+      const listedList = listedChildrenByParent.get(parentId);
+      if (listedList !== undefined) listedList.push(thread);
+      else listedChildrenByParent.set(parentId, [thread]);
+    }
+    if (thread.attachedTopicId !== undefined) {
+      const attachedList = attachedByTopicId.get(thread.attachedTopicId);
+      if (attachedList !== undefined) attachedList.push(thread);
+      else attachedByTopicId.set(thread.attachedTopicId, [thread]);
+    }
+  }
+
+  const threadsByTopicId = new Map<TopicId, ThreadShell[]>();
+  if (topics !== undefined) {
+    for (const topic of topics) {
+      const memberIds = collectListedTopicMemberIds(
+        topic,
+        listedChildrenByParent,
+        attachedByTopicId,
+      );
+      const members: ThreadShell[] = [];
+      for (const id of memberIds) {
+        if (id === topic.leadThreadId) continue;
+        const member = listedById.get(id);
+        if (member !== undefined) members.push(member);
+      }
+      threadsByTopicId.set(topic.id, members);
+    }
+  }
+
+  return {
+    byId,
+    listedById,
+    childrenByParent,
+    listedChildrenByParent,
+    attachedByTopicId,
+    threadsByProjectId,
+    standaloneThreads,
+    threadsByTopicId,
+  };
+}
+
 export interface BuildTopicTreeRowsInput {
   readonly entry: TopicSidebarEntryInput;
   readonly showArchived: boolean;
@@ -349,6 +472,17 @@ export interface BuildTopicTreeRowsInput {
   readonly collapsedThreadKeys?: ReadonlySet<string>;
   readonly attentionThreadIds?: ReadonlySet<ThreadId>;
   readonly selectedThreadId?: ThreadId | null;
+  readonly envIndex?: SidebarEnvironmentThreadIndex;
+}
+
+interface DecoratedTopicChild {
+  readonly node: TopicTreeNode;
+  readonly pinned: boolean;
+  readonly settled: boolean;
+  readonly settledMs: number | null;
+  readonly live: boolean;
+  readonly createdMs: number | null;
+  readonly id: ThreadId;
 }
 
 /**
@@ -370,6 +504,7 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
     collapsedThreadKeys,
     attentionThreadIds,
     selectedThreadId,
+    envIndex,
   } = input;
   const {
     environmentId,
@@ -380,48 +515,29 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
     attentionCount,
     actionableAttentionCount,
   } = entry;
+
+  const index = envIndex ?? buildSidebarEnvironmentThreadIndex(threads);
   const leadThread =
-    threads.find((t) => t.id === topic.leadThreadId) ?? synthesizeTopicLeadThread(topic);
+    index.byId.get(topic.leadThreadId) ?? synthesizeTopicLeadThread(topic);
 
-  // Collect all listed threads belonging to this Topic (direct + transitive descendants).
-  const byId = new Map<ThreadId, ThreadShell>();
-  const childrenByParent = new Map<ThreadId, ThreadShell[]>();
-  for (const thread of threads) {
-    if (!isListedSidebarThread(thread)) continue;
-    byId.set(thread.id, thread);
-    const parentId = thread.lineage.parentThreadId;
-    if (parentId !== null && parentId !== undefined) {
-      const list = childrenByParent.get(parentId);
-      if (list !== undefined) list.push(thread);
-      else childrenByParent.set(parentId, [thread]);
-    }
-  }
-
-  const collectedIds = new Set<ThreadId>([leadThread.id]);
-  const queue: ThreadId[] = [leadThread.id];
-  for (const thread of threads) {
-    if (!isListedSidebarThread(thread)) continue;
-    if (
-      (thread.attachedTopicId === topic.id ||
-        thread.lineage.parentThreadId === topic.leadThreadId) &&
-      !collectedIds.has(thread.id)
-    ) {
-      collectedIds.add(thread.id);
-      queue.push(thread.id);
-    }
-  }
-  let head = 0;
-  while (head < queue.length) {
-    const current = queue[head++]!;
-    const children = childrenByParent.get(current);
-    if (children === undefined) continue;
-    for (const child of children) {
-      if (!collectedIds.has(child.id)) {
-        collectedIds.add(child.id);
-        queue.push(child.id);
-      }
-    }
-  }
+  const preindexedMembers = index.threadsByTopicId.get(topic.id);
+  const memberThreads: readonly ThreadShell[] =
+    preindexedMembers !== undefined
+      ? preindexedMembers
+      : (() => {
+          const collectedIds = collectListedTopicMemberIds(
+            topic,
+            index.listedChildrenByParent,
+            index.attachedByTopicId,
+          );
+          const list: ThreadShell[] = [];
+          for (const id of collectedIds) {
+            if (id === leadThread.id) continue;
+            const member = index.listedById.get(id);
+            if (member !== undefined) list.push(member);
+          }
+          return list;
+        })();
 
   // Compute aggregated running/waiting/activity state across all non-archived members.
   let isRunning = leadThread.archivedAt === null && leadThread.status === "running";
@@ -430,10 +546,8 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
   let activeActivity: ThreadActivityKind | null = isRunning
     ? (leadThread.activeActivity ?? null)
     : null;
-  for (const id of collectedIds) {
-    if (id === leadThread.id) continue;
-    const member = byId.get(id);
-    if (member === undefined || member.archivedAt !== null) continue;
+  for (const member of memberThreads) {
+    if (member.id === leadThread.id || member.archivedAt !== null) continue;
     if (member.status === "running") {
       if (!isRunning) {
         isRunning = true;
@@ -464,10 +578,8 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
 
   // Build visible tree nodes (excluding archived workers when viewing active Topics).
   const visibleThreads: ThreadShell[] = [leadThread];
-  for (const id of collectedIds) {
-    if (id === leadThread.id) continue;
-    const member = byId.get(id);
-    if (member === undefined) continue;
+  for (const member of memberThreads) {
+    if (member.id === leadThread.id) continue;
     if (!showArchived && member.archivedAt !== null) continue;
     visibleThreads.push(member);
   }
@@ -493,34 +605,44 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
     thread.status === "waiting_approval" ||
     thread.pendingRequestCount > 0;
 
-  const compareTopicChildThreads = (a: ThreadShell, b: ThreadShell): number => {
-    const aPinned = isPinnedThread(a);
-    const bPinned = isPinnedThread(b);
-    if (aPinned !== bPinned) return aPinned ? -1 : 1;
-    const aSettled = a.settledOverride === "settled";
-    const bSettled = b.settledOverride === "settled";
-    if (aSettled !== bSettled) return aSettled ? 1 : -1;
-    if (aSettled) {
-      const settledCmp = compareDescTimestamps(
-        parseSortableTimestamp(a.settledAt) ?? parseSortableTimestamp(a.createdAt),
-        parseSortableTimestamp(b.settledAt) ?? parseSortableTimestamp(b.createdAt),
-      );
+  const compareDecoratedTopicChildren = (
+    a: DecoratedTopicChild,
+    b: DecoratedTopicChild,
+  ): number => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.settled !== b.settled) return a.settled ? 1 : -1;
+    if (a.settled) {
+      const settledCmp = compareDescTimestamps(a.settledMs, b.settledMs);
       if (settledCmp !== 0) return settledCmp;
-    } else {
-      const aLive = isTopicChildRunningOrWaiting(a);
-      const bLive = isTopicChildRunningOrWaiting(b);
-      if (aLive !== bLive) return aLive ? -1 : 1;
+    } else if (a.live !== b.live) {
+      return a.live ? -1 : 1;
     }
-    const createdCmp = compareDescTimestamps(
-      parseSortableTimestamp(a.createdAt),
-      parseSortableTimestamp(b.createdAt),
-    );
+    const createdCmp = compareDescTimestamps(a.createdMs, b.createdMs);
     if (createdCmp !== 0) return createdCmp;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   };
 
   const sortNodes = (nodes: TopicTreeNode[], seen: Set<ThreadId>): void => {
-    nodes.sort((a, b) => compareTopicChildThreads(a.thread, b.thread));
+    if (nodes.length > 1) {
+      const decorated: DecoratedTopicChild[] = nodes.map((node) => {
+        const t = node.thread;
+        const createdMs = parseSortableTimestamp(t.createdAt);
+        const settled = t.settledOverride === "settled";
+        return {
+          node,
+          pinned: isPinnedThread(t),
+          settled,
+          settledMs: settled ? (parseSortableTimestamp(t.settledAt) ?? createdMs) : null,
+          live: settled ? false : isTopicChildRunningOrWaiting(t),
+          createdMs,
+          id: t.id,
+        };
+      });
+      decorated.sort(compareDecoratedTopicChildren);
+      for (let i = 0; i < decorated.length; i += 1) {
+        nodes[i] = decorated[i]!.node;
+      }
+    }
     for (const node of nodes) {
       if (seen.has(node.thread.id)) continue;
       seen.add(node.thread.id);
@@ -822,6 +944,8 @@ export interface BuildSidebarListRowsInput {
   readonly visibleProjectGroups: readonly SidebarProjectGroup[];
   readonly visibleGroupKeyRows: readonly (readonly string[])[];
   readonly threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>;
+  readonly envIndexesByEnv?: ReadonlyMap<EnvironmentId, SidebarEnvironmentThreadIndex>;
+  readonly threadsByProjectByEnv?: ThreadsByProjectByEnv;
   readonly collapsedProjects: Readonly<Record<string, boolean>>;
   readonly collapsedThreadKeys?: ReadonlySet<string>;
   readonly topicsSection?: SidebarTopicsSectionInput;
@@ -865,7 +989,7 @@ function pushStandaloneGeneralRows(
   entries: readonly {
     readonly environmentId: EnvironmentId;
     readonly displayName: string;
-    readonly threads: readonly ThreadShell[];
+    readonly standaloneThreads: readonly ThreadShell[];
   }[],
   input: BuildSidebarListRowsInput,
   options: {
@@ -881,10 +1005,9 @@ function pushStandaloneGeneralRows(
   }[] = [];
 
   for (const entry of entries) {
-    const standaloneThreads = entry.threads.filter((thread) => thread.projectId === null);
-    if (standaloneThreads.length === 0) continue;
+    if (entry.standaloneThreads.length === 0) continue;
     const standaloneRows = buildSidebarThreadRows(
-      standaloneThreads,
+      entry.standaloneThreads,
       input.searchQuery,
       input.threadFilter,
       "",
@@ -1184,8 +1307,31 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   }
 
   // By-project modes (separate or grouped)
+  const localEnvIndexes = new Map<EnvironmentId, SidebarEnvironmentThreadIndex>();
+  const getEnvIndex = (envId: EnvironmentId): SidebarEnvironmentThreadIndex => {
+    const provided = input.envIndexesByEnv?.get(envId);
+    if (provided !== undefined) return provided;
+    const cached = localEnvIndexes.get(envId);
+    if (cached !== undefined) return cached;
+    const built = buildSidebarEnvironmentThreadIndex(input.threadsByEnv.get(envId) ?? EMPTY_THREADS);
+    localEnvIndexes.set(envId, built);
+    return built;
+  };
+  const threadsByProjectByEnv: ThreadsByProjectByEnv = (() => {
+    if (input.threadsByProjectByEnv !== undefined) return input.threadsByProjectByEnv;
+    if (input.envIndexesByEnv !== undefined) {
+      const map = new Map<EnvironmentId, ReadonlyMap<ProjectId, readonly ThreadShell[]>>();
+      for (const [envId, idx] of input.envIndexesByEnv) {
+        map.set(envId, idx.threadsByProjectId);
+      }
+      return map;
+    }
+    return indexThreadsByProjectIdByEnv(input.threadsByEnv);
+  })();
+
   if (input.orgPrefs.projectGroupingMode === "separate") {
     for (const env of input.visibleEnvironments) {
+      const envIndex = getEnvIndex(env.environmentId);
       const showMachineHeader = !isSingleEnv || env.projects.length === 0;
       if (showMachineHeader) {
         rows.push({
@@ -1207,7 +1353,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
               {
                 environmentId: env.environmentId,
                 displayName: env.displayName,
-                threads: input.threadsByEnv.get(env.environmentId) ?? [],
+                standaloneThreads: envIndex.standaloneThreads,
               },
             ],
             input,
@@ -1243,7 +1389,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
         continue;
       }
 
-      const envThreads = input.threadsByEnv.get(env.environmentId) ?? [];
       const sameTitleHints = buildSameTitleProjectMap(env.projects);
       const scopedId =
         input.scopedProject?.environmentId === env.environmentId
@@ -1254,25 +1399,29 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           ? env.projects.filter((project) => project.id === scopedId)
           : env.projects;
 
+      const threadRowsCache = new Map<ProjectId, ThreadTreeRow[]>();
+      const getProjectThreadRows = (project: ProjectShell): ThreadTreeRow[] => {
+        const cached = threadRowsCache.get(project.id);
+        if (cached !== undefined) return cached;
+        const projectThreads = envIndex.threadsByProjectId.get(project.id) ?? EMPTY_THREADS;
+        const built = buildSidebarThreadRows(
+          projectThreads,
+          input.searchQuery,
+          input.threadFilter,
+          project.title,
+          (thread) => input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
+          input.collapsedThreadKeys !== undefined
+            ? (thread) =>
+                input.collapsedThreadKeys!.has(threadIdentityKey(env.environmentId, thread.id))
+            : undefined,
+        );
+        threadRowsCache.set(project.id, built);
+        return built;
+      };
+
       const filtered = !searching
         ? base
-        : base.filter(
-            (project) =>
-              buildSidebarThreadRows(
-                envThreads.filter((thread) => thread.projectId === project.id),
-                input.searchQuery,
-                input.threadFilter,
-                project.title,
-                (thread) =>
-                  input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
-                input.collapsedThreadKeys !== undefined
-                  ? (thread) =>
-                      input.collapsedThreadKeys!.has(
-                        threadIdentityKey(env.environmentId, thread.id),
-                      )
-                  : undefined,
-              ).length > 0,
-          );
+        : base.filter((project) => getProjectThreadRows(project).length > 0);
 
       const wrapped = filtered.map((project) =>
         makeSidebarProjectEntry(
@@ -1287,6 +1436,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
         input.threadsByEnv,
         input.orgPrefs.projectSortOrder,
         input.orgPrefs.manualProjectOrder,
+        threadsByProjectByEnv,
       ).map((item) => item.project);
 
       if (searching && visibleProjects.length === 0) {
@@ -1298,7 +1448,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
               {
                 environmentId: env.environmentId,
                 displayName: env.displayName,
-                threads: envThreads,
+                standaloneThreads: envIndex.standaloneThreads,
               },
             ],
             input,
@@ -1326,18 +1476,8 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       for (let index = 0; index < visibleProjects.length; index += 1) {
         const project = visibleProjects[index]!;
         const projKey = projectIdentityKey(env.environmentId, project.id);
-        const projectThreads = envThreads.filter((thread) => thread.projectId === project.id);
-        const threadRows = buildSidebarThreadRows(
-          projectThreads,
-          input.searchQuery,
-          input.threadFilter,
-          project.title,
-          (thread) => input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
-          input.collapsedThreadKeys !== undefined
-            ? (thread) =>
-                input.collapsedThreadKeys!.has(threadIdentityKey(env.environmentId, thread.id))
-            : undefined,
-        );
+        const projectThreads = envIndex.threadsByProjectId.get(project.id) ?? EMPTY_THREADS;
+        const threadRows = getProjectThreadRows(project);
         const collapsed =
           !searching &&
           input.collapsedProjects[`${env.environmentId}:${project.id}`] === true;
@@ -1410,7 +1550,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
             {
               environmentId: env.environmentId,
               displayName: env.displayName,
-              threads: envThreads,
+              standaloneThreads: envIndex.standaloneThreads,
             },
           ],
           input,
@@ -1438,14 +1578,16 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           group.displayName,
           input.snoozedKeys,
           input.collapsedThreadKeys,
+          threadsByProjectByEnv,
         );
         const runningSubagentsByThreadKey = new Map<string, number>();
         let totalThreadCount = 0;
         for (const member of group.members) {
-          const threads = input.threadsByEnv.get(member.environmentId) ?? [];
-          for (const thread of threads) {
-            if (thread.projectId !== member.project.id) continue;
-            totalThreadCount += 1;
+          const memberThreads =
+            threadsByProjectByEnv.get(member.environmentId)?.get(member.project.id) ??
+            EMPTY_THREADS;
+          totalThreadCount += memberThreads.length;
+          for (const thread of memberThreads) {
             const parentId = thread.lineage.parentThreadId;
             if (
               parentId !== null &&
@@ -1526,7 +1668,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
         input.visibleEnvironments.map((env) => ({
           environmentId: env.environmentId,
           displayName: env.displayName,
-          threads: input.threadsByEnv.get(env.environmentId) ?? [],
+          standaloneThreads: getEnvIndex(env.environmentId).standaloneThreads,
         })),
         input,
         {
