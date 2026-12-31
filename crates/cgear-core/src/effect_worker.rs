@@ -4354,7 +4354,7 @@ async fn execute_effect(
                 return Ok(EffectOutcome::Completed);
             };
 
-            let (existing_cp, root_path, layerfs_commit_target) = {
+            let (existing_cp, existing_layerfs_commit, root_path, layerfs_commit_target) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -4368,6 +4368,10 @@ async fn execute_effect(
                     .into_iter()
                     .rev()
                     .find(|cp| cp.run_id == *run_id);
+                let existing_layerfs_commit = existing
+                    .as_ref()
+                    .and_then(|cp| ProjectionStore::get_checkpoint_layerfs_commit(conn, &cp.id).ok())
+                    .flatten();
                 let root_path = thread
                     .workspace
                     .as_ref()
@@ -4382,16 +4386,22 @@ async fn execute_effect(
                     }
                     _ => None,
                 };
-                (existing, root_path, layerfs_commit_target)
+                (existing, existing_layerfs_commit, root_path, layerfs_commit_target)
             };
 
             if let Some(cp) = existing_cp
                 .as_ref()
                 .filter(|cp| cp.status == CheckpointStatus::Captured)
             {
-                // A retry after capture still owes the evidence check it may have missed.
+                // A retry after capture still owes the evidence check and/or paired LayerFS commit.
                 if let (Some(root), Some(tree_sha)) = (root_path.as_deref(), cp.tree_sha.clone()) {
                     record_checkpoint_evidence(orchestrator, engine.as_ref(), root, &cp.git_ref, tree_sha, run_id)
+                        .await?;
+                }
+                if existing_layerfs_commit.is_none()
+                    && let Some((ws, caller)) = layerfs_commit_target
+                {
+                    commit_layerfs_checkpoint(orchestrator, &cp.id, thread_id, run_id, &ws, &caller)
                         .await?;
                 }
                 return Ok(EffectOutcome::Completed);
@@ -4440,58 +4450,18 @@ async fn execute_effect(
                     }
                     record_checkpoint_evidence(orchestrator, engine.as_ref(), &root_path, &git_ref, tree_sha, run_id)
                         .await?;
-                    if let Some((ws, caller)) = layerfs_commit_target
-                        && let Some(backend) = orchestrator.workspace_backend()
+                    if existing_layerfs_commit.is_none()
+                        && let Some((ws, caller)) = layerfs_commit_target
                     {
-                        let message = format!("cgear: turn {run_id} checkpoint");
-                        match backend.commit_workspace_state(&ws, &message, &caller).await {
-                            Ok(Some(commit_id)) => {
-                                let expected_handle = ws
-                                    .layerfs
-                                    .as_ref()
-                                    .map(|m| m.workspace_handle.clone());
-                                let mut db =
-                                    orchestrator.db().lock().expect("database mutex poisoned");
-                                let _ = db.transaction(|tx| -> Result<()> {
-                                    let Some(current_thread) =
-                                        ProjectionStore::get_thread_shell(tx, thread_id)?
-                                    else {
-                                        return Ok(());
-                                    };
-                                    let Some(mut current_ws) = current_thread.workspace else {
-                                        return Ok(());
-                                    };
-                                    if current_ws.backend
-                                        != cgear_contracts::WorkspaceBackendKind::Layerfs
-                                    {
-                                        return Ok(());
-                                    }
-                                    if let Some(ref mut meta) = current_ws.layerfs {
-                                        if expected_handle.as_deref()
-                                            != Some(meta.workspace_handle.as_str())
-                                        {
-                                            return Ok(());
-                                        }
-                                        meta.last_commit_id = Some(commit_id);
-                                        ProjectionStore::update_thread_workspace(
-                                            tx,
-                                            thread_id,
-                                            &current_ws,
-                                        )?;
-                                    }
-                                    Ok(())
-                                });
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    thread_id = %thread_id,
-                                    run_id = %run_id,
-                                    error = %err,
-                                    "LayerFS turn-boundary commit failed after Git checkpoint capture"
-                                );
-                            }
-                        }
+                        commit_layerfs_checkpoint(
+                            orchestrator,
+                            &checkpoint.id,
+                            thread_id,
+                            run_id,
+                            &ws,
+                            &caller,
+                        )
+                        .await?;
                     }
                     Ok(EffectOutcome::Completed)
                 }
@@ -4515,6 +4485,45 @@ async fn execute_effect(
             }
         }
     }
+}
+
+async fn commit_layerfs_checkpoint(
+    orchestrator: &Orchestrator,
+    checkpoint_id: &str,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+    ws: &cgear_contracts::WorkspaceBinding,
+    caller: &str,
+) -> Result<()> {
+    let Some(backend) = orchestrator.workspace_backend() else {
+        return Ok(());
+    };
+    let message = format!("cgear: turn {run_id} checkpoint");
+    match backend.commit_workspace_state(ws, &message, caller).await {
+        Ok(Some(commit_id)) => {
+            let expected_handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.clone());
+            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<()> {
+                ProjectionStore::record_checkpoint_layerfs_commit(
+                    tx,
+                    checkpoint_id,
+                    thread_id,
+                    expected_handle.as_deref(),
+                    &commit_id,
+                )
+            })?;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                thread_id = %thread_id,
+                run_id = %run_id,
+                error = %err,
+                "LayerFS turn-boundary commit failed after Git checkpoint capture; layerfs_commit_id left unset for retry"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Checks a delegated Worker run's evidence against its captured checkpoint, when owed.

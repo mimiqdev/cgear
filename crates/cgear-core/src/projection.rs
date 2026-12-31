@@ -1694,6 +1694,51 @@ impl ProjectionStore {
         .context("failed to query checkpoint")
     }
 
+    pub fn get_checkpoint_layerfs_commit(
+        conn: &Connection,
+        checkpoint_id: &str,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints WHERE id = ?1",
+            [checkpoint_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to query checkpoint layerfs commit")
+        .map(Option::flatten)
+    }
+
+    /// Record the paired LayerFS commit on the checkpoint and advance the thread's
+    /// `workspace.layerfs.last_commit_id` in the same transaction when the handle still matches.
+    pub fn record_checkpoint_layerfs_commit(
+        tx: &Transaction<'_>,
+        checkpoint_id: &str,
+        thread_id: &ThreadId,
+        expected_handle: Option<&str>,
+        layerfs_commit_id: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE checkpoints SET layerfs_commit_id = ?2 WHERE id = ?1",
+            params![checkpoint_id, layerfs_commit_id],
+        )?;
+        let Some(current_thread) = Self::get_thread_shell(tx, thread_id)? else {
+            return Ok(());
+        };
+        let Some(mut current_ws) = current_thread.workspace else {
+            return Ok(());
+        };
+        if current_ws.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+            return Ok(());
+        }
+        if let Some(ref mut meta) = current_ws.layerfs
+            && expected_handle == Some(meta.workspace_handle.as_str())
+        {
+            meta.last_commit_id = Some(layerfs_commit_id.to_owned());
+            Self::update_thread_workspace(tx, thread_id, &current_ws)?;
+        }
+        Ok(())
+    }
+
     pub fn upsert_checkpoint(tx: &Transaction<'_>, checkpoint: &CheckpointRecord) -> Result<()> {
         let status = enum_to_str(&checkpoint.status)?;
         tx.execute(

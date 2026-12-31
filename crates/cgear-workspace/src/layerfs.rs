@@ -269,6 +269,12 @@ impl LayerfsCliError {
                     .or_else(|| Some("remount the LayerFS workspace before continuing".to_owned())),
             };
         }
+        if self.is_unavailable() && mount_path.is_none() {
+            return WorkspaceBackendError::Unavailable {
+                backend: WorkspaceBackendKind::Layerfs,
+                reason: self.formatted_message(),
+            };
+        }
         if self.is_unsupported() {
             return WorkspaceBackendError::Unsupported {
                 backend: WorkspaceBackendKind::Layerfs,
@@ -848,42 +854,7 @@ impl LayerfsBackend {
                 canonical_root.display()
             )));
         }
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(WorkspaceBackendError::CommandFailed(format!(
-                        "mount path {} exists and is not a directory",
-                        target.display()
-                    )));
-                }
-                let mut entries = fs::read_dir(&target).map_err(|err| {
-                    WorkspaceBackendError::Io(format!(
-                        "failed to inspect mount path {}: {err}",
-                        target.display()
-                    ))
-                })?;
-                if entries.next().is_some() {
-                    return Err(WorkspaceBackendError::CommandFailed(format!(
-                        "mount path {} already exists and is not empty",
-                        target.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&target).map_err(|mkdir_err| {
-                    WorkspaceBackendError::Io(format!(
-                        "failed to create mount path {}: {mkdir_err}",
-                        target.display()
-                    ))
-                })?;
-            }
-            Err(err) => {
-                return Err(WorkspaceBackendError::Io(format!(
-                    "failed to stat mount path {}: {err}",
-                    target.display()
-                )));
-            }
-        }
+        validate_or_create_empty_mount_dir(&target)?;
         Ok(target)
     }
 
@@ -1351,30 +1322,41 @@ impl LayerfsBackend {
             )));
         }
 
-        if matches!(
-            self.check_workspace_health(meta, &binding.root_path, &caller),
-            LayerfsWorkspaceHealth::Broken { .. }
-        ) {
-            if let Err(err) = self.run_raw_cli(
-                &["workspace", "unmount", &meta.workspace_handle, "--force"],
-                &caller,
-                self.config.command_timeout,
-            ) {
-                tracing::warn!(
-                    workspace = %meta.workspace_handle,
-                    error = %err.formatted_message(),
-                    "best-effort force unmount of broken LayerFS workspace failed before remount"
-                );
+        let mount_str = mount_path.to_string_lossy().into_owned();
+        match self.check_workspace_health(meta, &binding.root_path, &caller) {
+            LayerfsWorkspaceHealth::Ready {
+                commit,
+                branch_head,
+                ..
+            } => {
+                self.verify_live_workspace_binding(meta, &mount_str, &caller)?;
+                let mut updated_meta = meta.clone();
+                if let Some(c) = branch_head.or(commit) {
+                    updated_meta.last_commit_id = Some(c);
+                }
+                updated_meta.caller = Some(caller);
+                let mut updated = binding.clone();
+                updated.layerfs = Some(updated_meta);
+                return Ok(updated);
             }
+            LayerfsWorkspaceHealth::Broken { .. } => {
+                if let Err(err) = self.run_raw_cli(
+                    &["workspace", "unmount", &meta.workspace_handle, "--force"],
+                    &caller,
+                    self.config.command_timeout,
+                ) {
+                    tracing::warn!(
+                        workspace = %meta.workspace_handle,
+                        error = %err.formatted_message(),
+                        "best-effort force unmount of broken LayerFS workspace failed before remount"
+                    );
+                }
+            }
+            LayerfsWorkspaceHealth::IdleOrUnmounted { .. }
+            | LayerfsWorkspaceHealth::CapacityExceeded { .. } => {}
         }
 
-        fs::create_dir_all(&mount_path).map_err(|err| {
-            WorkspaceBackendError::Io(format!(
-                "failed to ensure mount dir {}: {err}",
-                mount_path.display()
-            ))
-        })?;
-        let mount_str = mount_path.to_string_lossy().into_owned();
+        validate_or_create_empty_mount_dir(&mount_path)?;
         let val = self.run_json_command(
             &[
                 "workspace",
@@ -1601,13 +1583,13 @@ impl LayerfsBackend {
                 "git reset --hard failed during LayerFS base refresh: {detail}"
             )));
         }
-        // Keep ignored warm caches intact (omit -x).
-        let clean = run_git_output(&mount_dir, &["clean", "-fd"])
+        // Wipe stale ignored files/dirs before re-syncing current host warm caches (preserves .git/ and tracked files).
+        let clean = run_git_output(&mount_dir, &["clean", "-fdx"])
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
         if !clean.status.success() {
             let detail = String::from_utf8_lossy(&clean.stderr).trim().to_owned();
             return Err(WorkspaceBackendError::CommandFailed(format!(
-                "git clean -fd failed during LayerFS base refresh: {detail}"
+                "git clean -fdx failed during LayerFS base refresh: {detail}"
             )));
         }
         sync_ignored_entries(&canonical, &mount_dir)?;
@@ -2390,6 +2372,46 @@ fn preflight_clean_working_tree(canonical_repo: &Path) -> Result<(), WorkspaceBa
             return Err(WorkspaceBackendError::Io(format!(
                 "failed to inspect {}: {err}",
                 lww_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_or_create_empty_mount_dir(target: &Path) -> Result<(), WorkspaceBackendError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(WorkspaceBackendError::CommandFailed(format!(
+                    "mount path {} exists and is not a directory",
+                    target.display()
+                )));
+            }
+            let mut entries = fs::read_dir(target).map_err(|err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to inspect mount path {}: {err}",
+                    target.display()
+                ))
+            })?;
+            if entries.next().is_some() {
+                return Err(WorkspaceBackendError::CommandFailed(format!(
+                    "mount path {} already exists and is not empty",
+                    target.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(target).map_err(|mkdir_err| {
+                WorkspaceBackendError::Io(format!(
+                    "failed to create mount path {}: {mkdir_err}",
+                    target.display()
+                ))
+            })?;
+        }
+        Err(err) => {
+            return Err(WorkspaceBackendError::Io(format!(
+                "failed to stat mount path {}: {err}",
+                target.display()
             )));
         }
     }
@@ -4250,9 +4272,13 @@ else:
         let lfs_root = base.join("layerfs");
         let mounts_root = base.join("mounts");
         init_git_repo(&repo, true);
+        fs::write(repo.join(".gitignore"), "node_modules/\ntarget/\nstale-cache/\n").unwrap();
+        fs::write(repo.join("node_modules/old.js"), "stale file inside kept dir\n").unwrap();
+        fs::create_dir_all(repo.join("stale-cache")).unwrap();
+        fs::write(repo.join("stale-cache/temp.txt"), "entire dir to delete\n").unwrap();
         fs::write(repo.join("OLD.md"), "old file\n").unwrap();
-        assert!(run_git_output(&repo, &["add", "OLD.md"]).unwrap().status.success());
-        assert!(run_git_output(&repo, &["commit", "-m", "add old"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["add", ".gitignore", "OLD.md"]).unwrap().status.success());
+        assert!(run_git_output(&repo, &["commit", "-m", "add old and stale ignored"]).unwrap().status.success());
 
         let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
             binary_path,
@@ -4276,11 +4302,14 @@ else:
         guard.bindings.push(t1.clone());
         fs::write(Path::new(&t1.root_path).join("LOCAL.md"), "t1-local\n").unwrap();
 
-        // 2. Advance host repo to v2 (modify README, add NEW.md, delete OLD.md, update ignored cache).
+        // 2. Advance host repo to v2 (modify README, add NEW.md, delete OLD.md,
+        //    update ignored cache, delete one file inside kept dir, delete entire ignored dir).
         fs::write(repo.join("README.md"), "v2 content\n").unwrap();
         fs::write(repo.join("NEW.md"), "new file\n").unwrap();
         fs::remove_file(repo.join("OLD.md")).unwrap();
         fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 99;\n").unwrap();
+        fs::remove_file(repo.join("node_modules/old.js")).unwrap();
+        fs::remove_dir_all(repo.join("stale-cache")).unwrap();
         assert!(run_git_output(&repo, &["add", "-A"]).unwrap().status.success());
         assert!(run_git_output(&repo, &["commit", "-m", "v2"]).unwrap().status.success());
         let v2_sha = run_git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
@@ -4294,9 +4323,11 @@ else:
         assert_eq!(fs::read_to_string(Path::new(&t1.root_path).join("README.md")).unwrap(), "initial\n");
         assert!(Path::new(&t1.root_path).join("OLD.md").is_file(), "active thread must keep OLD.md");
         assert!(!Path::new(&t1.root_path).join("NEW.md").exists(), "active thread must not see NEW.md");
+        assert!(Path::new(&t1.root_path).join("node_modules/old.js").is_file(), "active thread must keep old.js");
+        assert!(Path::new(&t1.root_path).join("stale-cache/temp.txt").is_file(), "active thread must keep stale-cache");
         assert_eq!(fs::read_to_string(Path::new(&t1.root_path).join("LOCAL.md")).unwrap(), "t1-local\n");
 
-        // 4. New thread t2 created after refresh receives updated v2 base and warm ignored cache.
+        // 4. New thread t2 created after refresh receives updated v2 base and clean ignored cache.
         let t2_id = ThreadId::new("thread_p3a_t2");
         let t2 = rt
             .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &t2_id, None, None))
@@ -4311,6 +4342,14 @@ else:
                 .unwrap()
                 .contains("99"),
             "expected refreshed warm ignored cache in new thread"
+        );
+        assert!(
+            !Path::new(&t2.root_path).join("node_modules/old.js").exists(),
+            "deleted file inside kept ignored dir must be removed on base refresh"
+        );
+        assert!(
+            !Path::new(&t2.root_path).join("stale-cache").exists(),
+            "deleted ignored directory must be removed on base refresh"
         );
 
         // 5. Commit t1, unmount externally, then remount via WorkspaceBackend::remount_workspace.
@@ -4338,6 +4377,98 @@ else:
         guard.active = false;
         rt.block_on(backend.remove_worktree(&t2)).expect("remove t2");
         rt.block_on(backend.remove_worktree(&t1_remounted)).expect("remove t1");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remount_rejects_non_empty_or_symlink_and_maps_unavailable_without_mount_path() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-p2-{}", uuid::Uuid::new_v4()));
+        let mounts_root = base.join("mnt");
+        let mount_path = mounts_root.join("t-bad");
+        let log = base.join("calls.log");
+        fs::create_dir_all(&mounts_root).unwrap();
+
+        let idle_bin = write_script(
+            &base,
+            "layerfs-idle",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args[:2] == ["workspace", "status"]:
+    print(json.dumps({{"state": "idle", "reason": "daemon stopped"}}))
+else:
+    print(json.dumps({{"error": "Unavailable", "message": "daemon down", "fix": "restart"}}))
+    sys.exit(125)
+"#,
+                log = log.display().to_string(),
+            ),
+        );
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &idle_bin,
+            base.join("lfs"),
+            &mounts_root,
+        ));
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: mount_path.to_string_lossy().into_owned(),
+            branch: Some("feat".to_owned()),
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: "thread-b1".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: "host:cgear-t1".to_owned(),
+                workspace_id: Some("ws-1".to_owned()),
+                caller: Some("thread:t1".to_owned()),
+                base_layerfs_commit: None,
+                last_commit_id: None,
+            }),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Non-empty directory rejected before calling `workspace mount`.
+        fs::create_dir_all(&mount_path).unwrap();
+        fs::write(mount_path.join("leftover.txt"), "data").unwrap();
+        let err = rt
+            .block_on(WorkspaceBackend::remount_workspace(&backend, &binding, "thread:t1"))
+            .unwrap_err();
+        assert!(err.to_string().contains("not empty"), "got: {err}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("workspace mount"), "must not mount over non-empty dir:\n{calls}");
+
+        // 2. Symlink rejected before calling `workspace mount`.
+        fs::remove_dir_all(&mount_path).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &mount_path).unwrap();
+        let err = rt
+            .block_on(WorkspaceBackend::remount_workspace(&backend, &binding, "thread:t1"))
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "got: {err}");
+
+        // 3. CLI `Unavailable` without mount path maps to WorkspaceBackendError::Unavailable.
+        let cli_err = LayerfsCliError {
+            code: Some("Unavailable".to_owned()),
+            message: "daemon unreachable".to_owned(),
+            fix: None,
+            exit_code: Some(125),
+        };
+        assert!(matches!(
+            cli_err.into_workspace_error(None),
+            WorkspaceBackendError::Unavailable {
+                backend: WorkspaceBackendKind::Layerfs,
+                ..
+            }
+        ));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

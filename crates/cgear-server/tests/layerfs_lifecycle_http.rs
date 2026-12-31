@@ -522,3 +522,223 @@ async fn layerfs_refresh_base_returns_409_when_backend_unregistered() {
 
     server.abort();
 }
+
+#[derive(Clone)]
+struct HookedRemountBackend {
+    hook: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    returned_commit: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl cgear_contracts::WorkspaceBackend for HookedRemountBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        _thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Err(cgear_contracts::WorkspaceBackendError::Unsupported {
+            backend: WorkspaceBackendKind::Layerfs,
+            operation: "prepare_worktree".to_owned(),
+        })
+    }
+
+    async fn remount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        _caller: &str,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        let mut updated = binding.clone();
+        if let Some(ref mut meta) = updated.layerfs {
+            meta.workspace_id = Some("ws-remounted-hook".to_owned());
+            meta.last_commit_id = self.returned_commit.clone();
+        }
+        Ok(updated)
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        _path: &str,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Err(cgear_contracts::WorkspaceBackendError::Unsupported {
+            backend: WorkspaceBackendKind::Layerfs,
+            operation: "inspect_workspace".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn layerfs_remount_handles_concurrent_handle_change_delete_and_newer_commit() {
+    let temp = TempDir::new("cgear-lfs-http-race");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hook_slot: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+    let git_backend = std::sync::Arc::new(cgear_workspace::GitWorktreeBackend::new(
+        temp.path().join("worktrees"),
+    ));
+    state.workspace_router = std::sync::Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(
+            std::sync::Arc::new(HookedRemountBackend {
+                hook: hook_slot.clone(),
+                returned_commit: Some("c-stale".to_owned()),
+            }),
+        )),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let project_id = ProjectId::new("proj_race");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Race".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    let make_thread = |id: &str, handle: &str| {
+        let tid = ThreadId::new(id);
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: temp.path().join("mounts").join(id).to_string_lossy().into_owned(),
+            branch: Some("feat".to_owned()),
+            base_commit: Some("abc".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: "b1".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: handle.to_owned(),
+                workspace_id: Some("ws-old".to_owned()),
+                caller: Some(format!("thread:{id}")),
+                base_layerfs_commit: Some("c0".to_owned()),
+                last_commit_id: Some("c0".to_owned()),
+            }),
+        };
+        (tid, binding)
+    };
+
+    for (id, handle) in [("t_changed", "host:h1"), ("t_deleted", "host:h2"), ("t_newer", "host:h3"), ("t_cleared", "host:h4")] {
+        let (tid, binding) = make_thread(id, handle);
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: tid.clone(),
+                project_id: Some(project_id.clone()),
+                title: id.to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+        let db = orchestrator.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &tid, &binding).unwrap();
+    }
+
+    // 1. Handle changed concurrently -> 409 Conflict.
+    {
+        let orch = orchestrator.clone();
+        let (_, mut other_binding) = make_thread("t_changed", "host:other");
+        other_binding.layerfs.as_mut().unwrap().workspace_handle = "host:other".to_owned();
+        *hook_slot.lock().unwrap() = Some(Box::new(move || {
+            let db = orch.db().lock().unwrap();
+            ProjectionStore::update_thread_workspace(db.connection(), &ThreadId::new("t_changed"), &other_binding).unwrap();
+        }));
+    }
+    let (status, body) = http_request(addr, "POST", "/api/threads/t_changed/workspace/remount", Some(&token), None).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "workspace_changed");
+
+    // 2. Workspace cleared to NULL concurrently -> 409 Conflict.
+    {
+        let orch = orchestrator.clone();
+        *hook_slot.lock().unwrap() = Some(Box::new(move || {
+            let db = orch.db().lock().unwrap();
+            db.connection().execute("UPDATE threads SET workspace_json = NULL WHERE id = 't_cleared'", []).unwrap();
+        }));
+    }
+    let (status, body) = http_request(addr, "POST", "/api/threads/t_cleared/workspace/remount", Some(&token), None).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "workspace_changed");
+
+    // 3. Thread deleted concurrently -> 404 Not Found.
+    {
+        let orch = orchestrator.clone();
+        *hook_slot.lock().unwrap() = Some(Box::new(move || {
+            let db = orch.db().lock().unwrap();
+            db.connection().execute("DELETE FROM threads WHERE id = 't_deleted'", []).unwrap();
+        }));
+    }
+    let (status, body) = http_request(addr, "POST", "/api/threads/t_deleted/workspace/remount", Some(&token), None).await;
+    assert_eq!(status, 404, "{body}");
+
+    // 4. last_commit_id advanced concurrently -> newer commit preserved while workspace_id updates.
+    {
+        let orch = orchestrator.clone();
+        let (_, mut newer_binding) = make_thread("t_newer", "host:h3");
+        newer_binding.layerfs.as_mut().unwrap().last_commit_id = Some("c-newer".to_owned());
+        *hook_slot.lock().unwrap() = Some(Box::new(move || {
+            let db = orch.db().lock().unwrap();
+            ProjectionStore::update_thread_workspace(db.connection(), &ThreadId::new("t_newer"), &newer_binding).unwrap();
+        }));
+    }
+    let (status, body) = http_request(addr, "POST", "/api/threads/t_newer/workspace/remount", Some(&token), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workspace"]["layerfs"]["workspaceId"], "ws-remounted-hook");
+    assert_eq!(body["workspace"]["layerfs"]["lastCommitId"], "c-newer");
+
+    server.abort();
+}

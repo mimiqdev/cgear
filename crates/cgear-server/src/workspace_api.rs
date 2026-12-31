@@ -417,7 +417,11 @@ pub(crate) async fn post_thread_workspace_remount(
             .unwrap_or_else(|_| format!("thread:{}", tid.as_str()))
     };
     let expected_handle = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone());
-    let updated = cgear_contracts::WorkspaceBackend::remount_workspace(
+    let old_last_commit_id = binding
+        .layerfs
+        .as_ref()
+        .and_then(|m| m.last_commit_id.clone());
+    let mut updated = cgear_contracts::WorkspaceBackend::remount_workspace(
         state.workspace_router.as_ref(),
         &binding,
         &caller,
@@ -425,28 +429,63 @@ pub(crate) async fn post_thread_workspace_remount(
     .await
     .map_err(map_workspace_backend_err)?;
 
+    enum RemountPersistOutcome {
+        Updated(cgear_contracts::WorkspaceBinding),
+        ThreadDeleted,
+        WorkspaceChanged,
+    }
+
     {
         let mut db = state
             .orchestrator
             .db()
             .lock()
             .expect("database mutex poisoned");
-        db.transaction(|tx| -> anyhow::Result<()> {
-            let Some(current_thread) = ProjectionStore::get_thread_shell(tx, &tid)? else {
-                return Ok(());
-            };
-            let current_handle = current_thread
-                .workspace
-                .as_ref()
-                .and_then(|w| w.layerfs.as_ref())
-                .map(|m| m.workspace_handle.clone());
-            if current_handle != expected_handle {
-                return Ok(());
+        let outcome = db
+            .transaction(|tx| -> anyhow::Result<RemountPersistOutcome> {
+                let Some(current_thread) = ProjectionStore::get_thread_shell(tx, &tid)? else {
+                    return Ok(RemountPersistOutcome::ThreadDeleted);
+                };
+                let current_meta = current_thread
+                    .workspace
+                    .as_ref()
+                    .filter(|w| w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs)
+                    .and_then(|w| w.layerfs.as_ref());
+                let current_handle = current_meta.map(|m| m.workspace_handle.clone());
+                if current_handle != expected_handle {
+                    return Ok(RemountPersistOutcome::WorkspaceChanged);
+                }
+                if let (Some(curr), Some(ref mut upd_meta)) =
+                    (current_meta, updated.layerfs.as_mut())
+                {
+                    let advanced_concurrently = curr.last_commit_id != old_last_commit_id
+                        && curr.last_commit_id.is_some();
+                    if advanced_concurrently || upd_meta.last_commit_id.is_none() {
+                        upd_meta.last_commit_id = curr.last_commit_id.clone();
+                    }
+                }
+                ProjectionStore::update_thread_workspace(tx, &tid, &updated)?;
+                Ok(RemountPersistOutcome::Updated(updated.clone()))
+            })
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        match outcome {
+            RemountPersistOutcome::Updated(persisted_ws) => {
+                updated = persisted_ws;
             }
-            ProjectionStore::update_thread_workspace(tx, &tid, &updated)?;
-            Ok(())
-        })
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+            RemountPersistOutcome::ThreadDeleted => {
+                return Err(ApiError::not_found(format!(
+                    "Thread {tid} was deleted while remounting its workspace."
+                )));
+            }
+            RemountPersistOutcome::WorkspaceChanged => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "workspace_changed",
+                    format!("Thread {tid}'s workspace changed while remounting."),
+                    false,
+                ));
+            }
+        }
     }
 
     Ok(Json(json!({ "workspace": updated })))
