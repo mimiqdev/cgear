@@ -1198,11 +1198,13 @@ mod tests {
                     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                     run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
                     ordinal INTEGER NOT NULL,
+                    history_seq INTEGER NOT NULL,
                     item_type TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE (thread_id, ordinal)
+                    UNIQUE (thread_id, ordinal),
+                    UNIQUE (thread_id, history_seq)
                 );
                 CREATE TABLE delegated_tasks (
                     task_id TEXT PRIMARY KEY,
@@ -1272,8 +1274,8 @@ mod tests {
                     VALUES ('mem_1', 'topic_1', 'note', 'fact', 'kept', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
                 INSERT INTO runs (id, thread_id, ordinal, status, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, requested_at)
                     VALUES ('r_lead', 't_lead', 1, 'completed', 'pi', '{}', 'approval-required', 'default', 'user', 'client', '2026-01-01T00:00:00Z');
-                INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                    VALUES ('ti_1', 't_lead', 'r_lead', 1, 'user_message', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                    VALUES ('ti_1', 't_lead', 'r_lead', 1, 1, 'user_message', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
                 INSERT INTO delegated_tasks (task_id, parent_thread_id, parent_run_id, child_thread_id, title, model_selection_json, runtime_mode, interaction_mode, work_state, status, created_at, updated_at)
                     VALUES ('task_1', 't_lead', 'r_lead', 't_worker', 'Task', '{}', 'auto', 'default', 'completed', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
             )
