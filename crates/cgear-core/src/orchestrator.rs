@@ -13016,6 +13016,7 @@ fn build_command(
                         let mut stmt = tx.prepare(
                             "SELECT id FROM threads
                              WHERE archived_at IS NULL
+                               AND side_chat = 0
                                AND id != ?1
                                AND (parent_thread_id = ?1 OR attached_topic_id = ?2)",
                         )?;
