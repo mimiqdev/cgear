@@ -7,6 +7,7 @@ import {
   createRightPanelSessionCache,
   readRightPanelSurfacesForContext,
   resolveDefaultRightPanelSurface,
+  resolveRightPanelSyncAction,
   rightPanelContextKey,
   sanitizePersistedRightPanelSurfaces,
   toPersistedRightPanelSurfacesState,
@@ -166,5 +167,73 @@ describe("Right panel default surface", () => {
       activeSurfaceId: "changes",
       closedSurfaces: [],
     });
+  });
+
+  test("untouched default state upgrades from changes to subagents without premature storage writes", () => {
+    const storage = createMemoryStorage();
+    const cache = createRightPanelSessionCache(storage);
+    const newLeadKey = rightPanelContextKey("env_1", "th_new_lead");
+
+    // Step 1: Newly created Topic Lead is selected before the Topic arrives in store (shellHydrated is already true).
+    const onSelect = resolveRightPanelSyncAction({
+      contextChanged: true,
+      hadPersistedState: cache.has(newLeadKey),
+      userMutated: false,
+      loadedIsTopicLead: false,
+      isTopicLead: false,
+    });
+    expect(onSelect).toEqual({ load: "context", shouldSave: false });
+    expect(cache.has(newLeadKey)).toBe(false);
+
+    // Step 2: Initial render of untouched default does not persist changes.
+    expect(
+      resolveRightPanelSyncAction({
+        contextChanged: false,
+        hadPersistedState: false,
+        userMutated: false,
+        loadedIsTopicLead: false,
+        isTopicLead: false,
+      }),
+    ).toEqual({ load: "none", shouldSave: false });
+    expect(cache.has(newLeadKey)).toBe(false);
+
+    // Step 3: Topic arrives in store — untouched default upgrades cleanly to subagents without locking changes.
+    expect(
+      resolveRightPanelSyncAction({
+        contextChanged: false,
+        hadPersistedState: false,
+        userMutated: false,
+        loadedIsTopicLead: false,
+        isTopicLead: true,
+      }),
+    ).toEqual({ load: "default", shouldSave: false });
+    expect(cache.load(newLeadKey, resolveDefaultRightPanelSurface(true))).toEqual({
+      surfaces: [{ id: "subagents", kind: "subagents" }],
+      activeSurfaceId: "subagents",
+      closedSurfaces: [],
+    });
+    expect(cache.has(newLeadKey)).toBe(false);
+
+    // Step 4: Explicit user mutation persists the state and prevents subsequent default upgrades.
+    expect(
+      resolveRightPanelSyncAction({
+        contextChanged: false,
+        hadPersistedState: false,
+        userMutated: true,
+        loadedIsTopicLead: false,
+        isTopicLead: true,
+      }),
+    ).toEqual({ load: "none", shouldSave: true });
+
+    // Step 5: Already persisted threads never upgrade their saved tabs.
+    expect(
+      resolveRightPanelSyncAction({
+        contextChanged: false,
+        hadPersistedState: true,
+        userMutated: false,
+        loadedIsTopicLead: false,
+        isTopicLead: true,
+      }),
+    ).toEqual({ load: "none", shouldSave: true });
   });
 });

@@ -151,6 +151,48 @@ export function resolveDefaultRightPanelSurface(
   return isTopicLead ? DEFAULT_TOPIC_LEAD_SURFACE : DEFAULT_BUILT_IN_SURFACE;
 }
 
+export interface RightPanelSyncActionInput {
+  readonly contextChanged: boolean;
+  readonly hadPersistedState: boolean;
+  readonly userMutated: boolean;
+  readonly loadedIsTopicLead: boolean;
+  readonly isTopicLead: boolean;
+}
+
+export interface RightPanelSyncAction {
+  readonly load: "context" | "default" | "none";
+  readonly shouldSave: boolean;
+}
+
+/**
+ * Decides whether RightPanel should reload context state, upgrade an untouched
+ * default surface when Topic Lead status changes, persist current state, or wait.
+ */
+export function resolveRightPanelSyncAction(
+  input: RightPanelSyncActionInput,
+): RightPanelSyncAction {
+  if (input.contextChanged) {
+    return {
+      load: "context",
+      shouldSave: false,
+    };
+  }
+  if (
+    !input.hadPersistedState &&
+    !input.userMutated &&
+    input.isTopicLead !== input.loadedIsTopicLead
+  ) {
+    return {
+      load: "default",
+      shouldSave: false,
+    };
+  }
+  return {
+    load: "none",
+    shouldSave: input.hadPersistedState || input.userMutated,
+  };
+}
+
 export function resolveWebStorage(): WebStorageLike | undefined {
   try {
     const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;

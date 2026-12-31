@@ -73,9 +73,9 @@ import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel"
 import { isTopicLeadThread } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
-  DEFAULT_BUILT_IN_SURFACE,
   MAX_CLOSED_SURFACES,
   resolveDefaultRightPanelSurface,
+  resolveRightPanelSyncAction,
   rightPanelContextKey,
   type AnyRightPanelSurface,
   type PersistedRightPanelSurface,
@@ -214,10 +214,6 @@ export function RightPanel(props: RightPanelProps) {
       topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
     });
   });
-  const shellReady = computed(() => {
-    const currentStore = store();
-    return currentStore !== null && currentStore.shellHydrated();
-  });
   const defaultSurface = computed<PersistedRightPanelSurface>(() =>
     resolveDefaultRightPanelSurface(isTopicLead()),
   );
@@ -247,7 +243,11 @@ export function RightPanel(props: RightPanelProps) {
   };
   let loadedKey = contextKey();
   let loadedHadPersistedState = loadedKey !== null && sessionCache.has(loadedKey);
+  let hasUserMutatedTabs = false;
   let loadedIsTopicLead = isTopicLead();
+  const markTabsMutated = () => {
+    hasUserMutatedTabs = true;
+  };
   const initial = loadState(loadedKey);
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
@@ -329,15 +329,23 @@ export function RightPanel(props: RightPanelProps) {
   effect(() => {
     const key = contextKey();
     const topicLead = isTopicLead();
-    const hydrated = shellReady();
     const fallback = defaultSurface();
-    const shouldLoadForHydration =
-      key === loadedKey && !loadedHadPersistedState && hydrated && topicLead !== loadedIsTopicLead;
-    if (key !== loadedKey) {
+    const currentSurfaces = surfaces();
+    const currentActiveSurfaceId = activeSurfaceId();
+    const currentClosedSurfaces = closedSurfaces();
+    const action = resolveRightPanelSyncAction({
+      contextChanged: key !== loadedKey,
+      hadPersistedState: loadedHadPersistedState,
+      userMutated: hasUserMutatedTabs,
+      loadedIsTopicLead,
+      isTopicLead: topicLead,
+    });
+    if (action.load === "context") {
       const hadPersisted = key !== null && sessionCache.has(key);
       const next = untracked(() => loadState(key));
       loadedKey = key;
       loadedHadPersistedState = hadPersisted;
+      hasUserMutatedTabs = false;
       loadedIsTopicLead = topicLead;
       changedFileCount.set(0);
       requestedPrTarget.set(null);
@@ -351,30 +359,27 @@ export function RightPanel(props: RightPanelProps) {
       surfaces.set(next.surfaces);
       activeSurfaceId.set(next.activeSurfaceId);
       closedSurfaces.set(next.closedSurfaces);
-    } else if (shouldLoadForHydration) {
+      return;
+    }
+    if (action.load === "default") {
       const hadPersisted = key !== null && sessionCache.has(key);
       loadedHadPersistedState = hadPersisted;
       loadedIsTopicLead = topicLead;
-      const currentSurfaces = untracked(() => surfaces());
-      if (
-        !hadPersisted &&
-        currentSurfaces.length === 1 &&
-        currentSurfaces[0]?.id === DEFAULT_BUILT_IN_SURFACE.id
-      ) {
-        const next = untracked(() => loadState(key));
-        surfaces.set(next.surfaces);
-        activeSurfaceId.set(next.activeSurfaceId);
-        closedSurfaces.set(next.closedSurfaces);
+      if (!hadPersisted) {
+        surfaces.set([fallback]);
+        activeSurfaceId.set(fallback.id);
+        closedSurfaces.set([]);
       }
+      return;
     }
-    if (!hydrated || key === null) return;
+    if (!action.shouldSave || key === null) return;
     loadedHadPersistedState = true;
     sessionCache.save(
       key,
       {
-        surfaces: surfaces(),
-        activeSurfaceId: activeSurfaceId(),
-        closedSurfaces: closedSurfaces(),
+        surfaces: currentSurfaces,
+        activeSurfaceId: currentActiveSurfaceId,
+        closedSurfaces: currentClosedSurfaces,
       },
       fallback,
     );
@@ -542,6 +547,7 @@ export function RightPanel(props: RightPanelProps) {
   ) => {
     clearSelections();
     tabMenuId.set(null);
+    markTabsMutated();
     const current = surfaces();
     if (!current.some((entry) => entry.id === surface.id)) {
       surfaces.set([...current, surface]);
@@ -626,6 +632,7 @@ export function RightPanel(props: RightPanelProps) {
         }
       }
     }
+    if (!result.closedPanel) markTabsMutated();
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(filteredClosed);
@@ -695,6 +702,7 @@ export function RightPanel(props: RightPanelProps) {
       return;
     }
     clearSelections();
+    if (activeSurfaceId() !== surface.id) markTabsMutated();
     activeSurfaceId.set(surface.id);
     focusTab(surface.id);
   };
@@ -709,6 +717,7 @@ export function RightPanel(props: RightPanelProps) {
       const current = surfaces();
       const next = moveRightPanelSurfacesByStep(current, moving, step);
       if (next.map((entry) => entry.id).join("\u0000") !== current.map((entry) => entry.id).join("\u0000")) {
+        markTabsMutated();
         surfaces.set(next);
       }
       focusTab(surface.id);
@@ -729,6 +738,7 @@ export function RightPanel(props: RightPanelProps) {
         return;
       }
       clearSelections();
+      if (activeSurfaceId() !== nextId) markTabsMutated();
       activeSurfaceId.set(nextId);
       focusTab(nextId);
       return;
@@ -745,6 +755,7 @@ export function RightPanel(props: RightPanelProps) {
         return;
       }
       clearSelections();
+      if (activeSurfaceId() !== next.id) markTabsMutated();
       activeSurfaceId.set(next.id);
       focusTab(next.id);
       return;
@@ -781,6 +792,7 @@ export function RightPanel(props: RightPanelProps) {
     }
     selection.set(null);
     touchSelection.set(null);
+    markTabsMutated();
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(result.closedSurfaces);
@@ -927,6 +939,7 @@ export function RightPanel(props: RightPanelProps) {
       next.map((entry) => entry.id).join("\u0000") !==
       current.map((entry) => entry.id).join("\u0000")
     ) {
+      markTabsMutated();
       surfaces.set(next);
     }
   };
