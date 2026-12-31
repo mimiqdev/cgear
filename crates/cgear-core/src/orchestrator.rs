@@ -3442,24 +3442,45 @@ impl Orchestrator {
                     });
                 }
                 if let Some(ref mut g) = grant {
-                    let mut grant_ceiling = narrow_runtime_mode(
-                        narrow_runtime_mode(max_mode, g.runtime_ceiling),
+                    g.runtime_ceiling = renarrow_grant_ceiling_in_tx(
+                        tx,
+                        g,
+                        max_mode,
                         topic.worker_runtime_ceiling,
-                    );
-                    if let Some(ref sid) = g.granted_by_session_id
-                        && let Some(session_max) = session_max_runtime_mode_in_tx(tx, sid)?
-                    {
-                        grant_ceiling = narrow_runtime_mode(grant_ceiling, session_max);
-                    }
-                    if let Some(peer_ceiling) = g.peer_ceiling {
-                        grant_ceiling = narrow_runtime_mode(grant_ceiling, peer_ceiling);
-                    }
-                    g.runtime_ceiling = narrow_runtime_mode(grant_ceiling, thread.runtime_mode);
+                        Some(thread.runtime_mode),
+                    )?;
                     g.topic_revision = Some(topic.revision);
                 }
                 run.delegation_grant = grant;
                 effective_queued_runtime_mode(tx, &thread, &run, max_mode)?
             } else {
+                if let Some(ref topic) = topic {
+                    let mut grant = match interrupted_run_id.as_ref() {
+                        Some(rid) => ProjectionStore::get_run(tx, rid)?
+                            .filter(|r| r.thread_id == thread_id)
+                            .and_then(|r| r.delegation_grant),
+                        None => None,
+                    };
+                    if let Some(ref g) = grant
+                        && let Some(ref sid) = g.granted_by_session_id
+                        && is_session_revoked_in_tx(tx, session_active.as_deref(), sid)?
+                    {
+                        grant = None;
+                    }
+                    if let Some(ref mut g) = grant {
+                        // Do not cap the Lead's delegation grant by thread.runtime_mode:
+                        // Topic Leads run read-only (ApprovalRequired) while delegating workers.
+                        g.runtime_ceiling = renarrow_grant_ceiling_in_tx(
+                            tx,
+                            g,
+                            max_mode,
+                            topic.worker_runtime_ceiling,
+                            None,
+                        )?;
+                        g.topic_revision = Some(topic.revision);
+                    }
+                    run.delegation_grant = grant;
+                }
                 let mut ceiling = max_mode;
                 if let Some(ref parent_id) = thread.lineage.parent_thread_id
                     && let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)?
@@ -13592,6 +13613,31 @@ fn validate_topic_queued_run_start_inner(
         }
     }
     Ok(None)
+}
+
+fn renarrow_grant_ceiling_in_tx(
+    tx: &Transaction<'_>,
+    grant: &cgear_contracts::DelegationGrant,
+    max_mode: RuntimeMode,
+    topic_worker_ceiling: RuntimeMode,
+    thread_mode_cap: Option<RuntimeMode>,
+) -> Result<RuntimeMode> {
+    let mut ceiling = narrow_runtime_mode(
+        narrow_runtime_mode(max_mode, grant.runtime_ceiling),
+        topic_worker_ceiling,
+    );
+    if let Some(ref sid) = grant.granted_by_session_id
+        && let Some(session_max) = session_max_runtime_mode_in_tx(tx, sid)?
+    {
+        ceiling = narrow_runtime_mode(ceiling, session_max);
+    }
+    if let Some(peer_ceiling) = grant.peer_ceiling {
+        ceiling = narrow_runtime_mode(ceiling, peer_ceiling);
+    }
+    if let Some(thread_mode) = thread_mode_cap {
+        ceiling = narrow_runtime_mode(ceiling, thread_mode);
+    }
+    Ok(ceiling)
 }
 
 fn session_max_runtime_mode_in_tx(
