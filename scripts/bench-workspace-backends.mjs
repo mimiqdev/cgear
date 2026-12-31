@@ -15,6 +15,7 @@
  */
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -35,6 +36,23 @@ const FILES_PER_MOD = 15; // 13 * 15 = 195 + 5 root files = 200
 const GIT_LOCK_RETRY_LIMIT = 8;
 
 const activeLayerfsCleanups = new Set();
+let abortRequested = false;
+let receivedSignal = null;
+
+function assertNotAborted() {
+  if (abortRequested) {
+    throw new Error(`Benchmark aborted by ${receivedSignal ?? "signal"}`);
+  }
+}
+
+async function settleAllOrThrow(promises) {
+  const settled = await Promise.allSettled(promises);
+  const firstRejected = settled.find((s) => s.status === "rejected");
+  if (firstRejected) {
+    throw firstRejected.reason;
+  }
+  return settled.map((s) => s.value);
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -219,21 +237,34 @@ async function runLayerfs(bin, layerfsRoot, searchPath, args, caller, opts = {})
   return { ...res, json: parsed };
 }
 
+function matchesLayerfsDaemonLine(line, layerfsRootPrefix) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(\d+)\s+(\S+)(?:\s+(.*))?$/);
+  if (!match) return null;
+  const pid = Number.parseInt(match[1], 10);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
+  const executable = path.basename(match[2]);
+  if (executable !== "layerfs-daemon") return null;
+  const argText = match[3] ?? "";
+  if (!argText.includes(layerfsRootPrefix)) return null;
+  return pid;
+}
+
 async function stopLayerfsDaemonsForRoot(layerfsRoot) {
   const prefix = `${layerfsRoot}/`;
   const ps = await runCmd("ps", ["-eo", "pid=,args="], { allowFail: true });
-  if (!ps.ok) return { killed: 0, remaining: 0 };
+  if (!ps.ok) {
+    return {
+      killed: 0,
+      remaining: null,
+      psError: ps.stderr.trim() || `ps exited with code ${ps.exitCode}`,
+    };
+  }
   const pids = [];
   for (const line of ps.stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (!trimmed.includes("layerfs-daemon") || !trimmed.includes(prefix)) continue;
-    const sp = trimmed.indexOf(" ");
-    if (sp === -1) continue;
-    const pid = Number.parseInt(trimmed.slice(0, sp), 10);
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-      pids.push(pid);
-    }
+    const pid = matchesLayerfsDaemonLine(line, prefix);
+    if (pid !== null) pids.push(pid);
   }
   for (const pid of pids) {
     try {
@@ -265,32 +296,35 @@ async function stopLayerfsDaemonsForRoot(layerfsRoot) {
     }
   }
   const verifyPs = await runCmd("ps", ["-eo", "pid=,args="], { allowFail: true });
+  if (!verifyPs.ok) {
+    return {
+      killed: pids.length,
+      remaining: null,
+      psError: verifyPs.stderr.trim() || `ps exited with code ${verifyPs.exitCode}`,
+    };
+  }
   let remaining = 0;
-  if (verifyPs.ok) {
-    for (const line of verifyPs.stdout.split("\n")) {
-      if (line.includes("layerfs-daemon") && line.includes(prefix)) {
-        remaining += 1;
-      }
+  for (const line of verifyPs.stdout.split("\n")) {
+    if (matchesLayerfsDaemonLine(line, prefix) !== null) {
+      remaining += 1;
     }
   }
-  return { killed: pids.length, remaining };
+  return { killed: pids.length, remaining, psError: null };
+}
+
+function extractWorkspaceHandle(item) {
+  if (typeof item === "string") return item;
+  return item?.workspace ?? item?.handle ?? item?.name ?? null;
 }
 
 async function cleanupLayerfsRoot(bin, layerfsRoot, searchPath, handles) {
   const seen = new Set(handles);
+  const unmountErrors = [];
+  let listError = null;
   let leftoverMounts = 0;
+
   if (bin && fs.existsSync(layerfsRoot)) {
-    for (const handle of seen) {
-      await runLayerfs(
-        bin,
-        layerfsRoot,
-        searchPath,
-        ["workspace", "unmount", handle, "--discard", "--force"],
-        "bench:system",
-        { allowFail: true },
-      );
-    }
-    const listRes = await runLayerfs(
+    const initialList = await runLayerfs(
       bin,
       layerfsRoot,
       searchPath,
@@ -298,20 +332,46 @@ async function cleanupLayerfsRoot(bin, layerfsRoot, searchPath, handles) {
       "bench:system",
       { allowFail: true },
     );
-    const items = Array.isArray(listRes.json?.items) ? listRes.json.items : [];
-    for (const item of items) {
-      const h = typeof item === "string" ? item : item?.workspace ?? item?.handle ?? item?.name;
-      if (h) {
-        await runLayerfs(
-          bin,
-          layerfsRoot,
-          searchPath,
-          ["workspace", "unmount", h, "--discard", "--force"],
-          "bench:system",
-          { allowFail: true },
-        );
+    const liveHandles = new Set();
+    const initialListOk = initialList.ok && Array.isArray(initialList.json?.items);
+    if (initialListOk) {
+      for (const item of initialList.json.items) {
+        const h = extractWorkspaceHandle(item);
+        if (h) {
+          liveHandles.add(h);
+          seen.add(h);
+        }
+      }
+    } else {
+      listError =
+        initialList.stderr.trim() ||
+        `workspace list failed (exit ${initialList.exitCode})`;
+    }
+
+    for (const handle of seen) {
+      const umRes = await runLayerfs(
+        bin,
+        layerfsRoot,
+        searchPath,
+        ["workspace", "unmount", handle, "--discard", "--force"],
+        "bench:system",
+        { allowFail: true },
+      );
+      if (!umRes.ok) {
+        // Pre-registered handles that never finished mounting may legitimately be absent when
+        // initialList succeeded and did not list them.
+        const isNotFound =
+          umRes.json?.code === "NotFound" ||
+          umRes.stderr.includes("NotFound") ||
+          umRes.stdout.includes("NotFound");
+        if (liveHandles.has(handle) || !initialListOk || !isNotFound) {
+          unmountErrors.push(
+            `${handle}: ${umRes.stderr.trim() || umRes.stdout.trim() || `exit ${umRes.exitCode}`}`,
+          );
+        }
       }
     }
+
     const finalList = await runLayerfs(
       bin,
       layerfsRoot,
@@ -320,10 +380,38 @@ async function cleanupLayerfsRoot(bin, layerfsRoot, searchPath, handles) {
       "bench:system",
       { allowFail: true },
     );
-    leftoverMounts = Array.isArray(finalList.json?.items) ? finalList.json.items.length : 0;
+    if (!finalList.ok || !Array.isArray(finalList.json?.items)) {
+      leftoverMounts = null;
+      listError =
+        finalList.stderr.trim() ||
+        `workspace list verification failed (exit ${finalList.exitCode})`;
+    } else {
+      leftoverMounts = finalList.json.items.length;
+      if (leftoverMounts > 0) {
+        const remainingHandles = finalList.json.items
+          .map(extractWorkspaceHandle)
+          .filter(Boolean);
+        if (remainingHandles.length > 0) {
+          unmountErrors.push(`still mounted: ${remainingHandles.join(", ")}`);
+        }
+      }
+    }
   }
+
   const daemons = await stopLayerfsDaemonsForRoot(layerfsRoot);
-  return { leftoverMounts, leftoverDaemons: daemons.remaining, killedDaemons: daemons.killed };
+  const safeToDelete =
+    listError === null &&
+    leftoverMounts === 0 &&
+    unmountErrors.length === 0;
+  return {
+    safeToDelete,
+    leftoverMounts,
+    leftoverDaemons: daemons.remaining,
+    killedDaemons: daemons.killed,
+    psError: daemons.psError,
+    unmountErrors,
+    listError,
+  };
 }
 
 async function measureDisk(dirPath) {
@@ -785,8 +873,9 @@ async function runGitSuite({ repoDir, workDir, runIdx, rgBin, fixture }) {
     }));
 
     const bareStart = hrMs();
-    const addOutcomes = await Promise.all(
+    const addOutcomes = await settleAllOrThrow(
       targets.map(async (t) => {
+        assertNotAborted();
         const res = await runGitWithLockRetry(
           ["worktree", "add", "-q", "-b", t.branch, t.dir, "HEAD"],
           { cwd: repoDir },
@@ -803,7 +892,7 @@ async function runGitSuite({ repoDir, workDir, runIdx, rgBin, fixture }) {
     const bareDisk = await measureDiskSum(targets.map((t) => t.dir));
 
     const cpStart = hrMs();
-    await Promise.all(
+    await settleAllOrThrow(
       targets.map((t) =>
         runCmd("cp", ["-a", path.join(repoDir, "node_modules"), path.join(t.dir, "node_modules")]),
       ),
@@ -826,12 +915,12 @@ async function runGitSuite({ repoDir, workDir, runIdx, rgBin, fixture }) {
     if (n === 8) {
       b6Targets = targets;
     } else {
-      await Promise.all(
+      await settleAllOrThrow(
         targets.map((t) =>
           runGitWithLockRetry(["worktree", "remove", "--force", t.dir], { cwd: repoDir }),
         ),
       );
-      await Promise.all(
+      await settleAllOrThrow(
         targets.map((t) => runGitWithLockRetry(["branch", "-D", t.branch], { cwd: repoDir })),
       );
     }
@@ -840,12 +929,12 @@ async function runGitSuite({ repoDir, workDir, runIdx, rgBin, fixture }) {
   // B6: Teardown all N=8 workspaces
   {
     const tdStart = hrMs();
-    const rmOutcomes = await Promise.all(
+    const rmOutcomes = await settleAllOrThrow(
       b6Targets.map((t) =>
         runGitWithLockRetry(["worktree", "remove", "--force", t.dir], { cwd: repoDir }),
       ),
     );
-    const brOutcomes = await Promise.all(
+    const brOutcomes = await settleAllOrThrow(
       b6Targets.map((t) => runGitWithLockRetry(["branch", "-D", t.branch], { cwd: repoDir })),
     );
     await runCmd("git", ["worktree", "prune"], { cwd: repoDir });
@@ -885,12 +974,16 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
   const results = {};
 
   async function forkAndMount(branchName, wsName, fromBranch = "main", atCommit = null) {
+    assertNotAborted();
     const mountDir = path.join(mountsRoot, wsName);
     await fsp.mkdir(mountDir, { recursive: true });
     const forkArgs = ["branch", "fork", projectRef, branchName, fromBranch];
     if (atCommit) forkArgs.push("--at", atCommit);
     const forkRes = await runLayerfs(layerfsBin, lfsRoot, searchPath, forkArgs, "bench:worker");
     const commit = forkRes.json?.commit ?? null;
+    assertNotAborted();
+    const expectedHandle = `host:${wsName}`;
+    trackedHandles.add(expectedHandle);
     const mountRes = await runLayerfs(
       layerfsBin,
       lfsRoot,
@@ -898,7 +991,10 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
       ["workspace", "mount", projectRef, branchName, "--host", "--path", mountDir, "--name", wsName],
       "bench:worker",
     );
-    const handle = mountRes.json?.workspace ?? `host:${wsName}`;
+    const handle = mountRes.json?.workspace ?? expectedHandle;
+    if (handle !== expectedHandle) {
+      trackedHandles.delete(expectedHandle);
+    }
     trackedHandles.add(handle);
     return {
       handle,
@@ -1087,7 +1183,7 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
       }));
 
       const t0 = hrMs();
-      const mounted = await Promise.all(
+      const mounted = await settleAllOrThrow(
         specs.map(async (s) => {
           const ws = await forkAndMount(s.branch, s.wsName);
           const markerPath = path.join(ws.mountDir, "bench-fanout.txt");
@@ -1112,14 +1208,14 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
       if (n === 8) {
         b6Targets = mounted;
       } else {
-        await Promise.all(mounted.map((ws) => unmountAndRemove(ws)));
+        await settleAllOrThrow(mounted.map((ws) => unmountAndRemove(ws)));
       }
     }
 
     // B6: Teardown all N=8 workspaces
     {
       const tdStart = hrMs();
-      await Promise.all(b6Targets.map((ws) => unmountAndRemove(ws)));
+      await settleAllOrThrow(b6Targets.map((ws) => unmountAndRemove(ws)));
       const wallMs = hrMs() - tdStart;
 
       const listRes = await runLayerfs(
@@ -1140,7 +1236,13 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
     const cleanup = await cleanupLayerfsRoot(layerfsBin, lfsRoot, searchPath, trackedHandles);
     activeLayerfsCleanups.delete(cleanupEntry);
     results.cleanup = cleanup;
-    await fsp.rm(runRoot, { recursive: true, force: true });
+    if (cleanup.safeToDelete) {
+      await fsp.rm(runRoot, { recursive: true, force: true });
+    } else {
+      cleanupEntry.retainedDir = runRoot;
+      cleanupEntry.cleanup = cleanup;
+      unsafeLayerfsCleanups.push(cleanupEntry);
+    }
   }
 
   return results;
@@ -1228,8 +1330,12 @@ function aggregateReport({ host, fixture, runs, gitRuns, lfsRuns, layerfsSkipped
         leftoverDirs: lfsRuns.reduce((acc, r) => acc + r.b6.leftoverDirs, 0),
       },
       cleanup: {
-        leftoverMounts: lfsRuns.reduce((acc, r) => acc + (r.cleanup?.leftoverMounts ?? 0), 0),
-        leftoverDaemons: lfsRuns.reduce((acc, r) => acc + (r.cleanup?.leftoverDaemons ?? 0), 0),
+        leftoverMounts: lfsRuns.some((r) => r.cleanup?.leftoverMounts === null)
+          ? null
+          : lfsRuns.reduce((acc, r) => acc + (r.cleanup?.leftoverMounts ?? 0), 0),
+        leftoverDaemons: lfsRuns.some((r) => r.cleanup?.leftoverDaemons === null)
+          ? null
+          : lfsRuns.reduce((acc, r) => acc + (r.cleanup?.leftoverDaemons ?? 0), 0),
       },
     };
   }
@@ -1287,11 +1393,13 @@ function renderMarkdown(report) {
   lines.push(`| **B4** Search & Status | \`git status --porcelain\` | ${fmtMs(g.b4.gitStatusMs)} | ${l ? fmtMs(l.b4.gitStatusMs) : "skipped"} |`);
   lines.push(`| **B5** Checkpoint & Rollback | Capture (5 edited files) | ${fmtMs(g.b5.captureMs)} (hidden ref) | ${l ? `${fmtMs(l.b5.captureMs)} (\`workspace commit\`)` : "skipped"} |`);
   lines.push(`| **B5** Checkpoint & Rollback | Rollback to clean baseline | ${fmtMs(g.b5.rollbackMs)} | ${l ? `${fmtMs(l.b5.rollbackMs)} (unmount + fork --at + remount)` : "skipped"} |`);
-  lines.push(`| **B6** Teardown (N=8) | Remove all 8 workspaces | ${fmtMs(g.b6.wallMs)} (retries: ${g.b6.lockRetries}, leftover: ${g.b6.leftoverWorktrees}) | ${l ? `${fmtMs(l.b6.wallMs)} (leftover mounts: ${l.b6.leftoverMounts}, daemons: ${l.cleanup.leftoverDaemons})` : "skipped"} |`);
+  lines.push(`| **B6** Teardown (N=8) | Remove all 8 workspaces | ${fmtMs(g.b6.wallMs)} (retries: ${g.b6.lockRetries}, leftover: ${g.b6.leftoverWorktrees}) | ${l ? `${fmtMs(l.b6.wallMs)} (leftover mounts: ${l.b6.leftoverMounts}, daemons: ${l.cleanup.leftoverDaemons === null ? "unknown" : l.cleanup.leftoverDaemons})` : "skipped"} |`);
   lines.push("");
 
   return lines.join("\n");
 }
+
+const unsafeLayerfsCleanups = [];
 
 function printHelp() {
   console.log(`Usage: node scripts/bench-workspace-backends.mjs [options]
@@ -1299,9 +1407,30 @@ function printHelp() {
 Options:
   --json             Print machine-readable JSON instead of Markdown
   --runs <n>         Number of measured runs per backend (default: ${DEFAULT_RUNS})
-  --work-dir <path>  Override working directory (default: $HOME/.cache/cgear-bench-<pid>-<ts>)
-  --keep-temp        Keep the temp working directory after unmounting workspaces
+  --work-dir <path>  Parent directory where an exclusive cgear-bench-* run subdir is created
+                     (default parent: $HOME/.cache)
+  --keep-temp        Keep the owned cgear-bench-* run subdirectory after unmounting workspaces
   -h, --help         Show this help text`);
+}
+
+function formatUnsafeCleanupReport(entries) {
+  const details = entries.map((entry) => {
+    const c = entry.cleanup ?? {};
+    const parts = [
+      `root=${entry.lfsRoot}`,
+      `leftoverMounts=${c.leftoverMounts === null ? "unknown" : c.leftoverMounts}`,
+    ];
+    if (c.listError) parts.push(`listError=${c.listError}`);
+    if (Array.isArray(c.unmountErrors) && c.unmountErrors.length > 0) {
+      parts.push(`unmountErrors=[${c.unmountErrors.join("; ")}]`);
+    }
+    return `  - ${parts.join(" ")}`;
+  });
+  return (
+    `Refusing to delete temporary run directory because LayerFS cleanup could not be verified:\n` +
+    `${details.join("\n")}\n` +
+    `Inspect and unmount manually with LAYERFS_ROOT=<root> layerfs workspace list --caller bench:system --json`
+  );
 }
 
 async function main() {
@@ -1314,28 +1443,31 @@ async function main() {
   const searchPath = buildSearchPathEnv();
   const layerfsBin = await findExecutable("layerfs", searchPath);
   const rgBin = await findExecutable("rg", searchPath);
-  const workDir =
+  const baseDir =
     opts.workDir ??
-    path.join(
-      os.homedir() ? path.join(os.homedir(), ".cache") : os.tmpdir(),
-      `cgear-bench-${process.pid}-${Date.now()}`,
-    );
+    (os.homedir() ? path.join(os.homedir(), ".cache") : os.tmpdir());
+  await fsp.mkdir(baseDir, { recursive: true });
+  const runSubdirName = `cgear-bench-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const workDir = path.join(baseDir, runSubdirName);
+  fs.mkdirSync(workDir, { recursive: false });
 
-  const onSignal = async (sig) => {
-    for (const entry of activeLayerfsCleanups) {
-      await cleanupLayerfsRoot(layerfsBin, entry.lfsRoot, searchPath, entry.trackedHandles);
+  const onSignal = (sig) => {
+    if (abortRequested) {
+      process.stderr.write(`\nReceived second ${sig}; exiting immediately (mounts may need manual cleanup under ${workDir}).\n`);
+      process.exit(130);
     }
-    process.stderr.write(`\nInterrupted by ${sig}; cleaned up LayerFS mounts.\n`);
-    process.exit(130);
+    abortRequested = true;
+    receivedSignal = sig;
+    process.stderr.write(`\nReceived ${sig}; waiting for in-flight operations to settle before cleanup...\n`);
   };
-  process.once("SIGINT", () => void onSignal("SIGINT"));
-  process.once("SIGTERM", () => void onSignal("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
 
-  await fsp.mkdir(workDir, { recursive: true });
   const repoDir = path.join(workDir, "fixture-repo");
   const gitRuns = [];
   const lfsRuns = layerfsBin ? [] : null;
   let layerfsSkippedReason = layerfsBin ? null : "layerfs binary not found on PATH or ~/.local/bin";
+  let runError = null;
 
   try {
     const host = await collectHostInfo(workDir, searchPath, layerfsBin, rgBin);
@@ -1357,10 +1489,12 @@ async function main() {
     }
 
     for (let r = 0; r < opts.runs; r += 1) {
+      assertNotAborted();
       const gitFirst = r % 2 === 0;
       log(`Run ${r + 1}/${opts.runs} (order: ${gitFirst ? "git -> layerfs" : "layerfs -> git"})`);
       const tasks = gitFirst ? ["git", "layerfs"] : ["layerfs", "git"];
       for (const which of tasks) {
+        assertNotAborted();
         if (which === "git") {
           gitRuns.push(await runGitSuite({ repoDir, workDir, runIdx: r, rgBin, fixture }));
         } else if (layerfsBin) {
@@ -1385,15 +1519,43 @@ async function main() {
     } else {
       process.stdout.write(renderMarkdown(report));
     }
+  } catch (err) {
+    runError = err;
   } finally {
-    for (const entry of activeLayerfsCleanups) {
-      await cleanupLayerfsRoot(layerfsBin, entry.lfsRoot, searchPath, entry.trackedHandles);
+    for (const entry of [...activeLayerfsCleanups]) {
+      const cleanup = await cleanupLayerfsRoot(
+        layerfsBin,
+        entry.lfsRoot,
+        searchPath,
+        entry.trackedHandles,
+      );
+      activeLayerfsCleanups.delete(entry);
+      if (!cleanup.safeToDelete) {
+        entry.cleanup = cleanup;
+        unsafeLayerfsCleanups.push(entry);
+      }
     }
-    if (!opts.keepTemp) {
+
+    if (unsafeLayerfsCleanups.length > 0) {
+      process.stderr.write(`[bench] ERROR: ${formatUnsafeCleanupReport(unsafeLayerfsCleanups)}\n`);
+      process.stderr.write(`[bench] Retained run dir: ${workDir}\n`);
+      if (!runError) {
+        process.exitCode = 1;
+      }
+    } else if (!opts.keepTemp) {
       await fsp.rm(workDir, { recursive: true, force: true });
     } else if (!opts.json) {
       process.stderr.write(`[bench] Kept temp dir: ${workDir}\n`);
     }
+  }
+
+  if (runError) {
+    if (abortRequested) {
+      process.stderr.write(`[bench] Aborted cleanly by ${receivedSignal}.\n`);
+      process.exitCode = 130;
+      return;
+    }
+    throw runError;
   }
 }
 

@@ -11,7 +11,7 @@ Repeatable ADE benchmark (B1–B6) comparing native Git worktrees against `layer
 - **Where native Git worktree wins on this medium fixture**:
   - **Cold first workspace (B1)**: `14.5 ms` vs `353.4 ms` (one-time `project init` takes `262.2 ms`).
   - **Warm workspace creation (B1)**: `14.5 ms` vs `59.0 ms` (`branch fork` `10.6 ms` + `workspace mount` `47.8 ms`).
-  - **First green test on a 25.38 MiB cache (B2)**: `65.5 ms` (includes `24.9 ms` `cp -a` on warm Linux page cache) vs `90.6 ms` (fixed `47.8 ms` FUSE mount overhead). For larger real-world caches (`node_modules/` or Rust `target/` of hundreds of MiB to GiB), LayerFS's `0 ms` CoW inheritance overtakes `cp -a`.
+  - **First green test on a 25.38 MiB cache (B2)**: `65.5 ms` (includes `24.9 ms` `cp -a` on warm Linux page cache) vs `90.6 ms` (fixed `47.8 ms` FUSE mount overhead). (Hypothesis, not yet measured here: for much larger ignored caches or cold `npm install` / `cargo build` steps, LayerFS's `0 ms` CoW step would likely overtake the copy/install cost.)
   - **Concurrent fan-out wall clock (B3)**: `N=8` takes `27.6 ms` bare / `66.4 ms` warm on Git worktree vs `356.7 ms` on LayerFS (`N=1/4/8`: `61.1 → 186.5 → 356.7 ms`, scaling linearly at ~45 ms/mount).
   - **Filesystem metadata / search pressure (B4)**: FUSE adds `+1.8 ms` (+34%) on `rg`, `+6.0 ms` (+102%) on Node recursive file walk, and `+1.2 ms` (+24%) on `git status --porcelain` median, with higher p95 tail (`15.7 ms` vs `5.9 ms` for `git status`).
   - **Rollback & teardown (B5/B6)**: Git in-place rollback (`read-tree --reset -u` + `clean -fd`) is `8.9 ms` vs LayerFS immutable snapshot swap (`unmount` + `branch fork --at` + `remount`) at `73.3 ms`; `N=8` teardown is `42.6 ms` vs `62.2 ms`.
@@ -22,7 +22,7 @@ Measured on `2027-01-01` (UTC `2026-12-31T17:22Z`):
 
 - **OS / Kernel**: `linux 7.0.0-42-generic x64` (kernel `7.0.0-42-generic`)
 - **CPU / RAM**: AMD Ryzen 9 7945HX with Radeon Graphics (8 cores, 25.8 GiB RAM, idle host load `0.27, 0.23, 0.34`)
-- **Filesystem**: `ext4` on `/` (non-`tmpfs` working root under `$HOME/.cache/cgear-bench-<pid>-<ts>`)
+- **Filesystem**: `ext4` on `/` (non-`tmpfs` exclusive run subdirectory created under `$HOME/.cache/cgear-bench-<pid>-<ts>-<hex>`)
 - **Tooling**:
   - Node `v26.15.1`
   - `git version 2.53.0`
@@ -41,7 +41,7 @@ Generated deterministically by `scripts/bench-workspace-backends.mjs`:
   - `node_modules/pkg/{package.json,index.js}` (imported by `test.mjs`)
   - 18 synthetic dependency packages (`dep-00`..`dep-17`, 498 files total, ~54 KiB deterministic JS-like text each)
 - **Test script (`test.mjs`)**: imports `./node_modules/pkg/index.js` and `./src/index.js`, asserts expected computed values, and prints `PASS`. The harness explicitly verifies that `node test.mjs` **fails** before `node_modules/` exists and **passes** with it.
-- **Cleanliness**: `git status --porcelain` is verified empty before `layerfs project init` and after every B5 rollback.
+- **Cleanliness & rollback verification**: `git status --porcelain` is verified empty before `layerfs project init` and after Git B5 rollback; LayerFS B5 rollback verifies original bytes on all 5 edited files plus `layerfs workspace status` reporting 0 uncommitted changes.
 
 ## Reproduce
 
@@ -49,7 +49,7 @@ Generated deterministically by `scripts/bench-workspace-backends.mjs`:
 PATH="$HOME/.local/bin:$PATH" node scripts/bench-workspace-backends.mjs --runs 3
 ```
 
-Optional flags: `--json` (machine-readable report including raw per-run samples), `--runs <n>` (default `3`), `--work-dir <path>`, `--keep-temp`.
+Optional flags: `--json` (machine-readable report including raw per-run samples), `--runs <n>` (default `3`), `--work-dir <parent-dir>` (parent directory under which an exclusive `cgear-bench-*` subdirectory is created; the parent itself is never deleted), `--keep-temp`.
 
 If `layerfs` is unavailable on `PATH` or `~/.local/bin`, the script skips the LayerFS column cleanly with a note.
 
@@ -90,17 +90,19 @@ A separate 3-run `--json` execution produced closely matching numbers (confirmin
 
 1. **Why LayerFS B3 base store is `9.00 MiB` for a `25.38 MiB` `node_modules/`**:
    LayerFS compresses text objects stored in its SQLite store. In a separate sanity probe using `1.3 MiB` of incompressible random base64, the LayerFS store occupied `1.4 MiB` (~1:1). The **compression-independent deduplication metric** is the marginal delta per additional mounted workspace: **+0.10 MiB (N=1) → +0.38 MiB (N=4) → +0.88 MiB (N=8)** (~**0.11 MiB/workspace**), compared to **+27.25 MiB/workspace** for warm Git worktrees on `ext4` (where `cp -a` performs a physical copy because `ext4` does not support reflinks).
-2. **Why `cp -a` beat LayerFS on B2 here**:
-   On this idle 8-core host with a warm page cache, copying `25.38 MiB` (`500` files) took only `24.9 ms`, which is smaller than LayerFS's fixed `~48 ms` `workspace mount` overhead. That fixed cost disappears relative to real ignored caches (`node_modules/` or Rust `target/` trees of `500 MiB–5 GiB`, or cold `npm install` / `cargo build` steps).
-3. **Why LayerFS B3 fan-out scaled linearly (`61 → 187 → 357 ms`)**:
-   Each `workspace mount` takes `~45–48 ms`, and running `N=4` or `N=8` calls concurrently still completed linearly with `~45 ms × N`. In contrast, `git worktree add` + `cp -a` overlapped cleanly across cores with zero lock retries on this 200-file repo.
-4. **FUSE metadata overhead (B4)**:
+2. **B3 LayerFS delta baseline (cumulative from pre-B3 store)**:
+   The baseline store size (`baseStoreDiskBytes`) is measured **once before the B3 `N=1 -> N=4 -> N=8` loop** (after B1/B2/B4/B5 workspaces and branches were torn down). `N=1` and `N=4` workspaces/branches are unmounted and removed before the next step, so each reported `delta` (`+0.10 MiB` at `N=1`, `+0.38 MiB` at `N=4`, `+0.88 MiB` at `N=8`) is **cumulative relative to that single pre-B3 baseline** and includes any metadata retained by removed branches until store compaction.
+3. **Why `cp -a` beat LayerFS on B2 here**:
+   On this idle 8-core host with a warm page cache, copying `25.38 MiB` (`500` files) took only `24.9 ms`, which is smaller than LayerFS's fixed `~48 ms` `workspace mount` overhead. Whether LayerFS wins end-to-end B2 on larger real-world caches (`node_modules/`, Rust `target/`, or cold installs) depends on copy/install time exceeding that fixed mount cost and was not measured by this fixture.
+4. **Why LayerFS B3 fan-out scaled linearly (`61 → 187 → 357 ms`)**:
+   Each `workspace mount` takes `~45–48 ms`, and running `N=4` or `N=8` calls concurrently still completed linearly at roughly `~45 ms × N`. In contrast, `git worktree add` + `cp -a` overlapped across cores with zero lock retries on this 200-file repo.
+5. **FUSE metadata overhead (B4)**:
    Every `rg`, recursive `readdir`/`readFile`, and `git status --porcelain` traversal crosses the Linux FUSE boundary. On 200 tracked files, median overhead is modest (`+1.2–6.0 ms`), though p95 tail latency is noticeably wider (`15.7 ms` vs `5.9 ms` for `git status`).
-5. **B5 rollback semantics differ intentionally**:
-   Git rollback performs an in-place working-tree reset (`git read-tree --reset -u` + `git clean -fd -e node_modules`), which is fast (`8.9 ms`) for 5 files. LayerFS rollback tests true immutable snapshot replacement (`workspace unmount --discard --force` + `branch fork --at <baseCommit>` + `workspace mount`), which pays the `~48 ms` remount cost regardless of how many files changed.
-6. **Cleanup guarantees**:
-   Every run uses an isolated `LAYERFS_ROOT`, unmounts all tracked handles, checks `layerfs workspace list --caller bench:system --json` for zero leftover mounts, terminates only `layerfs-daemon` processes whose `--config` lives under that run's temp directory, and removes `$HOME/.cache/cgear-bench-*` unless `--keep-temp` is passed.
-7. **Known limits of this benchmark**:
+6. **B5 rollback semantics differ intentionally**:
+   Git rollback performs an in-place working-tree reset (`git read-tree --reset -u` + `git clean -fd -e node_modules`), which is fast (`8.9 ms`) for 5 files, followed by verifying original file bytes and clean `git status --porcelain`. LayerFS rollback tests true immutable snapshot replacement (`workspace unmount --discard --force` + `branch fork --at <baseCommit>` + `workspace mount`), which pays the `~48 ms` remount cost regardless of how many files changed, followed by verifying original file bytes and `layerfs workspace status` reporting 0 uncommitted changes.
+7. **Cleanup guarantees**:
+   Every run creates an exclusive `cgear-bench-<pid>-<ts>-<hex>` subdirectory (never deleting a user-supplied `--work-dir` parent), uses an isolated `LAYERFS_ROOT`, pre-registers handles before `workspace mount`, waits for in-flight concurrent batches via `Promise.allSettled`, checks `layerfs workspace list --caller bench:system --json` for zero leftover mounts before permitting recursive deletion (refusing to delete and exiting non-zero if verification fails), and stops only `layerfs-daemon` executables whose command line references that run's `LAYERFS_ROOT` (reporting `unknown` rather than `0` if `ps` fails).
+8. **Known limits of this benchmark**:
    - Single-host Linux `ext4` only (no APFS/Btrfs reflink comparison, no macOS FUSE/NFS data yet).
-   - Medium synthetic fixture (`200` tracked files, `25.38 MiB` ignored cache); larger monorepos and Rust `target/` builds will shift B2/B3/B5 strongly in LayerFS's favor and may amplify B4 FUSE metadata costs.
-   - `git worktree` lock contention (`0` retries here) can appear on larger repos or heavier parallel fan-out.
+   - Medium synthetic fixture (`200` tracked files, `25.38 MiB` ignored cache); larger monorepos and Rust `target/` builds were not measured here.
+   - `git worktree` lock contention (`0` retries here) was not triggered at `N=8` on this fixture.
