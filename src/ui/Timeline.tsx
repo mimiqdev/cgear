@@ -98,6 +98,7 @@ import {
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
 import { writeTextToClipboard } from "./clipboard";
+import { openExternalUrl } from "./externalUrl";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
@@ -313,12 +314,7 @@ function formatRelativeTimestamp(iso: string): string {
 function openExternalBrowserUrl(url: string): void {
   const trimmed = url.trim();
   if (trimmed === "" || !/^https?:\/\//i.test(trimmed) || !isSafeMarkdownLinkUrl(trimmed)) return;
-  const win = (
-    globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
-  ).open;
-  if (typeof win === "function") {
-    win(trimmed, "_blank", "noopener,noreferrer");
-  }
+  void openExternalUrl(trimmed);
 }
 
 function userMessageAuthor(item: UserMessageItem): string {

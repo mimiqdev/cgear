@@ -55,6 +55,7 @@ import {
   type MediaUrlState,
 } from "./attachmentMedia";
 import { extensionOf, normalizeMimeType } from "./composerAttachments";
+import { openExternalUrl } from "./externalUrl";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiButton } from "./primitives";
 import { formatBytes } from "./logic";
@@ -1137,13 +1138,8 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                           accessibilityLabel="Open sandboxed HTML in new tab"
                           onPress={() => {
                             const url = effectiveMediaSrc();
-                            const win = (
-                              globalThis as {
-                                open?: (u: string, target?: string, features?: string) => unknown;
-                              }
-                            ).open;
-                            if (url && typeof win === "function") {
-                              win(url, "_blank", "noopener,noreferrer");
+                            if (url) {
+                              void openExternalUrl(url);
                             }
                           }}
                           testID="attachment-preview-html-open-tab"

@@ -29,6 +29,7 @@ import type {
   FileWriteResult,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { openExternalUrl } from "./externalUrl";
 import {
   bytesToBase64,
   inferAttachmentMimeFromId,
@@ -1814,12 +1815,7 @@ export function createFilesEditorController(
       return;
     }
     if (/^https?:\/\//i.test(trimmed)) {
-      const win = (
-        globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
-      ).open;
-      if (typeof win === "function") {
-        win(trimmed, "_blank", "noopener,noreferrer");
-      }
+      void openExternalUrl(trimmed);
       return;
     }
     if (trimmed.startsWith("#") || /^mailto:/i.test(trimmed)) return;

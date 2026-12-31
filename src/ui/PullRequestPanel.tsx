@@ -33,6 +33,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, PullRequestMergeMethod } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
+import { openExternalUrl } from "./externalUrl";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
 import { HoverBaseButton, UiIcon, UiIconButton, type IconName, HoverDropdownMenuTrigger } from "./icons";
 import { prCiBadge, prReviewBadge, prStateBadge } from "./inboxLogic";
@@ -163,14 +164,7 @@ export function sortChecks(checks: PullRequestCheck[]): PullRequestCheck[] {
   return checks.slice().sort((a, b) => rank(a.status) - rank(b.status));
 }
 
-export function openExternalUrl(url: string): void {
-  if (url === "") return;
-  const win = (globalThis as { open?: (u: string, target?: string, features?: string) => unknown })
-    .open;
-  if (typeof win === "function") {
-    win(url, "_blank", "noopener,noreferrer");
-  }
-}
+export { openExternalUrl };
 
 export interface TargetPullRequestRequest {
   readonly reference: string;

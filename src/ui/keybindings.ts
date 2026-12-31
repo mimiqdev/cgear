@@ -1,4 +1,4 @@
-import { Storage, computed, keymap, signal, type Accessor } from "nsh";
+import { Storage, computed, keymap, platform, signal, type Accessor } from "nsh";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/settings/KeybindingsSettings.logic.ts
@@ -293,6 +293,11 @@ const MODIFIER_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export function detectHostPlatform(): string {
+  const nativeOs = typeof platform === "object" && platform !== null ? platform.os : undefined;
+  // On Web, NSH reports `platform.os === "web"`; fall through to navigator so Mac browsers keep ⌘.
+  if (typeof nativeOs === "string" && nativeOs.trim() !== "" && nativeOs !== "web") {
+    return nativeOs;
+  }
   const nav = (globalThis as { navigator?: { platform?: unknown; userAgent?: unknown } }).navigator;
   if (typeof nav?.platform === "string" && nav.platform.trim() !== "") {
     return nav.platform;

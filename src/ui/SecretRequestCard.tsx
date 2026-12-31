@@ -17,6 +17,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { cgearChamferFrameStyles } from "./cgearTheme";
+import { openExternalUrl } from "./externalUrl";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiButton, UiSelect } from "./primitives";
 import {
@@ -36,7 +37,7 @@ export interface SecretRequestCardProps {
   registry: ClientRegistry;
   environmentId: Accessor<EnvironmentId | null>;
   item: Accessor<SecretRequestItem>;
-  /** Optional custom link handler; falls back to `globalThis.open` for safe http(s) URLs. */
+  /** Optional custom link handler; falls back to `openExternalUrl` (NSH `openUrl`) for safe http(s) URLs. */
   onLinkPress?: (url: string) => void;
   /** Optional suffix for testIDs when rendered in a secondary surface (e.g. ApprovalBar). */
   testIDSuffix?: string;
@@ -49,12 +50,7 @@ function openSafeExternalUrl(url: string, onLinkPress?: (url: string) => void): 
     onLinkPress(safe);
     return;
   }
-  const win = (
-    globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
-  ).open;
-  if (typeof win === "function") {
-    win(safe, "_blank", "noopener,noreferrer");
-  }
+  void openExternalUrl(safe);
 }
 
 export function SecretRequestCard(props: SecretRequestCardProps) {

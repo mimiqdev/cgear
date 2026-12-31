@@ -96,6 +96,13 @@
     },
     "clipboard": true,
     "notifications": true,
+    "openUrl": {
+      "schemes": [
+        "http",
+        "https",
+        "mailto"
+      ]
+    },
     "network": {
       "hosts": [
         "*"
