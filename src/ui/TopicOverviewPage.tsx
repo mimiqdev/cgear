@@ -1075,6 +1075,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return map;
   });
 
+  const providerDriversByInstanceId = computed<ReadonlyMap<string, string>>(() => {
+    const map = new Map<string, string>();
+    for (const provider of store()?.providers() ?? []) {
+      map.set(provider.instanceId, provider.driver);
+    }
+    return map;
+  });
+
   const workerDag = computed(() =>
     buildTopicWorkerDag({
       topic: liveTopic(),
@@ -1082,6 +1090,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       workers: workers(),
       attentionItems: topicPendingAttention().map((e) => e.item),
       projectTitlesByThread: multiRepoProjectTitleByThread(),
+      providerDriversByInstanceId: providerDriversByInstanceId(),
     }),
   );
 
@@ -1396,6 +1405,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
               workerWaveGroups={workerWaveGroups}
               showSecondaryMeta={showSecondaryMeta}
               multiRepoProjectTitleByThread={multiRepoProjectTitleByThread}
+              providerDriversByInstanceId={providerDriversByInstanceId}
               topicAttentionByThread={topicAttentionByThread}
               acceptanceBusyTaskId={acceptanceBusyTaskId}
               onRecordUserAcceptance={(task, state) => void recordUserAcceptance(task, state)}

@@ -29,6 +29,7 @@ import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
 import { activeThemeStyle, cgearChamferStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton, HoverView } from "./icons";
 import { CompactSelect, UiButton } from "./primitives";
+import { ProviderIcon } from "./ProviderIcon";
 import {
   RUNTIME_MODES,
   modelsForInstance,
@@ -79,13 +80,14 @@ interface ModelCatalogEntry {
 interface ModelCatalogGroup {
   instanceId: string;
   providerName: string;
+  driver: string;
   entries: ModelCatalogEntry[];
 }
 
 interface ProviderFilterOption {
   id: string;
   label: string;
-  monogram: string;
+  driver: string;
   count: number;
 }
 
@@ -153,12 +155,6 @@ const IDLE_CATALOG_STATUS: ModelCatalogStatus = {
   error: null,
   updatedAt: null,
 };
-
-function monogramOf(name: string): string {
-  const trimmed = name.trim();
-  if (trimmed === "") return "?";
-  return trimmed.slice(0, 1).toUpperCase();
-}
 
 export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
@@ -271,7 +267,7 @@ export function ModelPicker(props: ModelPickerProps) {
     }
 
     const tabs: ProviderFilterOption[] = [
-      { id: "all", label: "All", monogram: "All", count: entries.length },
+      { id: "all", label: "All", driver: "all", count: entries.length },
     ];
     const added = new Set<string>();
     for (const provider of providers()) {
@@ -279,7 +275,7 @@ export function ModelPicker(props: ModelPickerProps) {
       tabs.push({
         id: provider.instanceId,
         label: provider.displayName,
-        monogram: monogramOf(provider.displayName),
+        driver: provider.driver,
         count,
       });
       added.add(provider.instanceId);
@@ -289,7 +285,7 @@ export function ModelPicker(props: ModelPickerProps) {
       tabs.push({
         id: instanceId,
         label: instanceId,
-        monogram: monogramOf(instanceId),
+        driver: instanceId,
         count,
       });
     }
@@ -367,6 +363,7 @@ export function ModelPicker(props: ModelPickerProps) {
         {
           instanceId: first.instanceId,
           providerName: first.providerName,
+          driver: first.driver,
           entries,
         },
       ];
@@ -379,6 +376,7 @@ export function ModelPicker(props: ModelPickerProps) {
         group = {
           instanceId: entry.instanceId,
           providerName: entry.providerName,
+          driver: entry.driver,
           entries: [],
         };
         byInstance.set(entry.instanceId, group);
@@ -677,6 +675,11 @@ export function ModelPicker(props: ModelPickerProps) {
           <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
         }
       >
+        <ProviderIcon
+          provider={activeProviderDescriptor()?.driver ?? props.selection?.instanceId ?? "pi"}
+          size="xs"
+          testID="model-picker-provider-icon"
+        />
         <Text class="min-w-0 truncate text-xs font-medium text-foreground">
           {triggerLabel()}
         </Text>
@@ -785,7 +788,7 @@ export function ModelPicker(props: ModelPickerProps) {
                       <FilterPill
                         active={providerFilter() === tab().id}
                         label={tab().label}
-                        monogram={tab().monogram}
+                        provider={tab().driver}
                         accessibilityLabel={tab().label}
                         onPress={() => providerFilter.set(tab().id)}
                         testID={`model-picker-filter-${tab().id}`}
@@ -900,11 +903,7 @@ export function ModelPicker(props: ModelPickerProps) {
                   <View class={groupIndex() > 0 ? "pt-1.5" : ""}>
                     <If when={showProviderGroups()}>
                       <View class="flex-row items-center gap-1.5 px-2.5 pb-0.5 pt-0.5">
-                        <View class="size-3.5 shrink-0 items-center justify-center rounded-sm bg-muted/90">
-                          <Text class="text-[9px] font-semibold leading-none text-muted-foreground">
-                            {monogramOf(group().providerName)}
-                          </Text>
-                        </View>
+                        <ProviderIcon provider={group().driver} size="xs" />
                         <Text class="text-[11px] font-medium text-muted-foreground">
                           {group().providerName}
                         </Text>
@@ -1262,7 +1261,7 @@ export function ModelPicker(props: ModelPickerProps) {
 function FilterPill(props: {
   active: boolean;
   label: string;
-  monogram?: string;
+  provider?: string;
   icon?: "star";
   accessibilityLabel: string;
   onPress: () => void;
@@ -1295,26 +1294,12 @@ function FilterPill(props: {
           }
         />
       </If>
-      <If when={props.monogram}>
-        {(initial) => (
-          <View
-            class="size-3.5 shrink-0 items-center justify-center rounded-sm"
-            classList={{
-              "bg-muted": props.active,
-              "bg-muted/80": !props.active,
-            }}
-          >
-            <Text
-              class="text-[9px] font-semibold leading-none"
-              classList={{
-                "text-foreground": props.active,
-                "text-muted-foreground": !props.active,
-              }}
-            >
-              {initial()}
-            </Text>
-          </View>
-        )}
+      <If when={props.provider !== undefined}>
+        <ProviderIcon
+          provider={props.provider}
+          size="xs"
+          class={props.active ? "tint-foreground" : "tint-muted-foreground"}
+        />
       </If>
       <Text
         class="text-xs leading-none"
@@ -1354,6 +1339,9 @@ function ModelListRow(props: {
         onPress={props.onSelect}
         class="flex-1 min-w-0 h-full flex-row items-center gap-2 px-1 active:opacity-80"
       >
+        <If when={props.showProvider === true}>
+          <ProviderIcon provider={props.entry().driver} size="xs" />
+        </If>
         <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
           {props.entry().label}
         </Text>

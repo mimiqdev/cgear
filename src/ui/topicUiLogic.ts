@@ -46,6 +46,7 @@ export interface LeadModelOption {
   value: string;
   instanceId: ProviderInstanceId;
   providerName: string;
+  driver: string;
   modelId: string;
   label: string;
   title: string;
@@ -231,6 +232,7 @@ export function listEligibleLeadModelOptions(
         value: encodeModelValue(provider.instanceId, model.id),
         instanceId: provider.instanceId,
         providerName: provider.displayName,
+        driver: provider.driver,
         modelId: model.id,
         label,
         title: showProviderPrefix

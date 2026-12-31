@@ -3,6 +3,7 @@ import { Badge, Tooltip, TooltipContent } from "nsh-shadcn";
 
 import { UiIcon } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
+import { ProviderIcon } from "./ProviderIcon";
 import {
   buildSubagentStatusAnnouncement,
   type OpenParentAction,
@@ -16,6 +17,7 @@ export interface SubagentStatusBarProps {
   readonly modelLabel: string | null;
   readonly effortLabel: string | null;
   readonly providerLabel?: string | null;
+  readonly provider?: string | null;
   readonly status: SubagentDisplayStatus;
   readonly progressLabel: string;
   readonly tone: Tone;
@@ -62,14 +64,22 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
       class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-2.5 py-1"
     >
       <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
-        <UiIcon
-          name={props.attentionKind !== null ? "alertCircle" : "bot"}
-          class={
-            props.attentionKind !== null
-              ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-              : "size-3.5 shrink-0 tint-muted-foreground"
+        <If
+          when={props.attentionKind !== null}
+          else={
+            <If
+              when={Boolean(props.provider)}
+              else={<UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />}
+            >
+              <ProviderIcon provider={props.provider} size="xs" />
+            </If>
           }
-        />
+        >
+          <UiIcon
+            name="alertCircle"
+            class="size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+          />
+        </If>
         <If when={props.modelLabel !== null}>
           <Text
             testID="subagent-status-model"
