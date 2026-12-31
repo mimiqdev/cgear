@@ -362,6 +362,8 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
 export interface TimelineMarkdownProps {
   markdown: string;
   streaming: boolean;
+  /** Optional override for streaming markdown re-parse coalescing in ms (defaults to 60ms; 0 disables throttling). */
+  streamingThrottleMs?: number;
   streamingCaret?: JSX.Element;
   compact?: boolean;
   workspaceRoot?: string | null;
@@ -603,16 +605,17 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
   effect(() => {
     const nextMarkdown = props.markdown;
     const nextStreaming = props.streaming;
+    const throttleMs = props.streamingThrottleMs ?? STREAM_MARKDOWN_THROTTLE_MS;
     pendingMarkdown = nextMarkdown;
 
-    if (!nextStreaming || nextMarkdown.length < lastCommittedLength) {
+    if (!nextStreaming || throttleMs <= 0 || nextMarkdown.length < lastCommittedLength) {
       clearFlushTimer();
       commit(nextMarkdown, nextStreaming);
       return;
     }
 
     const elapsed = Date.now() - lastCommitAt;
-    if (elapsed >= STREAM_MARKDOWN_THROTTLE_MS) {
+    if (elapsed >= throttleMs) {
       clearFlushTimer();
       commit(nextMarkdown, nextStreaming);
       return;
@@ -622,7 +625,7 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
       flushTimer = setTimeout(() => {
         flushTimer = null;
         commit(pendingMarkdown, props.streaming);
-      }, STREAM_MARKDOWN_THROTTLE_MS - elapsed);
+      }, throttleMs - elapsed);
     }
   });
 
