@@ -1813,12 +1813,14 @@ export function ThreadRow(props: ThreadRowProps) {
       </View>
   );
 
+  const protectFromSwipe = computed(() => isTopicLead() || isTopicInset());
+
   return (
     <View class="gap-0.5">
-      <If when={isTopicLead()}>
+      <If when={protectFromSwipe()}>
         <RowBody />
       </If>
-      <If when={!isTopicLead()}>
+      <If when={!protectFromSwipe()}>
         <SwipeActionRow
           rowId={threadKey}
           openRowId={props.selection.openSwipeRowKey}

@@ -13,6 +13,56 @@ const SWIPE_FLICK_MIN_OFFSET_PX = 16;
 
 export type SwipeReleaseOutcome = "commit" | "reveal" | "close";
 
+export interface SwipeGestureGuardState {
+  rowId: string | null;
+  invalidated: boolean;
+}
+
+export function createSwipeGestureGuardState(): SwipeGestureGuardState {
+  return { rowId: null, invalidated: false };
+}
+
+export function invalidateSwipeGesture(state: SwipeGestureGuardState): void {
+  state.invalidated = true;
+  state.rowId = null;
+}
+
+export function beginSwipeGesture(
+  state: SwipeGestureGuardState,
+  rowId: string,
+  disabled: boolean,
+): boolean {
+  if (disabled) {
+    invalidateSwipeGesture(state);
+    return false;
+  }
+  state.rowId = rowId;
+  state.invalidated = false;
+  return true;
+}
+
+export function canContinueSwipeGesture(
+  state: SwipeGestureGuardState,
+  currentRowId: string,
+  disabled: boolean,
+): boolean {
+  return !state.invalidated && state.rowId !== null && state.rowId === currentRowId && !disabled;
+}
+
+export function endSwipeGesture(
+  state: SwipeGestureGuardState,
+  currentRowId: string,
+  disabled: boolean,
+): boolean {
+  if (!canContinueSwipeGesture(state, currentRowId, disabled)) {
+    invalidateSwipeGesture(state);
+    return false;
+  }
+  state.rowId = null;
+  state.invalidated = false;
+  return true;
+}
+
 export function resolveSwipeCommitThreshold(rowWidth: number): number {
   const safeWidth = Number.isFinite(rowWidth) && rowWidth > 0 ? rowWidth : 0;
   return Math.max(SWIPE_COMMIT_MIN_PX, safeWidth * SWIPE_COMMIT_RATIO);

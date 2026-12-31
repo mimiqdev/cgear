@@ -10,12 +10,16 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Button as BaseButton } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 
-import { UiIcon, type IconName } from "./icons";
+import { HoverBaseButton, UiIcon, type IconName } from "./icons";
 import {
+  beginSwipeGesture,
+  canContinueSwipeGesture,
   computeSwipeOffset,
+  createSwipeGestureGuardState,
+  endSwipeGesture,
+  invalidateSwipeGesture,
   isSwipePastCommitThreshold,
   resolveSwipeReleaseOutcome,
   shouldClaimHorizontalSwipe,
@@ -79,6 +83,7 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
   const slotVisible = signal(false);
 
   const motion = createMotion({ initial: { translateX: 0 } });
+  const gestureGuard = createSwipeGestureGuardState();
   let rowWidth = 280;
   let currentOffset = 0;
   let startOffset = 0;
@@ -154,20 +159,24 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
     props.onAction();
   };
 
-  // Close when disabled or when row identity changes (e.g. List recycling).
+  // Close and invalidate any in-flight gesture when disabled or when row identity changes (e.g. List recycling).
   let lastRowId = untracked(props.rowId);
   effect(() => {
     const id = props.rowId();
     const disabled = isDisabled();
     if (id !== lastRowId) {
       lastRowId = id;
+      invalidateSwipeGesture(gestureGuard);
       dragging.set(false);
       snapTo(0, { notifyClose: false, instant: true });
       return;
     }
-    if (disabled && (isOpen() || dragging() || currentOffset !== 0 || slotVisible())) {
-      dragging.set(false);
-      snapTo(0, { instant: true });
+    if (disabled) {
+      invalidateSwipeGesture(gestureGuard);
+      if (isOpen() || dragging() || currentOffset !== 0 || slotVisible()) {
+        dragging.set(false);
+        snapTo(0, { instant: true });
+      }
     }
   });
 
@@ -182,6 +191,7 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
   });
 
   cleanup(() => {
+    invalidateSwipeGesture(gestureGuard);
     clearHideSlotTimer();
     motion.stop();
     const id = untracked(props.rowId);
@@ -197,15 +207,20 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
       return shouldClaimHorizontalSwipe(gesture.dx, gesture.dy, untracked(isOpen));
     },
     onPanResponderGrant: (_event, gesture) => {
+      const grantedRowId = untracked(props.rowId);
+      if (!beginSwipeGesture(gestureGuard, grantedRowId, untracked(isDisabled))) return;
       clearHideSlotTimer();
       startOffset = currentOffset;
       grantDx = gesture.dx;
       hapticFired = isSwipePastCommitThreshold(startOffset, rowWidth);
       dragging.set(true);
       slotVisible.set(true);
-      props.onOpenRowIdChange?.(untracked(props.rowId));
+      props.onOpenRowIdChange?.(grantedRowId);
     },
     onPanResponderMove: (_event, gesture) => {
+      if (!canContinueSwipeGesture(gestureGuard, untracked(props.rowId), untracked(isDisabled))) {
+        return;
+      }
       const nextOffset = computeSwipeOffset(
         startOffset,
         gesture.dx - grantDx,
@@ -223,6 +238,9 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
       }
     },
     onPanResponderRelease: (_event, gesture) => {
+      if (!endSwipeGesture(gestureGuard, untracked(props.rowId), untracked(isDisabled))) {
+        return;
+      }
       dragging.set(false);
       const outcome = resolveSwipeReleaseOutcome(currentOffset, gesture.vx, rowWidth);
       if (outcome === "commit") {
@@ -235,6 +253,9 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
       }
     },
     onPanResponderTerminate: () => {
+      if (!endSwipeGesture(gestureGuard, untracked(props.rowId), untracked(isDisabled))) {
+        return;
+      }
       dragging.set(false);
       snapTo(0);
     },
@@ -265,7 +286,7 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
             class="absolute inset-y-0 right-0 flex-row items-stretch justify-end rounded-lg overflow-hidden"
             style={{ width: actionWidth() }}
           >
-            <BaseButton
+            <HoverBaseButton
               onPress={handleActionPress}
               testID={props.actionTestID?.()}
               accessibilityLabel={props.actionAccessibilityLabel?.() ?? props.label()}
@@ -294,7 +315,7 @@ export function SwipeActionRow(props: SwipeActionRowProps) {
               >
                 {props.label()}
               </Text>
-            </BaseButton>
+            </HoverBaseButton>
           </View>
         </If>
 

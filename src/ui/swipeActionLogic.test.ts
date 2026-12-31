@@ -1,7 +1,12 @@
 import { describe, expect, test } from "nsh/test";
 
 import {
+  beginSwipeGesture,
+  canContinueSwipeGesture,
   computeSwipeOffset,
+  createSwipeGestureGuardState,
+  endSwipeGesture,
+  invalidateSwipeGesture,
   isSwipePastCommitThreshold,
   resolveSwipeCommitThreshold,
   resolveSwipeReleaseOutcome,
@@ -117,5 +122,70 @@ describe("swipeActionLogic", () => {
     // Fast left flick reveals even before half reveal width (past small minimum).
     expect(resolveSwipeReleaseOutcome(-20, -0.6, rowWidth)).toBe("reveal");
     expect(resolveSwipeReleaseOutcome(-10, -0.6, rowWidth)).toBe("close");
+  });
+
+  test("gesture guard invalidates recycled rows and never commits on the replacement row", () => {
+    const guard = createSwipeGestureGuardState();
+    let actions = 0;
+
+    // Cannot move/release before grant.
+    expect(canContinueSwipeGesture(guard, "row-a", false)).toBe(false);
+    expect(endSwipeGesture(guard, "row-a", false)).toBe(false);
+
+    // Normal gesture for row-a commits cleanly.
+    expect(beginSwipeGesture(guard, "row-a", false)).toBe(true);
+    expect(canContinueSwipeGesture(guard, "row-a", false)).toBe(true);
+    if (endSwipeGesture(guard, "row-a", false)) {
+      actions += 1;
+    }
+    expect(actions).toBe(1);
+
+    // Recycling rowId mid-swipe before effect invalidation blocks move/release.
+    expect(beginSwipeGesture(guard, "row-a", false)).toBe(true);
+    expect(canContinueSwipeGesture(guard, "row-b", false)).toBe(false);
+    if (endSwipeGesture(guard, "row-b", false)) {
+      actions += 1;
+    }
+    expect(actions).toBe(1);
+    expect(guard.invalidated).toBe(true);
+    expect(guard.rowId).toBe(null);
+
+    // Flipping rowId back to row-a mid-gesture stays invalidated until a new grant.
+    expect(canContinueSwipeGesture(guard, "row-a", false)).toBe(false);
+    if (endSwipeGesture(guard, "row-a", false)) {
+      actions += 1;
+    }
+    expect(actions).toBe(1);
+
+    // Explicit invalidation (rowId effect or disabled effect) blocks subsequent move/release.
+    expect(beginSwipeGesture(guard, "row-a", false)).toBe(true);
+    invalidateSwipeGesture(guard);
+    expect(canContinueSwipeGesture(guard, "row-a", false)).toBe(false);
+    if (endSwipeGesture(guard, "row-a", false)) {
+      actions += 1;
+    }
+    expect(actions).toBe(1);
+
+    // Disabled becoming true mid-swipe blocks move/release even before re-enabling.
+    expect(beginSwipeGesture(guard, "row-a", false)).toBe(true);
+    expect(canContinueSwipeGesture(guard, "row-a", true)).toBe(false);
+    if (endSwipeGesture(guard, "row-a", true)) {
+      actions += 1;
+    }
+    expect(actions).toBe(1);
+    expect(canContinueSwipeGesture(guard, "row-a", false)).toBe(false);
+
+    // Grant while disabled fails and leaves guard invalidated.
+    expect(beginSwipeGesture(guard, "row-b", true)).toBe(false);
+    expect(guard.invalidated).toBe(true);
+    expect(guard.rowId).toBe(null);
+
+    // Fresh grant on replacement row-b works normally again.
+    expect(beginSwipeGesture(guard, "row-b", false)).toBe(true);
+    expect(canContinueSwipeGesture(guard, "row-b", false)).toBe(true);
+    if (endSwipeGesture(guard, "row-b", false)) {
+      actions += 1;
+    }
+    expect(actions).toBe(2);
   });
 });
