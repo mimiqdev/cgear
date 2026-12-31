@@ -2164,6 +2164,19 @@ pub enum OrchestrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Broadcasts a human message to a Topic's Lead thread and all eligible active
+    /// non-blind Worker threads atomically, charging the Topic's auto-turn budget.
+    #[serde(rename_all = "camelCase")]
+    TopicBroadcastMessage {
+        command_id: CommandId,
+        topic_id: TopicId,
+        run_id: RunId,
+        text: String,
+        #[serde(default)]
+        queue_if_running: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
+    },
 }
 
 impl OrchestrationCommand {
@@ -2222,7 +2235,8 @@ impl OrchestrationCommand {
             | Self::TopicMemoryRestore { command_id, .. }
             | Self::TopicAttachThread { command_id, .. }
             | Self::TopicDetachThread { command_id, .. }
-            | Self::TopicLeadRolloverSession { command_id, .. } => command_id,
+            | Self::TopicLeadRolloverSession { command_id, .. }
+            | Self::TopicBroadcastMessage { command_id, .. } => command_id,
         }
     }
 
@@ -2282,6 +2296,7 @@ impl OrchestrationCommand {
             Self::TopicAttachThread { .. } => "topicAttachThread",
             Self::TopicDetachThread { .. } => "topicDetachThread",
             Self::TopicLeadRolloverSession { .. } => "topicLeadRolloverSession",
+            Self::TopicBroadcastMessage { .. } => "topicBroadcastMessage",
         }
     }
 }

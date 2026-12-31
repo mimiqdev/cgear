@@ -53,6 +53,13 @@ import { UiErrorBanner } from "./primitives";
 import { findPasteRedirectSecretRequest } from "./secretRequest";
 import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
 import type { TerminalContextChip } from "./terminalContextChips";
+import { TopicRecipientBar } from "./TopicRecipientBar";
+import {
+  DEFAULT_TOPIC_RECIPIENT,
+  normalizeTopicRecipient,
+  resolveEligibleTopicWorkers,
+  type TopicRecipient,
+} from "./topicRecipientLogic";
 
 export type { ComposerVimHandle };
 
@@ -99,6 +106,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const editorFocused = signal(false);
   const imeComposing = signal(false);
   const inlineCitationEditor = signal<InlineCitationEditorState | null>(null);
+  const recipientByContext = signal<Record<string, TopicRecipient>>({});
 
   let hydrationGeneration = 0;
   let lastMentionContext: string | null = null;
@@ -196,6 +204,18 @@ export function ChatComposer(props: ChatComposerProps) {
     const topic = store()?.getTopicByLeadThreadId(tid) ?? null;
     if (topic === null) return null;
     return { environmentId: envId, topic };
+  });
+  const activeTopicWorkers = computed(() =>
+    resolveEligibleTopicWorkers({
+      topic: activeTopicInfo()?.topic ?? null,
+      threads: threads(),
+      delegatedTasks: detail()?.delegatedTasks ?? [],
+    }),
+  );
+  const effectiveTopicRecipient = computed(() => {
+    const key = activeContextKey();
+    const raw = (key !== null ? recipientByContext()[key] : undefined) ?? DEFAULT_TOPIC_RECIPIENT;
+    return normalizeTopicRecipient(raw, activeTopicWorkers());
   });
   const allowedRuntimeModes = computed<RuntimeMode[]>(() => {
     const ceiling = runtimeCeiling();
@@ -420,6 +440,9 @@ export function ChatComposer(props: ChatComposerProps) {
     getOnSideChat: () => props.onSideChat,
     getSideChatDisabledReason: () => props.sideChatDisabledReason,
     onUserInputActivity: props.onUserInputActivity,
+    getTopicId: () => activeTopicInfo()?.topic.id ?? null,
+    getTopicRecipient: () => effectiveTopicRecipient(),
+    getTopicWorkers: () => activeTopicWorkers(),
     clearComposer,
     recordSentHistoryForContext: stashCtrl.recordSentHistoryForContext,
     setRowDraft: (value) => activeRowSetDraft?.(value),
@@ -834,6 +857,20 @@ export function ChatComposer(props: ChatComposerProps) {
           }
           isCGear={isCGear()}
         />
+
+        <If when={activeTopicInfo() !== null && activeTopicWorkers().length > 0}>
+          <TopicRecipientBar
+            workers={activeTopicWorkers()}
+            recipient={effectiveTopicRecipient()}
+            themeStyle={themeStyle()}
+            onSelect={(next) => {
+              const key = currentComposerKey();
+              if (key !== null) {
+                recipientByContext.update((map) => ({ ...map, [key]: next }));
+              }
+            }}
+          />
+        </If>
 
         <View
           testID="composer-frame"
