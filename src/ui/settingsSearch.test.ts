@@ -102,7 +102,17 @@ describe("settingsSearch", () => {
   });
 
   test("finds moved targets through instant search", () => {
+    expect(searchSettingsItems("color mode")[0]?.item.id).toBe("theme");
+    expect(searchSettingsItems("color mode")[0]?.item.title).toBe("Color mode");
+    expect(searchSettingsItems("color mode")[0]?.item.section).toBe("appearance");
+    expect(searchSettingsItems("light").some((h) => h.item.id === "theme" && h.item.section === "appearance")).toBe(true);
+    expect(searchSettingsItems("dark").some((h) => h.item.id === "theme" && h.item.section === "appearance")).toBe(true);
+    expect(searchSettingsItems("theme")[0]?.item.id).toBe("theme-style");
+    expect(searchSettingsItems("theme")[0]?.item.title).toBe("Theme");
     expect(searchSettingsItems("theme")[0]?.item.section).toBe("appearance");
+    expect(searchSettingsItems("style").some((h) => h.item.id === "theme-style" && h.item.section === "appearance")).toBe(true);
+    expect(searchSettingsItems("clean").some((h) => h.item.id === "theme-style" && h.item.section === "appearance")).toBe(true);
+    expect(searchSettingsItems("c-gear").some((h) => h.item.id === "theme-style" && h.item.section === "appearance")).toBe(true);
     expect(searchSettingsItems("vim mode").some((h) => h.item.section === "keybindings")).toBe(true);
     expect(searchSettingsItems("updates")[0]?.item.section).toBe("app");
     expect(searchSettingsItems("local server")[0]?.item.section).toBe("app");

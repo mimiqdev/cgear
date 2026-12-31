@@ -2,16 +2,10 @@ import type { ViewRef } from "nsh";
 import { View } from "nsh";
 
 import type { ClientRegistry, ThemePreference } from "../../runtime";
-import { AppearanceSettings } from "../AppearanceSettings";
+import { AppearanceSaveErrorAlert, AppearanceSettings } from "../AppearanceSettings";
 import { NotificationOptions } from "../ThreadNotificationsControl";
-import {
-  THEME_STYLE_ITEMS,
-  ThemeStyleSettings,
-  applyThemeStyle,
-  isThemeStyle,
-} from "../ThemeStyleSettings";
+import { ThemeStyleSettings } from "../ThemeStyleSettings";
 import type { AppearanceDraftState } from "../appearanceSettingsLogic";
-import { UiSelect } from "../primitives";
 import {
   SettingsGroup,
   SettingsRow,
@@ -20,12 +14,6 @@ import {
 } from "../SettingsPrimitives";
 import type { SettingsTargetId } from "../settingsSearch";
 import type { NotificationSettings } from "../threadNotifications";
-
-const THEME_ITEMS = [
-  { value: "system", title: "Auto" },
-  { value: "dark", title: "Dark" },
-  { value: "light", title: "Light" },
-];
 
 export interface AppearanceSectionProps {
   registry: ClientRegistry;
@@ -45,67 +33,47 @@ export function AppearanceSection(props: AppearanceSectionProps) {
     <View class="gap-5" testID="settings-section-appearance">
       <SettingsSectionHeading
         title="Appearance"
-        description="Theme, interface style, and notifications stored locally on this device."
+        description="Color mode, theme, and notifications stored locally on this device."
       />
 
-      <SettingsGroup label="Theme & Style">
+      <SettingsGroup label="Appearance">
         <SettingsRow
           targetId="theme"
           scope="device"
-          showScopeBadge
           highlighted={props.highlightedTargetId === "theme"}
           onTargetRef={props.onTargetRef}
-          title="Theme"
-          description="Choose your color mode. Persisted on this device only."
+          title="Color mode"
+          description="Choose light, dark, or match your system."
           control={
-            <UiSelect
-              items={THEME_ITEMS}
-              value={props.currentTheme}
-              onValueChange={({ value }) => {
-                if (value === "system" || value === "dark" || value === "light") {
-                  props.onSelectTheme(value);
-                }
+            <AppearanceSettings
+              state={props.appearanceState}
+              onApply={props.onSelectTheme}
+              onRegisterFocusActive={(handle) => {
+                props.onRegisterThemeFocus(handle);
+                props.onControlRef("theme", handle);
               }}
-              accessibilityLabel="Theme"
-              testID="settings-theme"
-              class="w-[140px]"
             />
           }
         >
-          <AppearanceSettings
-            state={props.appearanceState}
-            onApply={props.onSelectTheme}
-            onRetry={props.onRetryTheme}
-            onRegisterFocusActive={(handle) => {
-              props.onRegisterThemeFocus(handle);
-              props.onControlRef("theme", handle);
-            }}
-          />
+          <If when={props.appearanceState.error !== null}>
+            <AppearanceSaveErrorAlert
+              state={props.appearanceState}
+              onRetry={props.onRetryTheme}
+            />
+          </If>
         </SettingsRow>
         <SettingsRow
           targetId="theme-style"
           scope="device"
-          showScopeBadge
           highlighted={props.highlightedTargetId === "theme-style"}
           onTargetRef={props.onTargetRef}
-          title="Style"
-          description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows and chamfered chrome."
-          control={
-            <UiSelect
-              items={THEME_STYLE_ITEMS}
-              value={props.registry.themeStyle()}
-              onValueChange={({ value }) => {
-                if (value !== null && isThemeStyle(value)) {
-                  void applyThemeStyle(props.registry, value);
-                }
-              }}
-              accessibilityLabel="Theme style"
-              testID="settings-theme-style"
-              class="w-[140px]"
-            />
-          }
+          title="Theme"
+          description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows, and chamfered chrome."
         >
-          <ThemeStyleSettings registry={props.registry} />
+          <ThemeStyleSettings
+            registry={props.registry}
+            colorMode={props.currentTheme}
+          />
         </SettingsRow>
       </SettingsGroup>
 

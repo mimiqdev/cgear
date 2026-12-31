@@ -217,21 +217,21 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
   },
   {
     id: "theme",
-    title: "Theme",
-    description: "Auto, dark, or light appearance stored on this device",
+    title: "Color mode",
+    description: "Choose light, dark, or match your system on this device",
     section: "appearance",
     targetId: "theme",
     scope: "device",
-    terms: ["appearance", "color scheme", "dark", "light", "system", "auto", "mode"],
+    terms: ["appearance", "color mode", "color scheme", "dark", "light", "system", "auto", "mode", "theme"],
   },
   {
     id: "theme-style",
-    title: "Style",
+    title: "Theme",
     description: "Clean or the C-Gear handheld look, stored on this device",
     section: "appearance",
     targetId: "theme-style",
     scope: "device",
-    terms: ["appearance", "c-gear", "cgear", "pokemon", "hexagon", "clean", "decoration", "frame"],
+    terms: ["appearance", "theme", "style", "c-gear", "cgear", "pokemon", "hexagon", "clean", "decoration", "frame"],
   },
   // App & Updates (Client-local)
   {

@@ -1,278 +1,76 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
-import { Alert, AlertDescription, Badge } from "nsh-shadcn";
+import { Alert, AlertDescription } from "nsh-shadcn";
 
 import type { ThemePreference } from "../runtime";
 import {
   THEME_MODE_OPTIONS,
-  WIREFRAME_PALETTES,
   shouldCommitThemeSelection,
   themeTileTestId,
   type AppearanceDraftState,
-  type WireframePalette,
+  type ThemeModeOption,
 } from "./appearanceSettingsLogic";
-import { UiIcon } from "./icons";
-import { UiButton } from "./primitives";
-
-function WireframePane(props: { palette: WireframePalette }) {
-  const p = () => props.palette;
-  return (
-    <View
-      class="absolute inset-0"
-      style={{ backgroundColor: p().canvas }}
-    >
-      {/* Sidebar column */}
-      <View
-        class="absolute inset-y-0 left-0"
-        style={{
-          width: "24%",
-          backgroundColor: p().sidebar,
-          borderRightWidth: 1,
-          borderRightColor: p().border,
-        }}
-      />
-      {/* Sidebar brand/new pill */}
-      <View
-        class="absolute rounded"
-        style={{
-          left: "3.5%",
-          top: "10%",
-          width: "17%",
-          height: "9%",
-          backgroundColor: p().surface,
-          borderWidth: 1,
-          borderColor: p().border,
-        }}
-      />
-      {/* Sidebar thread rows */}
-      <View
-        class="absolute rounded"
-        style={{
-          left: "3.5%",
-          top: "26%",
-          width: "17%",
-          height: "7%",
-          backgroundColor: p().accentSurface,
-        }}
-      />
-      <View
-        class="absolute rounded"
-        style={{
-          left: "3.5%",
-          top: "37%",
-          width: "15%",
-          height: "7%",
-          backgroundColor: p().messageSurface,
-          opacity: 0.72,
-        }}
-      />
-      <View
-        class="absolute rounded"
-        style={{
-          left: "3.5%",
-          top: "48%",
-          width: "13%",
-          height: "7%",
-          backgroundColor: p().messageSurface,
-          opacity: 0.48,
-        }}
-      />
-
-      {/* User message bubble */}
-      <View
-        class="absolute rounded-md"
-        style={{
-          right: "28%",
-          top: "12%",
-          width: "26%",
-          height: "11%",
-          backgroundColor: p().messageSurface,
-        }}
-      />
-      {/* Assistant message lines */}
-      <View
-        class="absolute rounded-sm"
-        style={{
-          left: "29%",
-          top: "31%",
-          width: "35%",
-          height: "5.5%",
-          backgroundColor: p().line,
-        }}
-      />
-      <View
-        class="absolute rounded-sm"
-        style={{
-          left: "29%",
-          top: "41%",
-          width: "27%",
-          height: "5.5%",
-          backgroundColor: p().lineSoft,
-        }}
-      />
-
-      {/* Floating right inspector card */}
-      <View
-        class="absolute rounded-md"
-        style={{
-          right: "5%",
-          top: "10%",
-          width: "19%",
-          height: "47%",
-          backgroundColor: p().surface,
-          borderWidth: 1,
-          borderColor: p().border,
-        }}
-      >
-        <View
-          class="absolute rounded-full"
-          style={{
-            left: "16%",
-            top: "18%",
-            width: 5,
-            height: 5,
-            backgroundColor: p().statusOk,
-            opacity: 0.75,
-          }}
-        />
-        <View
-          class="absolute rounded-sm"
-          style={{
-            left: "40%",
-            top: "19%",
-            width: "44%",
-            height: 3,
-            backgroundColor: p().line,
-          }}
-        />
-        <View
-          class="absolute rounded-full"
-          style={{
-            left: "16%",
-            top: "46%",
-            width: 5,
-            height: 5,
-            backgroundColor: p().messageAction,
-            opacity: 0.85,
-          }}
-        />
-        <View
-          class="absolute rounded-sm"
-          style={{
-            left: "40%",
-            top: "47%",
-            width: "42%",
-            height: 3,
-            backgroundColor: p().line,
-          }}
-        />
-        <View
-          class="absolute rounded-full"
-          style={{
-            left: "16%",
-            top: "74%",
-            width: 5,
-            height: 5,
-            backgroundColor: p().statusWarn,
-            opacity: 0.75,
-          }}
-        />
-        <View
-          class="absolute rounded-sm"
-          style={{
-            left: "40%",
-            top: "75%",
-            width: "36%",
-            height: 3,
-            backgroundColor: p().lineSoft,
-          }}
-        />
-      </View>
-
-      {/* Composer pill with accent send dot */}
-      <View
-        class="absolute flex-row items-center justify-between rounded-md px-1.5"
-        style={{
-          left: "28%",
-          right: "5%",
-          bottom: "9%",
-          height: "18%",
-          backgroundColor: p().surface,
-          borderWidth: 1,
-          borderColor: p().border,
-        }}
-      >
-        <View
-          class="rounded-full"
-          style={{
-            width: "38%",
-            height: 4,
-            backgroundColor: p().lineSoft,
-          }}
-        />
-        <View
-          class="rounded-full"
-          style={{
-            width: 8,
-            height: 8,
-            backgroundColor: p().messageAction,
-          }}
-        />
-      </View>
-    </View>
-  );
-}
-
-function ThemeModeWireframe(props: { mode: ThemePreference }) {
-  return (
-    <View
-      testID={`settings-theme-wireframe-${props.mode}`}
-      class="relative w-full overflow-hidden rounded-lg border border-border/60"
-      style={{ height: 84 }}
-    >
-      <If
-        when={props.mode === "system"}
-        else={
-          <WireframePane
-            palette={
-              props.mode === "dark"
-                ? WIREFRAME_PALETTES.dark
-                : WIREFRAME_PALETTES.light
-            }
-          />
-        }
-      >
-        <View class="absolute inset-y-0 left-0 overflow-hidden" style={{ width: "50%" }}>
-          <View class="absolute inset-y-0 left-0" style={{ width: "200%" }}>
-            <WireframePane palette={WIREFRAME_PALETTES.light} />
-          </View>
-        </View>
-        <View class="absolute inset-y-0 right-0 overflow-hidden" style={{ width: "50%" }}>
-          <View class="absolute inset-y-0 right-0" style={{ width: "200%" }}>
-            <WireframePane palette={WIREFRAME_PALETTES.dark} />
-          </View>
-        </View>
-        <View
-          class="absolute inset-y-0"
-          style={{
-            left: "50%",
-            width: 1,
-            backgroundColor: "rgba(128, 128, 136, 0.55)",
-          }}
-        />
-      </If>
-    </View>
-  );
-}
+import { IconHoverScope, UiIcon, createIconHover } from "./icons";
+import {
+  COMPACT_SEGMENT_ACTIVE_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  UiButton,
+} from "./primitives";
 
 export interface AppearanceSettingsProps {
   state: AppearanceDraftState;
   onApply: (mode: ThemePreference) => void;
-  onRetry: () => void;
   onRegisterFocusActive?: (handle: { focus: () => void } | null) => void;
 }
 
+function ColorModeSegment(props: {
+  option: ThemeModeOption;
+  isActive: () => boolean;
+  disabled: () => boolean;
+  onRegisterRef: (el: ViewRef | null) => void;
+  onSelect: () => void;
+}) {
+  const iconHover = createIconHover(props.disabled);
+
+  return (
+    <Toggle
+      ref={props.onRegisterRef}
+      pressed={props.isActive()}
+      disabled={props.disabled()}
+      accessibilityLabel={props.option.accessibilityLabel}
+      testID={themeTileTestId(props.option.value)}
+      onMouseEnter={() => iconHover.onMouseEnter()}
+      onMouseLeave={() => iconHover.onMouseLeave()}
+      onChange={props.onSelect}
+      class="h-7 cursor-pointer flex-row items-center gap-1.5 rounded-[5px] px-2.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
+      classList={{
+        [COMPACT_SEGMENT_ACTIVE_CLASS]: props.isActive(),
+        "text-muted-foreground hover:text-foreground": !props.isActive(),
+      }}
+    >
+      <IconHoverScope hover={iconHover.hovered}>
+        <UiIcon
+          name={props.option.icon}
+          class={`size-3.5 shrink-0 ${
+            props.isActive() ? "tint-foreground" : "tint-muted-foreground"
+          }`}
+        />
+        <Text
+          class="text-xs font-medium"
+          classList={{
+            "text-foreground": props.isActive(),
+            "text-muted-foreground": !props.isActive(),
+          }}
+        >
+          {props.option.label}
+        </Text>
+      </IconHoverScope>
+    </Toggle>
+  );
+}
+
+/** Compact single-row segmented selector for Color mode (`Auto` / `Light` / `Dark`). */
 export function AppearanceSettings(props: AppearanceSettingsProps) {
   const tileRefs = new Map<ThemePreference, ViewRef>();
 
@@ -297,87 +95,59 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
   };
 
   return (
-    <View class="gap-3" testID="settings-appearance-panel">
-      {/* Mode wireframe tiles (1:1 T3 ThemeSettings::renderModeTiles) */}
-      <ToggleGroup
-        axis="horizontal"
-        disabled={props.state.saving}
-        testID="settings-theme-mode-group"
-        accessibilityLabel="Appearance mode"
-        class="flex-row gap-3"
-      >
-        <Each of={THEME_MODE_OPTIONS} key={(option) => option.value}>
-          {(option) => {
-            const mode = option().value;
-            const isSaved = () => props.state.savedTheme === mode;
+    <ToggleGroup
+      axis="horizontal"
+      disabled={props.state.saving}
+      testID="settings-theme-mode-group"
+      accessibilityLabel="Color mode"
+      class={`${COMPACT_SEGMENT_TRACK_CLASS} h-8 p-0.5`}
+    >
+      <Each of={THEME_MODE_OPTIONS} key={(option) => option.value}>
+        {(option) => {
+          const mode = option().value;
+          return (
+            <ColorModeSegment
+              option={option()}
+              isActive={() => props.state.savedTheme === mode}
+              disabled={() => props.state.saving}
+              onRegisterRef={(el) => registerTileRef(mode, el)}
+              onSelect={() => {
+                focusTile(mode);
+                if (shouldCommitThemeSelection(props.state, mode)) {
+                  props.onApply(mode);
+                }
+              }}
+            />
+          );
+        }}
+      </Each>
+    </ToggleGroup>
+  );
+}
 
-            return (
-              <Toggle
-                ref={(el) => registerTileRef(mode, el)}
-                pressed={isSaved()}
-                disabled={props.state.saving}
-                accessibilityLabel={option().accessibilityLabel}
-                testID={themeTileTestId(mode)}
-                onChange={() => {
-                  focusTile(mode);
-                  if (shouldCommitThemeSelection(props.state, mode)) {
-                    props.onApply(mode);
-                  }
-                }}
-                class="flex-1 min-w-0 cursor-pointer flex-col items-stretch gap-2 rounded-xl border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
-                classList={{
-                  "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isSaved(),
-                  "border-border bg-card hover:bg-accent/20": !isSaved(),
-                }}
-              >
-                <ThemeModeWireframe mode={mode} />
-                <View class="flex-row items-center justify-between gap-2 px-0.5">
-                  <View class="flex-row items-center gap-1.5 min-w-0">
-                    <UiIcon
-                      name={option().icon}
-                      class={`size-3.5 shrink-0 ${
-                        isSaved() ? "tint-foreground" : "tint-muted-foreground"
-                      }`}
-                    />
-                    <Text
-                      class="truncate text-sm font-medium"
-                      classList={{
-                        "text-foreground": isSaved(),
-                        "text-muted-foreground": !isSaved(),
-                      }}
-                    >
-                      {option().label}
-                    </Text>
-                  </View>
-                  <If when={isSaved()}>
-                    <Badge label="Active" variant="default" />
-                  </If>
-                </View>
-              </Toggle>
-            );
-          }}
-        </Each>
-      </ToggleGroup>
-
-      {/* Save error with Retry */}
-      <If when={props.state.error}>
-        {(error) => (
-          <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
-            <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
-            <View class="flex-row items-center justify-between gap-3">
-              <AlertDescription description={error()} class="flex-1" />
-              <If when={props.state.failedTheme !== null}>
-                <UiButton
-                  size="sm"
-                  variant="secondary"
-                  label="Retry"
-                  onPress={props.onRetry}
-                />
-              </If>
-            </View>
-          </Alert>
-        )}
-      </If>
-    </View>
+/** Inline save error banner with Retry action for the Color mode row. */
+export function AppearanceSaveErrorAlert(props: {
+  state: AppearanceDraftState;
+  onRetry: () => void;
+}) {
+  return (
+    <If when={props.state.error}>
+      {(error) => (
+        <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3">
+          <UiIcon name="octagonX" class="size-4 shrink-0 translate-y-0.5 text-current" />
+          <View class="flex-row items-center justify-between gap-3">
+            <AlertDescription description={error()} class="flex-1" />
+            <If when={props.state.failedTheme !== null}>
+              <UiButton
+                size="sm"
+                variant="secondary"
+                label="Retry"
+                onPress={props.onRetry}
+              />
+            </If>
+          </View>
+        </Alert>
+      )}
+    </If>
   );
 }
