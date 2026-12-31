@@ -22,6 +22,7 @@ import { normalizeWorkspacePath } from "../AddProjectDialog";
 import { UiIcon } from "../icons";
 import type { StatusMeta } from "../logic";
 import { UiBadge, UiButton } from "../primitives";
+import { ProviderIcon } from "../ProviderIcon";
 import { ServerDirectoryBrowser } from "../ServerDirectoryBrowser";
 import { ensureTrailingSeparator } from "../serverDirectoryBrowserLogic";
 import {
@@ -172,6 +173,11 @@ export function ProvidersSection(props: ProvidersSectionProps) {
                       <View class="flex-row items-center justify-between gap-4 px-6 py-4">
                         <View class="flex-1 min-w-0 gap-1">
                           <View class="flex-row flex-wrap items-center gap-2">
+                            <ProviderIcon
+                              provider={provider().driver || provider().instanceId}
+                              size="md"
+                              testID={`settings-provider-icon-${provider().instanceId}`}
+                            />
                             <Text class="text-sm font-medium text-foreground truncate">
                               {provider().displayName}
                             </Text>
@@ -244,6 +250,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               highlighted={props.highlightedTargetId === "path-pi"}
               onTargetRef={props.onTargetRef}
               title="Pi binary path"
+              titleLeading={<ProviderIcon provider="pi" size="sm" />}
               description="Leave blank to auto-detect (including mise shims). Refresh models to validate."
               control={
                 <SettingsShortInput
@@ -263,6 +270,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               highlighted={props.highlightedTargetId === "path-codex"}
               onTargetRef={props.onTargetRef}
               title="Codex binary path"
+              titleLeading={<ProviderIcon provider="codex" size="sm" />}
               description="Leave blank to auto-detect."
               control={
                 <SettingsShortInput
@@ -282,6 +290,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               highlighted={props.highlightedTargetId === "path-agy"}
               onTargetRef={props.onTargetRef}
               title="Antigravity binary path"
+              titleLeading={<ProviderIcon provider="antigravity" size="sm" />}
               description="Leave blank to auto-detect."
               control={
                 <SettingsShortInput
@@ -301,6 +310,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               highlighted={props.highlightedTargetId === "path-agy-gemini"}
               onTargetRef={props.onTargetRef}
               title="Antigravity Gemini dir"
+              titleLeading={<ProviderIcon provider="antigravity" size="sm" />}
               description="Profile directory for Antigravity."
               control={
                 <View class="flex-row items-center gap-2">

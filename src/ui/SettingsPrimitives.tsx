@@ -260,6 +260,7 @@ export function SettingsGroup(props: SettingsGroupProps) {
 
 interface SettingsRowProps {
   title: string;
+  titleLeading?: JSX.Element;
   description?: string;
   control?: JSX.Element;
   children?: JSX.Element;
@@ -287,6 +288,9 @@ export function SettingsRow(props: SettingsRowProps) {
       <Field orientation="horizontal">
         <FieldContent>
           <View class="flex-row flex-wrap items-center gap-2">
+            <If when={props.titleLeading !== undefined}>
+              <View class="shrink-0 items-center justify-center">{props.titleLeading}</View>
+            </If>
             <FieldLabel label={props.title} />
             <If when={props.showScopeBadge === true && props.scope !== undefined}>
               <Badge

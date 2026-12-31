@@ -12,6 +12,7 @@ import type { ThemeStyle } from "../runtime";
 import { cgearChamferStyle, statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon, HoverView } from "./icons";
+import { ProviderIcon } from "./ProviderIcon";
 import {
   COMPACT_SEGMENT_ACTIVE_CLASS,
   COMPACT_SEGMENT_ITEM_CLASS,
@@ -36,6 +37,7 @@ export interface TopicOverviewWorkersSectionProps {
   workerWaveGroups: Accessor<{ lead: TopicDagNode | null; waves: TopicWorkerWaveGroup[] }>;
   showSecondaryMeta: Accessor<boolean>;
   multiRepoProjectTitleByThread: Accessor<ReadonlyMap<ThreadId, string>>;
+  providerDriversByInstanceId?: Accessor<ReadonlyMap<string, string>>;
   topicAttentionByThread: Accessor<ReadonlyMap<ThreadId, number>>;
   acceptanceBusyTaskId: Accessor<string | null>;
   onRecordUserAcceptance: (
@@ -76,6 +78,11 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
     const projectTitle = computed(() =>
       props.multiRepoProjectTitleByThread().get(task().childThreadId),
     );
+    const workerProvider = computed(() => {
+      const instanceId = task().modelSelection?.instanceId;
+      if (!instanceId) return undefined;
+      return props.providerDriversByInstanceId?.().get(instanceId) ?? instanceId;
+    });
     const showStatus = computed(() => shouldShowStatusPill(status(), needsYou()));
     return (
       <View class="min-w-0 flex-col">
@@ -102,6 +109,9 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
               "bg-emerald-500/70": !needsYou() && status() === "completed",
             }}
           />
+          <If when={workerProvider() !== undefined}>
+            <ProviderIcon provider={workerProvider()} size="xs" />
+          </If>
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
             {task().title || task().role || task().childThreadId}
           </Text>
@@ -173,6 +183,9 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
               "bg-muted-foreground/50": !node.needsYou && node.status === "idle",
             }}
           />
+        </If>
+        <If when={node.providerId !== undefined}>
+          <ProviderIcon provider={node.providerId} size="xs" />
         </If>
         <Text
           testID={`topic-dag-node-title-${node.threadId}`}

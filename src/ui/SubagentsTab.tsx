@@ -41,6 +41,7 @@ import {
   isQuestionRequest,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { ProviderIcon } from "./ProviderIcon";
 import { isSideChatUnused } from "./sideChat";
 import {
   buildSubagentContextKey,
@@ -612,12 +613,18 @@ function SubagentsListView(props: {
                       >
                         <View class="flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                           <If when={modelParts().length > 0}>
-                            <Text
-                              class="truncate text-[11px] font-mono text-muted-foreground/80"
-                              testID={`subagent-row-model-${entry().id}`}
-                            >
-                              {modelParts().join(" · ")}
-                            </Text>
+                            <View class="flex-row items-center gap-1 min-w-0">
+                              <ProviderIcon
+                                provider={entry().providerDriver ?? entry().providerInstanceId}
+                                size="xs"
+                              />
+                              <Text
+                                class="truncate text-[11px] font-mono text-muted-foreground/80"
+                                testID={`subagent-row-model-${entry().id}`}
+                              >
+                                {modelParts().join(" · ")}
+                              </Text>
+                            </View>
                           </If>
                           <If when={entry().presetLabel !== undefined}>
                             <Text
@@ -883,6 +890,7 @@ function StatusStrip(props: { state: ReturnType<typeof useSubagentStatus> }) {
       modelLabel={modelMeta()?.modelLabel ?? null}
       effortLabel={modelMeta()?.effortLabel ?? null}
       providerLabel={modelMeta()?.providerLabel ?? null}
+      provider={modelMeta()?.providerDriver ?? modelMeta()?.instanceId ?? null}
       status={status()}
       progressLabel={progressLabel()}
       tone={pill().tone}
@@ -1157,17 +1165,31 @@ export function SideThreadPane(props: SideThreadPaneProps) {
               <TooltipContent text="Back to subagents" />
             </Tooltip>
           </If>
-          <UiIcon
-            name={attentionKind() !== null ? "alertCircle" : "bot"}
-            motion={active() && attentionKind() === null ? "breathe" : undefined}
-            class={
-              attentionKind() !== null
-                ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-                : active()
-                  ? "size-3.5 shrink-0 tint-sky-500"
-                  : "size-3.5 shrink-0 tint-muted-foreground"
+          <If
+            when={attentionKind() !== null}
+            else={
+              <If
+                when={Boolean(state.modelMeta()?.providerDriver ?? state.modelMeta()?.instanceId)}
+                else={
+                  <UiIcon
+                    name="bot"
+                    motion={active() ? "breathe" : undefined}
+                    class={active() ? "size-3.5 shrink-0 tint-sky-500" : "size-3.5 shrink-0 tint-muted-foreground"}
+                  />
+                }
+              >
+                <ProviderIcon
+                  provider={state.modelMeta()?.providerDriver ?? state.modelMeta()?.instanceId}
+                  size="sm"
+                />
+              </If>
             }
-          />
+          >
+            <UiIcon
+              name="alertCircle"
+              class="size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+            />
+          </If>
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
             {title()}
           </Text>

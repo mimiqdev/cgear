@@ -18,6 +18,7 @@ export interface TopicDagNode {
   layer: number;
   parentRunId?: string;
   projectTitle?: string;
+  providerId?: string;
 }
 
 export interface TopicDagEdge {
@@ -102,10 +103,11 @@ export function buildTopicWorkerWaveGroups(
  */
 export function buildTopicWorkerDag(input: {
   topic: Pick<TopicShell, "id" | "title" | "leadThreadId" | "automationPaused">;
-  leadThread: Pick<ThreadShell, "id" | "status"> | null;
+  leadThread: (Pick<ThreadShell, "id" | "status"> & { providerInstanceId?: string }) | null;
   workers: readonly DelegatedTaskRecord[];
   attentionItems: readonly PendingAttentionItem[];
   projectTitlesByThread?: ReadonlyMap<ThreadId, string>;
+  providerDriversByInstanceId?: ReadonlyMap<string, string>;
 }): TopicWorkerDag {
   const attentionByThread = new Map<ThreadId, number>();
   for (const item of input.attentionItems) {
@@ -120,6 +122,12 @@ export function buildTopicWorkerDag(input: {
         : "idle";
   const leadAttention = attentionByThread.get(input.topic.leadThreadId) ?? 0;
 
+  const resolveProvider = (instanceId: string | undefined): string | undefined => {
+    if (!instanceId) return undefined;
+    return input.providerDriversByInstanceId?.get(instanceId) ?? instanceId;
+  };
+  const leadProviderId = resolveProvider(input.leadThread?.providerInstanceId);
+
   const leadNode: TopicDagNode = {
     id: `lead:${input.topic.leadThreadId}`,
     threadId: input.topic.leadThreadId,
@@ -130,6 +138,7 @@ export function buildTopicWorkerDag(input: {
     needsYou: leadAttention > 0,
     attentionCount: leadAttention,
     layer: 0,
+    ...(leadProviderId !== undefined ? { providerId: leadProviderId } : {}),
   };
 
   // Assign waves (layers 1..K) in chronological order of distinct parentRunId so parallel
@@ -159,6 +168,7 @@ export function buildTopicWorkerDag(input: {
     const status = mapWorkerStatus(w.status);
     const nodeId = `worker:${w.taskId}`;
     const projectTitle = input.projectTitlesByThread?.get(w.childThreadId);
+    const providerId = resolveProvider(w.modelSelection?.instanceId);
     nodes.push({
       id: nodeId,
       threadId: w.childThreadId,
@@ -171,6 +181,7 @@ export function buildTopicWorkerDag(input: {
       layer,
       parentRunId: w.parentRunId,
       ...(projectTitle !== undefined ? { projectTitle } : {}),
+      ...(providerId !== undefined ? { providerId } : {}),
     });
     edges.push({
       fromNodeId: leadNode.id,

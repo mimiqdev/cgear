@@ -31,6 +31,7 @@ import {
 } from "./logic";
 import { uiStorage } from "./nshPersistence";
 import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
+import { ProviderIcon } from "./ProviderIcon";
 import {
   allowedWorkerCeilingModes,
   formatEnvironmentChoiceLabel,
@@ -187,6 +188,25 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     const resolved = effectiveLeadSelection();
     if (!resolved.ok) return null;
     return encodeModelValue(resolved.providerInstanceId, resolved.modelSelection.model);
+  });
+
+  const leadModelDriverByValue = computed(() => {
+    const map = new Map<string, string>();
+    for (const option of leadModelOptions()) {
+      map.set(option.value, option.driver);
+    }
+    return map;
+  });
+
+  const activeLeadModelDriver = computed<string | null>(() => {
+    const val = effectiveLeadModelValue();
+    if (val === null) return null;
+    const fromOption = leadModelDriverByValue().get(val);
+    if (fromOption !== undefined) return fromOption;
+    const resolved = effectiveLeadSelection();
+    if (!resolved.ok) return null;
+    const matched = store()?.providers().find((p) => p.instanceId === resolved.providerInstanceId);
+    return matched?.driver ?? resolved.providerInstanceId;
   });
 
   const envSelectItems = computed(() => {
@@ -437,6 +457,17 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                   disabled={leadModelOptions().length === 0}
                   accessibilityLabel="Lead Model"
                   testID="new-topic-lead-model-select"
+                  leading={
+                    <If when={activeLeadModelDriver() !== null}>
+                      <ProviderIcon provider={activeLeadModelDriver()} size="xs" />
+                    </If>
+                  }
+                  renderItemLeading={(entry) => (
+                    <ProviderIcon
+                      provider={leadModelDriverByValue().get(entry.value) ?? entry.value}
+                      size="xs"
+                    />
+                  )}
                   items={leadModelOptions().map((option) => ({
                     value: option.value,
                     title: option.title,

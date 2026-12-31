@@ -616,6 +616,8 @@ export interface CompactSelectProps {
   testID?: string;
   class?: string;
   contentClass?: string;
+  leading?: JSX.Element;
+  renderItemLeading?: (entry: SelectEntry) => JSX.Element;
   onValueChange?: (event: { value: string | null }) => void;
 }
 
@@ -687,12 +689,19 @@ export function CompactSelect(props: CompactSelectProps) {
       itemClass={COMPACT_SELECT_ITEM_CLASS}
       renderItem={(entry: SelectEntry) => (
         <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
-          <Text
-            class="min-w-0 flex-1 truncate text-xs text-popover-foreground"
-            classList={{ "font-mono": isMono() }}
-          >
-            {entry.title}
-          </Text>
+          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+            <If when={props.renderItemLeading !== undefined}>
+              <View class="shrink-0 items-center justify-center">
+                {props.renderItemLeading?.(entry)}
+              </View>
+            </If>
+            <Text
+              class="min-w-0 flex-1 truncate text-xs text-popover-foreground"
+              classList={{ "font-mono": isMono() }}
+            >
+              {entry.title}
+            </Text>
+          </View>
           <UiIcon
             name="check"
             class="size-3 shrink-0 tint-muted-foreground opacity-0 group-selected:opacity-100"
@@ -707,6 +716,11 @@ export function CompactSelect(props: CompactSelectProps) {
           onMouseLeave={triggerHover.onMouseLeave}
         >
           <IconHoverScope hover={triggerHover.hovered}>
+            <If when={props.leading !== undefined}>
+              <View class="shrink-0 items-center justify-center">
+                {props.leading}
+              </View>
+            </If>
             <Text
               class="min-w-0 flex-1 truncate text-xs"
               classList={{

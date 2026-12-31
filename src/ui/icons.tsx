@@ -130,6 +130,13 @@ import {
   resolveIconMotionSpec,
   type IconMotionPreset,
 } from "./iconMotion";
+import {
+  ANTIGRAVITY_ICON_DATA_URL,
+  CLAUDE_LOGO_COLOR,
+  CLAUDE_LOGO_PATH,
+  OPENAI_LOGO_PATH,
+  PI_LOGO_SVG,
+} from "./providerLogos";
 
 export type { IconMotionPreset };
 
@@ -161,10 +168,11 @@ export function CGearMark(props: { class?: string; dark?: boolean }) {
 
 export type IconEntry =
   | { readonly kind: "kubai"; readonly icon: string }
-  | { readonly kind: "svg"; readonly src: string };
+  | { readonly kind: "svg"; readonly src: string; readonly preserveColor?: boolean };
 
 const kubai = (icon: string): IconEntry => ({ kind: "kubai", icon });
-const svgFallback = (src: string): IconEntry => ({ kind: "svg", src });
+const svgFallback = (src: string, preserveColor?: boolean): IconEntry =>
+  preserveColor ? { kind: "svg", src, preserveColor: true } : { kind: "svg", src };
 
 export const ICONS = {
   plus: kubai(Plus),
@@ -285,6 +293,20 @@ export const ICONS = {
   workflow: kubai(Workflow),
   globe: kubai(Globe),
   plug: kubai(Plug),
+  // Provider brand marks ported from /tmp/t3code@ac5b1a90 (plus geometric Pi mark).
+  providerCodex: svgFallback(
+    rawSvgDataUri(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='100 100 411 411' fill='black'><path fill-rule='evenodd' clip-rule='evenodd' d='${OPENAI_LOGO_PATH}'/></svg>`,
+    ),
+  ),
+  providerClaude: svgFallback(
+    rawSvgDataUri(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 257' fill='${CLAUDE_LOGO_COLOR}'><path d='${CLAUDE_LOGO_PATH}'/></svg>`,
+    ),
+    true,
+  ),
+  providerAntigravity: svgFallback(ANTIGRAVITY_ICON_DATA_URL, true),
+  providerPi: svgFallback(rawSvgDataUri(PI_LOGO_SVG)),
   // Language / runtime brand marks without exact semantic matches in Kubai's catalog.
   python: svgFallback(
     rawSvgDataUri(
@@ -314,6 +336,14 @@ export const DEFAULT_STROKE_WIDTH = 1.8;
 /** Convert `tint-*` utilities (including state/dark variants) to `text-*` for `currentColor` canvas icons. */
 export function normalizeIconClass(className: string): string {
   return className.replace(/(^|\s)((?:[a-z0-9-]+:)*)tint-/g, "$1$2text-");
+}
+
+/** Remove `tint-*` utilities (including state/dark variants) so multi-color/brand SVG or PNG marks keep their own colors. */
+export function stripTintClasses(className: string): string {
+  return className
+    .split(/\s+/)
+    .filter((token) => token !== "" && !/^(?:[a-z0-9-]+:)*tint-/.test(token))
+    .join(" ");
 }
 
 /** Resolve pixel side length from `size-*` utility tokens for Kubai's numeric `size` prop. */
@@ -566,7 +596,11 @@ function renderIconGlyph(
           return current.kind === "svg" ? current.src : "";
         })()}
         importantForAccessibility="no"
-        class={rawClass()}
+        class={(() => {
+          const current = entry();
+          const base = rawClass();
+          return current.kind === "svg" && current.preserveColor ? stripTintClasses(base) : base;
+        })()}
         style={style}
       />
     </If>

@@ -55,6 +55,7 @@ export type SubagentStopTarget =
 
 export interface SubagentModelMeta {
   readonly instanceId: string;
+  readonly providerDriver: string | null;
   readonly modelLabel: string;
   readonly effortLabel: string | null;
   readonly providerLabel: string | null;
@@ -68,6 +69,8 @@ export interface SubagentListEntry {
   readonly modelLabel?: string;
   readonly effortLabel?: string | null;
   readonly providerLabel?: string | null;
+  readonly providerInstanceId?: string;
+  readonly providerDriver?: string | null;
   /** Worker preset and runtime mode the delegation ran with, e.g. "Linux tester r3 · Auto". */
   readonly presetLabel?: string;
   readonly summary?: string;
@@ -404,6 +407,7 @@ export function resolveSubagentModelMeta(
 
   return {
     instanceId: selection.instanceId,
+    providerDriver: provider?.driver ?? null,
     modelLabel,
     effortLabel,
     providerLabel,
@@ -626,6 +630,8 @@ export function summarizeSubagents(
         ...(modelMeta !== null ? { modelLabel: modelMeta.modelLabel } : {}),
         ...(modelMeta !== null ? { effortLabel: modelMeta.effortLabel } : {}),
         ...(modelMeta !== null ? { providerLabel: modelMeta.providerLabel } : {}),
+        ...(modelMeta !== null ? { providerInstanceId: modelMeta.instanceId } : {}),
+        ...(modelMeta !== null ? { providerDriver: modelMeta.providerDriver } : {}),
         ...(task?.preset !== undefined
           ? {
               presetLabel: `${delegatedPresetLabel(task.preset)} · ${runtimeModeLabel(task.runtimeMode)}`,
