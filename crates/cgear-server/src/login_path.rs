@@ -92,6 +92,87 @@ pub fn merge_paths(existing: &str, discovered: &str) -> String {
     merged.join(":")
 }
 
+fn valid_abs_env_dir(raw: Option<&str>) -> Option<&Path> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute().then_some(path)
+}
+
+/// Returns existing well-known user tool and shim directories in precedence order.
+///
+/// Checked after `PATH` and login-shell `PATH` so explicit user overrides always win.
+pub fn well_known_user_tool_dirs(
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    mise_data_dir: Option<&str>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_if_dir = |candidate: std::path::PathBuf| {
+        if !is_dir(&candidate) {
+            return;
+        }
+        let Some(text) = candidate.to_str() else {
+            return;
+        };
+        if text.is_empty()
+            || text.contains('\0')
+            || text.contains('\n')
+            || text.contains('\r')
+            || text.contains(':')
+        {
+            return;
+        }
+        let key = dedup_key(text).to_owned();
+        if seen.insert(key) {
+            dirs.push(text.to_owned());
+        }
+    };
+
+    if let Some(dir) = valid_abs_env_dir(mise_data_dir) {
+        push_if_dir(dir.join("shims"));
+    }
+    if let Some(dir) = valid_abs_env_dir(xdg_data_home) {
+        push_if_dir(dir.join("mise").join("shims"));
+    }
+    if let Some(dir) = valid_abs_env_dir(home) {
+        push_if_dir(dir.join(".local").join("share").join("mise").join("shims"));
+        push_if_dir(dir.join(".local").join("bin"));
+        push_if_dir(dir.join(".cargo").join("bin"));
+        push_if_dir(dir.join(".volta").join("bin"));
+        push_if_dir(dir.join(".asdf").join("shims"));
+    }
+    push_if_dir(std::path::PathBuf::from("/opt/homebrew/bin"));
+    push_if_dir(std::path::PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+/// Merges `current` `PATH`, optional login-shell `discovered` `PATH`, and `fallback_dirs`
+/// in order, preserving uniqueness and keeping existing/login-shell entries ahead of fallbacks.
+pub fn merge_login_and_fallback_paths(
+    current: &str,
+    discovered: Option<&str>,
+    fallback_dirs: &[String],
+) -> String {
+    let with_login = match discovered {
+        Some(login_path) => merge_paths(current, login_path),
+        None => merge_paths(current, ""),
+    };
+    if fallback_dirs.is_empty() {
+        return with_login;
+    }
+    merge_paths(&with_login, &fallback_dirs.join(":"))
+}
+
 fn shell_probe_command(shell_path: &str) -> &'static str {
     let name = Path::new(shell_path)
         .file_name()
@@ -224,7 +305,8 @@ pub fn resolve_login_shell() -> String {
     select_login_shell(env_shell.as_deref(), account_login_shell, Path::is_file)
 }
 
-/// On macOS, when started with a minimal `PATH`, merges entries from the user's login shell.
+/// On macOS, when started with a minimal `PATH`, merges entries from the user's login shell
+/// followed by existing well-known user tool and shim directories (such as `mise` shims).
 ///
 /// # Safety / Threading
 /// Must be called once at process startup **before** spawning worker threads or the async runtime.
@@ -235,10 +317,17 @@ pub fn ensure_macos_login_shell_path() {
         return;
     }
     let shell = resolve_login_shell();
-    let Some(discovered) = resolve_login_shell_path(&shell, LOGIN_PATH_TIMEOUT) else {
-        return;
-    };
-    let merged = merge_paths(&current, &discovered);
+    let discovered = resolve_login_shell_path(&shell, LOGIN_PATH_TIMEOUT);
+    let home = std::env::var("HOME").ok();
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+    let mise_data_dir = std::env::var("MISE_DATA_DIR").ok();
+    let fallback_dirs = well_known_user_tool_dirs(
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+        mise_data_dir.as_deref(),
+        Path::is_dir,
+    );
+    let merged = merge_login_and_fallback_paths(&current, discovered.as_deref(), &fallback_dirs);
     if merged != current && !merged.is_empty() {
         // Safe because `main()` invokes this synchronously before starting the Tokio runtime.
         unsafe {
@@ -427,5 +516,89 @@ mod tests {
             Duration::from_secs(1),
         );
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn well_known_user_tool_dirs_orders_existing_dirs_and_skips_missing_or_relative() {
+        let existing: HashSet<&str> = [
+            "/custom-mise/shims",
+            "/custom-xdg/mise/shims",
+            "/Users/dev/.local/share/mise/shims",
+            "/Users/dev/.local/bin",
+            "/opt/homebrew/bin",
+        ]
+        .into_iter()
+        .collect();
+
+        let dirs = well_known_user_tool_dirs(
+            Some("/Users/dev"),
+            Some("/custom-xdg"),
+            Some("/custom-mise"),
+            |path| path.to_str().is_some_and(|s| existing.contains(s)),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                "/custom-mise/shims",
+                "/custom-xdg/mise/shims",
+                "/Users/dev/.local/share/mise/shims",
+                "/Users/dev/.local/bin",
+                "/opt/homebrew/bin",
+            ]
+        );
+
+        // Relative or colon-containing env vars are ignored.
+        let filtered = well_known_user_tool_dirs(
+            Some("relative/home"),
+            Some("/bad:xdg"),
+            Some("mise-rel"),
+            |path| path.to_str() == Some("/opt/homebrew/bin"),
+        );
+        assert_eq!(filtered, vec!["/opt/homebrew/bin"]);
+    }
+
+    #[test]
+    fn well_known_user_tool_dirs_deduplicates_matching_mise_and_home_shims() {
+        let dirs = well_known_user_tool_dirs(
+            Some("/Users/dev"),
+            Some("/Users/dev/.local/share"),
+            Some("/Users/dev/.local/share/mise"),
+            |path| {
+                path.to_str()
+                    == Some("/Users/dev/.local/share/mise/shims")
+            },
+        );
+        assert_eq!(dirs, vec!["/Users/dev/.local/share/mise/shims"]);
+    }
+
+    #[test]
+    fn merge_login_and_fallback_paths_keeps_explicit_and_login_first() {
+        let fallback = vec![
+            "/Users/dev/.local/share/mise/shims".to_owned(),
+            "/Users/dev/.local/bin".to_owned(),
+            "/opt/homebrew/bin".to_owned(),
+        ];
+
+        // Explicit PATH first, then login-shell PATH, then fallback dirs, deduplicated.
+        let merged = merge_login_and_fallback_paths(
+            "/usr/bin:/bin",
+            Some("/custom/first:/opt/homebrew/bin/:/usr/bin"),
+            &fallback,
+        );
+        assert_eq!(
+            merged,
+            "/usr/bin:/bin:/custom/first:/opt/homebrew/bin/:/Users/dev/.local/share/mise/shims:/Users/dev/.local/bin"
+        );
+
+        // Even when login-shell probe returns None, existing fallback dirs are appended.
+        let no_login = merge_login_and_fallback_paths(
+            "/usr/bin:/bin:/usr/sbin:/sbin",
+            None,
+            &fallback,
+        );
+        assert_eq!(
+            no_login,
+            "/usr/bin:/bin:/usr/sbin:/sbin:/Users/dev/.local/share/mise/shims:/Users/dev/.local/bin:/opt/homebrew/bin"
+        );
     }
 }

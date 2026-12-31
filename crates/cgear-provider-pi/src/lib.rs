@@ -1,12 +1,17 @@
 //! Pi provider adapter ported from T3 Code's `packages/provider-pi`.
 
 pub mod adapter;
+pub mod binary;
 pub mod mcp_extension;
 pub mod models;
 pub mod rpc;
 pub mod status;
 
 pub use adapter::{PiAdapterConfig, PiProviderAdapter};
+pub use binary::{
+    MISE_WHICH_TIMEOUT, PiBinaryNotFound, PiBinarySource, ResolvedPiBinary, has_path_separator,
+    known_mise_shim_candidates, resolve_pi_binary_async, resolve_pi_binary_from_path_and_shims,
+};
 pub use mcp_extension::{
     CGEAR_DEVELOPER_INSTRUCTIONS_ENV, CGEAR_EXTRA_MCP_SERVERS_ENV, CGEAR_MCP_BEARER_TOKEN_ENV,
     CGEAR_MCP_URL_ENV, CGEAR_PI_EXTENSION_PATH_ENV, CGEAR_RUNTIME_MODE_ENV, PI_FILE_CHANGE_TOOLS,

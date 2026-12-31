@@ -719,7 +719,23 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
                         reason: "disabled".to_owned(),
                     }
                 } else {
-                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                    if cgear_provider_pi::has_path_separator(&config.binary_path) {
+                        validate_binary_candidate(&instance_id, &config.binary_path, &config.env)
+                            .map_err(|err| match err {
+                                ProviderRefreshError::InvalidConfig { instance_id, reason }
+                                    if !Path::new(&config.binary_path).exists() =>
+                                {
+                                    ProviderRefreshError::InvalidConfig {
+                                        instance_id,
+                                        reason: format!(
+                                            "could not locate Pi ('{}'). Checked: {} ({reason})",
+                                            config.binary_path, config.binary_path
+                                        ),
+                                    }
+                                }
+                                other => other,
+                            })?;
+                    }
                     let probed = cgear_provider_pi::probe_status_with_timeout(
                         &config.binary_path,
                         &config.env,
