@@ -1342,3 +1342,53 @@ test("resolveSidebarThreadTitleClass uses pure typography hierarchy for unread, 
     resolveSidebarThreadTitleClass({ isTopicLead: false, active: false, unread: false }),
   ).toBe("text-sidebar-foreground/75");
 });
+
+test("completed unpinned Worker stays discoverable while user acceptance attention is pending", () => {
+  const envId = "env_local" as EnvironmentId;
+  const topic = makeTopic({ id: "topic-acc", leadThreadId: "lead-acc", title: "Release" });
+  const lead = makeThread("lead-acc", "p1", { title: "Release", status: "idle" });
+  const worker = makeThread("w-pending-accept", "p1", {
+    title: "Write report",
+    status: "idle",
+    activeRunId: null,
+    pendingRequestCount: 0,
+    attachedTopicId: "topic-acc",
+    lineage: {
+      parentThreadId: "lead-acc" as ThreadId,
+      relationshipToParent: "subagent",
+      rootThreadId: "lead-acc" as ThreadId,
+    },
+  });
+
+  const baseEntry = {
+    environmentId: envId,
+    environmentName: "Local",
+    connectionState: "connected" as const,
+    topic,
+    threads: [lead, worker],
+    attentionCount: 1,
+    actionableAttentionCount: 1,
+  };
+
+  // While the acceptance_decision item is projected on the Worker thread, it is not folded.
+  const pendingRows = buildTopicTreeRows({
+    entry: baseEntry,
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    attentionThreadIds: new Set<ThreadId>(["w-pending-accept" as ThreadId]),
+  });
+  expect(pendingRows.map((r) => r.row.thread.id)).toEqual(["lead-acc", "w-pending-accept"]);
+  expect(pendingRows[0]?.row.childCount).toBe(1);
+
+  // Once resolved, the idle unpinned Worker folds away cleanly.
+  const resolvedRows = buildTopicTreeRows({
+    entry: { ...baseEntry, attentionCount: 0, actionableAttentionCount: 0 },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    attentionThreadIds: new Set<ThreadId>(),
+  });
+  expect(resolvedRows.map((r) => r.row.thread.id)).toEqual(["lead-acc"]);
+  expect(resolvedRows[0]?.row.childCount).toBe(0);
+});

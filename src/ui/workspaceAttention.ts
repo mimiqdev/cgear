@@ -141,6 +141,19 @@ export function createWorkspaceAttention(registry: ClientRegistry): WorkspaceAtt
       toast.error(blocker);
       return;
     }
+    if (entry.item.requestKind === "acceptance_decision" && entry.item.topicId !== undefined) {
+      const topic = store?.topics().find((t) => t.id === entry.item.topicId);
+      if (topic !== undefined) {
+        registry.navigate({
+          page: "chat",
+          topicView: "overview",
+          environmentId: targetEnvId,
+          projectId: resolveTopicBoundProjectId(topic),
+          threadId: topic.leadThreadId,
+        });
+        return;
+      }
+    }
     const targetThread = store?.threads().find((t) => t.id === entry.item.threadId);
     const projectId =
       targetThread?.projectId ??

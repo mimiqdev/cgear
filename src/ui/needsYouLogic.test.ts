@@ -13,6 +13,8 @@ import {
   IDLE_ATTENTION_FOCUS,
   nextAttentionItem,
   formatAttentionKindLabel,
+  isHighAttentionKind,
+  dispatchAcceptanceDecision,
   dispatchResummarize,
   resummarizeAction,
   parseCgearThreadLink,
@@ -396,5 +398,94 @@ describe("needsYouLogic", () => {
 
     entry.item.interruptedSummary = { childRunId: "run_child", recoveryRunId: "run_recovery" };
     expect(resummarizeAction(entry)).toEqual({ label: "Re-summarizing…", disabled: true });
+  });
+
+  test("acceptance_decision labels, high-attention tier, exact resolution matching, and dispatch", async () => {
+    expect(formatAttentionKindLabel("acceptance_decision")).toBe("Acceptance");
+    expect(isHighAttentionKind("acceptance_decision")).toBe(true);
+
+    const entry = makeScoped(
+      "env_1",
+      "th_worker",
+      "acceptance_decision",
+      "acceptance:task_1:run_1:rev_a",
+      "topic_1",
+    );
+    entry.item.acceptanceDecision = {
+      taskId: "task_1",
+      childRunId: "run_1",
+      revision: "rev_a",
+      canAccept: true,
+      missingCount: 0,
+    };
+
+    // Runtime request dismissal/response must never resolve an acceptance decision.
+    expect(
+      commandResolvesAttention(
+        {
+          type: "threadUserInputDismiss",
+          commandId: "c1",
+          threadId: "th_worker",
+          requestId: entry.item.requestId,
+        },
+        entry.item,
+      ),
+    ).toBe(false);
+
+    // Only the matching task, run, and revision resolves the item.
+    expect(
+      commandResolvesAttention(
+        {
+          type: "delegatedTaskRecordAcceptance",
+          commandId: "c2",
+          taskId: "task_1",
+          childRunId: "run_1",
+          revision: "rev_stale",
+          state: "accepted",
+          actor: "user",
+        },
+        entry.item,
+      ),
+    ).toBe(false);
+    expect(
+      commandResolvesAttention(
+        {
+          type: "delegatedTaskRecordAcceptance",
+          commandId: "c3",
+          taskId: "task_1",
+          childRunId: "run_1",
+          revision: "rev_a",
+          state: "accepted",
+          actor: "user",
+        },
+        entry.item,
+      ),
+    ).toBe(true);
+
+    const sent: unknown[] = [];
+    const refreshed: string[] = [];
+    const refused = await dispatchAcceptanceDecision(
+      async (environmentId, command) => {
+        sent.push([environmentId, command.taskId, command.childRunId, command.revision, command.state, command.actor]);
+        return {
+          commandId: command.commandId,
+          aggregateKind: "thread",
+          aggregateId: "th_lead",
+          commandType: command.type,
+          acceptedAt: "2026-12-31T00:00:00Z",
+          resultSequence: 1,
+          status: "rejected",
+          error: "Stale decision",
+        };
+      },
+      entry,
+      "accepted",
+      async (environmentId) => {
+        refreshed.push(environmentId);
+      },
+    );
+    expect(refused).toBe("Stale decision");
+    expect(refreshed).toEqual(["env_1"]);
+    expect(sent).toEqual([["env_1", "task_1", "run_1", "rev_a", "accepted", "user"]]);
   });
 });

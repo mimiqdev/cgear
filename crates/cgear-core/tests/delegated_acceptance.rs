@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    Actor, CheckpointRollbackSafety, CheckpointStatus, CommandId, CommandReceipt,
-    CommandReceiptStatus, CreationSource, DelegatedAcceptancePolicy, DelegatedAcceptanceState,
-    DelegatedAcceptor, DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState,
-    DelegatedWakePolicy, InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand,
-    ProjectId, ProviderEvent, ProviderInstanceId, RunId, RuntimeMode, ThreadContextPolicy,
-    ThreadId,
+    Actor, AttentionRequestKind, CheckpointRollbackSafety, CheckpointStatus, CommandId,
+    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedAcceptancePolicy,
+    DelegatedAcceptanceState, DelegatedAcceptor, DelegatedTaskId, DelegatedTaskRecord,
+    DelegatedTaskWorkState, DelegatedWakePolicy, InteractionMode, IsoDateTime, ModelSelection,
+    OrchestrationCommand, ProjectId, ProviderEvent, ProviderInstanceId, RunId, RuntimeMode,
+    ThreadContextPolicy, ThreadId,
 };
 use cgear_core::acceptance::EvidenceLookup;
 use cgear_core::{
@@ -587,4 +587,139 @@ async fn delegation_without_policy_keeps_the_existing_flow() {
         .await
         .0;
     rejected_with(&invalid, "workspace-relative");
+}
+
+fn pending_acceptance_items(fx: &Fixture) -> Vec<cgear_contracts::PendingAttentionItem> {
+    let db = fx.orch.db().lock().unwrap();
+    ProjectionStore::list_pending_attention(db.connection())
+        .expect("list_pending_attention")
+        .into_iter()
+        .filter(|i| i.request_kind == AttentionRequestKind::AcceptanceDecision)
+        .collect()
+}
+
+#[tokio::test]
+async fn pending_user_acceptance_projects_into_attention_and_clears_on_decision() {
+    let fx = Fixture::new().await;
+
+    // 1. User-accepted task: quiet while running and while evidence is pending.
+    let (_, task_id, child, run) =
+        fx.delegate(Some(report_policy(DelegatedAcceptor::User)), None, None, None).await;
+    assert!(pending_acceptance_items(&fx).is_empty(), "must not project while running");
+
+    accepted(Ok(fx.submit(&child, &run, json!({ "evidence": { "artifacts": ["docs/report.md"] } })).await));
+    fx.settle(&child, &run, "done").await;
+    assert!(pending_acceptance_items(&fx).is_empty(), "must not project before evidence is recorded");
+
+    // 2. Evidence recorded with missing artifact still projects, with can_accept = false.
+    fx.orch.record_delegated_evidence(&run, checked("tree_missing", vec![false])).await.unwrap();
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.thread_id, child, "attention targets Worker thread for sidebar discoverability");
+    let meta = item.acceptance_decision.as_ref().expect("acceptance_decision metadata");
+    assert_eq!(meta.task_id, task_id);
+    assert_eq!(meta.child_run_id, run);
+    assert_eq!(meta.revision.as_deref(), Some("tree_missing"));
+    assert!(!meta.can_accept);
+    assert_eq!(meta.missing_count, 1);
+    let first_request_id = item.request_id.clone();
+
+    // 3. Lead-accepted, reviewer-accepted, and no-policy tasks stay quiet.
+    let (_, _lead_task, lead_child, lead_run) =
+        fx.delegate(Some(report_policy(DelegatedAcceptor::Lead)), None, None, None).await;
+    accepted(Ok(fx.submit(&lead_child, &lead_run, json!({ "evidence": {} })).await));
+    fx.settle(&lead_child, &lead_run, "done").await;
+    fx.orch.record_delegated_evidence(&lead_run, checked("tree_lead", vec![true])).await.unwrap();
+
+    let (_, _rev_task, rev_child, rev_run) =
+        fx.delegate(Some(report_policy(DelegatedAcceptor::Reviewer)), None, None, None).await;
+    accepted(Ok(fx.submit(&rev_child, &rev_run, json!({ "evidence": {} })).await));
+    fx.settle(&rev_child, &rev_run, "done").await;
+    fx.orch.record_delegated_evidence(&rev_run, checked("tree_rev", vec![true])).await.unwrap();
+
+    let (_, _plain_task, plain_child, plain_run) = fx.delegate(None, None, None, None).await;
+    fx.settle(&plain_child, &plain_run, "done").await;
+    assert_eq!(pending_acceptance_items(&fx).len(), 1, "only user-accepted task should project");
+
+    // 4. Cold-start/reconnect shell snapshot includes the pending acceptance item.
+    let snapshot = {
+        let db = fx.orch.db().lock().unwrap();
+        ProjectionStore::get_shell_snapshot(db.connection()).expect("shell snapshot")
+    };
+    assert_eq!(
+        snapshot
+            .pending_attention
+            .iter()
+            .filter(|i| i.request_kind == AttentionRequestKind::AcceptanceDecision)
+            .count(),
+        1
+    );
+
+    // 5. Resolving with changes_requested removes the item from projection.
+    let req_changes = fx
+        .decide(
+            &task_id,
+            &run,
+            Some("tree_missing"),
+            DelegatedAcceptanceState::ChangesRequested,
+            DelegatedAcceptor::User,
+            None,
+        )
+        .await;
+    assert_eq!(req_changes.status, CommandReceiptStatus::Accepted, "{:?}", req_changes.error);
+    assert!(pending_acceptance_items(&fx).is_empty(), "decision must clear attention");
+
+    // 6. Follow-up attempt on the same Worker gets a distinct attention identity and can_accept = true.
+    let (_, follow_id, _, follow_run) = fx
+        .delegate(Some(report_policy(DelegatedAcceptor::User)), Some(child.clone()), None, None)
+        .await;
+    accepted(Ok(fx.submit(&child, &follow_run, json!({ "evidence": { "artifacts": ["docs/report.md"] } })).await));
+    fx.settle(&child, &follow_run, "fixed").await;
+    fx.orch.record_delegated_evidence(&follow_run, checked("tree_fixed", vec![true])).await.unwrap();
+    let follow_items = pending_acceptance_items(&fx);
+    assert_eq!(follow_items.len(), 1);
+    let follow_item = &follow_items[0];
+    assert_ne!(follow_item.request_id, first_request_id, "follow-up attempt must use a distinct identity");
+    let follow_meta = follow_item.acceptance_decision.as_ref().unwrap();
+    assert_eq!(follow_meta.task_id, follow_id);
+    assert_eq!(follow_meta.child_run_id, follow_run);
+    assert!(follow_meta.can_accept);
+    assert_eq!(follow_meta.missing_count, 0);
+
+    // 7. Archiving the Worker suppresses the attention item; unarchiving restores it.
+    let archived = fx
+        .orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: child.clone(),
+        })
+        .await
+        .expect("archive");
+    assert_eq!(archived.status, CommandReceiptStatus::Accepted, "{:?}", archived.error);
+    assert!(pending_acceptance_items(&fx).is_empty(), "archived Worker must not project");
+    let unarchived = fx
+        .orch
+        .dispatch(OrchestrationCommand::ThreadUnarchive {
+            command_id: CommandId::generate(),
+            thread_id: child,
+        })
+        .await
+        .expect("unarchive");
+    assert_eq!(unarchived.status, CommandReceiptStatus::Accepted, "{:?}", unarchived.error);
+    assert_eq!(pending_acceptance_items(&fx).len(), 1);
+
+    // 8. Accepting clears the attention item.
+    let accept = fx
+        .decide(
+            &follow_id,
+            &follow_run,
+            Some("tree_fixed"),
+            DelegatedAcceptanceState::Accepted,
+            DelegatedAcceptor::User,
+            None,
+        )
+        .await;
+    assert_eq!(accept.status, CommandReceiptStatus::Accepted, "{:?}", accept.error);
+    assert!(pending_acceptance_items(&fx).is_empty());
 }

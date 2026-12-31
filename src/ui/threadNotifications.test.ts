@@ -11,6 +11,7 @@ import { attentionItemKey } from "./needsYouLogic";
 import {
   applyNotificationModeChange,
   attentionLevel,
+  attentionNotificationKind,
   createBrowserNotificationCapabilities,
   createNotificationSettings,
   createThreadNotificationCoordinator,
@@ -147,6 +148,10 @@ describe("threadNotifications attention tiers", () => {
     expect(
       attentionLevel(item("lead", "summary_interrupted", "t", { interruptedSummary: { childRunId: "r" } })),
     ).toBe("interrupt");
+    expect(attentionLevel(item("w", "acceptance_decision", "acceptance:t:r:rev"))).toBe("interrupt");
+    expect(attentionNotificationKind(item("w", "acceptance_decision", "acceptance:t:r:rev"))).toBe(
+      "acceptance",
+    );
   });
 
   test("scenario replay: no unnecessary interruptions and no missed actionable requests", () => {

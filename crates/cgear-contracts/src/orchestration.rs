@@ -2437,6 +2437,7 @@ pub enum AttentionRequestKind {
     AutomationPaused,
     SummaryInterrupted,
     TopicAskApproval,
+    AcceptanceDecision,
 }
 
 /// Server-projected summary of an actionable item requiring human attention.
@@ -2465,6 +2466,37 @@ pub struct PendingAttentionItem {
     /// Set only for `TopicAskApproval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_ask: Option<TopicAskApprovalSummary>,
+    /// Set only for `AcceptanceDecision`; `request_id` identifies `(task_id, child_run_id, revision)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_decision: Option<AcceptanceDecisionAttention>,
+}
+
+/// Typed routing and guard metadata for `AttentionRequestKind::AcceptanceDecision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceDecisionAttention {
+    pub task_id: DelegatedTaskId,
+    pub child_run_id: RunId,
+    /// Checkpoint tree SHA the evidence was checked against, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// True when evidence has no missing required items and Accept is allowed.
+    pub can_accept: bool,
+    /// Number of missing required evidence items.
+    #[serde(default)]
+    pub missing_count: u32,
+}
+
+impl AcceptanceDecisionAttention {
+    /// Deterministic attention identity scoped to this exact task, Worker run, and revision.
+    pub fn request_id(&self) -> String {
+        match self.revision.as_deref() {
+            Some(rev) if !rev.is_empty() => {
+                format!("acceptance:{}:{}:{rev}", self.task_id, self.child_run_id)
+            }
+            _ => format!("acceptance:{}:{}", self.task_id, self.child_run_id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

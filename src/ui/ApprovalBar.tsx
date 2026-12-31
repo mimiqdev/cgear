@@ -816,7 +816,8 @@ export function ApprovalBar(props: ApprovalBarProps) {
       focused.item.requestKind === "automation_paused" ||
       focused.item.requestKind === "summary_interrupted" ||
       focused.item.requestKind === "secret_request" ||
-      focused.item.requestKind === "topic_ask_approval"
+      focused.item.requestKind === "topic_ask_approval" ||
+      focused.item.requestKind === "acceptance_decision"
     ) {
       return null;
     }

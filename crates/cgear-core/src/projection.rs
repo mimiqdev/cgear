@@ -566,6 +566,7 @@ impl ProjectionStore {
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    acceptance_decision: None,
                 });
             }
         }
@@ -616,6 +617,7 @@ impl ProjectionStore {
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    acceptance_decision: None,
                 });
             }
         }
@@ -640,6 +642,7 @@ impl ProjectionStore {
                 interrupted_summary: None,
                 pause_reason: reason,
                 topic_ask: None,
+                acceptance_decision: None,
             });
         }
 
@@ -672,11 +675,106 @@ impl ProjectionStore {
                 }),
                 pause_reason: None,
                 topic_ask: None,
+                acceptance_decision: None,
             });
         }
 
         // 4b. Pending cross-Topic ask approval requests.
         items.extend(crate::topic_asks::list_pending_approval_attention(conn)?);
+
+        // 4c. Completed delegated tasks with evidence awaiting a user acceptance decision.
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT dt.task_id, dt.parent_thread_id, dt.child_thread_id, dt.child_run_id,
+                        dt.title, a.acceptance_json
+                 FROM delegated_tasks dt
+                 JOIN delegated_task_acceptance a ON a.task_id = dt.task_id
+                 WHERE dt.status = 'completed'
+                   AND a.acceptance_json IS NOT NULL
+                   AND json_extract(a.acceptance_json, '$.state') = 'pending'
+                   AND json_extract(a.acceptance_json, '$.policy.acceptor') = 'user'
+                   AND json_extract(a.acceptance_json, '$.evidence') IS NOT NULL
+                 ORDER BY dt.updated_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, parent_thread_id, child_thread_id, child_run_id, title, raw_json) =
+                    row?;
+                if !thread_meta.contains_key(&child_thread_id) {
+                    continue;
+                }
+                let topic_id = resolve_topic_id(&parent_thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
+                let Some(current_run_id) = child_run_id.as_deref() else {
+                    continue;
+                };
+                let Ok(acceptance) =
+                    serde_json::from_str::<cgear_contracts::DelegatedAcceptance>(&raw_json)
+                else {
+                    continue;
+                };
+                if acceptance.state != cgear_contracts::DelegatedAcceptanceState::Pending
+                    || acceptance.policy.acceptor != cgear_contracts::DelegatedAcceptor::User
+                {
+                    continue;
+                }
+                let Some(evidence) = acceptance
+                    .evidence
+                    .as_ref()
+                    .filter(|e| e.child_run_id.as_str() == current_run_id)
+                else {
+                    continue;
+                };
+                let missing_count = evidence.missing.len();
+                let acceptance_decision = cgear_contracts::AcceptanceDecisionAttention {
+                    task_id: DelegatedTaskId::new(task_id),
+                    child_run_id: evidence.child_run_id.clone(),
+                    revision: evidence.revision.clone(),
+                    can_accept: missing_count == 0,
+                    missing_count: missing_count as u32,
+                };
+                let request_id = acceptance_decision.request_id();
+                let trimmed_title = title.trim();
+                let display_title = if trimmed_title.is_empty() {
+                    "Review delegated result".to_owned()
+                } else {
+                    format!("Review result: {trimmed_title}")
+                };
+                let summary = match missing_count {
+                    0 => "Evidence checked — ready for your decision.".to_owned(),
+                    1 => "1 missing requirement — review before deciding.".to_owned(),
+                    n => format!("{n} missing requirements — review before deciding."),
+                };
+                items.push(PendingAttentionItem {
+                    topic_id,
+                    target_environment_id: None,
+                    thread_id: ThreadId::new(child_thread_id),
+                    request_kind: AttentionRequestKind::AcceptanceDecision,
+                    request_id,
+                    title: display_title,
+                    summary: Some(summary),
+                    created_at: evidence.recorded_at.clone(),
+                    interrupted_summary: None,
+                    pause_reason: None,
+                    topic_ask: None,
+                    acceptance_decision: Some(acceptance_decision),
+                });
+            }
+        }
 
         // 5. Synced pending attention items from active cross-machine Peer remote delegations.
         // Do NOT filter by local Lead archived_at so active remote Workers keep their pending

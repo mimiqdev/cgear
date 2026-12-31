@@ -32,7 +32,8 @@ export function commandResolvesAttention(
         item.requestKind !== "secret_request" &&
         item.requestKind !== "summary_interrupted" &&
         item.requestKind !== "automation_paused" &&
-        item.requestKind !== "topic_ask_approval"
+        item.requestKind !== "topic_ask_approval" &&
+        item.requestKind !== "acceptance_decision"
       );
     case "topicUpdate":
       return (
@@ -45,6 +46,14 @@ export function commandResolvesAttention(
         item.requestKind === "summary_interrupted" &&
         item.threadId === command.threadId &&
         command.results.some((result) => result.taskId === item.requestId)
+      );
+    case "delegatedTaskRecordAcceptance":
+      return (
+        item.requestKind === "acceptance_decision" &&
+        item.acceptanceDecision !== undefined &&
+        item.acceptanceDecision.taskId === command.taskId &&
+        item.acceptanceDecision.childRunId === command.childRunId &&
+        (item.acceptanceDecision.revision ?? undefined) === (command.revision ?? undefined)
       );
     default:
       return false;

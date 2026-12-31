@@ -5393,6 +5393,7 @@ fn sync_remote_attention_to_local(
                 interrupted_summary: None,
                 pause_reason: None,
                 topic_ask: None,
+                acceptance_decision: None,
             });
         }
         for item in &detail.items {
@@ -5421,6 +5422,7 @@ fn sync_remote_attention_to_local(
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    acceptance_decision: None,
                 });
             }
         }
