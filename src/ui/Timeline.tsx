@@ -6,7 +6,22 @@ import { SecretRequestCard } from "./SecretRequestCard";
 import type { SecretRequestItem } from "./secretRequest";
 import type { JumpRequest } from "./jumpRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
-import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
+import {
+  batch,
+  cleanup,
+  computed,
+  createMotion,
+  effect,
+  Image,
+  keymap,
+  List,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import {
   Dialog,
   TextView,
@@ -130,6 +145,16 @@ import {
   TimelineReadingSession,
   type ReadingScope,
 } from "./timelineReadingState";
+import {
+  advanceStreamingReveal,
+  ASSISTANT_MESSAGE_ENTRANCE_INITIAL,
+  ASSISTANT_MESSAGE_ENTRANCE_SPEC,
+  createTimelineEntranceTracker,
+  resolveRevealedStreamingText,
+  STREAM_REVEAL_FRAME_MS,
+  USER_MESSAGE_ENTRANCE_INITIAL,
+  USER_MESSAGE_ENTRANCE_SPEC,
+} from "./timelineMotion";
 import {
   isSafeMarkdownLinkUrl,
   resolveMarkdownImageTarget,
@@ -684,6 +709,7 @@ export function Timeline(props: TimelineProps) {
   let pendingPaginationAnchor: { threadId: ThreadId; itemId: TurnItemId; prevCount: number } | null =
     null;
   const readingSession = new TimelineReadingSession(timelineReadingStore);
+  const entranceTracker = createTimelineEntranceTracker();
   let restoreTimer: ReturnType<typeof setTimeout> | null = null;
   let savedFocusBeforeSearch: { focus?: () => void; isConnected?: boolean } | null = null;
 
@@ -1137,6 +1163,28 @@ export function Timeline(props: TimelineProps) {
       }
     }
     return map;
+  });
+
+  const threadSynchronized = computed(() => {
+    const currentThreadId = targetThreadId();
+    if (readOnly()) return detail() !== null;
+    if (currentThreadId === null || detail() === null) return false;
+    return store()?.isThreadSynchronized(currentThreadId) === true;
+  });
+
+  // Sync once per list/context/synchronization update instead of re-scanning on every mounted row.
+  const entranceSyncedContext = computed(() => {
+    const ctx = timelineContext();
+    entranceTracker.sync(ctx, items(), threadSynchronized());
+    return ctx;
+  });
+  const consumeEntranceAnimation = (itemId: TurnItemId): boolean => {
+    const ctx = untracked(entranceSyncedContext);
+    return entranceTracker.consume(ctx, itemId);
+  };
+
+  effect(() => {
+    entranceSyncedContext();
   });
 
   const latestAssistantId = computed<string | null>(() => {
@@ -1980,6 +2028,7 @@ export function Timeline(props: TimelineProps) {
     savedFocusBeforeSearch = null;
     mountedRows.clear();
     mountedAssistantTextViews.clear();
+    entranceTracker.reset();
   });
 
   effect(() => {
@@ -3152,6 +3201,8 @@ export function Timeline(props: TimelineProps) {
                           delegationContextsByRun={delegationContextsByRun}
                           showFork={canForkItem(item())}
                           forking={item().runId !== null && forkingRunId() === item().runId}
+                          isSynchronized={threadSynchronized}
+                          consumeEntranceAnimation={consumeEntranceAnimation}
                           onFork={() => {
                             const runId = item().runId;
                             if (runId !== null) void forkFromRun(runId);
@@ -3700,6 +3751,8 @@ function NonWorkTimelineItem(props: {
   delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
   forking: boolean;
+  isSynchronized: Accessor<boolean>;
+  consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   onFork: () => void;
 }) {
   return (
@@ -3738,6 +3791,7 @@ function NonWorkTimelineItem(props: {
                   item={msgItem}
                   groupedWithPrevious={props.groupedWithPrevious}
                   groupedWithNext={props.groupedWithNext}
+                  consumeEntranceAnimation={props.consumeEntranceAnimation}
                   onOpenFile={props.onOpenFile}
                   onQuoteText={props.onQuoteText}
                   onJumpToCitation={props.onJumpToCitation}
@@ -3762,6 +3816,8 @@ function NonWorkTimelineItem(props: {
           defaultRepo={props.defaultRepo}
           citationJumpKey={props.citationJumpKey}
           isLatest={props.isLatestAssistant}
+          isSynchronized={props.isSynchronized}
+          consumeEntranceAnimation={props.consumeEntranceAnimation}
           runsById={props.runsById}
           onLinkPress={props.onLinkPress}
           onOpenHtmlPreview={props.onOpenHtmlPreview}
@@ -3991,6 +4047,7 @@ function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
   groupedWithPrevious: Accessor<boolean>;
   groupedWithNext: Accessor<boolean>;
+  consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onJumpToCitation: (citation: AssistantCitation) => void;
@@ -4001,9 +4058,25 @@ function UserMessageRow(props: {
   onFork: () => void;
 }) {
   const hovered = signal(false);
+  const entranceMotion = createMotion();
+  let lastItemId: TurnItemId | null = null;
   effect(() => {
-    props.item().id;
+    const id = props.item().id;
+    if (id === lastItemId) return;
+    lastItemId = id;
     hovered.set(false);
+    if (props.consumeEntranceAnimation(id) && !reduceMotion()) {
+      entranceMotion.stop();
+      entranceMotion.opacity.set(USER_MESSAGE_ENTRANCE_INITIAL.opacity);
+      entranceMotion.translateY.set(USER_MESSAGE_ENTRANCE_INITIAL.translateY);
+      entranceMotion.scale.set(USER_MESSAGE_ENTRANCE_INITIAL.scale);
+      void entranceMotion.play(USER_MESSAGE_ENTRANCE_SPEC);
+    } else {
+      entranceMotion.reset();
+    }
+  });
+  cleanup(() => {
+    entranceMotion.stop();
   });
   const attachments = computed(() => props.item().attachments ?? []);
   const author = computed(() => userMessageAuthor(props.item()));
@@ -4016,6 +4089,7 @@ function UserMessageRow(props: {
   return (
     <View
       testID={`timeline-user-message-${props.item().id}`}
+      style={entranceMotion.style}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => hovered.set(true)}
@@ -4198,6 +4272,8 @@ function AssistantMessageRow(props: {
   defaultRepo: Accessor<string | null>;
   citationJumpKey: Accessor<string | null>;
   isLatest: Accessor<boolean>;
+  isSynchronized: Accessor<boolean>;
+  consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   runsById: Accessor<Map<RunId, RunRecord>>;
   onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
@@ -4224,14 +4300,24 @@ function AssistantMessageRow(props: {
   forking: boolean;
   onFork: () => void;
 }) {
+  const targetText = computed(() => props.item().text);
   const streaming = computed(() => props.item().streaming);
+  const revealedLength = signal(props.item().text.length);
+  const revealedText = computed(() =>
+    resolveRevealedStreamingText(
+      targetText(),
+      revealedLength(),
+      streaming() && props.isSynchronized(),
+      reduceMotion(),
+    ),
+  );
   const isPlanTurn = computed(() => {
     const runId = props.item().runId;
     const run = runId !== null ? props.runsById().get(runId) : undefined;
     return isPlanModeTurn(props.item(), run, props.threadInteractionMode());
   });
   const planSegments = computed(() =>
-    splitAssistantMessagePlanSegments(props.item().text, {
+    splitAssistantMessagePlanSegments(revealedText(), {
       isPlanMode: isPlanTurn(),
       streaming: streaming(),
     }),
@@ -4287,7 +4373,11 @@ function AssistantMessageRow(props: {
   };
   const hovered = signal(false);
   const copied = signal(false);
+  const entranceMotion = createMotion();
+  let lastItemId: TurnItemId | null = null;
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let revealRafId: number | null = null;
+  let revealTimerId: ReturnType<typeof setTimeout> | null = null;
   let copyGeneration = 0;
   let disposed = false;
 
@@ -4298,18 +4388,108 @@ function AssistantMessageRow(props: {
     }
   };
 
+  const cancelRevealTick = () => {
+    if (revealRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(revealRafId);
+      }
+      revealRafId = null;
+    }
+    if (revealTimerId !== null) {
+      clearTimeout(revealTimerId);
+      revealTimerId = null;
+    }
+  };
+
+  const stepReveal = () => {
+    revealRafId = null;
+    revealTimerId = null;
+    if (disposed) return;
+    const text = untracked(targetText);
+    if (!untracked(streaming) || !untracked(props.isSynchronized) || reduceMotion()) {
+      revealedLength.set(text.length);
+      return;
+    }
+    const current = untracked(revealedLength);
+    const next = advanceStreamingReveal(text, current, true);
+    if (next !== current) {
+      revealedLength.set(next);
+    }
+    if (next < text.length) {
+      scheduleRevealTick();
+    }
+  };
+
+  const scheduleRevealTick = () => {
+    if (disposed || revealRafId !== null || revealTimerId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      revealRafId = requestAnimationFrame(stepReveal);
+    } else {
+      revealTimerId = setTimeout(stepReveal, STREAM_REVEAL_FRAME_MS);
+    }
+  };
+
   effect(() => {
-    props.item().id;
+    const id = props.item().id;
+    if (id === lastItemId) return;
+    lastItemId = id;
     hovered.set(false);
     copied.set(false);
     copyGeneration += 1;
     clearCopyResetTimer();
+    cancelRevealTick();
+
+    const shouldAnimate = props.consumeEntranceAnimation(id);
+    const reduced = reduceMotion();
+    if (shouldAnimate && !reduced) {
+      entranceMotion.stop();
+      entranceMotion.opacity.set(ASSISTANT_MESSAGE_ENTRANCE_INITIAL.opacity);
+      entranceMotion.translateY.set(ASSISTANT_MESSAGE_ENTRANCE_INITIAL.translateY);
+      void entranceMotion.play(ASSISTANT_MESSAGE_ENTRANCE_SPEC);
+    } else {
+      entranceMotion.reset();
+    }
+
+    const initialText = untracked(targetText);
+    const isStreaming = untracked(streaming);
+    const synced = untracked(props.isSynchronized);
+    if (shouldAnimate && isStreaming && synced && !reduced) {
+      if (untracked(revealedLength) !== 0) revealedLength.set(0);
+      if (initialText.length > 0) scheduleRevealTick();
+    } else if (untracked(revealedLength) !== initialText.length) {
+      revealedLength.set(initialText.length);
+    }
+  });
+
+  effect(() => {
+    const text = targetText();
+    const isStreaming = streaming();
+    const synced = props.isSynchronized();
+    const reduced = reduceMotion();
+    if (!isStreaming || !synced || reduced) {
+      cancelRevealTick();
+      if (untracked(revealedLength) !== text.length) {
+        revealedLength.set(text.length);
+      }
+      return;
+    }
+    const current = untracked(revealedLength);
+    if (text.length < current) {
+      cancelRevealTick();
+      revealedLength.set(text.length);
+      return;
+    }
+    if (current < text.length) {
+      scheduleRevealTick();
+    }
   });
 
   cleanup(() => {
     disposed = true;
     copyGeneration += 1;
     clearCopyResetTimer();
+    cancelRevealTick();
+    entranceMotion.stop();
   });
 
   const copyResponse = () => {
@@ -4354,6 +4534,7 @@ function AssistantMessageRow(props: {
   return (
     <View
       class="min-w-0 px-1 py-0.5"
+      style={entranceMotion.style}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => hovered.set(true)}
@@ -4404,6 +4585,11 @@ function AssistantMessageRow(props: {
                                 <TimelineMarkdown
                                   markdown={mdSeg().text}
                                   streaming={streaming() && isLast()}
+                                  streamingThrottleMs={
+                                    streaming() && isLast() && props.isSynchronized() && !reduceMotion()
+                                      ? 0
+                                      : undefined
+                                  }
                                   streamingCaret={
                                     streaming() && isLast() ? (
                                       <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />

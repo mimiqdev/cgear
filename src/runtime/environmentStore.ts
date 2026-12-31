@@ -275,6 +275,7 @@ export class EnvironmentStore {
   readonly shellHydrated: Signal<boolean> = signal<boolean>(false);
   private hasShellSnapshot = false;
   private readonly threadSnapshotIds = new Set<ThreadId>();
+  private readonly synchronizedThreads = new Set<ThreadId>();
   private readonly optimisticUserItems = new Map<ThreadId, Map<RunId, TurnItem>>();
   private readonly peerThreadSnapshotKeys = new Set<string>();
   private readonly revokedPeerLinkIds = new Set<PeerLinkId>();
@@ -413,6 +414,7 @@ export class EnvironmentStore {
           this.threadDetails.delete(threadId);
           this.threadSeqMap.delete(threadId);
           this.threadSnapshotIds.delete(threadId);
+          this.synchronizedThreads.delete(threadId);
           this.optimisticUserItems.delete(threadId);
           pruned = true;
         }
@@ -623,6 +625,7 @@ export class EnvironmentStore {
     const hadDetail = this.threadDetails.delete(threadId);
     this.threadSeqMap.delete(threadId);
     this.threadSnapshotIds.delete(threadId);
+    this.synchronizedThreads.delete(threadId);
     if (this.activeThreadId() === threadId) {
       this.activeThreadId.set(null);
       this.detailsRevision.update((revision) => revision + 1);
@@ -718,11 +721,24 @@ export class EnvironmentStore {
       msg,
       () => this.threads().find((thread) => thread.id === threadId),
     );
-    if (result === null) return;
+    if (result === null) {
+      if (
+        msg.type === "synchronized" &&
+        msg.seq >= currentSeq &&
+        !this.synchronizedThreads.has(threadId)
+      ) {
+        this.synchronizedThreads.add(threadId);
+        this.detailsRevision.update((revision) => revision + 1);
+      }
+      return;
+    }
     this.threadDetails.set(threadId, result.detail);
     this.threadSeqMap.set(threadId, result.seq);
     if (msg.type === "snapshot") {
       this.threadSnapshotIds.add(threadId);
+    }
+    if (msg.type === "synchronized") {
+      this.synchronizedThreads.add(threadId);
     }
     this.detailsRevision.update((revision) => revision + 1);
   }
@@ -1372,15 +1388,30 @@ export class EnvironmentStore {
     return this.threadSeqMap.get(threadId) ?? 0;
   }
 
+  /** Marks a thread as catching up until the server emits `synchronized`. */
+  markThreadSynchronizing(threadId: ThreadId): void {
+    if (this.synchronizedThreads.delete(threadId)) {
+      this.detailsRevision.update((revision) => revision + 1);
+    }
+  }
+
+  /** Reactive check: true once the active subscription has finished catch-up (`synchronized`). */
+  isThreadSynchronized(threadId: ThreadId): boolean {
+    this.detailsRevision();
+    return this.synchronizedThreads.has(threadId);
+  }
+
   clearThreadCache(threadId?: ThreadId): void {
     if (threadId === undefined) {
       this.threadDetails.clear();
       this.threadSeqMap.clear();
       this.threadSnapshotIds.clear();
+      this.synchronizedThreads.clear();
     } else {
       this.threadDetails.delete(threadId);
       this.threadSeqMap.delete(threadId);
       this.threadSnapshotIds.delete(threadId);
+      this.synchronizedThreads.delete(threadId);
     }
     this.detailsRevision.update((revision) => revision + 1);
   }
@@ -1417,6 +1448,7 @@ export class EnvironmentStore {
     this.threadDetails.clear();
     this.threadSeqMap.clear();
     this.threadSnapshotIds.clear();
+    this.synchronizedThreads.clear();
     this.optimisticUserItems.clear();
     this.peerThreadSeqMap.clear();
     this.peerThreadSnapshotKeys.clear();
