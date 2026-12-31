@@ -56,5 +56,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | No raw `Button` imports from `nsh-shadcn` in `src/ui/`; use `<UiButton>` or `<UiIconButton>` (`BaseButton` only for custom rows/backdrops) (#285) | `scripts/check-repo.mjs` (`no-raw-shadcn-button`) |
 | `<Alert>` using `flex-row` must also include `flex` so it overrides default `grid-cols-[0_1fr]` (#265) | `scripts/check-repo.mjs` (`alert-flex-row-requires-flex`) |
 | No raw `navigator.clipboard` or `.clipboard?.writeText` outside `src/ui/clipboard.ts`; use NSH `Clipboard.writeText` via `src/ui/clipboard.ts` (#390) | `scripts/check-repo.mjs` (`no-raw-navigator-clipboard`) |
+| No raw `window.open(` or `globalThis as { open?:` outside `src/ui/externalUrl.ts`; use NSH `openUrl` via `src/ui/externalUrl.ts` (#403) | `scripts/check-repo.mjs` (`no-raw-window-open`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

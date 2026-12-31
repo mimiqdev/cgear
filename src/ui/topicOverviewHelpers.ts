@@ -6,6 +6,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
+import { openExternalUrl } from "./externalUrl";
 
 export type TopicOverviewTab = "overview" | "memory" | "workers" | "settings";
 
@@ -14,11 +15,7 @@ export const AUTO_TURN_BUDGET_OPTIONS = [5, 10, 15, 25, 50] as const;
 export function handleTopicMarkdownLink(url: string): void {
   const target = classifyMarkdownLinkUrl(url);
   if (target === null || target.kind !== "external") return;
-  const win = (globalThis as { open?: (u: string, target?: string, features?: string) => unknown })
-    .open;
-  if (typeof win === "function") {
-    win(target.url, "_blank", "noopener,noreferrer");
-  }
+  void openExternalUrl(target.url);
 }
 
 export function stripMarkdownToExcerpt(markdown: string, maxChars = 110): string {

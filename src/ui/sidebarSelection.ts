@@ -1,3 +1,5 @@
+import { platform as nshPlatform } from "nsh";
+
 import type { EnvironmentId, ProjectId, ThreadId, ThreadShell } from "../contracts";
 import type { ConnectionState } from "../runtime";
 import {
@@ -130,10 +132,18 @@ export function createBulkCancelToken(): BulkCancelToken {
   };
 }
 
-export function isMacPlatform(platform?: string): boolean {
-  const value =
-    platform ??
-    ((globalThis as { navigator?: { platform?: string } }).navigator?.platform ?? "");
+export function isMacPlatform(platformOverride?: string): boolean {
+  if (platformOverride !== undefined) {
+    return /mac|iphone|ipad|ipod/i.test(platformOverride);
+  }
+  const nativeOs =
+    typeof nshPlatform === "object" && nshPlatform !== null ? nshPlatform.os : undefined;
+  if (nativeOs === "macos") return true;
+  // On Web, NSH reports `platform.os === "web"`; fall through to navigator so Mac browsers keep ⌘.
+  if (typeof nativeOs === "string" && nativeOs.trim() !== "" && nativeOs !== "web") {
+    return false;
+  }
+  const value = (globalThis as { navigator?: { platform?: string } }).navigator?.platform ?? "";
   return /mac|iphone|ipad|ipod/i.test(value);
 }
 

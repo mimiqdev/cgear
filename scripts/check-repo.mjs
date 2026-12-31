@@ -542,6 +542,30 @@ function rel(file) {
   }
 }
 
+// 14. Forbid raw `window.open(` / `globalThis as { open?:` outside `src/ui/externalUrl.ts` (issue #403).
+//     In the native macOS Desktop App, `globalThis.open` is undefined; all external URL
+//     opens must go through `src/ui/externalUrl.ts` (backed by NSH `openUrl`).
+{
+  const srcFiles = walkFiles(path.join(REPO_ROOT, "src"), [".ts", ".tsx"])
+    .filter((f) => !/\.test\.tsx?$/.test(f))
+    .filter((f) => rel(f).replaceAll(path.sep, "/") !== "src/ui/externalUrl.ts");
+  const rawWindowOpenRe =
+    /\bwindow\s*\??\.\s*open\s*\(|globalThis\s+as\s+(?:unknown\s+as\s+)?\{\s*open\s*\??\s*:/g;
+  for (const file of srcFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const match of content.matchAll(rawWindowOpenRe)) {
+      const line = content.slice(0, match.index).split("\n").length;
+      fail(
+        "no-raw-window-open",
+        rel(file),
+        line,
+        "Found raw `window.open(` / `globalThis.open` access, which is undefined in the native macOS Desktop App.",
+        "Use `openExternalUrl` from `src/ui/externalUrl.ts` (backed by NSH `openUrl`).",
+      );
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -552,4 +576,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (13 structural checks, 0 violations)");
+console.log("✓ check-repo passed (14 structural checks, 0 violations)");
