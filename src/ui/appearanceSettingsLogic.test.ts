@@ -6,9 +6,11 @@ import {
   failThemeSave,
   markThemeSaving,
   nextThemeOption,
+  resolveThemePreviewMode,
   shouldApplyThemeResult,
   shouldCommitThemeSelection,
   syncSavedTheme,
+  themePreviewCaption,
 } from "./appearanceSettingsLogic";
 
 describe("appearanceSettingsLogic", () => {
@@ -91,5 +93,15 @@ describe("appearanceSettingsLogic", () => {
     expect(nextThemeOption("dark", "Home")).toBe("system");
     expect(nextThemeOption("system", "End")).toBe("dark");
     expect(nextThemeOption("system", "Enter")).toBeNull();
+  });
+
+  test("resolves theme preview mode and caption from color mode", () => {
+    expect(resolveThemePreviewMode("system")).toBe("split");
+    expect(resolveThemePreviewMode("light")).toBe("light");
+    expect(resolveThemePreviewMode("dark")).toBe("dark");
+
+    expect(themePreviewCaption("system")).toBe("Light & Dark");
+    expect(themePreviewCaption("light")).toBe("Light");
+    expect(themePreviewCaption("dark")).toBe("Dark");
   });
 });

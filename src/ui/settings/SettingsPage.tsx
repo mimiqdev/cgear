@@ -972,7 +972,7 @@ export function SettingsPage(props: SettingsPageProps) {
         if (!shouldApplyThemeResult(themeSeq, seq)) return;
         appearanceState.set(completeThemeSave(theme));
         flashSavedPill();
-        toast.success(`Theme updated to ${themeModeLabel(theme)}`);
+        toast.success(`Color mode updated to ${themeModeLabel(theme)}`);
         focusThemeTileIfAppearance();
       })
       .catch((error) => {

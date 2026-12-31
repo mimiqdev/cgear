@@ -116,6 +116,23 @@ export function resolveEffectiveAppearance(
   return mode === "system" ? systemScheme : mode;
 }
 
+export type ThemePreviewMode = "split" | ResolvedAppearance;
+
+export function resolveThemePreviewMode(colorMode: ThemePreference): ThemePreviewMode {
+  return colorMode === "system" ? "split" : colorMode;
+}
+
+export function themePreviewCaption(colorMode: ThemePreference): string {
+  switch (colorMode) {
+    case "system":
+      return "Light & Dark";
+    case "light":
+      return "Light";
+    case "dark":
+      return "Dark";
+  }
+}
+
 export function createAppearanceState(savedTheme: ThemePreference): AppearanceDraftState {
   return {
     savedTheme,
