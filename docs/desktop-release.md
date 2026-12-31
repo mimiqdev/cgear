@@ -80,14 +80,17 @@ Assemble the distributable `.dmg` with an `/Applications` symlink (and optionall
 scripts/package-macos-dmg.sh \
   --app dist/macos/c-gear.app \
   --out dist/macos/C-Gear-0.1.0-universal.dmg \
-  --archive dist/macos/c-gear-0.1.0-macos-universal.tar.gz \
+  --archive dist/macos/c-gear-0.1.0-macos-aarch64.tar.gz \
   --sidecar /path/to/cgear-universal \
   --sign "Developer ID Application: <Your Team Name> (<TEAM_ID>)"
+cp dist/macos/c-gear-0.1.0-macos-aarch64.tar.gz dist/macos/c-gear-0.1.0-macos-x86_64.tar.gz
 ```
+
+Both update archives wrap the same signed universal `.app` bundle. Separate `macos-aarch64` and `macos-x86_64` filenames are required because `nsh-updater 0.12.0` looks up `platforms["<os>-<arch>"]` directly (`macos-aarch64` on Apple Silicon, `macos-x86_64` on Intel) and does not fall back to `macos-universal`, while `nsh update-manifest` derives each platform key from the archive filename.
 
 ## 4. Generate Signed Update Manifest (`latest.json`)
 
-After packaging platform update archives named `<name>-<version>-<os>-<arch>.<ext>`, generate the signed `latest.json` manifest:
+After packaging platform update archives named `<name>-<version>-<os>-<arch>.<ext>` (for the universal macOS app, emit both `c-gear-<version>-macos-aarch64.tar.gz` and `c-gear-<version>-macos-x86_64.tar.gz` because `nsh-updater 0.12.0` requires exact `<os>-<arch>` platform keys and ignores `macos-universal`), generate the signed `latest.json` manifest:
 
 ```bash
 TAG="v0.1.0"
@@ -113,7 +116,7 @@ See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.y
 2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/wasm32-unknown-unknown/web/nsh_app_*_web.wasm`, `target/describe/nsh-app-*-describe`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_WEB_LTO=thin` and `CARGO_PROFILE_WEB_CODEGEN_UNITS=16`; stable releases keep `[profile.web]` defaults.
 3. `server-build` *(parallel matrix)* — builds `cgear` concurrently for `linux-x86_64`, `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64` with per-target/channel `rust-cache`. Nightly builds set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster iteration; stable releases use `Cargo.toml`'s `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
 4. `macos-app-build` *(parallel)* — packages the universal macOS `.app` bundle (`nsh package . --target macos --arch universal`, passing `--app-version` and `--build` on `nightly`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/describe/nsh-app-*-describe`, `target/runner/nsh-app-*`, `target/aarch64-apple-darwin/runner/nsh-app-*`, `target/x86_64-apple-darwin/runner/nsh-app-*`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_RUNNER_LTO=false` and `CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16`; stable releases keep `[profile.runner]` defaults.
-5. `macos-package` — combines the two macOS server binaries with `lipo`, injects and signs the universal sidecar into the `.app`, builds `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh` and `c-gear-<app_version>-macos-universal.tar.gz`, and optionally notarizes and generates signed `latest.json` + `latest.json.sig` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured, and syncing `nsh.json` to `app_version` / `app_build` on `nightly`).
+5. `macos-package` — combines the two macOS server binaries with `lipo`, injects and signs the universal sidecar into the `.app`, builds `C-Gear-<ver>-universal.dmg` via `scripts/package-macos-dmg.sh` and the signed universal update archive as `c-gear-<app_version>-macos-aarch64.tar.gz` plus a copy at `c-gear-<app_version>-macos-x86_64.tar.gz`, and optionally notarizes and generates signed `latest.json` + `latest.json.sig` (installing/restoring NSH CLI only when updater secrets and `updater.publicKey` are configured, syncing `nsh.json` to `app_version` / `app_build` on `nightly`, and asserting `latest.json` contains `macos-aarch64` and `macos-x86_64` without `macos-universal`).
 6. `publish` — assembles `cgear-<ver>-<target>.tar.gz` (`cgear` + `web/`), collects the Mac `.dmg`, `scripts/install.sh` (as `install.sh`), and optional `latest.json` / `latest.json.sig` / `notes*.md` / `.tar.gz`, generates `SHA256SUMS` and `release-manifest.json`, and publishes the GitHub Release (`cancel-in-progress: false` so uploads are never interrupted; manifests and metadata upload after payload archives).
 
 ### Optional Signing, Notarization & Updater Secrets

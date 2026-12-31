@@ -449,10 +449,12 @@ jobs:
           DMG_PATH="dist/macos/C-Gear-${RELEASE_VERSION}-universal.dmg"
 
           ARCHIVE_PATH=""
+          ARCHIVE_X86_64_PATH=""
           ARCHIVE_ARGS=()
           if [ -n "$MACOS_SIGN_IDENTITY" ]; then
             SIGN_ARG="$MACOS_SIGN_IDENTITY"
-            ARCHIVE_PATH="dist/macos/c-gear-${APP_VERSION}-macos-universal.tar.gz"
+            ARCHIVE_PATH="dist/macos/c-gear-${APP_VERSION}-macos-aarch64.tar.gz"
+            ARCHIVE_X86_64_PATH="dist/macos/c-gear-${APP_VERSION}-macos-x86_64.tar.gz"
             ARCHIVE_ARGS=(--archive "$ARCHIVE_PATH")
           else
             echo "::warning::MACOS_SIGN_IDENTITY is unset; building ad-hoc signed macOS app without update archive."
@@ -471,7 +473,8 @@ jobs:
               echo "::error::Update archive ${ARCHIVE_PATH} is missing ${APP_NAME}/Contents/Resources/nsh/assets/bin/cgear."
               exit 1
             }
-            ls -lh "$ARCHIVE_PATH"
+            cp "$ARCHIVE_PATH" "$ARCHIVE_X86_64_PATH"
+            ls -lh "$ARCHIVE_PATH" "$ARCHIVE_X86_64_PATH"
           fi
           ls -lh "$DMG_PATH"
 
@@ -606,6 +609,22 @@ jobs:
             "${ARCHIVES[@]}"
           test -f dist/manifest/latest.json
           test -f dist/manifest/latest.json.sig
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("dist/manifest/latest.json", "utf8"));
+            const platforms = manifest.platforms || {};
+            for (const key of ["macos-aarch64", "macos-x86_64"]) {
+              if (!platforms[key]) {
+                console.error(`Missing required platform key in dist/manifest/latest.json: ${key}`);
+                process.exit(1);
+              }
+            }
+            if (Object.prototype.hasOwnProperty.call(platforms, "macos-universal")) {
+              console.error("Unexpected platform key macos-universal in dist/manifest/latest.json");
+              process.exit(1);
+            }
+            console.log("Verified latest.json platform keys:", Object.keys(platforms).sort().join(", "));
+          '
           ls -la dist/manifest
           rm -f "$KEY_PATH"
 
