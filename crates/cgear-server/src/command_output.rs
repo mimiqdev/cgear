@@ -380,7 +380,7 @@ pub(crate) fn start_command_output_subscription(
     // immediately without opening a long-lived thread stream.
     if !initial_running {
         if let Some(frame) = encoder.encode(head_seq, &initial_text, false) {
-            let _ = queue_frame(&out_tx, &frame);
+            let _ = queue_frame(&out_tx, frame);
         }
         return Ok(tokio::spawn(async {}));
     }
@@ -410,7 +410,7 @@ pub(crate) fn start_command_output_subscription(
     if already_synced {
         encoder.seed_baseline(head_seq, &initial_text);
     } else if let Some(frame) = encoder.encode(head_seq, &initial_text, true) {
-        if !queue_frame(&out_tx, &frame) {
+        if !queue_frame(&out_tx, frame) {
             return Ok(tokio::spawn(async {}));
         }
         last_sent_at = Some(Instant::now());
@@ -428,7 +428,7 @@ pub(crate) fn start_command_output_subscription(
                 _ = &mut flush_sleep, if has_pending => {
                     if let Some(update) = pending.take() {
                         if let Some(frame) = encoder.encode(update.seq, &update.text, update.running) {
-                            if !queue_frame(&out_tx, &frame) {
+                            if !queue_frame(&out_tx, frame) {
                                 break;
                             }
                             last_sent_at = Some(Instant::now());
@@ -443,7 +443,7 @@ pub(crate) fn start_command_output_subscription(
                         // Stream ended: flush any pending output and check terminal state.
                         if let Some(update) = pending.take() {
                             if let Some(frame) = encoder.encode(update.seq, &update.text, update.running) {
-                                let _ = queue_frame(&out_tx, &frame);
+                                let _ = queue_frame(&out_tx, frame);
                             }
                             if !update.running {
                                 break;
@@ -452,7 +452,7 @@ pub(crate) fn start_command_output_subscription(
                         match read_tool_call_state(&state_clone, &thread_id, &item_id) {
                             Ok((seq, text, false)) => {
                                 if let Some(frame) = encoder.encode(seq, &text, false) {
-                                    let _ = queue_frame(&out_tx, &frame);
+                                    let _ = queue_frame(&out_tx, frame);
                                 }
                             }
                             Err(err) => {
@@ -487,7 +487,7 @@ pub(crate) fn start_command_output_subscription(
                     // Always flush terminal state immediately without throttle delay.
                     if !update.running {
                         if let Some(frame) = encoder.encode(update.seq, &update.text, false) {
-                            let _ = queue_frame(&out_tx, &frame);
+                            let _ = queue_frame(&out_tx, frame);
                         }
                         break;
                     }
@@ -501,7 +501,7 @@ pub(crate) fn start_command_output_subscription(
                     if ready_now {
                         pending = None;
                         if let Some(frame) = encoder.encode(update.seq, &update.text, true) {
-                            if !queue_frame(&out_tx, &frame) {
+                            if !queue_frame(&out_tx, frame) {
                                 break;
                             }
                             last_sent_at = Some(now);

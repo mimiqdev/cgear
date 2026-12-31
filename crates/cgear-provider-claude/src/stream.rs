@@ -59,7 +59,7 @@ impl Stream {
         native: &str,
         servers: serde_json::Map<String, Value>,
     ) -> Outcome {
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut lines = BufReader::with_capacity(64 * 1024, child.stdout.take().unwrap()).lines();
         tokio::select! {
             result = timeout(Duration::from_secs(30), mcp::configure(stdin, &mut lines, servers)) =>
                 result.map_err(|_| "Claude MCP setup timed out")??,
@@ -89,8 +89,10 @@ impl Stream {
                     None=>return Err("Claude session closed".into()),
                 },
                 _ = self.events.closed() => return Err("Claude event receiver closed".into()),
-                line=lines.next_line()=>{
-                    let line=line.map_err(|e|e.to_string())?.ok_or("Claude exited before a result")?;
+                read=lines.next_line()=>{
+                    let Some(line)=read.map_err(|e|e.to_string())? else {
+                        return Err("Claude exited before a result".into());
+                    };
                     if self.handle_line(&line, native, stdin).await? { return Ok(None); }
                 }
             }

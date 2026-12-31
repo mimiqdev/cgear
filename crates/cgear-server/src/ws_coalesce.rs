@@ -41,8 +41,8 @@ pub enum WsOutItem {
 
 pub type WsOutTx = mpsc::UnboundedSender<WsOutItem>;
 
-pub(crate) fn queue_frame(out_tx: &WsOutTx, frame: &WsServerFrame) -> bool {
-    out_tx.send(WsOutItem::Frame(Box::new(frame.clone()))).is_ok()
+pub(crate) fn queue_frame(out_tx: &WsOutTx, frame: WsServerFrame) -> bool {
+    out_tx.send(WsOutItem::Frame(Box::new(frame))).is_ok()
 }
 
 pub(crate) fn queue_error(
@@ -54,7 +54,7 @@ pub(crate) fn queue_error(
 ) {
     let _ = queue_frame(
         out_tx,
-        &WsServerFrame::Error {
+        WsServerFrame::Error {
             request_id,
             error: RpcError {
                 code: code.into(),

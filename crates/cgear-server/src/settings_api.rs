@@ -1273,6 +1273,9 @@ pub(crate) async fn get_sessions(
     Query(query): Query<SessionsQuery>,
 ) -> ApiResult<Vec<AuthorizedSessionInfo>> {
     authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    state
+        .auth_cache
+        .flush_dirty_last_connected(state.orchestrator.db());
     let now = IsoDateTime::now();
     let db = state.db();
     let conn = db.connection();
@@ -1347,6 +1350,10 @@ pub(crate) async fn delete_revoked_sessions(
         let mut db = state.db();
         purge_revoked_sessions(&mut db).map_err(ApiError::from_auth)?
     };
+    if deleted_count > 0 {
+        state.auth_cache.clear();
+        state.cors_cache.clear();
+    }
     Ok(Json(json!({ "deletedCount": deleted_count })))
 }
 

@@ -1,6 +1,6 @@
 //! Background tracking-ref refresh. Only authorized status subscriptions supply demand.
 use super::{AppState, Feed, ThreadId};
-use crate::{auth::check_session_active, workspace_api::writable_root};
+use crate::workspace_api::writable_root;
 use cgear_contracts::SessionId;
 use cgear_core::SettingsStore;
 use cgear_workspace::vcs;
@@ -52,11 +52,14 @@ impl Schedule {
 }
 
 fn interval(state: &AppState, session: &SessionId) -> Option<Duration> {
-    let db = state.orchestrator.db().lock().ok()?;
-    check_session_active(&db, session).ok()?;
-    let ms = SettingsStore::get_server_settings(db.connection())
-        .ok()?
-        .automatic_git_fetch_interval;
+    state
+        .auth_cache
+        .check_session_active(&state.orchestrator, session)
+        .ok()?;
+    let ms = state
+        .orchestrator
+        .with_read_connection(|conn| Ok(SettingsStore::get_server_settings(conn)?.automatic_git_fetch_interval))
+        .ok()?;
     (ms >= 1000).then(|| Duration::from_millis(ms))
 }
 
@@ -87,66 +90,84 @@ impl Polls {
         let mut previous = None;
         let mut target = None;
         let mut missing_since: Option<Instant> = None;
-        while feed.changed().await.is_ok() {
-            let Some(local) = feed.borrow_and_update().clone() else {
-                continue;
-            };
-            let Some(base) = interval(state, &session) else {
-                target = None;
-                continue;
-            };
-            if local.0.branch.is_none() || local.0.head_commit.is_none() {
-                target = None;
-                continue;
-            }
-            let changed = previous.as_ref() != Some(&local);
-            previous = Some(local.clone());
-            if let Some((ref branch, ref upstream, ref slot)) = target {
-                if branch == &local.0.branch && upstream == &local.0.upstream_ref {
-                    let slot: &Arc<tokio::sync::Mutex<Schedule>> = slot;
-                    let Ok(mut s) = slot.try_lock() else { continue };
-                    if changed {
-                        s.idle = 0;
-                    }
-                    if s.last.is_some_and(|last| last.elapsed() < s.delay(base)) {
-                        continue;
+        let mut local = feed.borrow_and_update().clone();
+        loop {
+            if let Some(local) = local.clone()
+                && let Some(base) = interval(state, &session)
+                && local.0.branch.is_some()
+                && local.0.head_commit.is_some()
+            {
+                let changed = previous.as_ref() != Some(&local);
+                previous = Some(local.clone());
+                let mut skip = false;
+                if let Some((ref branch, ref upstream, ref slot)) = target {
+                    if branch == &local.0.branch && upstream == &local.0.upstream_ref {
+                        let slot: &Arc<tokio::sync::Mutex<Schedule>> = slot;
+                        match slot.try_lock() {
+                            Ok(mut s) => {
+                                if changed {
+                                    s.idle = 0;
+                                }
+                                if s.last.is_some_and(|last| last.elapsed() < s.delay(base)) {
+                                    skip = true;
+                                }
+                            }
+                            Err(_) => skip = true,
+                        }
                     }
                 }
-            }
-            if !changed && missing_since.is_some_and(|t| t.elapsed() < base) {
-                continue;
-            }
-            let path = PathBuf::from(root);
-            let Ok(Some((key, cmd))) =
-                tokio::task::spawn_blocking(move || vcs::status_fetch_command(&path)).await
-            else {
-                missing_since = Some(Instant::now());
+                if !skip && !changed && missing_since.is_some_and(|t| t.elapsed() < base) {
+                    skip = true;
+                }
+                if !skip {
+                    let path = PathBuf::from(root);
+                    if let Ok(Some((key, cmd))) =
+                        tokio::task::spawn_blocking(move || vcs::status_fetch_command(&path)).await
+                    {
+                        missing_since = None;
+                        let slot = self.schedule(key);
+                        target = Some((
+                            local.0.branch.clone(),
+                            local.0.upstream_ref.clone(),
+                            slot.clone(),
+                        ));
+                        if let Ok(mut s) = slot.try_lock()
+                            && !s.last.is_some_and(|last| last.elapsed() < s.delay(base))
+                            && let Ok((_permit, current)) = writable_root(state, thread)
+                            && current == root
+                            && interval(state, &session).is_some()
+                        {
+                            // The subscription owns this future, so unsubscribe cancels a running fetch.
+                            let mut fetch = Command::from(cmd);
+                            fetch.kill_on_drop(true);
+                            let ok = matches!(
+                                timeout(Duration::from_secs(300), fetch.status()).await,
+                                Ok(Ok(status)) if status.success()
+                            );
+                            s.finish(ok);
+                            if changed {
+                                s.idle = 0;
+                            }
+                        }
+                    } else {
+                        missing_since = Some(Instant::now());
+                        target = None;
+                    }
+                }
+            } else {
                 target = None;
-                continue;
-            };
-            missing_since = None;
-            let slot = self.schedule(key);
-            target = Some((
-                local.0.branch.clone(),
-                local.0.upstream_ref.clone(),
-                slot.clone(),
-            ));
-            let Ok(mut s) = slot.try_lock() else { continue };
-            if s.last.is_some_and(|last| last.elapsed() < s.delay(base)) {
-                continue;
             }
-            let Ok((_permit, current)) = writable_root(state, thread) else {
-                continue;
-            };
-            if current != root || interval(state, &session).is_none() {
-                continue;
+            // Wait for either local git state changes or a periodic tick so remote-only
+            // updates still trigger fetches even when `vcs_stream` suppresses unchanged ticks.
+            tokio::select! {
+                changed = feed.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    local = feed.borrow_and_update().clone();
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            // The subscription owns this future, so unsubscribe cancels a running fetch.
-            let mut fetch = Command::from(cmd);
-            fetch.kill_on_drop(true);
-            let ok = matches!(timeout(Duration::from_secs(300), fetch.status()).await, Ok(Ok(status)) if status.success());
-            s.finish(ok);
-            if changed { s.idle = 0; }
         }
     }
 }

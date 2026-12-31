@@ -213,3 +213,65 @@ async fn index_html_sets_no_cache_and_injects_csp_safe_splash() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn static_assets_reflect_disk_updates_and_deletions_without_restart() {
+    let temp = TempDir::new("cgear-static-repackage");
+    let web_dir = temp.path().join("web");
+    std::fs::create_dir_all(&web_dir).expect("create web dir");
+
+    std::fs::write(web_dir.join("index.html"), "<!doctype html><title>v1</title>")
+        .expect("write index v1");
+    std::fs::write(web_dir.join("app.js"), "export const version = 'v1';")
+        .expect("write app.js v1");
+
+    let (addr, server_handle) = spawn_with_web_dir(temp.path(), web_dir.clone()).await;
+
+    // Warm caches for index.html, SPA route, and static asset.
+    let (status, _, body) = http_get(addr, "/", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<!doctype html><title>v1</title>");
+
+    let (status, _, body) = http_get(addr, "/settings", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<!doctype html><title>v1</title>");
+
+    let (status, _, body) = http_get(addr, "/app.js", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"export const version = 'v1';");
+
+    // Overwrite index.html with identical byte length (fresh read must reflect immediately).
+    std::fs::write(web_dir.join("index.html"), "<!doctype html><title>v2</title>")
+        .expect("write index v2");
+    let (status, _, body) = http_get(addr, "/", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<!doctype html><title>v2</title>");
+    let (status, _, body) = http_get(addr, "/settings", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<!doctype html><title>v2</title>");
+
+    // Overwrite static asset with new content (length change + mtime change).
+    std::fs::write(
+        web_dir.join("app.js"),
+        "export const version = 'v2-repackaged';",
+    )
+    .expect("write app.js v2");
+    let (status, _, body) = http_get(addr, "/app.js", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"export const version = 'v2-repackaged';");
+
+    // Replace static asset via atomic rename with identical length (inode change on Unix).
+    let tmp_js = web_dir.join("app.js.tmp");
+    std::fs::write(&tmp_js, "export const version = 'v3-atomic-ren';").expect("write tmp js");
+    std::fs::rename(&tmp_js, web_dir.join("app.js")).expect("rename tmp js");
+    let (status, _, body) = http_get(addr, "/app.js", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"export const version = 'v3-atomic-ren';");
+
+    // Deleting a cached static asset must evict it and return 404.
+    std::fs::remove_file(web_dir.join("app.js")).expect("remove app.js");
+    let (status, _, _) = http_get(addr, "/app.js", None).await;
+    assert_eq!(status, 404);
+
+    server_handle.abort();
+}

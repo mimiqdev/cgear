@@ -658,18 +658,18 @@ impl AcpRpcConnection {
 
         #[cfg(unix)]
         {
-            if !signal_process_group(pid, "TERM").await {
+            if !signal_process_group(pid, libc::SIGTERM) {
                 return;
             }
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if self.exit_rx.borrow().is_some() || !process_group_alive(pid).await {
+                if self.exit_rx.borrow().is_some() || !process_group_alive(pid) {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            if self.exit_rx.borrow().is_none() && process_group_alive(pid).await {
-                let _ = signal_process_group(pid, "KILL").await;
+            if self.exit_rx.borrow().is_none() && process_group_alive(pid) {
+                let _ = signal_process_group(pid, libc::SIGKILL);
             }
         }
 
@@ -797,35 +797,35 @@ async fn route_batch(
     }
 
     for line in batch.lines {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
             debug!(line_len = line.len(), "dropping non-JSON agy stdout line");
             continue;
         };
-        let Some(obj) = record.as_object() else {
+        let Some(obj) = record.as_object_mut() else {
             continue;
         };
 
-        let method = obj.get("method").and_then(Value::as_str);
-        let id = obj.get("id");
+        let has_method = obj.get("method").and_then(Value::as_str).is_some();
+        let has_non_null_id = obj.get("id").is_some_and(|v| !v.is_null());
 
-        match (method, id) {
-            (Some(method), Some(id)) if !id.is_null() => {
-                let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                let _ = events_tx.send(AcpIncomingEvent::Request {
-                    id: id.clone(),
-                    method: method.to_owned(),
-                    params,
-                });
+        match (has_method, has_non_null_id) {
+            (true, true) => {
+                let Some(Value::String(method)) = obj.remove("method") else {
+                    continue;
+                };
+                let id = obj.remove("id").unwrap_or(Value::Null);
+                let params = obj.remove("params").unwrap_or(Value::Null);
+                let _ = events_tx.send(AcpIncomingEvent::Request { id, method, params });
             }
-            (Some(method), _) => {
-                let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                let _ = events_tx.send(AcpIncomingEvent::Notification {
-                    method: method.to_owned(),
-                    params,
-                });
+            (true, false) => {
+                let Some(Value::String(method)) = obj.remove("method") else {
+                    continue;
+                };
+                let params = obj.remove("params").unwrap_or(Value::Null);
+                let _ = events_tx.send(AcpIncomingEvent::Notification { method, params });
             }
-            (None, Some(id)) => {
-                let Some(key) = id_to_key(id) else {
+            (false, true) => {
+                let Some(key) = obj.get("id").and_then(id_to_key) else {
                     continue;
                 };
                 let pending = state.lock().await.pending.remove(&key);
@@ -839,12 +839,12 @@ async fn route_batch(
                             detail,
                         }));
                     } else {
-                        let result = obj.get("result").cloned().unwrap_or(Value::Null);
+                        let result = obj.remove("result").unwrap_or(Value::Null);
                         let _ = pending.tx.send(Ok(result));
                     }
                 }
             }
-            (None, None) => {}
+            (false, false) => {}
         }
     }
 }
@@ -863,21 +863,18 @@ fn summarize_acp_error(error: &Value) -> String {
 }
 
 #[cfg(unix)]
-async fn signal_process_group(pid: u32, signal: &str) -> bool {
-    Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(-pgid, signal) signals the child's own process group (created via process_group(0)).
+    unsafe { libc::kill(-pgid, signal) == 0 }
 }
 
 #[cfg(unix)]
-async fn process_group_alive(pid: u32) -> bool {
-    signal_process_group(pid, "0").await
+fn process_group_alive(pid: u32) -> bool {
+    signal_process_group(pid, 0)
 }

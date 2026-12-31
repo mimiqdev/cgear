@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -15,7 +16,7 @@ use cgear_contracts::{
     AuthScope, EnvironmentDescriptor, IsoDateTime, PairingExchangeRequest, PairingExchangeResponse,
     PairingInvite, RuntimeMode, SessionId, SessionInfo,
 };
-use cgear_core::Database;
+use cgear_core::{Database, Orchestrator};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -25,6 +26,23 @@ pub const MAX_INVITE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const WS_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_CHRONO_SECS: u64 = 365 * 100 * 24 * 60 * 60;
+const AUTH_CACHE_SOFT_TTL: Duration = Duration::from_secs(5);
+const AUTH_CACHE_MAX_ENTRIES: usize = 4096;
+const LAST_CONNECTED_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Process-global monotonic epoch bumped on any in-process session revocation or purge.
+static AUTH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn auth_epoch() -> u64 {
+    AUTH_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_auth_epoch() {
+    AUTH_EPOCH.fetch_add(1, Ordering::Release);
+    crate::cors::bump_cors_epoch();
+}
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -470,6 +488,9 @@ pub fn revoke_session(db: &Database, session_id: &SessionId) -> Result<bool, Aut
         "UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?1) WHERE session_id = ?2",
         params![now.as_str(), session_id.as_str()],
     )?;
+    if updated > 0 {
+        bump_auth_epoch();
+    }
     Ok(updated > 0)
 }
 
@@ -506,6 +527,9 @@ pub fn purge_revoked_sessions(db: &mut Database) -> Result<usize, AuthError> {
         )?;
     }
     tx.commit()?;
+    if deleted > 0 {
+        bump_auth_epoch();
+    }
     Ok(deleted)
 }
 
@@ -668,5 +692,525 @@ impl WsTicketStore {
         } else {
             None
         }
+    }
+}
+
+struct CachedSessionEntry {
+    session: AuthenticatedSession,
+    checked_at: Instant,
+}
+
+struct CachedActiveEntry {
+    expires_at: IsoDateTime,
+    checked_at: Instant,
+}
+
+struct AuthCacheInner {
+    epoch: u64,
+    by_token: HashMap<String, CachedSessionEntry>,
+    token_by_session: HashMap<SessionId, String>,
+    active_sessions: HashMap<SessionId, CachedActiveEntry>,
+    dirty_last_connected: HashMap<SessionId, String>,
+    last_touched: HashMap<SessionId, Instant>,
+}
+
+impl AuthCacheInner {
+    fn sync_epoch(&mut self, current_epoch: u64) {
+        if self.epoch != current_epoch {
+            self.epoch = current_epoch;
+            self.by_token.clear();
+            self.token_by_session.clear();
+            self.active_sessions.clear();
+        }
+    }
+
+    fn record_touch(&mut self, session_id: &SessionId, now_iso: &str, now_instant: Instant) {
+        let should_mark = self
+            .last_touched
+            .get(session_id)
+            .is_none_or(|prev| now_instant.duration_since(*prev) >= LAST_CONNECTED_FLUSH_INTERVAL);
+        if should_mark {
+            if self.last_touched.len() >= AUTH_CACHE_MAX_ENTRIES {
+                self.last_touched
+                    .retain(|_, ts| now_instant.duration_since(*ts) < LAST_CONNECTED_FLUSH_INTERVAL * 4);
+            }
+            self.last_touched.insert(session_id.clone(), now_instant);
+            self.dirty_last_connected
+                .insert(session_id.clone(), now_iso.to_owned());
+        }
+    }
+}
+
+/// In-memory session cache with epoch-based instant invalidation and batched `last_connected_at` flushes.
+pub struct AuthCache {
+    inner: RwLock<AuthCacheInner>,
+    last_flush: Mutex<Instant>,
+    flushing: AtomicBool,
+}
+
+impl Default for AuthCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthCache {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(AuthCacheInner {
+                epoch: auth_epoch(),
+                by_token: HashMap::new(),
+                token_by_session: HashMap::new(),
+                active_sessions: HashMap::new(),
+                dirty_last_connected: HashMap::new(),
+                last_touched: HashMap::new(),
+            }),
+            last_flush: Mutex::new(Instant::now()),
+            flushing: AtomicBool::new(false),
+        }
+    }
+
+    pub fn invalidate_session(&self, session_id: &SessionId) {
+        let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+        if let Some(token_hash) = inner.token_by_session.remove(session_id) {
+            inner.by_token.remove(&token_hash);
+        }
+        inner.active_sessions.remove(session_id);
+        inner.dirty_last_connected.remove(session_id);
+        inner.last_touched.remove(session_id);
+        inner.epoch = auth_epoch();
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+        inner.by_token.clear();
+        inner.token_by_session.clear();
+        inner.active_sessions.clear();
+        inner.epoch = auth_epoch();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_token_count(&self) -> usize {
+        self.inner
+            .read()
+            .expect("auth cache rwlock poisoned")
+            .by_token
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_count(&self) -> usize {
+        self.inner
+            .read()
+            .expect("auth cache rwlock poisoned")
+            .dirty_last_connected
+            .len()
+    }
+
+    fn maybe_spawn_flush(self: &Arc<Self>, orchestrator: &Orchestrator, now_instant: Instant) {
+        let due = {
+            let Ok(last) = self.last_flush.try_lock() else {
+                return;
+            };
+            now_instant.duration_since(*last) >= LAST_CONNECTED_FLUSH_INTERVAL
+        };
+        if !due {
+            return;
+        }
+        if self
+            .flushing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let cache = Arc::clone(self);
+        let db = orchestrator.db().clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                cache.flush_dirty_last_connected(&db);
+                cache.flushing.store(false, Ordering::Release);
+            });
+        } else {
+            self.flush_dirty_last_connected(&db);
+            self.flushing.store(false, Ordering::Release);
+        }
+    }
+
+    /// Writes any pending dirty `last_connected_at` updates in a single SQLite transaction.
+    pub fn flush_dirty_last_connected(&self, db: &Arc<Mutex<Database>>) {
+        let batch: Vec<(SessionId, String)> = {
+            let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+            if inner.dirty_last_connected.is_empty() {
+                if let Ok(mut last) = self.last_flush.lock() {
+                    *last = Instant::now();
+                }
+                return;
+            }
+            inner.dirty_last_connected.drain().collect()
+        };
+        if let Ok(mut last) = self.last_flush.lock() {
+            *last = Instant::now();
+        }
+        let Ok(mut guard) = db.lock() else {
+            return;
+        };
+        let _ = guard.transaction(|tx| -> rusqlite::Result<()> {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE auth_sessions SET last_connected_at = ?1 \
+                 WHERE session_id = ?2 AND revoked_at IS NULL",
+            )?;
+            for (session_id, ts) in &batch {
+                stmt.execute(params![ts, session_id.as_str()])?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Authenticates a bearer token using the in-memory cache + ReadPool on miss,
+    /// batching `last_connected_at` writes instead of locking the writer DB on every request.
+    pub fn authenticate_bearer(
+        self: &Arc<Self>,
+        orchestrator: &Orchestrator,
+        token: &str,
+    ) -> Result<AuthenticatedSession, AuthError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AuthError::InvalidToken);
+        }
+        let token_hash = sha256_hex(token);
+        let current_epoch = auth_epoch();
+        let now_instant = Instant::now();
+        let now_iso = IsoDateTime::now();
+
+        let (hit, epoch_stale) = {
+            let inner = self.inner.read().expect("auth cache rwlock poisoned");
+            if inner.epoch == current_epoch {
+                let found = inner.by_token.get(&token_hash).and_then(|entry| {
+                    if now_instant.duration_since(entry.checked_at) < AUTH_CACHE_SOFT_TTL
+                        && !is_expired(entry.session.expires_at.as_str(), now_iso.as_str())
+                    {
+                        let needs_touch = inner
+                            .last_touched
+                            .get(&entry.session.session_id)
+                            .is_none_or(|prev| {
+                                now_instant.duration_since(*prev) >= LAST_CONNECTED_FLUSH_INTERVAL
+                            });
+                        Some((entry.session.clone(), needs_touch))
+                    } else {
+                        None
+                    }
+                });
+                (found, false)
+            } else {
+                (None, true)
+            }
+        };
+
+        if epoch_stale {
+            let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+            inner.sync_epoch(current_epoch);
+        }
+
+        if let Some((session, needs_touch)) = hit {
+            if needs_touch {
+                {
+                    let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+                    inner.record_touch(&session.session_id, now_iso.as_str(), now_instant);
+                }
+                self.maybe_spawn_flush(orchestrator, now_instant);
+            }
+            return Ok(session);
+        }
+
+        let row = orchestrator
+            .with_read_connection(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT session_id, device_label, scopes_json, max_runtime_mode, expires_at, revoked_at, device_type
+                         FROM auth_sessions WHERE token_hash = ?1",
+                        [&token_hash],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?)
+            })
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+
+        let Some((session_id_raw, device_label, scopes_json, mode_str, expires_at, revoked_at, device_type)) =
+            row
+        else {
+            return Err(AuthError::InvalidToken);
+        };
+        if revoked_at.is_some() {
+            return Err(AuthError::SessionRevoked);
+        }
+        if is_expired(&expires_at, now_iso.as_str()) {
+            return Err(AuthError::SessionExpired);
+        }
+        let scopes = session_scopes_for(
+            device_type.as_deref(),
+            serde_json::from_str(&scopes_json).map_err(|e| AuthError::Internal(e.to_string()))?,
+        );
+        let max_runtime_mode = runtime_mode_from_str(&mode_str).ok_or_else(|| {
+            AuthError::Internal(format!("invalid max_runtime_mode stored: {mode_str}"))
+        })?;
+        let session = AuthenticatedSession {
+            session_id: SessionId::new(session_id_raw),
+            scopes,
+            max_runtime_mode,
+            device_label,
+            expires_at: IsoDateTime::new(expires_at),
+            is_peer_link: device_type.as_deref() == Some(PEER_SERVER_DEVICE_TYPE),
+        };
+
+        let post_read_epoch = auth_epoch();
+        {
+            let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+            inner.sync_epoch(post_read_epoch);
+            if post_read_epoch == current_epoch {
+                if inner.by_token.len() >= AUTH_CACHE_MAX_ENTRIES {
+                    inner.by_token.retain(|_, entry| {
+                        now_instant.duration_since(entry.checked_at) < AUTH_CACHE_SOFT_TTL
+                    });
+                    if inner.by_token.len() >= AUTH_CACHE_MAX_ENTRIES {
+                        inner.by_token.clear();
+                        inner.token_by_session.clear();
+                    }
+                }
+                inner
+                    .token_by_session
+                    .insert(session.session_id.clone(), token_hash.clone());
+                inner.active_sessions.insert(
+                    session.session_id.clone(),
+                    CachedActiveEntry {
+                        expires_at: session.expires_at.clone(),
+                        checked_at: now_instant,
+                    },
+                );
+                inner.by_token.insert(
+                    token_hash,
+                    CachedSessionEntry {
+                        session: session.clone(),
+                        checked_at: now_instant,
+                    },
+                );
+            }
+            inner.record_touch(&session.session_id, now_iso.as_str(), now_instant);
+        }
+        self.maybe_spawn_flush(orchestrator, now_instant);
+        Ok(session)
+    }
+
+    /// Checks whether a session is still active using the in-memory cache + ReadPool on miss.
+    pub fn check_session_active(
+        &self,
+        orchestrator: &Orchestrator,
+        session_id: &SessionId,
+    ) -> Result<(), AuthError> {
+        let current_epoch = auth_epoch();
+        let now_instant = Instant::now();
+        let now_iso = IsoDateTime::now();
+
+        let hit = {
+            let inner = self.inner.read().expect("auth cache rwlock poisoned");
+            if inner.epoch == current_epoch {
+                inner.active_sessions.get(session_id).is_some_and(|entry| {
+                    now_instant.duration_since(entry.checked_at) < AUTH_CACHE_SOFT_TTL
+                        && !is_expired(entry.expires_at.as_str(), now_iso.as_str())
+                })
+            } else {
+                false
+            }
+        };
+        if hit {
+            return Ok(());
+        }
+
+        self.check_session_active_fresh(orchestrator, session_id)
+    }
+
+    /// Bypasses the soft TTL and checks authoritative session state via `ReadPool`,
+    /// updating the cache accordingly. Used on low-frequency security boundaries such as WS upgrades.
+    pub fn check_session_active_fresh(
+        &self,
+        orchestrator: &Orchestrator,
+        session_id: &SessionId,
+    ) -> Result<(), AuthError> {
+        let current_epoch = auth_epoch();
+        let now_instant = Instant::now();
+        let now_iso = IsoDateTime::now();
+
+        let row = orchestrator
+            .with_read_connection(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT expires_at, revoked_at FROM auth_sessions WHERE session_id = ?1",
+                        [session_id.as_str()],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()?)
+            })
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+
+        let Some((expires_at, revoked_at)) = row else {
+            self.invalidate_session(session_id);
+            return Err(AuthError::InvalidToken);
+        };
+        if revoked_at.is_some() {
+            self.invalidate_session(session_id);
+            return Err(AuthError::SessionRevoked);
+        }
+        if is_expired(&expires_at, now_iso.as_str()) {
+            self.invalidate_session(session_id);
+            return Err(AuthError::SessionExpired);
+        }
+
+        let post_read_epoch = auth_epoch();
+        let mut inner = self.inner.write().expect("auth cache rwlock poisoned");
+        inner.sync_epoch(post_read_epoch);
+        if post_read_epoch == current_epoch {
+            if inner.active_sessions.len() >= AUTH_CACHE_MAX_ENTRIES {
+                inner.active_sessions.retain(|_, entry| {
+                    now_instant.duration_since(entry.checked_at) < AUTH_CACHE_SOFT_TTL
+                });
+            }
+            inner.active_sessions.insert(
+                session_id.clone(),
+                CachedActiveEntry {
+                    expires_at: IsoDateTime::new(expires_at),
+                    checked_at: now_instant,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgear_contracts::EnvironmentId;
+    use cgear_core::OrchestratorConfig;
+
+    fn test_orchestrator() -> Orchestrator {
+        let db = Database::open_in_memory().expect("in-memory db");
+        Orchestrator::new(db, OrchestratorConfig::default())
+    }
+
+    fn issue_session(orch: &Orchestrator, label: &str) -> (SessionId, String) {
+        let env = EnvironmentDescriptor {
+            environment_id: EnvironmentId::new("env_test"),
+            name: "Test".to_owned(),
+            version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            listen_addr: "127.0.0.1:0".to_owned(),
+            requires_pairing: true,
+            server_public_key: None,
+            providers: Vec::new(),
+        };
+        let mut db = orch.db().lock().expect("db lock");
+        let invite = create_invite(
+            &mut db,
+            Some(label.to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            DEFAULT_INVITE_TTL_SECS,
+        )
+        .expect("create invite");
+        let exchanged = exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: invite.code,
+                device_label: label.to_owned(),
+                device_os: Some("linux".to_owned()),
+                device_type: Some("cli".to_owned()),
+            },
+            env,
+        )
+        .expect("exchange invite");
+        (exchanged.session_id, exchanged.access_token)
+    }
+
+    #[test]
+    fn auth_cache_serves_hits_batches_last_connected_and_invalidates_on_revoke() {
+        let orch = test_orchestrator();
+        let (sid, token) = issue_session(&orch, "cached-device");
+        let cache = Arc::new(AuthCache::new());
+
+        // First lookup populates cache and queues a dirty last_connected_at write.
+        let s1 = cache.authenticate_bearer(&orch, &token).expect("miss auth");
+        assert_eq!(s1.session_id, sid);
+        assert_eq!(cache.cached_token_count(), 1);
+        assert_eq!(cache.dirty_count(), 1);
+
+        // Second lookup is served straight from memory and does not re-dirty.
+        let s2 = cache.authenticate_bearer(&orch, &token).expect("hit auth");
+        assert_eq!(s2.session_id, sid);
+        assert_eq!(cache.dirty_count(), 1);
+        assert!(cache.check_session_active(&orch, &sid).is_ok());
+
+        // Flushing dirty timestamps persists last_connected_at in SQLite.
+        cache.flush_dirty_last_connected(orch.db());
+        assert_eq!(cache.dirty_count(), 0);
+        {
+            let db = orch.db().lock().expect("db lock");
+            let sessions = list_sessions(&db).expect("list sessions");
+            let info = sessions.iter().find(|s| s.session_id == sid).expect("row");
+            assert!(info.last_connected_at.is_some());
+        }
+
+        // Direct auth::revoke_session bumps AUTH_EPOCH and immediately invalidates cache hits.
+        {
+            let db = orch.db().lock().expect("db lock");
+            assert!(revoke_session(&db, &sid).expect("revoke"));
+        }
+        assert!(matches!(
+            cache.authenticate_bearer(&orch, &token),
+            Err(AuthError::SessionRevoked)
+        ));
+        assert!(matches!(
+            cache.check_session_active(&orch, &sid),
+            Err(AuthError::SessionRevoked)
+        ));
+        assert!(matches!(
+            cache.authenticate_bearer(&orch, "nonexistent-token"),
+            Err(AuthError::InvalidToken)
+        ));
+    }
+
+    #[test]
+    fn auth_cache_rejects_expired_sessions_and_clears_on_purge() {
+        let orch = test_orchestrator();
+        let (sid, token) = issue_session(&orch, "expiring-device");
+        let cache = Arc::new(AuthCache::new());
+        assert!(cache.authenticate_bearer(&orch, &token).is_ok());
+        assert_eq!(cache.cached_token_count(), 1);
+
+        {
+            let mut db = orch.db().lock().expect("db lock");
+            db.connection()
+                .execute(
+                    "UPDATE auth_sessions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE session_id = ?1",
+                    [sid.as_str()],
+                )
+                .expect("expire row");
+            let deleted = purge_revoked_sessions(&mut db).expect("purge");
+            assert_eq!(deleted, 1);
+        }
+        assert!(matches!(
+            cache.authenticate_bearer(&orch, &token),
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(cache.cached_token_count(), 0);
     }
 }

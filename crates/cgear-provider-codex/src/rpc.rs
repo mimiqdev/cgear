@@ -735,53 +735,56 @@ async fn route_lines(
     incoming_tx: &mpsc::UnboundedSender<CodexRpcIncoming>,
 ) {
     for line in lines {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
             debug!(line_len = line.len(), "dropping non-JSON codex stdout line");
             continue;
         };
-        let Some(obj) = record.as_object() else {
+        let Some(obj) = record.as_object_mut() else {
             continue;
         };
 
-        let method = obj.get("method").and_then(Value::as_str);
-        let id = obj.get("id").filter(|v| v.is_string() || v.is_number());
+        let has_method = obj.get("method").and_then(Value::as_str).is_some();
+        let has_id = obj
+            .get("id")
+            .is_some_and(|v| v.is_string() || v.is_number());
 
-        match (method, id) {
+        match (has_method, has_id) {
             // Incoming server request (approvals, user input, etc.)
-            (Some(method), Some(id)) => {
-                let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                let _ = incoming_tx.send(CodexRpcIncoming::Request {
-                    id: id.clone(),
-                    method: method.to_owned(),
-                    params,
-                });
+            (true, true) => {
+                let Some(Value::String(method)) = obj.remove("method") else {
+                    continue;
+                };
+                let id = obj.remove("id").unwrap_or(Value::Null);
+                let params = obj.remove("params").unwrap_or(Value::Null);
+                let _ = incoming_tx.send(CodexRpcIncoming::Request { id, method, params });
             }
             // Incoming server notification
-            (Some(method), None) => {
-                let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                let _ = incoming_tx.send(CodexRpcIncoming::Notification {
-                    method: method.to_owned(),
-                    params,
-                });
+            (true, false) => {
+                let Some(Value::String(method)) = obj.remove("method") else {
+                    continue;
+                };
+                let params = obj.remove("params").unwrap_or(Value::Null);
+                let _ = incoming_tx.send(CodexRpcIncoming::Notification { method, params });
             }
             // Response to a client request
-            (None, Some(id)) => {
-                let id_key = match id {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
+            (false, true) => {
+                let id_key = match obj.get("id") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => continue,
                 };
                 let pending = state.lock().await.pending.remove(&id_key);
                 let Some(pending) = pending else {
                     continue;
                 };
-                if let Some(err) = obj.get("error").and_then(Value::as_object) {
+                if let Some(err) = obj.get_mut("error").and_then(Value::as_object_mut) {
                     let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
                     let message = err
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown error")
                         .to_owned();
-                    let data = err.get("data").cloned();
+                    let data = err.remove("data");
                     let _ = pending.tx.send(Err(CodexRpcError::Remote {
                         method: pending.method,
                         code,
@@ -789,11 +792,11 @@ async fn route_lines(
                         data,
                     }));
                 } else {
-                    let result = obj.get("result").cloned().unwrap_or(Value::Null);
+                    let result = obj.remove("result").unwrap_or(Value::Null);
                     let _ = pending.tx.send(Ok(result));
                 }
             }
-            (None, None) => {
+            (false, false) => {
                 debug!("ignoring codex stdout JSON object without method or id");
             }
         }
