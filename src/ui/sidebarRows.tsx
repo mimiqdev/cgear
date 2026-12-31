@@ -844,6 +844,13 @@ export function ThreadRow(props: ThreadRowProps) {
   const subagentCount = computed(() =>
     isTopicLead() ? 0 : props.runningSubagentCount(),
   );
+  const hasSubtitle = computed(
+    () =>
+      projectBadge() !== null ||
+      branchLabel() !== null ||
+      subagentCount() > 0 ||
+      environmentLabel() !== null,
+  );
 
   const openTopicOverview = () => {
     const meta = topicLead();
@@ -1141,8 +1148,10 @@ export function ThreadRow(props: ThreadRowProps) {
   return (
     <View class="gap-0.5">
       <View
-        class="relative h-9 rounded-lg flex-row items-center gap-1.5 transition"
+        class="relative rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
+          "h-9": !hasSubtitle(),
+          "min-h-[42px] py-1.5": hasSubtitle(),
           "pr-2.5": !isFlatInset() || inSelectionMode(),
           "pr-0.5": isFlatInset() && !inSelectionMode(),
           "bg-primary/12 ring-1 ring-inset ring-primary/50 text-sidebar-accent-foreground":
@@ -1254,10 +1263,15 @@ export function ThreadRow(props: ThreadRowProps) {
               }
               accessibilityState={{ selected: active() || selected() }}
               testID={topicLead() ? `sidebar-topic-${topicLead()!.topic.id}` : `thread-${thread().id}`}
-              class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+              class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+              classList={{
+                "h-9": !hasSubtitle(),
+                "min-h-[30px]": hasSubtitle(),
+              }}
             >
               <View
                 class="flex-1 min-w-0 flex-col justify-center"
+                classList={{ "gap-0.5": hasSubtitle() }}
               >
                 <View class="flex-row items-center gap-1.5 min-w-0">
                   <Text
@@ -1392,14 +1406,7 @@ export function ThreadRow(props: ThreadRowProps) {
                   </If>
                 </View>
 
-                <If
-                  when={
-                    projectBadge() !== null ||
-                    branchLabel() !== null ||
-                    subagentCount() > 0 ||
-                    environmentLabel() !== null
-                  }
-                >
+                <If when={hasSubtitle()}>
                   <View class="flex-row items-center gap-2 min-w-0">
                     <If when={projectBadge()}>
                       {(projectName) => (

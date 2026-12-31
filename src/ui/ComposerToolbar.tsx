@@ -60,7 +60,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
       : !props.send.hasContent());
 
   return (
-    <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-1.5" testID="composer-toolbar">
+    <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-2" testID="composer-toolbar">
       <Tooltip
         side="top"
         delayDuration={400}

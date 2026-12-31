@@ -1333,14 +1333,14 @@ export function ChatHeader(props: ChatHeaderProps) {
       else={
         <View
           style={headerPaddingStyle()}
-          class="h-11 shrink-0 flex-row items-center gap-1.5 px-3"
+          class="h-11 shrink-0 flex-row items-center gap-3 px-4"
         >
           {rowProps.children}
         </View>
       }
     >
       <TitleBar class="h-11 shrink-0 flex-row items-center">
-        <View class="h-full flex-1 min-w-0 flex-row items-center gap-1.5 px-3">
+        <View class="h-full flex-1 min-w-0 flex-row items-center gap-3 px-4">
           <If when={(props.titleBarLeadingOffset ?? 0) > 0}>
             <View
               class="shrink-0"
@@ -1356,10 +1356,10 @@ export function ChatHeader(props: ChatHeaderProps) {
   return (
     <View class="shrink-0 border-b border-border/60 bg-background">
       <HeaderRow>
-        <View class="flex-1 min-w-0 flex-row items-center gap-1.5 overflow-hidden">
+        <View class="flex-1 min-w-0 flex-row items-center gap-2.5 overflow-hidden">
           <If when={activeProject()}>
             {(project) => (
-              <View class="shrink min-w-0 max-w-[160px] flex-row items-center gap-1.5 overflow-hidden">
+              <View class="shrink min-w-0 max-w-[160px] flex-row items-center gap-2.5 overflow-hidden">
                 <View class="min-w-0 shrink flex-row items-center gap-1.5 overflow-hidden">
                   <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                   <Text
@@ -1375,7 +1375,7 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={parentId() !== null}>
-            <View class="shrink-0 flex-row items-center gap-1.5">
+            <View class="shrink-0 flex-row items-center gap-2.5">
               <UiButton
                 variant="ghost"
                 size="xs"
@@ -1490,7 +1490,7 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-1">
+        <View class="shrink-0 flex-row items-center gap-1.5">
           <If when={pullRequest()}>
             {(pr) => {
               const ciText = computed(() => prCiSummary(pr()));
@@ -1822,7 +1822,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         {(info) => (
           <View
             testID="header-topic-controls"
-            class="flex-row flex-wrap items-center gap-1.5 border-t border-border/50 bg-muted/20 px-3 py-1"
+            class="flex-row flex-wrap items-center gap-1.5 border-t border-border/50 bg-muted/20 px-4 py-1"
           >
             <If when={activeTopicCtx()?.isViewingWorker === true}>
               <UiButton
@@ -1861,7 +1861,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         {(currentGoal) => (
           <View
             testID="header-goal-bar"
-            class="flex-row items-center gap-2 border-t border-border/50 bg-muted/25 px-3 py-1"
+            class="flex-row items-center gap-2 border-t border-border/50 bg-muted/25 px-4 py-1"
           >
             <UiIcon
               name="target"
@@ -1916,7 +1916,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       <If when={handoff()?.status === "released"}>
         <View
           testID="header-readonly-banner"
-          class="flex-row items-center gap-2 border-t border-amber-500/25 bg-amber-500/10 px-3 py-1"
+          class="flex-row items-center gap-2 border-t border-amber-500/25 bg-amber-500/10 px-4 py-1"
         >
           <View class="shrink-0 flex-row items-center gap-1">
             <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />

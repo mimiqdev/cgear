@@ -1232,11 +1232,7 @@ export function Timeline(props: TimelineProps) {
         const meta = summarizeWorkGroup(entry.items);
         const hasSearchMatch = entry.items.some((it) => matches.has(it.id));
         const hasActiveSearchMatch = entry.items.some((it) => activeMatch === it.id);
-        const spacingClass = isLast
-          ? "pb-0"
-          : next?.kind === "item" && next.item.type === "assistant_message"
-            ? "pb-2"
-            : "pb-4";
+        const spacingClass = isLast ? "pb-0" : "pb-2";
         return {
           kind: "work_group",
           key: `wg:${first.id}`,
@@ -1254,11 +1250,7 @@ export function Timeline(props: TimelineProps) {
 
       if (entry.kind === "delegation_notifications") {
         const first = entry.notifications[0]!;
-        const spacingClass = isLast
-          ? "pb-0"
-          : next?.kind === "item" && next.item.type === "assistant_message"
-            ? "pb-2"
-            : "pb-4";
+        const spacingClass = isLast ? "pb-0" : entry.folded ? "pb-1.5" : "pb-2";
         return {
           kind: "delegation_notifications",
           key: entry.folded ? `wake:${first.id}` : `dg:${first.id}`,
@@ -1287,7 +1279,17 @@ export function Timeline(props: TimelineProps) {
       const continuation = next?.kind === "item" && next.item.type === "assistant_message" &&
         next.item.runId && entry.item.runId && folds.targetByRunId.has(next.item.runId) &&
         folds.targetByRunId.get(next.item.runId) === (folds.targetByRunId.get(entry.item.runId) ?? entry.item.runId);
-      const spacingClass = isLast ? "pb-0" : groupedWithNext || continuation ? "pb-1" : "pb-4";
+      const isCompactRow =
+        isImportContinuation(entry.item) ||
+        entry.item.type === "system_note" ||
+        (entry.item.type === "user_message" && classifyNonUserTimelineMessage(entry.item) !== null);
+      const spacingClass = isLast
+        ? "pb-0"
+        : groupedWithNext || continuation
+          ? "pb-1.5"
+          : isCompactRow
+            ? "pb-2"
+            : "pb-4";
 
       return {
         kind: "item",
@@ -3009,7 +3011,6 @@ export function Timeline(props: TimelineProps) {
                         groupNode = node;
                         registerItemRef(group().key, node);
                       }}
-                      class="gap-2"
                     >
                       <WorkGroupView
                         root={workspaceRoot}
@@ -3075,7 +3076,7 @@ export function Timeline(props: TimelineProps) {
                         itemNode = node;
                         registerItemRef(item().id, node);
                       }}
-                      class="gap-2 rounded-lg"
+                      class="rounded-lg"
                       classList={{
                         "ring-1 ring-amber-500/50 bg-amber-500/5":
                           highlightedItemId() !== item().id &&
@@ -4028,8 +4029,8 @@ function UserMessageRow(props: {
                 style={cgearChamferStyle(activeThemeStyle(), 8)}
                 class={
                   activeThemeStyle() === "cgear"
-                    ? "rounded-none border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
-                    : "rounded-xl border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
+                    ? "rounded-none border-transparent bg-message-surface px-3.5 py-2.5 text-sm text-message-foreground"
+                    : "rounded-xl border-transparent bg-message-surface px-3.5 py-2.5 text-sm text-message-foreground"
                 }
                 classList={{
                   "rounded-tr-md": activeThemeStyle() !== "cgear" && props.groupedWithPrevious(),
