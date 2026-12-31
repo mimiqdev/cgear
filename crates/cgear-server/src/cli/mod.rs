@@ -1,6 +1,7 @@
 //! Scriptable CLI helpers, exit codes, and read-only diagnostics.
 
 pub mod doctor;
+pub mod invite;
 pub mod readonly_db;
 pub mod update;
 

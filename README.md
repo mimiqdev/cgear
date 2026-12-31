@@ -56,16 +56,18 @@ cgear serve
 # Optional: expose on LAN
 cgear serve --host 0.0.0.0
 
-# Mint a one-time pairing code
+# Mint a one-time pairing code (or pairing link when the server is running locally)
 cgear invite
-# Optional: encrypted pairing payload over plain HTTP/WS
-cgear invite --json
+# Optional: generate a ready-to-paste LAN pairing link with the E2E key pinned
+cgear invite --host 192.0.2.10
+# Optional: emit JSON for scripts (pass --host / --port / --tls as needed)
+cgear invite --host 192.0.2.10 --port 7319 --json
 
 # Link another cgear server for cross-machine delegation and handoff
 cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
-Open `http://<HOST>:7319` in a browser (or launch the Mac app), enter the host and port, paste either the invite code or the full `--json` payload (for encrypted direct-IP pairing over plain HTTP/WS), and pair.
+Open `http://<HOST>:7319` in a browser (or launch the Mac app), choose **Pair a server → Paste Invite**, paste the pairing link (or `--json` payload), and pair with E2E encryption pinned over plain HTTP/WS. If you omit `--host` when the server is bound to `0.0.0.0`, `cgear invite` never emits `0.0.0.0` (it uses the single detected LAN IPv4 when unambiguous, or asks you to pass `--host`).
 
 ### Self-update
 

@@ -147,7 +147,7 @@ async fn read_tailscale_status() -> Option<TailscaleStatus> {
 }
 
 #[cfg(unix)]
-fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
+pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
     use std::ffi::CStr;
 
     let mut out = Vec::new();
@@ -199,7 +199,7 @@ fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
 }
 
 #[cfg(not(unix))]
-fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
+pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
     Vec::new()
 }
 

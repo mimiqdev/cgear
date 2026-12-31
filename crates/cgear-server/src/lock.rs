@@ -92,6 +92,46 @@ impl ServerLock {
     }
 }
 
+/// Reads `<data_dir>/cgear.lock` when a live `cgear serve` process currently holds
+/// the exclusive lock. Returns `None` if missing, stale (unlocked), or unreadable.
+pub fn read_active_lock_info(data_dir: &Path) -> Option<ServerLockInfo> {
+    let path = data_dir.join(LOCK_FILE_NAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        // A live server holds LOCK_EX; LOCK_SH | LOCK_NB fails with EWOULDBLOCK/EAGAIN only then.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            return None;
+        }
+        let raw = std::io::Error::last_os_error().raw_os_error();
+        if raw != Some(libc::EWOULDBLOCK) && raw != Some(libc::EAGAIN) {
+            return None;
+        }
+        let mut raw = String::new();
+        file.take(MAX_LOCK_READ_BYTES).read_to_string(&mut raw).ok()?;
+        serde_json::from_str::<ServerLockInfo>(&raw).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new().read(true).open(&path).ok()?;
+        let mut raw = String::new();
+        file.take(MAX_LOCK_READ_BYTES).read_to_string(&mut raw).ok()?;
+        serde_json::from_str::<ServerLockInfo>(&raw).ok()
+    }
+}
+
 #[cfg(not(unix))]
 impl Drop for ServerLock {
     fn drop(&mut self) {
