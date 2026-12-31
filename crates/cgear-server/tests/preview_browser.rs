@@ -479,6 +479,55 @@ async fn missing_binary_degrades_gracefully_and_enforces_http_scope() {
     assert_eq!(ro_close, 403);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn premature_browser_exit_fails_fast_with_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_dir = TempDir::new("cgear-preview-early-exit");
+    let script_path = script_dir.path().join("fake-chromium.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\necho 'fake chromium boot failure' >&2\nexit 42\n",
+    )
+    .expect("write fake chromium script");
+    let mut perms = std::fs::metadata(&script_path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod script");
+
+    let harness = setup_harness(|server_port| PreviewBrowserConfig {
+        browser_bin: Some(script_path.clone()),
+        idle_timeout: Duration::from_secs(60),
+        server_port,
+        allowed_origins: Vec::new(),
+        disable_sandbox: false,
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let (is_err, open_val) = mcp_call(
+        &harness,
+        "preview_open",
+        json!({ "url": "http://127.0.0.1:4173/" }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert!(is_err, "preview_open should fail when browser exits early");
+    assert_eq!(open_val["error"]["code"], json!("browser_unavailable"));
+    let msg = open_val["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("exited early"), "unexpected error message: {msg}");
+    assert!(
+        msg.contains("fake chromium boot failure"),
+        "expected stderr detail in error message: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "premature exit should fail fast rather than waiting for launch timeout, took {elapsed:?}"
+    );
+    assert!(harness.state.preview_browser.active_pid().is_none());
+}
+
 #[tokio::test]
 async fn preview_browser_lazy_launch_e2e_and_idle_reap() {
     let Ok(discovered) = discover_browser_binary(None) else {

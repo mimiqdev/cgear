@@ -7,7 +7,7 @@ mod cdp;
 pub mod url_guard;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -37,7 +37,8 @@ pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 pub const MAX_VIEWPORT_DIM: u32 = 4096;
 pub const MIN_VIEWPORT_DIM: u32 = 200;
 const SNAPSHOT_TEXT_MAX_BYTES: usize = 20_000;
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
+pub const DEFAULT_LAUNCH_TIMEOUT_SECS: u64 = 30;
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(DEFAULT_LAUNCH_TIMEOUT_SECS);
 const CDP_TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(12);
 const SANDBOX_ERROR_SIGNATURES: &[&str] = &[
@@ -1694,16 +1695,11 @@ async fn eval_json(
         .unwrap_or(Value::Null))
 }
 
-async fn launch_chromium(
+fn build_chromium_command(
     browser: &DiscoveredBrowser,
+    user_data_dir: &Path,
     disable_sandbox: bool,
-) -> Result<BrowserProcess, LaunchFailure> {
-    let user_data_dir = std::env::temp_dir().join(format!("cgear-preview-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&user_data_dir).map_err(|err| LaunchFailure {
-        message: format!("Failed to create preview profile directory: {err}"),
-        sandbox_failure: false,
-    })?;
-
+) -> Command {
     let mut cmd = Command::new(&browser.path);
     if browser.is_headless_shell {
         cmd.arg("--headless");
@@ -1726,12 +1722,79 @@ async fn launch_chromium(
     if disable_sandbox {
         cmd.arg("--no-sandbox");
     }
-    cmd.stdin(Stdio::null())
+    // Strip inherited D-Bus addresses so headless Chromium never blocks on an invalid
+    // or stale bus socket inherited from the parent environment.
+    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    cmd
+}
+
+enum DevToolsWaitError {
+    ExitedEarly(Option<std::process::ExitStatus>),
+    StderrClosed,
+    TimedOut,
+}
+
+async fn wait_for_devtools_ws(
+    child: &mut Child,
+    ws_rx: oneshot::Receiver<String>,
+    stderr_task: &mut JoinHandle<()>,
+    timeout: Duration,
+) -> Result<String, DevToolsWaitError> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(ws_rx);
+    tokio::select! {
+        biased;
+        res = &mut ws_rx => {
+            match res {
+                Ok(url) => Ok(url),
+                Err(_) => {
+                    let status = tokio::time::timeout(Duration::from_millis(200), child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    match status {
+                        Some(s) => Err(DevToolsWaitError::ExitedEarly(Some(s))),
+                        None => Err(DevToolsWaitError::StderrClosed),
+                    }
+                }
+            }
+        }
+        wait_res = child.wait() => {
+            // Brief window so stderr_task drains final lines (e.g. sandbox signatures).
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut *stderr_task).await;
+            Err(DevToolsWaitError::ExitedEarly(wait_res.ok()))
+        }
+        () = &mut deadline => Err(DevToolsWaitError::TimedOut),
+    }
+}
+
+async fn launch_chromium(
+    browser: &DiscoveredBrowser,
+    disable_sandbox: bool,
+) -> Result<BrowserProcess, LaunchFailure> {
+    launch_chromium_with_timeout(browser, disable_sandbox, LAUNCH_TIMEOUT).await
+}
+
+async fn launch_chromium_with_timeout(
+    browser: &DiscoveredBrowser,
+    disable_sandbox: bool,
+    launch_timeout: Duration,
+) -> Result<BrowserProcess, LaunchFailure> {
+    let user_data_dir = std::env::temp_dir().join(format!("cgear-preview-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&user_data_dir).map_err(|err| LaunchFailure {
+        message: format!("Failed to create preview profile directory: {err}"),
+        sandbox_failure: false,
+    })?;
+
+    let mut cmd = build_chromium_command(browser, &user_data_dir, disable_sandbox);
 
     let mut child = cmd.spawn().map_err(|err| {
         let _ = std::fs::remove_dir_all(&user_data_dir);
@@ -1758,7 +1821,7 @@ async fn launch_chromium(
     let stderr_tail_bg = Arc::clone(&stderr_tail);
     let saw_sandbox_error = Arc::new(AtomicBool::new(false));
     let saw_sandbox_error_bg = Arc::clone(&saw_sandbox_error);
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut ws_tx = Some(ws_tx);
         while let Ok(Some(line)) = lines.next_line().await {
@@ -1779,11 +1842,16 @@ async fn launch_chromium(
         }
     });
 
-    let ws_url = match tokio::time::timeout(LAUNCH_TIMEOUT, ws_rx).await {
-        Ok(Ok(url)) => url,
-        Ok(Err(_)) | Err(_) => {
+    let ws_url = match wait_for_devtools_ws(&mut child, ws_rx, &mut stderr_task, launch_timeout).await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            let needs_cleanup =
+                !matches!(err, DevToolsWaitError::ExitedEarly(_)) || !stderr_task.is_finished();
             stderr_task.abort();
-            terminate_child_and_group(&mut child, pid).await;
+            if needs_cleanup {
+                terminate_child_and_group(&mut child, pid).await;
+            }
             let _ = std::fs::remove_dir_all(&user_data_dir);
             let tail = stderr_tail
                 .lock()
@@ -1791,11 +1859,27 @@ async fn launch_chromium(
                 .unwrap_or_default();
             let sandbox_failure =
                 saw_sandbox_error.load(Ordering::Relaxed) || line_indicates_sandbox_failure(&tail);
+            let detail = match err {
+                DevToolsWaitError::ExitedEarly(Some(status)) => {
+                    format!("exited early ({status}) before exposing DevTools WebSocket.")
+                }
+                DevToolsWaitError::ExitedEarly(None) => {
+                    "exited early before exposing DevTools WebSocket.".to_owned()
+                }
+                DevToolsWaitError::StderrClosed => {
+                    "closed stderr before exposing DevTools WebSocket.".to_owned()
+                }
+                DevToolsWaitError::TimedOut => {
+                    format!(
+                        "failed to expose DevTools WebSocket within {}s.",
+                        launch_timeout.as_secs()
+                    )
+                }
+            };
             return Err(LaunchFailure {
                 message: format!(
-                    "Chromium `{}` failed to expose DevTools WebSocket within {}s.{}",
+                    "Chromium `{}` {detail}{}",
                     browser.path.display(),
-                    LAUNCH_TIMEOUT.as_secs(),
                     if tail.is_empty() {
                         String::new()
                     } else {
@@ -2068,5 +2152,148 @@ mod tests {
         bytes.extend_from_slice(&800u32.to_be_bytes());
         assert_eq!(parse_png_dimensions(&bytes), Some((1280, 800)));
         assert_eq!(parse_png_dimensions(b"not a png"), None);
+    }
+
+    #[test]
+    fn build_chromium_command_strips_dbus_env_and_sets_stability_flags() {
+        let browser = DiscoveredBrowser {
+            path: PathBuf::from("/usr/bin/chromium"),
+            is_headless_shell: false,
+        };
+        let profile = PathBuf::from("/tmp/cgear-test-profile");
+        let cmd = build_chromium_command(&browser, &profile, false);
+        let std_cmd = cmd.as_std();
+
+        let envs: HashMap<_, _> = std_cmd.get_envs().collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("DBUS_SESSION_BUS_ADDRESS")), Some(&None));
+        assert_eq!(envs.get(std::ffi::OsStr::new("DBUS_SYSTEM_BUS_ADDRESS")), Some(&None));
+
+        let args: Vec<_> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in [
+            "--headless=new",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--disable-dev-shm-usage",
+            "--user-data-dir=/tmp/cgear-test-profile",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "missing flag {flag} in {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--no-sandbox"));
+
+        let shell_browser = DiscoveredBrowser {
+            path: PathBuf::from("/usr/bin/chrome-headless-shell"),
+            is_headless_shell: true,
+        };
+        let shell_cmd = build_chromium_command(&shell_browser, &profile, true);
+        let shell_args: Vec<_> = shell_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(shell_args.iter().any(|a| a == "--headless"));
+        assert!(shell_args.iter().any(|a| a == "--no-sandbox"));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_browser_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cgear-preview-unit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_chromium_fails_fast_on_early_exit_with_stderr() {
+        let (dir, script) = write_fake_browser_script(
+            "early-exit.sh",
+            "echo 'fatal startup boom' >&2\nexit 17",
+        );
+        let browser = DiscoveredBrowser {
+            path: script,
+            is_headless_shell: false,
+        };
+        let started = Instant::now();
+        let res = launch_chromium_with_timeout(&browser, false, Duration::from_secs(20)).await;
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = match res {
+            Ok(_) => panic!("expected early exit error"),
+            Err(e) => e,
+        };
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "early exit should fail fast, took {elapsed:?}"
+        );
+        assert!(err.message.contains("exited early"), "unexpected: {}", err.message);
+        assert!(
+            err.message.contains("fatal startup boom"),
+            "missing stderr in: {}",
+            err.message
+        );
+        assert!(!err.sandbox_failure);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_chromium_fails_fast_even_if_grandchild_holds_stderr() {
+        let (dir, script) = write_fake_browser_script(
+            "early-exit-grandchild.sh",
+            "(sleep 15) >/dev/null 2>&1 &\n(sleep 15) &\necho 'parent dying now' >&2\nexit 9",
+        );
+        let browser = DiscoveredBrowser {
+            path: script,
+            is_headless_shell: false,
+        };
+        let started = Instant::now();
+        let res = launch_chromium_with_timeout(&browser, false, Duration::from_secs(20)).await;
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = match res {
+            Ok(_) => panic!("expected early exit error"),
+            Err(e) => e,
+        };
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "early exit with lingering grandchild should fail fast, took {elapsed:?}"
+        );
+        assert!(err.message.contains("exited early"), "unexpected: {}", err.message);
+        assert!(
+            err.message.contains("parent dying now"),
+            "missing stderr in: {}",
+            err.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_chromium_preserves_sandbox_failure_on_early_exit() {
+        let (dir, script) = write_fake_browser_script(
+            "sandbox-fail.sh",
+            "echo 'No usable sandbox!' >&2\nexit 1",
+        );
+        let browser = DiscoveredBrowser {
+            path: script,
+            is_headless_shell: false,
+        };
+        let res = launch_chromium_with_timeout(&browser, false, Duration::from_secs(20)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = match res {
+            Ok(_) => panic!("expected sandbox failure"),
+            Err(e) => e,
+        };
+        assert!(err.sandbox_failure, "expected sandbox_failure=true: {}", err.message);
+        assert!(err.message.contains("exited early"), "unexpected: {}", err.message);
     }
 }
