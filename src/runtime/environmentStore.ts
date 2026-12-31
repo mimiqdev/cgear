@@ -239,6 +239,8 @@ export class EnvironmentStore {
   readonly pendingAttention: Signal<PendingAttentionItem[]> = signal<PendingAttentionItem[]>([]);
   readonly threads: Signal<ThreadShell[]> = signal<ThreadShell[]>([]);
   readonly shellSeq: Signal<number> = signal<number>(0);
+  /** Bumps only when a running thread's authoritative start timestamp changes. */
+  readonly runningStartedAtRevision: Signal<number> = signal<number>(0);
 
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly activeThreadDetail: Accessor<ThreadDetail | null>;
@@ -276,6 +278,10 @@ export class EnvironmentStore {
   private hasShellSnapshot = false;
   private readonly threadSnapshotIds = new Set<ThreadId>();
   private readonly synchronizedThreads = new Set<ThreadId>();
+  private readonly observedRunningStartedAt = new Map<
+    ThreadId,
+    { runKey: string; startedAtMs: number }
+  >();
   private readonly optimisticUserItems = new Map<ThreadId, Map<RunId, TurnItem>>();
   private readonly peerThreadSnapshotKeys = new Set<string>();
   private readonly revokedPeerLinkIds = new Set<PeerLinkId>();
@@ -380,6 +386,14 @@ export class EnvironmentStore {
         ? [...msg.pendingAttention]
         : [];
       const visibleProjects = [...msg.projects];
+      for (const thread of nextThreads) {
+        this.syncObservedRunningState(thread);
+      }
+      for (const threadId of [...this.observedRunningStartedAt.keys()]) {
+        if (!present.has(threadId)) {
+          this.observedRunningStartedAt.delete(threadId);
+        }
+      }
       batch(() => {
         this.projects.set(visibleProjects);
         this.topics.set(incomingTopics);
@@ -522,6 +536,7 @@ export class EnvironmentStore {
         if (reconciled !== undefined) {
           this.reconciledThreadShells.delete(msg.thread.id);
         }
+        this.syncObservedRunningState(msg.thread);
         batch(() => {
           this.threads.update((threads) =>
             upsertById(threads, msg.thread, (thread) => thread.id),
@@ -626,6 +641,7 @@ export class EnvironmentStore {
     this.threadSeqMap.delete(threadId);
     this.threadSnapshotIds.delete(threadId);
     this.synchronizedThreads.delete(threadId);
+    this.observedRunningStartedAt.delete(threadId);
     if (this.activeThreadId() === threadId) {
       this.activeThreadId.set(null);
       this.detailsRevision.update((revision) => revision + 1);
@@ -647,6 +663,9 @@ export class EnvironmentStore {
     if (applyToList) {
       this.reconciledThreadShells.set(updated.id, updated);
     }
+    if (applyToList) {
+      this.syncObservedRunningState(updated);
+    }
     batch(() => {
       if (applyToList) {
         this.threads.update((threads) => {
@@ -661,7 +680,78 @@ export class EnvironmentStore {
         this.updateCachedThreadShell(updated);
       }
     });
-    if (applyToList) this.noteActiveThreadShell(updated);
+    if (applyToList) {
+      this.noteActiveThreadShell(updated);
+    }
+  }
+
+  private resolveDetailActiveRunStartedAtMs(detail: ThreadDetail): number | null {
+    const runId = detail.thread.activeRunId;
+    if (runId === null) return null;
+    const activeRun = detail.runs.find((run) => run.id === runId);
+    if (activeRun === undefined || activeRun.startedAt === null) return null;
+    const parsed = Date.parse(activeRun.startedAt);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  private syncObservedRunningState(thread: ThreadShell, nowMs = Date.now()): void {
+    if (thread.status !== "running") {
+      this.observedRunningStartedAt.delete(thread.id);
+      return;
+    }
+    const runKey = thread.activeRunId ?? "";
+    const detail = this.threadDetails.get(thread.id);
+    const detailStartedAtMs =
+      detail !== undefined ? this.resolveDetailActiveRunStartedAtMs(detail) : null;
+    if (detailStartedAtMs !== null) {
+      const prev = this.observedRunningStartedAt.get(thread.id);
+      if (prev === undefined || prev.runKey !== runKey || prev.startedAtMs !== detailStartedAtMs) {
+        this.observedRunningStartedAt.set(thread.id, { runKey, startedAtMs: detailStartedAtMs });
+      }
+      return;
+    }
+    const prev = this.observedRunningStartedAt.get(thread.id);
+    if (prev === undefined || prev.runKey !== runKey) {
+      this.observedRunningStartedAt.set(thread.id, { runKey, startedAtMs: nowMs });
+    }
+  }
+
+  private syncObservedRunningFromDetail(detail: ThreadDetail): void {
+    if (detail.thread.status !== "running") return;
+    const startedAtMs = this.resolveDetailActiveRunStartedAtMs(detail);
+    if (startedAtMs === null) return;
+    const runKey = detail.thread.activeRunId ?? "";
+    const prev = this.observedRunningStartedAt.get(detail.thread.id);
+    if (prev === undefined || prev.runKey !== runKey || prev.startedAtMs !== startedAtMs) {
+      this.observedRunningStartedAt.set(detail.thread.id, { runKey, startedAtMs });
+      this.runningStartedAtRevision.update((rev) => rev + 1);
+    }
+  }
+
+  /**
+   * Returns the best known start timestamp (epoch ms) for a running thread:
+   * prefers the cached active run's server `startedAt`, otherwise falls back to
+   * the monotonic client-observed start time for this run, or `null` if unknown.
+   */
+  getThreadRunningStartedAtMs(thread: ThreadShell): number | null {
+    if (thread.status !== "running") return null;
+    const runKey = thread.activeRunId ?? "";
+    const detail = this.threadDetails.get(thread.id);
+    if (
+      detail !== undefined &&
+      detail.thread.status === "running" &&
+      detail.thread.activeRunId === thread.activeRunId
+    ) {
+      const detailStartedAtMs = this.resolveDetailActiveRunStartedAtMs(detail);
+      if (detailStartedAtMs !== null) {
+        return detailStartedAtMs;
+      }
+    }
+    const observed = this.observedRunningStartedAt.get(thread.id);
+    if (observed !== undefined && observed.runKey === runKey) {
+      return observed.startedAtMs;
+    }
+    return null;
   }
 
   private updateCachedThreadShell(thread: ThreadShell): void {
@@ -739,6 +829,9 @@ export class EnvironmentStore {
     }
     if (msg.type === "synchronized") {
       this.synchronizedThreads.add(threadId);
+    }
+    if (msg.type === "snapshot" || msg.type === "runUpdated" || msg.type === "threadUpdated") {
+      this.syncObservedRunningFromDetail(result.detail);
     }
     this.detailsRevision.update((revision) => revision + 1);
   }

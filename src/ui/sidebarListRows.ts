@@ -8,7 +8,7 @@ import type {
   TopicId,
   TopicShell,
 } from "../contracts";
-import type { ConnectionState } from "../runtime";
+import { isThreadUnreadEffective, type ConnectionState } from "../runtime";
 import { buildSameTitleProjectMap } from "./AddProjectDialog";
 import {
   compareDescTimestamps,
@@ -48,6 +48,9 @@ export interface TopicLeadMeta {
   readonly attentionCount: number;
   readonly actionableAttentionCount?: number;
   readonly isRunning: boolean;
+  readonly runningCount: number;
+  readonly runningStartedAtMs: number | null;
+  readonly hasUnread: boolean;
   readonly isWaitingApproval: boolean;
   readonly activeActivity: ThreadActivityKind | null;
   readonly isStale: boolean;
@@ -68,14 +71,17 @@ export function resolveTopicLeadStatus(
   meta: Pick<
     TopicLeadMeta,
     "isRunning" | "isWaitingApproval" | "attentionCount" | "actionableAttentionCount" | "topic"
-  >,
+  > & { readonly runningCount?: number },
 ): TopicLeadStatusPresentation {
   if (meta.isRunning) {
+    const runningCount = meta.runningCount ?? 1;
+    const runningLabel =
+      runningCount > 1 ? `Running (${runningCount} active)` : "Running";
     return {
       kind: "running",
       label: "Running",
-      tooltip: "Running",
-      accessibilityLabel: "Status: Running",
+      tooltip: runningLabel,
+      accessibilityLabel: `Status: ${runningLabel}`,
       dotClass: "bg-emerald-500",
       textClass: "text-emerald-600 dark:text-emerald-400",
     };
@@ -473,6 +479,7 @@ export interface BuildTopicTreeRowsInput {
   readonly attentionThreadIds?: ReadonlySet<ThreadId>;
   readonly selectedThreadId?: ThreadId | null;
   readonly envIndex?: SidebarEnvironmentThreadIndex;
+  readonly getRunningStartedAtMs?: (thread: ThreadShell) => number | null;
 }
 
 interface DecoratedTopicChild {
@@ -505,6 +512,7 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
     attentionThreadIds,
     selectedThreadId,
     envIndex,
+    getRunningStartedAtMs,
   } = input;
   const {
     environmentId,
@@ -539,16 +547,41 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
           return list;
         })();
 
-  // Compute aggregated running/waiting/activity state across all non-archived members.
+  // Compute aggregated running/waiting/activity/elapsed/unread state across all non-archived members.
+  const isMemberUnread = (thread: ThreadShell): boolean =>
+    isThreadUnreadEffective(
+      thread,
+      selectedThreadId != null && thread.id === selectedThreadId,
+    );
+  const readRunningStartMs = (thread: ThreadShell): number | null => {
+    const raw = getRunningStartedAtMs?.(thread) ?? null;
+    return raw !== null && Number.isFinite(raw) ? raw : null;
+  };
+
   let isRunning = leadThread.archivedAt === null && leadThread.status === "running";
   let isWaitingApproval =
     !isRunning && leadThread.archivedAt === null && leadThread.status === "waiting_approval";
   let activeActivity: ThreadActivityKind | null = isRunning
     ? (leadThread.activeActivity ?? null)
     : null;
+  let runningCount = isRunning ? 1 : 0;
+  let runningStartedAtMs: number | null = isRunning ? readRunningStartMs(leadThread) : null;
+  let hasUnread = leadThread.archivedAt === null && isMemberUnread(leadThread);
+
   for (const member of memberThreads) {
     if (member.id === leadThread.id || member.archivedAt !== null) continue;
+    if (!hasUnread && isMemberUnread(member)) {
+      hasUnread = true;
+    }
     if (member.status === "running") {
+      runningCount += 1;
+      const memberStartMs = readRunningStartMs(member);
+      if (memberStartMs !== null) {
+        runningStartedAtMs =
+          runningStartedAtMs === null
+            ? memberStartMs
+            : Math.min(runningStartedAtMs, memberStartMs);
+      }
       if (!isRunning) {
         isRunning = true;
         isWaitingApproval = false;
@@ -567,6 +600,9 @@ export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRow
     attentionCount,
     ...(actionableAttentionCount !== undefined ? { actionableAttentionCount } : {}),
     isRunning,
+    runningCount,
+    runningStartedAtMs,
+    hasUnread,
     isWaitingApproval,
     activeActivity,
     isStale: connectionState !== "connected",

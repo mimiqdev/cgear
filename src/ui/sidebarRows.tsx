@@ -49,7 +49,7 @@ import {
   resolveThreadGroupIcon,
   type ThreadGroupDialogRequest,
 } from "./ThreadGroupDialog";
-import { SOFT_DANGER_BADGE_CLASS, UiErrorBanner, UiTooltip } from "./primitives";
+import { SOFT_WARNING_BADGE_CLASS, UiErrorBanner, UiTooltip } from "./primitives";
 import {
   isPinnedThread,
   safeDomToken,
@@ -60,6 +60,7 @@ import { cgearChamferStyle } from "./cgearTheme";
 import { TopicStatusIndicator } from "./sidebarChrome";
 import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
 import { resolveTopicLeadStatus, type SidebarListRow, type TopicLeadMeta } from "./sidebarListRows";
+import { resolveTopicNeedsYouBadge, shouldShowTopicUnreadDot } from "./sidebarTopicRuntime";
 import type {
   PressModifiersLike,
   SidebarVisibleThreadEntry,
@@ -697,6 +698,7 @@ interface ThreadRowProps {
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: Accessor<number>;
   topicLead?: Accessor<TopicLeadMeta | undefined>;
+  topicElapsedNowMs?: Accessor<number>;
   collapsed?: Accessor<boolean>;
   onToggleCollapse?: () => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
@@ -1309,12 +1311,29 @@ export function ThreadRow(props: ThreadRowProps) {
                   <If when={topicLead()}>
                     {(meta) => (
                       <>
-                        <If when={meta().attentionCount > 0}>
-                          <Badge
-                            variant="outline"
-                            class={SOFT_DANGER_BADGE_CLASS}
-                            label={`${meta().attentionCount}`}
-                          />
+                        <If when={resolveTopicNeedsYouBadge(meta())}>
+                          {(needsYou) => (
+                            <UiTooltip
+                              text={needsYou().tooltip}
+                              side="top"
+                              trigger={
+                                <View
+                                  testID={`topic-needs-you-${meta().topic.id}`}
+                                  accessible={true}
+                                  accessibilityLabel={needsYou().accessibilityLabel}
+                                  class={`shrink-0 h-4 flex-row items-center gap-0.5 px-1 ${SOFT_WARNING_BADGE_CLASS}`}
+                                >
+                                  <UiIcon
+                                    name="bell"
+                                    class="size-2.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                                  />
+                                  <Text class="shrink-0 text-[10px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+                                    {needsYou().label}
+                                  </Text>
+                                </View>
+                              }
+                            />
+                          )}
                         </If>
                         <If when={meta().isStale}>
                           <Badge variant="outline" label="Stale" />
@@ -1486,7 +1505,21 @@ export function ThreadRow(props: ThreadRowProps) {
             >
               <If when={topicLead()}>
                 {(meta) => (
-                  <TopicStatusIndicator meta={meta} themeStyle={props.registry.themeStyle()} />
+                  <View class="shrink-0 flex-row items-center gap-1.5">
+                    <If when={shouldShowTopicUnreadDot(meta())}>
+                      <View
+                        testID={`topic-unread-${meta().topic.id}`}
+                        accessible={true}
+                        accessibilityLabel="Unread activity"
+                        class="size-1.5 shrink-0 rounded-full bg-sky-500"
+                      />
+                    </If>
+                    <TopicStatusIndicator
+                      meta={meta}
+                      themeStyle={props.registry.themeStyle()}
+                      elapsedNowMs={props.topicElapsedNowMs}
+                    />
+                  </View>
                 )}
               </If>
               <If when={!isTopicLead()}>

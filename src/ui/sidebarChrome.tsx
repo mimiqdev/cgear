@@ -1,11 +1,12 @@
 import type { Accessor, JSX } from "nsh";
-import { cleanup, computed, createMotion, effect, reduceMotion, Text, View } from "nsh";
+import { cleanup, computed, createMotion, effect, Image, reduceMotion, Text, View } from "nsh";
 
 import type { ThemeStyle } from "../runtime";
 import { statusMarkStyle } from "./cgearTheme";
-import { ICON_MOTION_SPECS } from "./iconMotion";
 import { UiTooltip } from "./primitives";
 import { resolveTopicLeadStatus, type TopicLeadMeta } from "./sidebarListRows";
+import { formatTopicElapsed } from "./sidebarTopicRuntime";
+import { ACTIVITY_RING_SVG, RING_SPIN_SPEC } from "./ThreadActivityIndicator";
 
 export interface SidebarSectionHeaderProps {
   testID: string;
@@ -44,33 +45,72 @@ export function SidebarSectionHeader(props: SidebarSectionHeaderProps) {
   );
 }
 
+interface TopicElapsedTextProps {
+  topicId: Accessor<string>;
+  startedAtMs: Accessor<number | null>;
+  elapsedNowMs: Accessor<number>;
+  textClass: Accessor<string>;
+}
+
+/** Isolated text leaf so 1s elapsed ticks never recompute the row or sidebar tree. */
+function TopicElapsedText(props: TopicElapsedTextProps) {
+  const elapsed = computed(() =>
+    formatTopicElapsed(props.startedAtMs(), props.elapsedNowMs()),
+  );
+  return (
+    <If
+      when={elapsed()}
+      else={
+        <Text class={`shrink-0 text-[11px] font-medium ${props.textClass()}`}>
+          Running
+        </Text>
+      }
+    >
+      {(text) => (
+        <Text
+          testID={`topic-elapsed-${props.topicId()}`}
+          class={`shrink-0 text-[11px] font-medium tabular-nums ${props.textClass()}`}
+        >
+          {text()}
+        </Text>
+      )}
+    </If>
+  );
+}
+
 export interface TopicStatusIndicatorProps {
   meta: Accessor<TopicLeadMeta>;
   /** Draws the dot as a hexagon under the C-Gear theme. */
   themeStyle?: ThemeStyle;
+  /** Shared 1s clock signal read only by the elapsed-time text leaf. */
+  elapsedNowMs?: Accessor<number>;
   testID?: string;
 }
 
 /**
- * Semantic live status indicator for Topic Lead rows (`Running` / `Waiting` / `Paused` / `Idle`),
- * replacing ephemeral chat timestamps. Pulses only while running and respects `reduceMotion()`.
+ * Semantic live status indicator for Topic Lead rows (`Running` + elapsed / `Waiting` / `Paused` / `Idle`),
+ * replacing ephemeral chat timestamps. Spins only while running and respects `reduceMotion()`.
  */
 export function TopicStatusIndicator(props: TopicStatusIndicatorProps) {
   const status = computed(() => resolveTopicLeadStatus(props.meta()));
-  const dotMotion = createMotion();
+  const isRunning = computed(() => status().kind === "running");
+  const topicId = computed(() => props.meta().topic.id);
+  const startedAtMs = computed(() => props.meta().runningStartedAtMs);
+  const textClass = computed(() => status().textClass);
+  const elapsedNowMs = () => props.elapsedNowMs?.() ?? Date.now();
+  const ringMotion = createMotion();
 
   effect(() => {
-    const running = status().kind === "running";
-    if (!running || reduceMotion()) {
-      dotMotion.stop();
-      dotMotion.opacity.set(1);
+    if (!isRunning() || reduceMotion()) {
+      ringMotion.stop();
+      ringMotion.rotate.set(0);
       return;
     }
-    void dotMotion.play(ICON_MOTION_SPECS.pulse);
+    void ringMotion.play(RING_SPIN_SPEC);
   });
 
   cleanup(() => {
-    dotMotion.stop();
+    ringMotion.stop();
   });
 
   return (
@@ -79,20 +119,44 @@ export function TopicStatusIndicator(props: TopicStatusIndicatorProps) {
       side="top"
       trigger={
         <View
-          testID={props.testID ?? `topic-status-${props.meta().topic.id}`}
+          testID={props.testID ?? `topic-status-${topicId()}`}
           accessible={true}
           role="status"
           accessibilityLabel={status().accessibilityLabel}
           class="shrink-0 flex-row items-center gap-1"
         >
-          <View
-            importantForAccessibility="no"
-            class={`size-1.5 shrink-0 rounded-full ${status().dotClass}`}
-            style={[dotMotion.style, statusMarkStyle(props.themeStyle ?? "clean", 8)]}
-          />
-          <Text class={`shrink-0 text-[11px] font-medium ${status().textClass}`}>
-            {status().label}
-          </Text>
+          <If
+            when={isRunning()}
+            else={
+              <View
+                importantForAccessibility="no"
+                class={`size-1.5 shrink-0 rounded-full ${status().dotClass}`}
+                style={statusMarkStyle(props.themeStyle ?? "clean", 8)}
+              />
+            }
+          >
+            <Image
+              src={ACTIVITY_RING_SVG}
+              importantForAccessibility="no"
+              class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+              style={ringMotion.style}
+            />
+          </If>
+          <If
+            when={isRunning()}
+            else={
+              <Text class={`shrink-0 text-[11px] font-medium ${textClass()}`}>
+                {status().label}
+              </Text>
+            }
+          >
+            <TopicElapsedText
+              topicId={topicId}
+              startedAtMs={startedAtMs}
+              elapsedNowMs={elapsedNowMs}
+              textClass={textClass}
+            />
+          </If>
         </View>
       }
     />

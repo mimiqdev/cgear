@@ -71,6 +71,10 @@ export const GHOST_TOOLBAR_BUTTON_CLASS =
 export const SOFT_DANGER_BADGE_CLASS =
   "rounded-md border border-red-500/25 bg-red-500/12 text-red-700 dark:border-red-400/25 dark:bg-red-500/15 dark:text-red-300 font-medium tabular-nums";
 
+/** Shared soft-tinted warning/Needs-You badge classes (amber attention pill). */
+export const SOFT_WARNING_BADGE_CLASS =
+  "rounded-md border border-amber-500/30 bg-amber-500/15 text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/18 dark:text-amber-300 font-semibold tabular-nums";
+
 export type ButtonVariant = "primary" | "success" | "secondary" | "ghost" | "danger";
 export type ChamferedButtonVariant = "primary" | "success" | "danger" | "secondary";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";

@@ -225,10 +225,11 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.waitFor("id:sidebar-threads-rule");
       await app.waitFor("id:thread-thread-normal-1");
 
-      // Topic Lead rows show semantic live status (Running / Idle) instead of timestamps.
+      // Topic Lead rows show semantic live status (elapsed runtime / Idle) instead of relative timestamps.
       await app.waitFor("id:topic-status-topic-1");
+      await app.waitFor("id:topic-elapsed-topic-1");
       await app.waitFor("id:topic-status-topic-2");
-      expect(app.texts("id:topic-status-topic-1")).toContain("Running");
+      expect(app.texts("id:topic-elapsed-topic-1").some((t) => /^\d+s$/.test(t))).toBe(true);
       expect(app.texts("id:topic-status-topic-2")).toContain("Idle");
       const status1 = frameOf(app, "topic-status-topic-1");
       const status2 = frameOf(app, "topic-status-topic-2");
@@ -348,7 +349,8 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:topic-pause-toggle-topic-1");
       await app.waitFor("id:topic-status-topic-1");
-      expect(app.texts("id:topic-status-topic-1")).toContain("Running");
+      await app.waitFor("id:topic-elapsed-topic-1");
+      expect(app.texts("id:topic-elapsed-topic-1").some((t) => /^\d+s$/.test(t))).toBe(true);
       expect(app.texts("id:active-thread")).toContain("thread-normal-1");
       const runningResumeAtRest = frameOf(app, "topic-pause-toggle-topic-1");
 

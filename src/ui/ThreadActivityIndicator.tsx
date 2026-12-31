@@ -8,7 +8,7 @@ import {
   resolveThreadActivityPresentation,
 } from "./threadActivity";
 
-const ACTIVITY_RING_SVG =
+export const ACTIVITY_RING_SVG =
   "data:image/svg+xml," +
   encodeURIComponent(
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round'>" +
@@ -17,7 +17,7 @@ const ACTIVITY_RING_SVG =
     "</svg>",
   );
 
-const RING_SPIN_SPEC = {
+export const RING_SPIN_SPEC = {
   keyframes: { rotate: [0, 360] },
   duration: 1100,
   easing: "linear" as const,

@@ -138,6 +138,10 @@ import {
   type SidebarTopicsSectionInput,
 } from "./sidebarListRows";
 import {
+  createTopicElapsedTicker,
+  hasAnyRunningTopicWithElapsed,
+} from "./sidebarTopicRuntime";
+import {
   getVisibleUnifiedEntries,
   isSubagentChildThread,
   loadSettledShelfExpanded,
@@ -513,10 +517,13 @@ export function Sidebar(props: SidebarProps) {
         filterVisibleTopics(entry.store.topics(), showArchived),
       );
       const envThreads = entry.store.threads();
+      entry.store.runningStartedAtRevision();
       const envIndex = threadIndexes.get(entry.environmentId);
       const envName = entry.saved.displayName;
       const connectionState = entry.store.connectionState();
       const selectedThreadId = entry.environmentId === activeEnvId ? activeTid : null;
+      const getRunningStartedAtMs = (thread: ThreadShell) =>
+        entry.store.getThreadRunningStartedAtMs(thread);
       for (const topic of envTopics) {
         const attentionItems =
           attentionByTopicKey.get(pendingAttentionTopicKey(entry.environmentId, topic.id)) ?? [];
@@ -545,6 +552,7 @@ export function Sidebar(props: SidebarProps) {
           attentionThreadIds,
           selectedThreadId,
           envIndex,
+          getRunningStartedAtMs,
         });
         if (treeRows.length > 0) {
           visibleTopicCount += 1;
@@ -563,6 +571,21 @@ export function Sidebar(props: SidebarProps) {
       showHeader,
       showEmptyState: !searching && isAllOrArchived,
     };
+  });
+  const topicElapsedNowMs = signal(currentNowMs());
+  const hasRunningTopicWithElapsed = computed(() =>
+    hasAnyRunningTopicWithElapsed(topicsSection().rows),
+  );
+  const topicElapsedTicker = createTopicElapsedTicker({
+    onTick: (nowMs) => topicElapsedNowMs.set(nowMs),
+    immediate: "microtask",
+    now: currentNowMs,
+  });
+  effect(() => {
+    topicElapsedTicker.setActive(hasRunningTopicWithElapsed());
+  });
+  cleanup(() => {
+    topicElapsedTicker.dispose();
   });
   const topicLeadThreadKeys = computed<ReadonlySet<string>>(() => {
     const keys = new Set<string>();
@@ -3642,6 +3665,7 @@ export function Sidebar(props: SidebarProps) {
                     row={computed(() => tRow().row)}
                     runningSubagentCount={computed(() => tRow().runningSubagentCount)}
                     topicLead={computed(() => tRow().topicLead)}
+                    topicElapsedNowMs={topicElapsedNowMs}
                     collapsed={computed(() => collapsedThreadKeys().has(tKey()))}
                     onToggleCollapse={() => toggleThreadCollapsed(tKey())}
                     onOpenTopicOverview={props.onOpenTopicOverview}
