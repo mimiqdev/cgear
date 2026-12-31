@@ -339,13 +339,23 @@ pub(crate) async fn get_workspace_backends(
             .ok()
             .and_then(|s| s.layerfs_bin)
     };
-    let layerfs = tokio::task::spawn_blocking(move || {
+    let mut layerfs = tokio::task::spawn_blocking(move || {
         cgear_workspace::probe_layerfs_capability(layerfs_bin.as_deref())
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?;
+    if layerfs.available
+        && !state
+            .workspace_router
+            .has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+    {
+        layerfs.available = false;
+        layerfs.reason = Some("LayerFS backend is not registered on this server".to_owned());
+    }
     Ok(Json(cgear_contracts::WorkspaceBackendCapabilities {
-        git_worktree: true,
+        git_worktree: state
+            .workspace_router
+            .has_backend(cgear_contracts::WorkspaceBackendKind::GitWorktree),
         layerfs,
     }))
 }

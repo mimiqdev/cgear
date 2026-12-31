@@ -922,17 +922,17 @@ fn cleanup_archived_worktrees(
             continue;
         }
         let path_str = dir.to_string_lossy().into_owned();
-        let bytes = dir_size_bytes(&dir);
         if usage.has_layerfs {
             entries.push(StorageCleanupEntry {
                 category: "archived_worktree".to_owned(),
                 path: path_str,
-                bytes,
+                bytes: 0,
                 action: StorageCleanupAction::Skipped,
                 reason: "LayerFS workspaces are not removed by filesystem cleanup".to_owned(),
             });
             continue;
         }
+        let bytes = dir_size_bytes(&dir);
         if usage.has_active {
             entries.push(StorageCleanupEntry {
                 category: "archived_worktree".to_owned(),
@@ -1017,6 +1017,17 @@ fn cleanup_worktree_targets(
             continue;
         }
         let target_dir = dir.join("target");
+        let path_str = target_dir.to_string_lossy().into_owned();
+        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
+            entries.push(StorageCleanupEntry {
+                category: "worktree_target".to_owned(),
+                path: path_str,
+                bytes: 0,
+                action: StorageCleanupAction::Skipped,
+                reason: "Skipping target/ cleanup inside LayerFS workspace".to_owned(),
+            });
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&target_dir) else {
             continue;
         };
@@ -1024,17 +1035,6 @@ fn cleanup_worktree_targets(
             continue;
         }
         let bytes = dir_size_bytes(&target_dir);
-        let path_str = target_dir.to_string_lossy().into_owned();
-        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
-            entries.push(StorageCleanupEntry {
-                category: "worktree_target".to_owned(),
-                path: path_str,
-                bytes,
-                action: StorageCleanupAction::Skipped,
-                reason: "Skipping target/ cleanup inside LayerFS workspace".to_owned(),
-            });
-            continue;
-        }
         if usage_map.get(&dir).is_some_and(|u| u.has_active) {
             entries.push(StorageCleanupEntry {
                 category: "worktree_target".to_owned(),

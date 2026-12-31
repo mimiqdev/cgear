@@ -2079,9 +2079,13 @@ impl Orchestrator {
         // under the global command lock. Recheck the receipt and project afterwards.
         let pr_base = if let OrchestrationCommand::ThreadCreate {
             command_id, project_id: Some(project_id), thread_id, worktree_pull_request: Some(selection),
-            workspace_mode: Some(WorkspaceMode::Worktree), workspace_backend, worktree_base_ref: None,
+            workspace_mode, workspace_backend, worktree_base_ref: None,
             worktree_repositories, worktree_branch: None | Some(WorktreeBranch::New { .. }), ..
-        } = &command && worktree_repositories.is_empty() {
+        } = &command
+            && worktree_repositories.is_empty()
+            && effective_workspace_mode_for_backend(*workspace_mode, *workspace_backend)
+                == Some(WorkspaceMode::Worktree)
+        {
             if let Some(existing) = self.with_read_connection(|conn| {
                 if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
                     verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
@@ -2440,10 +2444,6 @@ impl Orchestrator {
         max_mode: RuntimeMode,
         caller_session_id: Option<&str>,
     ) -> std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)> {
-        let Some(backend) = self.workspace_backend() else {
-            return Ok(None);
-        };
-
         let explicit_backend = match command {
             OrchestrationCommand::ThreadCreate {
                 workspace_backend, ..
@@ -2456,6 +2456,45 @@ impl Orchestrator {
             } => *workspace_backend,
             _ => None,
         };
+        if explicit_backend == Some(WorkspaceBackendKind::Layerfs) {
+            match command {
+                OrchestrationCommand::ThreadCreate {
+                    thread_id,
+                    workspace_mode: Some(WorkspaceMode::Shared),
+                    ..
+                } => {
+                    return Err((
+                        thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                OrchestrationCommand::ThreadFork {
+                    new_thread_id,
+                    workspace_mode,
+                    side_chat,
+                    ..
+                } if *side_chat || *workspace_mode == Some(WorkspaceMode::Shared) => {
+                    return Err((
+                        new_thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                OrchestrationCommand::DelegatedTaskCreate {
+                    child_thread_id,
+                    isolation: Some(WorkspaceMode::Shared),
+                    ..
+                } => {
+                    return Err((
+                        child_thread_id.to_string(),
+                        "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let Some(backend) = self.workspace_backend() else {
+            return Ok(None);
+        };
         let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
 
         let target = match command {
@@ -2463,9 +2502,11 @@ impl Orchestrator {
                 command_id,
                 thread_id,
                 project_id: Some(project_id),
-                workspace_mode: Some(WorkspaceMode::Worktree),
+                workspace_mode,
                 ..
-            } => {
+            } if effective_workspace_mode_for_backend(*workspace_mode, explicit_backend)
+                == Some(WorkspaceMode::Worktree) =>
+            {
                 let Some(root) = self.with_read_connection(|conn| {
                     if ProjectionStore::get_command_receipt(conn, command_id)
                         .ok()
@@ -2496,10 +2537,12 @@ impl Orchestrator {
                 command_id,
                 source_thread_id,
                 new_thread_id,
-                workspace_mode: Some(WorkspaceMode::Worktree),
+                workspace_mode,
                 side_chat: false,
                 ..
-            } => {
+            } if effective_workspace_mode_for_backend(*workspace_mode, explicit_backend)
+                == Some(WorkspaceMode::Worktree) =>
+            {
                 let Some(root) = self.with_read_connection(|conn| {
                     if ProjectionStore::get_command_receipt(conn, command_id)
                         .ok()
@@ -2559,11 +2602,13 @@ impl Orchestrator {
                 parent_run_id,
                 child_thread_id,
                 client_request_id,
-                isolation: Some(WorkspaceMode::Worktree),
+                isolation,
                 target_project_id,
                 target_thread_id,
                 ..
-            } => {
+            } if effective_workspace_mode_for_backend(*isolation, explicit_backend)
+                == Some(WorkspaceMode::Worktree) =>
+            {
                 if target_thread_id.is_some() {
                     return Ok(None);
                 }
@@ -7201,6 +7246,41 @@ fn check_thread_not_archived(thread: &ThreadShell) -> Option<String> {
         .map(|_| format!("thread {} is archived", thread.id))
 }
 
+fn effective_workspace_mode_for_backend(
+    mode: Option<WorkspaceMode>,
+    explicit_backend: Option<WorkspaceBackendKind>,
+) -> Option<WorkspaceMode> {
+    match (mode, explicit_backend) {
+        (None, Some(WorkspaceBackendKind::Layerfs)) => Some(WorkspaceMode::Worktree),
+        (m, _) => m,
+    }
+}
+
+fn validate_layerfs_workspace_request(
+    workspace_backend: Option<WorkspaceBackendKind>,
+    workspace_mode: Option<WorkspaceMode>,
+    prepared_workspace: Option<&WorkspaceBinding>,
+) -> std::result::Result<(), String> {
+    if workspace_backend != Some(WorkspaceBackendKind::Layerfs) {
+        return Ok(());
+    }
+    if workspace_mode == Some(WorkspaceMode::Shared) {
+        return Err("layerfs workspace backend requires isolated workspace mode".to_owned());
+    }
+    match prepared_workspace {
+        Some(ws)
+            if ws.backend == WorkspaceBackendKind::Layerfs
+                && ws.mode == WorkspaceMode::Worktree =>
+        {
+            Ok(())
+        }
+        _ => Err(
+            "workspace_backend_unavailable: LayerFS backend is not registered or available on this host"
+                .to_owned(),
+        ),
+    }
+}
+
 fn timestamp_at_or_after(candidate: &IsoDateTime, baseline: &IsoDateTime) -> bool {
     match (
         chrono::DateTime::parse_from_rfc3339(candidate.as_str()),
@@ -8421,7 +8501,7 @@ fn build_command(
             worktree_pull_request,
             worktree_repositories,
             workspace_mode,
-            workspace_backend: _,
+            workspace_backend,
             link_origin,
             output_schema,
         } => {
@@ -8464,13 +8544,27 @@ fn build_command(
                 || worktree_branch.is_some()
                 || !worktree_repositories.is_empty();
             if project.is_none()
-                && (workspace_mode == Some(WorkspaceMode::Worktree) || has_worktree_options)
+                && (workspace_mode == Some(WorkspaceMode::Worktree)
+                    || workspace_backend == Some(WorkspaceBackendKind::Layerfs)
+                    || has_worktree_options)
             {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
                     error: "worktree / isolated workspace requires a project".to_owned(),
+                });
+            }
+            if let Err(error) = validate_layerfs_workspace_request(
+                workspace_backend,
+                workspace_mode,
+                prepared_workspace.as_ref(),
+            ) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error,
                 });
             }
             if has_worktree_options && prepared_workspace.is_none() {
@@ -8697,7 +8791,7 @@ fn build_command(
             up_to_run_id,
             title,
             workspace_mode,
-            workspace_backend: _,
+            workspace_backend,
             side_chat,
         } => {
             let Some(source) = ProjectionStore::get_thread_shell(tx, &source_thread_id)? else {
@@ -8740,6 +8834,26 @@ fn build_command(
                     aggregate_id: new_thread_id.to_string(),
                     command_type,
                     error: format!("thread {new_thread_id} already exists"),
+                });
+            }
+            if side_chat && workspace_backend == Some(WorkspaceBackendKind::Layerfs) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: source_thread_id.to_string(),
+                    command_type,
+                    error: "layerfs workspace backend requires isolated workspace mode".to_owned(),
+                });
+            }
+            if let Err(error) = validate_layerfs_workspace_request(
+                workspace_backend,
+                workspace_mode,
+                prepared_workspace.as_ref(),
+            ) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: source_thread_id.to_string(),
+                    command_type,
+                    error,
                 });
             }
 
@@ -12472,7 +12586,7 @@ fn build_command(
             interaction_mode,
             client_request_id,
             isolation,
-            workspace_backend: _,
+            workspace_backend,
             wake_policy,
             target_project_id,
             target_thread_id,
@@ -12709,6 +12823,18 @@ fn build_command(
                         aggregate_id: parent_thread_id.to_string(),
                         command_type,
                         error: err,
+                    });
+                }
+                if let Err(error) = validate_layerfs_workspace_request(
+                    workspace_backend,
+                    isolation,
+                    existing_child.workspace.as_ref(),
+                ) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error,
                     });
                 }
                 if context_policy == Some(ThreadContextPolicy::Blind)
@@ -12976,6 +13102,18 @@ fn build_command(
                     aggregate_id: parent_thread_id.to_string(),
                     command_type,
                     error: format!("target project {resolved_project_id} not found"),
+                });
+            }
+            if let Err(error) = validate_layerfs_workspace_request(
+                workspace_backend,
+                isolation,
+                prepared_workspace.as_ref(),
+            ) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error,
                 });
             }
             let workspace = prepared_workspace.or_else(|| match isolation {

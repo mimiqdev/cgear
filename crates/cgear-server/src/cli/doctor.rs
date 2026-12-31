@@ -905,9 +905,12 @@ fn check_layerfs_backend(
     let bin_override = settings
         .and_then(|s| s.layerfs_bin.as_deref())
         .filter(|v| !v.trim().is_empty());
+    let root_override = settings
+        .and_then(|s| s.layerfs_root.as_deref())
+        .filter(|v| !v.trim().is_empty());
     let default_is_layerfs = settings
         .is_some_and(|s| s.default_workspace_backend == WorkspaceBackendKind::Layerfs);
-    let configured = bin_override.is_some() || default_is_layerfs;
+    let configured = bin_override.is_some() || root_override.is_some() || default_is_layerfs;
     let cap = cgear_workspace::probe_layerfs_capability(bin_override);
 
     let details = serde_json::json!({
@@ -1127,4 +1130,23 @@ fn print_human_report(report: &DoctorReport) {
         "\nSummary: {} ok, {} warnings, {} failures (exit={})",
         report.summary.ok, report.summary.warnings, report.summary.failures, report.exit_code
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layerfs_root_alone_marks_backend_configured() {
+        let settings = ServerSettings {
+            layerfs_root: Some("/var/lib/layerfs".to_owned()),
+            ..ServerSettings::default()
+        };
+        let check = check_layerfs_backend(Some(&settings), 0);
+        let details = check.details.expect("layerfs details");
+        assert_eq!(details["configured"], true);
+        if details["available"] == false {
+            assert_eq!(check.status, CheckStatus::Warn);
+        }
+    }
 }

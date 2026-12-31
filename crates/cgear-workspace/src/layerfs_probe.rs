@@ -72,7 +72,7 @@ pub fn probe_layerfs_capability(bin_override: Option<&str>) -> LayerfsCapability
         };
     };
 
-    let Some(parsed) = parse_semver_tuple(&version_str) else {
+    let Some((parsed, is_prerelease)) = parse_semver_parts(&version_str) else {
         return LayerfsCapability {
             available: false,
             version: Some(version_str),
@@ -82,15 +82,20 @@ pub fn probe_layerfs_capability(bin_override: Option<&str>) -> LayerfsCapability
         };
     };
 
-    if parsed < MIN_LAYERFS_VERSION {
+    if !is_supported_layerfs_version(parsed, is_prerelease) {
         return LayerfsCapability {
             available: false,
             version: Some(version_str),
             mount_route,
             binary_path: Some(binary_path_str),
             reason: Some(format!(
-                "layerfs >= {}.{}.{} is required",
-                MIN_LAYERFS_VERSION.0, MIN_LAYERFS_VERSION.1, MIN_LAYERFS_VERSION.2
+                "layerfs >= {}.{}.{} is required (pre-releases at {}.{}.{} are not accepted)",
+                MIN_LAYERFS_VERSION.0,
+                MIN_LAYERFS_VERSION.1,
+                MIN_LAYERFS_VERSION.2,
+                MIN_LAYERFS_VERSION.0,
+                MIN_LAYERFS_VERSION.1,
+                MIN_LAYERFS_VERSION.2
             )),
         };
     }
@@ -124,19 +129,48 @@ pub fn platform_mount_route() -> Option<&'static str> {
     }
 }
 
-/// Extract the first `MAJOR.MINOR.PATCH` token from `layerfs --version` output.
+/// Extract the first `MAJOR.MINOR.PATCH[-PRERELEASE]` token from `layerfs --version` output.
 pub fn parse_layerfs_version(output: &str) -> Option<String> {
     for raw in output.split_whitespace() {
         let token = raw.trim_start_matches('v').trim_end_matches(|c: char| {
             c == ',' || c == ';' || c == ')' || c == ']'
         });
-        // Strip optional prerelease/build metadata for numeric comparison after verifying shape.
-        let core = token.split(['-', '+']).next().unwrap_or(token);
-        if parse_semver_tuple(core).is_some() {
-            return Some(core.to_owned());
+        let without_build = token.split('+').next().unwrap_or(token);
+        if let Some((core, pre)) = without_build.split_once('-') {
+            if parse_semver_tuple(core).is_some() && is_valid_prerelease(pre) {
+                return Some(format!("{core}-{pre}"));
+            }
+        } else if parse_semver_tuple(without_build).is_some() {
+            return Some(without_build.to_owned());
         }
     }
     None
+}
+
+fn parse_semver_parts(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    let without_build = raw.split('+').next().unwrap_or(raw);
+    if let Some((core, pre)) = without_build.split_once('-') {
+        if !is_valid_prerelease(pre) {
+            return None;
+        }
+        Some((parse_semver_tuple(core)?, true))
+    } else {
+        Some((parse_semver_tuple(without_build)?, false))
+    }
+}
+
+fn is_valid_prerelease(pre: &str) -> bool {
+    !pre.is_empty()
+        && pre.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_supported_layerfs_version(core: (u64, u64, u64), is_prerelease: bool) -> bool {
+    core > MIN_LAYERFS_VERSION || (core == MIN_LAYERFS_VERSION && !is_prerelease)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -248,10 +282,12 @@ fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, 
 
 fn truncate_for_reason(raw: &str) -> String {
     let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.len() <= 120 {
-        single
+    let mut chars = single.chars();
+    let snippet: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
     } else {
-        format!("{}...", &single[..120])
+        snippet
     }
 }
 
@@ -307,8 +343,35 @@ mod tests {
     fn parses_semver_variants() {
         assert_eq!(parse_layerfs_version("layerfs 2.0.1\n").as_deref(), Some("2.0.1"));
         assert_eq!(parse_layerfs_version("v2.3.4 (abc123)").as_deref(), Some("2.3.4"));
-        assert_eq!(parse_layerfs_version("layerfs 2.0.1-rc.1").as_deref(), Some("2.0.1"));
+        assert_eq!(
+            parse_layerfs_version("layerfs 2.0.1-rc.1").as_deref(),
+            Some("2.0.1-rc.1")
+        );
+        assert_eq!(
+            parse_layerfs_version("layerfs 2.0.1+build.42").as_deref(),
+            Some("2.0.1")
+        );
+        assert_eq!(parse_layerfs_version("layerfs 2.0.1-"), None);
         assert_eq!(parse_layerfs_version("no version here"), None);
+    }
+
+    #[test]
+    fn validates_prerelease_semver_threshold() {
+        assert!(!is_supported_layerfs_version((2, 0, 0), false));
+        assert!(!is_supported_layerfs_version((2, 0, 1), true));
+        assert!(is_supported_layerfs_version((2, 0, 1), false));
+        assert!(is_supported_layerfs_version((2, 0, 2), true));
+        assert!(is_supported_layerfs_version((2, 1, 0), false));
+    }
+
+    #[test]
+    fn truncates_utf8_reason_without_panicking() {
+        let input = "中文诊断信息".repeat(40);
+        let out = truncate_for_reason(&input);
+        assert!(out.ends_with("..."));
+        assert_eq!(out.chars().count(), 123);
+        let short = "短信息";
+        assert_eq!(truncate_for_reason(short), short);
     }
 
     #[test]
@@ -366,5 +429,20 @@ mod tests {
 
         assert!(!cap.available);
         assert!(cap.reason.as_deref().unwrap_or("").contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_prerelease_at_minimum_layerfs_version() {
+        let dir = std::env::temp_dir().join(format!("cgear-lfs-probe-pre-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.1-rc.1'\n");
+
+        let cap = probe_layerfs_capability(Some(bin.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!cap.available);
+        assert_eq!(cap.version.as_deref(), Some("2.0.1-rc.1"));
+        assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.1"));
     }
 }

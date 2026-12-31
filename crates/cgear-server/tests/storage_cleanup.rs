@@ -693,11 +693,13 @@ async fn storage_cleanup_never_deletes_layerfs_workspace_or_target() {
     assert!(report.entries.iter().any(|e| {
         e.category == "archived_worktree"
             && e.action == StorageCleanupAction::Skipped
+            && e.bytes == 0
             && e.reason.contains("LayerFS")
     }));
     assert!(report.entries.iter().any(|e| {
         e.category == "worktree_target"
             && e.action == StorageCleanupAction::Skipped
+            && e.bytes == 0
             && e.reason.contains("LayerFS")
     }));
 }
