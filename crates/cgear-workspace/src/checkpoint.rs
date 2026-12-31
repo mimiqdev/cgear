@@ -162,7 +162,18 @@ pub fn discover_nested_git_repositories(
             } else {
                 format!("{rel}/{name}")
             };
-            if path.join(".git").try_exists()? {
+            let git_marker = path.join(".git");
+            if git_marker.try_exists()? {
+                if *track_stamps {
+                    if stamps.len() + 2 <= MAX_NESTED_REPO_STAT_DIRS {
+                        let path_stamp = dir_stamp(&path);
+                        let marker_stamp = dir_stamp(&git_marker);
+                        stamps.push((path.clone(), path_stamp));
+                        stamps.push((git_marker, marker_stamp));
+                    } else {
+                        *track_stamps = false;
+                    }
+                }
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
                 found.push((canonical, child_rel));
             } else {
@@ -386,14 +397,40 @@ fn copy_real_index_to(root: &Path, dest: &Path) -> bool {
 /// The real Git index, HEAD, and branch history are never modified.
 /// Seeds the throwaway index from the repository's real index when present so Git reuses its
 /// stat cache and avoids re-hashing unchanged tracked files, falling back to `read-tree`
-/// when the real index has `assume-unchanged` / `skip-worktree` flags or an unsupported layout.
+/// when the real index has `assume-unchanged` / `skip-worktree` flags, staged deletions vs `HEAD`,
+/// or an unsupported layout.
 fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let unique = uuid::Uuid::new_v4();
     let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
     let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
     let outcome = (|| -> Result<T> {
+        let has_head = match fast_refs::read_current_head(root) {
+            fast_refs::FastLookup::Value(head) => head.is_some(),
+            fast_refs::FastLookup::Fallback => {
+                git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            }
+        };
         let seeded_from_real = copy_real_index_to(root, &index_path);
-        let staged_ok = if seeded_from_real {
+        // Pure index-vs-HEAD check: if any HEAD-tracked file is deleted in the real index
+        // (e.g. `git rm --cached .env` combined with `.gitignore`), copying the index would
+        // cause `git add -A` to skip it and rollback could delete the working-tree file.
+        let can_reuse_seeded = seeded_from_real
+            && (!has_head
+                || run_with_index(
+                    root,
+                    &index_path,
+                    &[
+                        "diff-index",
+                        "--cached",
+                        "--no-renames",
+                        "--diff-filter=D",
+                        "--quiet",
+                        "HEAD",
+                    ],
+                )
+                .map(|o| o.status.success())
+                .unwrap_or(false));
+        let staged_ok = if can_reuse_seeded {
             run_with_index(root, &index_path, &["-c", "core.splitIndex=false", "add", "-A"])
                 .map(|o| o.status.success())
                 .unwrap_or(false)
@@ -403,12 +440,6 @@ fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<
         if !staged_ok {
             let _ = fs::remove_file(&index_path);
             let _ = fs::remove_file(&lock_path);
-            let has_head = match fast_refs::read_current_head(root) {
-                fast_refs::FastLookup::Value(head) => head.is_some(),
-                fast_refs::FastLookup::Fallback => {
-                    git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
-                }
-            };
             let init_args: &[&str] = if has_head {
                 &["read-tree", "HEAD"]
             } else {
@@ -1776,8 +1807,47 @@ mod tests {
         git_ok(&root.join("second"), &["init", "-b", "main"]);
         let found2 = discover_nested_git_repositories(&root).unwrap();
         let rels2: Vec<_> = found2.iter().map(|(_, r)| r.as_str()).collect();
-        let _ = fs::remove_dir_all(&root);
         assert_eq!(rels2, vec!["active", "ignored_dir/sub", "second"]);
+
+        // Removing a nested repo's `.git` without touching its parent dir must invalidate cache.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::remove_dir_all(root.join("second/.git")).unwrap();
+        let found3 = discover_nested_git_repositories(&root).unwrap();
+        let rels3: Vec<_> = found3.iter().map(|(_, r)| r.as_str()).collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rels3, vec!["active", "ignored_dir/sub"]);
+    }
+
+    #[test]
+    fn checkpoint_preserves_git_rm_cached_gitignored_file_on_rollback() {
+        let root = std::env::temp_dir().join(format!(
+            "cgear-rm-cached-gitignore-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join(".env"), "SECRET=original\n").unwrap();
+        fs::write(root.join("app.txt"), "v1\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        // Unstage a HEAD-tracked file and gitignore it while keeping it in the working tree.
+        git_ok(&root, &["rm", "--cached", ".env"]);
+        fs::write(root.join(".gitignore"), ".env\n").unwrap();
+
+        let (git_ref, _) =
+            capture_checkpoint(&root, &ThreadId::new("t-rm-cached"), &RunId::new("r-1")).unwrap();
+        let captured = git_ok(&root, &["show", &format!("{git_ref}:.env")]);
+        assert_eq!(captured, "SECRET=original");
+
+        // Unstage .env, modify it on disk, and roll back to the checkpoint.
+        git_ok(&root, &["reset", "HEAD", "--", ".env"]);
+        fs::write(root.join(".env"), "SECRET=modified\n").unwrap();
+        rollback_to_checkpoint(&root, &git_ref).unwrap();
+
+        let restored = fs::read_to_string(root.join(".env"));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(restored.unwrap(), "SECRET=original\n");
     }
 
     #[test]
