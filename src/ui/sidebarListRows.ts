@@ -1290,12 +1290,32 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       ).map((item) => item.project);
 
       if (searching && visibleProjects.length === 0) {
-        rows.push({
-          kind: "empty_state",
-          key: `empty:env-search:${env.environmentId}`,
-          variant: "env_no_matches",
-          title: "No matching threads.",
-        });
+        const showedStandalone =
+          scopedId === null &&
+          pushStandaloneGeneralRows(
+            rows,
+            [
+              {
+                environmentId: env.environmentId,
+                displayName: env.displayName,
+                threads: envThreads,
+              },
+            ],
+            input,
+            {
+              topPadding: false,
+              showEnvironmentLabel: false,
+              sectionKey: `sec:standalone:${env.environmentId}`,
+            },
+          );
+        if (!showedStandalone) {
+          rows.push({
+            kind: "empty_state",
+            key: `empty:env-search:${env.environmentId}`,
+            variant: "env_no_matches",
+            title: "No matching threads.",
+          });
+        }
         continue;
       }
 
