@@ -140,6 +140,17 @@ export const DEFAULT_BUILT_IN_SURFACE: PersistedRightPanelSurface = {
   kind: "changes",
 };
 
+export const DEFAULT_TOPIC_LEAD_SURFACE: PersistedRightPanelSurface = {
+  id: "subagents",
+  kind: "subagents",
+};
+
+export function resolveDefaultRightPanelSurface(
+  isTopicLead: boolean,
+): PersistedRightPanelSurface {
+  return isTopicLead ? DEFAULT_TOPIC_LEAD_SURFACE : DEFAULT_BUILT_IN_SURFACE;
+}
+
 export function resolveWebStorage(): WebStorageLike | undefined {
   try {
     const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
@@ -359,11 +370,12 @@ export function rightPanelContextKey(environmentId: string, threadId: string): s
  */
 export function sanitizePersistedRightPanelSurfaces(
   raw: unknown,
+  defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
 ): PersistedRightPanelSurfacesState {
   if (typeof raw !== "object" || raw === null) {
     return {
-      surfaces: [DEFAULT_BUILT_IN_SURFACE],
-      activeSurfaceId: DEFAULT_BUILT_IN_SURFACE.id,
+      surfaces: [defaultSurface],
+      activeSurfaceId: defaultSurface.id,
       closedSurfaces: [],
     };
   }
@@ -373,7 +385,7 @@ export function sanitizePersistedRightPanelSurfaces(
     closedSurfaces?: unknown;
   };
   const surfaces = dedupeBuiltInSurfaces(candidate.surfaces);
-  const effectiveSurfaces = surfaces.length > 0 ? surfaces : [DEFAULT_BUILT_IN_SURFACE];
+  const effectiveSurfaces = surfaces.length > 0 ? surfaces : [defaultSurface];
   const openIds = new Set<string>(effectiveSurfaces.map((entry) => entry.id));
   const activeSurfaceId =
     typeof candidate.activeSurfaceId === "string" && openIds.has(candidate.activeSurfaceId)
@@ -407,9 +419,10 @@ export function sanitizePersistedRightPanelSurfacesByContext(
 
 export function toPersistedRightPanelSurfacesState(
   state: ThreadRightPanelSessionState,
+  defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
 ): PersistedRightPanelSurfacesState {
   const builtInOpen = dedupeBuiltInSurfaces(state.surfaces);
-  const openSurfaces = builtInOpen.length > 0 ? builtInOpen : [DEFAULT_BUILT_IN_SURFACE];
+  const openSurfaces = builtInOpen.length > 0 ? builtInOpen : [defaultSurface];
   const openIds = new Set<string>(openSurfaces.map((entry) => entry.id));
   const activeSurfaceId = openIds.has(state.activeSurfaceId)
     ? (state.activeSurfaceId as BuiltInRightPanelSurfaceKind)
@@ -447,23 +460,25 @@ export function readPersistedRightPanelSurfacesByContext(
 export function readRightPanelSurfacesForContext(
   contextKey: string | null,
   storage?: WebStorageLike,
+  defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
 ): PersistedRightPanelSurfacesState {
-  if (contextKey === null) return sanitizePersistedRightPanelSurfaces(null);
+  if (contextKey === null) return sanitizePersistedRightPanelSurfaces(null, defaultSurface);
   const persisted = readPersistedRightPanelSurfacesByContext(storage);
-  return persisted.byContext[contextKey] ?? sanitizePersistedRightPanelSurfaces(null);
+  return persisted.byContext[contextKey] ?? sanitizePersistedRightPanelSurfaces(null, defaultSurface);
 }
 
 export function writeRightPanelSurfacesForContext(
   contextKey: string | null,
   state: ThreadRightPanelSessionState,
   storage?: WebStorageLike,
+  defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
 ): void {
   if (contextKey === null) return;
   const target = resolveStorage(storage);
   if (target === undefined) return;
   const persisted = readPersistedRightPanelSurfacesByContextFromTarget(target);
   const entries = Object.entries(persisted.byContext).filter(([key]) => key !== contextKey);
-  entries.push([contextKey, toPersistedRightPanelSurfacesState(state)]);
+  entries.push([contextKey, toPersistedRightPanelSurfacesState(state, defaultSurface)]);
   const payload: PersistedRightPanelSurfacesByContext = {
     byContext: Object.fromEntries(entries.slice(-MAX_PERSISTED_RIGHT_PANEL_CONTEXTS)),
   };
@@ -793,7 +808,17 @@ export function restoreWorkspaceFocus(options: {
 export function createRightPanelSessionCache(storage?: WebStorageLike) {
   const byContext = new Map<string, ThreadRightPanelSessionState>();
 
-  const load = (contextKey: string | null): ThreadRightPanelSessionState => {
+  const has = (contextKey: string | null): boolean => {
+    if (contextKey === null) return false;
+    if (byContext.has(contextKey)) return true;
+    const persisted = readPersistedRightPanelSurfacesByContext(storage);
+    return Object.prototype.hasOwnProperty.call(persisted.byContext, contextKey);
+  };
+
+  const load = (
+    contextKey: string | null,
+    defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
+  ): ThreadRightPanelSessionState => {
     if (contextKey !== null) {
       const cached = byContext.get(contextKey);
       if (cached !== undefined) {
@@ -804,7 +829,7 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
         };
       }
     }
-    const persisted = readRightPanelSurfacesForContext(contextKey, storage);
+    const persisted = readRightPanelSurfacesForContext(contextKey, storage, defaultSurface);
     return {
       surfaces: [...persisted.surfaces],
       activeSurfaceId: persisted.activeSurfaceId,
@@ -812,7 +837,11 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
     };
   };
 
-  const save = (contextKey: string | null, state: ThreadRightPanelSessionState): void => {
+  const save = (
+    contextKey: string | null,
+    state: ThreadRightPanelSessionState,
+    defaultSurface: PersistedRightPanelSurface = DEFAULT_BUILT_IN_SURFACE,
+  ): void => {
     const snapshot: ThreadRightPanelSessionState = {
       surfaces: [...state.surfaces],
       activeSurfaceId: state.activeSurfaceId,
@@ -826,12 +855,12 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
         if (oldest !== undefined) byContext.delete(oldest);
       }
     }
-    writeRightPanelSurfacesForContext(contextKey, snapshot, storage);
+    writeRightPanelSurfacesForContext(contextKey, snapshot, storage, defaultSurface);
   };
 
   const clear = (): void => {
     byContext.clear();
   };
 
-  return { load, save, clear };
+  return { has, load, save, clear };
 }

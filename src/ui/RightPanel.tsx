@@ -70,12 +70,15 @@ import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
+import { isTopicLeadThread } from "./topicUiLogic";
 import {
   createRightPanelSessionCache,
   DEFAULT_BUILT_IN_SURFACE,
   MAX_CLOSED_SURFACES,
+  resolveDefaultRightPanelSurface,
   rightPanelContextKey,
   type AnyRightPanelSurface,
+  type PersistedRightPanelSurface,
   type WebStorageLike,
 } from "./workspaceLayout";
 
@@ -123,7 +126,6 @@ export interface RightPanelProps {
   sessionCache?: ReturnType<typeof createRightPanelSessionCache>;
 }
 
-const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
 const TAB_MENU_POPUP_CLASS =
   "w-56 rounded-lg border border-border bg-popover p-1 shadow-lg";
 const ADD_MENU_POPUP_CLASS =
@@ -203,8 +205,26 @@ export function RightPanel(props: RightPanelProps) {
   };
   const selectionScope = computed(() => contextKey());
 
+  const isTopicLead = computed(() => {
+    const currentStore = store();
+    const tid = threadId();
+    if (currentStore === null || tid === null) return false;
+    return isTopicLeadThread({
+      threadId: tid,
+      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
+    });
+  });
+  const shellReady = computed(() => {
+    const currentStore = store();
+    return currentStore !== null && currentStore.shellHydrated();
+  });
+  const defaultSurface = computed<PersistedRightPanelSurface>(() =>
+    resolveDefaultRightPanelSurface(isTopicLead()),
+  );
+
   const loadState = (key: string | null) => {
-    const state = sessionCache.load(key);
+    const fallback = defaultSurface();
+    const state = sessionCache.load(key, fallback);
     const parent = threadId();
     const current = store();
     const children = new Set(summarizeSubagents(current, parent).entries.map((entry) => entry.id));
@@ -216,7 +236,7 @@ export function RightPanel(props: RightPanelProps) {
             (thread) => thread.id === surface.threadId && thread.lineage.parentThreadId === parent,
           )));
     const tabs = state.surfaces.filter(valid);
-    if (!tabs.length) tabs.push(DEFAULT_SURFACE);
+    if (!tabs.length) tabs.push(fallback);
     return {
       surfaces: tabs,
       activeSurfaceId: tabs.some((tab) => tab.id === state.activeSurfaceId)
@@ -226,6 +246,8 @@ export function RightPanel(props: RightPanelProps) {
     };
   };
   let loadedKey = contextKey();
+  let loadedHadPersistedState = loadedKey !== null && sessionCache.has(loadedKey);
+  let loadedIsTopicLead = isTopicLead();
   const initial = loadState(loadedKey);
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
@@ -306,9 +328,17 @@ export function RightPanel(props: RightPanelProps) {
   const requestedIssueTarget = signal<RequestedIssueTarget | null>(null);
   effect(() => {
     const key = contextKey();
+    const topicLead = isTopicLead();
+    const hydrated = shellReady();
+    const fallback = defaultSurface();
+    const shouldLoadForHydration =
+      key === loadedKey && !loadedHadPersistedState && hydrated && topicLead !== loadedIsTopicLead;
     if (key !== loadedKey) {
+      const hadPersisted = key !== null && sessionCache.has(key);
       const next = untracked(() => loadState(key));
       loadedKey = key;
+      loadedHadPersistedState = hadPersisted;
+      loadedIsTopicLead = topicLead;
       changedFileCount.set(0);
       requestedPrTarget.set(null);
       requestedIssueTarget.set(null);
@@ -321,12 +351,33 @@ export function RightPanel(props: RightPanelProps) {
       surfaces.set(next.surfaces);
       activeSurfaceId.set(next.activeSurfaceId);
       closedSurfaces.set(next.closedSurfaces);
+    } else if (shouldLoadForHydration) {
+      const hadPersisted = key !== null && sessionCache.has(key);
+      loadedHadPersistedState = hadPersisted;
+      loadedIsTopicLead = topicLead;
+      const currentSurfaces = untracked(() => surfaces());
+      if (
+        !hadPersisted &&
+        currentSurfaces.length === 1 &&
+        currentSurfaces[0]?.id === DEFAULT_BUILT_IN_SURFACE.id
+      ) {
+        const next = untracked(() => loadState(key));
+        surfaces.set(next.surfaces);
+        activeSurfaceId.set(next.activeSurfaceId);
+        closedSurfaces.set(next.closedSurfaces);
+      }
     }
-    sessionCache.save(key, {
-      surfaces: surfaces(),
-      activeSurfaceId: activeSurfaceId(),
-      closedSurfaces: closedSurfaces(),
-    });
+    if (!hydrated || key === null) return;
+    loadedHadPersistedState = true;
+    sessionCache.save(
+      key,
+      {
+        surfaces: surfaces(),
+        activeSurfaceId: activeSurfaceId(),
+        closedSurfaces: closedSurfaces(),
+      },
+      fallback,
+    );
   });
 
   const selectedIds = computed(() => {
@@ -551,7 +602,7 @@ export function RightPanel(props: RightPanelProps) {
       activeSurfaceId: activeSurfaceId(),
       closedSurfaces: closedSurfaces(),
       closingIds: existing,
-      fallbackSurface: DEFAULT_SURFACE,
+      fallbackSurface: defaultSurface(),
       maxClosed: MAX_CLOSED_SURFACES,
       forcedActiveId: options?.forcedActiveId ?? null,
       fallbackActiveId: options?.fallbackActiveId ?? null,
@@ -991,7 +1042,7 @@ export function RightPanel(props: RightPanelProps) {
     () =>
       surfaces().find((entry) => entry.id === activeSurfaceId()) ??
       surfaces()[0] ??
-      DEFAULT_SURFACE,
+      defaultSurface(),
   );
   effect(() => {
     if (activeSurface().kind !== "terminal") {
