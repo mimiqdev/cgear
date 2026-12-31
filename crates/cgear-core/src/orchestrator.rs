@@ -2139,10 +2139,19 @@ impl Orchestrator {
                     max_mode_pre_lock,
                     caller_session_id.as_deref(),
                 ) {
-                    let result = backend
-                        .prewarm_project_for(WorkspaceBackendKind::Layerfs, &root)
-                        .await;
-                    Some((root, result))
+                    let skips_prewarm = self
+                        .resolve_layerfs_parent_fork(&command)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if skips_prewarm {
+                        None
+                    } else {
+                        let result = backend
+                            .prewarm_project_for(WorkspaceBackendKind::Layerfs, &root)
+                            .await;
+                        Some((root, result))
+                    }
                 } else {
                     None
                 }
@@ -2697,6 +2706,119 @@ impl Orchestrator {
         Ok(Some(target))
     }
 
+    fn resolve_layerfs_parent_fork(
+        &self,
+        command: &OrchestrationCommand,
+    ) -> Result<Option<(WorkspaceBinding, Option<String>, String)>> {
+        self.with_read_connection(|conn| {
+            match command {
+                OrchestrationCommand::DelegatedTaskCreate {
+                    parent_thread_id,
+                    child_thread_id,
+                    target_project_id,
+                    target_thread_id: None,
+                    ..
+                } => {
+                    let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)? else {
+                        return Ok(None);
+                    };
+                    let Some(parent_binding) = parent
+                        .workspace
+                        .as_ref()
+                        .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(parent_meta) = parent_binding.layerfs.as_ref() else {
+                        return Ok(None);
+                    };
+                    let topic = ProjectionStore::get_topic_by_lead_thread_id(conn, parent_thread_id)?;
+                    let effective_project_id = if let Some(ref topic) = topic {
+                        match resolve_topic_delegation_project(topic, target_project_id.as_ref()) {
+                            Ok(pid) => pid,
+                            Err(_) => return Ok(None),
+                        }
+                    } else {
+                        let Some(pid) = target_project_id
+                            .clone()
+                            .or_else(|| parent.project_id.clone())
+                        else {
+                            return Ok(None);
+                        };
+                        pid
+                    };
+                    let parent_effective_project =
+                        ProjectionStore::resolve_effective_project(conn, &parent)?
+                            .map(|p| p.id);
+                    if parent_effective_project.as_ref() != Some(&effective_project_id) {
+                        return Ok(None);
+                    }
+                    let child_seg = crate::projection::sanitize_layerfs_caller_segment(
+                        child_thread_id.as_str(),
+                    );
+                    let caller = if let Some(ref topic) = topic {
+                        let topic_seg = crate::projection::sanitize_layerfs_caller_segment(
+                            topic.id.as_str(),
+                        );
+                        format!("topic:{topic_seg}:worker:{child_seg}")
+                    } else if let Some(ref topic_id) = parent.attached_topic_id {
+                        let topic_seg = crate::projection::sanitize_layerfs_caller_segment(
+                            topic_id.as_str(),
+                        );
+                        format!("topic:{topic_seg}:worker:{child_seg}")
+                    } else {
+                        format!("thread:{child_seg}")
+                    };
+                    let at_commit = parent_meta
+                        .last_commit_id
+                        .clone()
+                        .or_else(|| parent_meta.base_layerfs_commit.clone());
+                    Ok(Some((parent_binding.clone(), at_commit, caller)))
+                }
+                OrchestrationCommand::ThreadFork {
+                    source_thread_id,
+                    new_thread_id,
+                    side_chat: false,
+                    ..
+                } => {
+                    let Some(source) = ProjectionStore::get_thread_shell(conn, source_thread_id)? else {
+                        return Ok(None);
+                    };
+                    if source.project_id.is_none() {
+                        return Ok(None);
+                    }
+                    let Some(parent_binding) = source
+                        .workspace
+                        .as_ref()
+                        .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(parent_meta) = parent_binding.layerfs.as_ref() else {
+                        return Ok(None);
+                    };
+                    let child_seg = crate::projection::sanitize_layerfs_caller_segment(
+                        new_thread_id.as_str(),
+                    );
+                    let caller = if let Some(ref topic_id) = source.attached_topic_id {
+                        let topic_seg = crate::projection::sanitize_layerfs_caller_segment(
+                            topic_id.as_str(),
+                        );
+                        format!("topic:{topic_seg}:worker:{child_seg}")
+                    } else {
+                        format!("thread:{child_seg}")
+                    };
+                    let at_commit = parent_meta
+                        .last_commit_id
+                        .clone()
+                        .or_else(|| parent_meta.base_layerfs_commit.clone());
+                    Ok(Some((parent_binding.clone(), at_commit, caller)))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
     async fn prepare_workspace_if_needed(
         &self,
         command: &OrchestrationCommand,
@@ -2770,7 +2892,14 @@ impl Orchestrator {
             } => parent_thread_id.to_string(),
             _ => target_thread_id.to_string(),
         };
-        if requested_backend == WorkspaceBackendKind::Layerfs
+        let parent_fork = if requested_backend == WorkspaceBackendKind::Layerfs {
+            self.resolve_layerfs_parent_fork(command)
+                .map_err(|err| (receipt_aggregate_id.clone(), err.to_string()))?
+        } else {
+            None
+        };
+        if parent_fork.is_none()
+            && requested_backend == WorkspaceBackendKind::Layerfs
             && let Some((prewarm_root, Err(err))) = layerfs_prewarm
             && prewarm_root == repo_root
         {
@@ -2844,6 +2973,20 @@ impl Orchestrator {
                         base_ref,
                         new_branch,
                         worktree_repositories,
+                    )
+                    .await
+            }
+            _ if parent_fork.is_some() => {
+                let (parent_binding, at_commit, caller) =
+                    parent_fork.expect("checked parent_fork.is_some()");
+                backend
+                    .prepare_child_from_parent_for(
+                        WorkspaceBackendKind::Layerfs,
+                        &parent_binding,
+                        &target_thread_id,
+                        at_commit.as_deref(),
+                        &caller,
+                        new_branch,
                     )
                     .await
             }

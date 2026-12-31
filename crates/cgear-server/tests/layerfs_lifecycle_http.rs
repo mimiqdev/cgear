@@ -742,3 +742,395 @@ async fn layerfs_remount_handles_concurrent_handle_change_delete_and_newer_commi
 
     server.abort();
 }
+
+#[derive(Clone)]
+struct ExportAndProvenanceBackend {
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    recorded_provenance: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait::async_trait]
+impl cgear_contracts::WorkspaceBackend for ExportAndProvenanceBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        if !self.ready.load(Ordering::SeqCst) {
+            return Err(cgear_contracts::WorkspaceBackendError::MountUnavailable {
+                path: binding.root_path.clone(),
+                reason: "unmounted for test".to_owned(),
+                remediation: Some("remount".to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        _thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Err(cgear_contracts::WorkspaceBackendError::Unsupported {
+            backend: WorkspaceBackendKind::Layerfs,
+            operation: "prepare_worktree".to_owned(),
+        })
+    }
+
+    async fn file_history_provenance(
+        &self,
+        _binding: &WorkspaceBinding,
+        rel_path: &str,
+        caller: &str,
+    ) -> Result<cgear_contracts::LayerfsFileHistoryPage, cgear_contracts::WorkspaceBackendError> {
+        self.recorded_provenance
+            .lock()
+            .unwrap()
+            .push((rel_path.to_owned(), caller.to_owned()));
+        Ok(cgear_contracts::LayerfsFileHistoryPage {
+            entries: vec![
+                cgear_contracts::LayerfsFileHistoryEntry {
+                    commit: "c2".to_owned(),
+                    change: Some("modified".to_owned()),
+                    message: Some("worker edit".to_owned()),
+                    parent: Some("c1".to_owned()),
+                    created_at: Some("2027-01-01T00:00:00Z".to_owned()),
+                },
+                cgear_contracts::LayerfsFileHistoryEntry {
+                    commit: "c1".to_owned(),
+                    change: Some("created".to_owned()),
+                    message: Some("lead init".to_owned()),
+                    parent: Some("c0".to_owned()),
+                    created_at: Some("2026-12-31T23:59:00Z".to_owned()),
+                },
+            ],
+            truncated: false,
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        _path: &str,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Err(cgear_contracts::WorkspaceBackendError::Unsupported {
+            backend: WorkspaceBackendKind::Layerfs,
+            operation: "inspect_workspace".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn layerfs_export_git_branch_and_provenance_http_endpoints() {
+    let temp = TempDir::new("cgear-lfs-export-prov");
+    let host_repo = temp.path().join("host-repo");
+    init_git_repo(&host_repo);
+
+    // Create a second git repo acting as a mounted LayerFS workspace on branch `worker-feat`.
+    let mount_repo = temp.path().join("layerfs-mount");
+    assert!(
+        Command::new("git")
+            .args(["clone", host_repo.to_str().unwrap(), mount_repo.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        &["config", "user.email", "worker@cgear.local"][..],
+        &["config", "user.name", "Worker"],
+        &["checkout", "-b", "worker-feat"],
+    ] {
+        assert!(Command::new("git").current_dir(&mount_repo).args(args).status().unwrap().success());
+    }
+    std::fs::write(mount_repo.join("worker.txt"), "from layerfs worker\n").unwrap();
+    assert!(Command::new("git").current_dir(&mount_repo).args(["add", "worker.txt"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&mount_repo).args(["commit", "-m", "worker change"]).status().unwrap().success());
+    let worker_sha = String::from_utf8(
+        Command::new("git").current_dir(&mount_repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let ready_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let recorded_prov = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        ProviderRegistry::new(),
+        addr,
+        temp.path().join("worktrees"),
+    );
+    let git_backend = std::sync::Arc::new(cgear_workspace::GitWorktreeBackend::new(
+        temp.path().join("worktrees"),
+    ));
+    state.workspace_router = std::sync::Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(
+            std::sync::Arc::new(ExportAndProvenanceBackend {
+                ready: ready_flag.clone(),
+                recorded_provenance: recorded_prov.clone(),
+            }),
+        )),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let read_token = exchange_token(addr, &orchestrator, vec![AuthScope::OrchestrationRead], None).await;
+    let peer_token = exchange_token(addr, &orchestrator, default_scopes(), Some(PEER_SERVER_DEVICE_TYPE)).await;
+
+    let project_id = ProjectId::new("proj_export");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Export Repo".to_owned(),
+            workspace_root: host_repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    let lfs_tid = ThreadId::new("thr_export_lfs");
+    let git_tid = ThreadId::new("thr_export_git");
+    let fenced_tid = ThreadId::new("thr_export_fenced");
+    for (tid, link_origin) in [
+        (&lfs_tid, None),
+        (&git_tid, None),
+        (
+            &fenced_tid,
+            Some(LinkOrigin {
+                source_environment_id: EnvironmentId::new("env_peer"),
+                link_id: PeerLinkId::new("link_fenced"),
+                fenced: true,
+                source_topic_id: None,
+            }),
+        ),
+    ] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: tid.clone(),
+                project_id: Some(project_id.clone()),
+                title: tid.to_string(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+    let binding = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: mount_repo.to_string_lossy().into_owned(),
+        branch: Some("worker-feat".to_owned()),
+        base_commit: Some(worker_sha.clone()),
+        repositories: Vec::new(),
+        layerfs: Some(LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/p1".to_owned(),
+            branch: "worker-lfs-b1".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:cgear-exp".to_owned(),
+            workspace_id: Some("ws-exp".to_owned()),
+            caller: Some("thread:thr_export_lfs".to_owned()),
+            base_layerfs_commit: Some("c0".to_owned()),
+            last_commit_id: Some("c2".to_owned()),
+        }),
+    };
+    {
+        let db = orchestrator.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &lfs_tid, &binding).unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &fenced_tid, &binding).unwrap();
+    }
+
+    // --- Export Git branch auth, fencing, non-LayerFS checks ---
+    assert_eq!(
+        http_request(addr, "POST", "/api/threads/thr_export_lfs/workspace/export-git-branch", None, None).await.0,
+        401
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/threads/thr_export_lfs/workspace/export-git-branch", Some(&read_token), None).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/threads/thr_export_lfs/workspace/export-git-branch", Some(&peer_token), None).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/threads/thr_export_fenced/workspace/export-git-branch", Some(&op_token), None).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/threads/thr_export_git/workspace/export-git-branch", Some(&op_token), None).await.0,
+        409
+    );
+
+    // Invalid target branch name -> 400.
+    let (status, bad_name) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({ "targetBranch": "bad..branch" })),
+    )
+    .await;
+    assert_eq!(status, 400, "{bad_name}");
+
+    // Host checked-out branch (`main`) rejected even with force: true -> 409.
+    let (status, checked_out) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({ "targetBranch": "main", "force": true })),
+    )
+    .await;
+    assert_eq!(status, 409, "{checked_out}");
+    assert_eq!(checked_out["code"], "branch_checked_out");
+
+    // Unmounted workspace fails closed -> 503.
+    ready_flag.store(false, Ordering::SeqCst);
+    let (status, unmounted) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 503, "{unmounted}");
+    assert_eq!(unmounted["code"], "workspace_mount_unavailable");
+    ready_flag.store(true, Ordering::SeqCst);
+
+    // Default export succeeds using source branch `worker-feat`.
+    let (status, exported) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{exported}");
+    assert_eq!(exported["branch"], "worker-feat");
+    assert_eq!(exported["headSha"], worker_sha);
+    assert_eq!(exported["sourceMount"], mount_repo.to_string_lossy().as_ref());
+
+    let host_exported_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&host_repo)
+            .args(["rev-parse", "refs/heads/worker-feat"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert_eq!(host_exported_sha, worker_sha);
+
+    // Existing host branch without force -> 409 branch_already_exists.
+    let (status, collision) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({ "targetBranch": "worker-feat" })),
+    )
+    .await;
+    assert_eq!(status, 409, "{collision}");
+    assert_eq!(collision["code"], "branch_already_exists");
+
+    // Existing host branch with force: true succeeds after advancing mount commit.
+    std::fs::write(mount_repo.join("worker.txt"), "second commit\n").unwrap();
+    assert!(Command::new("git").current_dir(&mount_repo).args(["add", "worker.txt"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&mount_repo).args(["commit", "-m", "worker v2"]).status().unwrap().success());
+    let worker_sha_v2 = String::from_utf8(
+        Command::new("git").current_dir(&mount_repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let (status, forced) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_export_lfs/workspace/export-git-branch",
+        Some(&op_token),
+        Some(&json!({ "targetBranch": "worker-feat", "force": true })),
+    )
+    .await;
+    assert_eq!(status, 200, "{forced}");
+    assert_eq!(forced["headSha"], worker_sha_v2);
+
+    // --- Provenance endpoint checks ---
+    assert_eq!(
+        http_request(addr, "GET", "/api/threads/thr_export_lfs/workspace/provenance?path=worker.txt", None, None).await.0,
+        401
+    );
+    assert_eq!(
+        http_request(addr, "GET", "/api/threads/thr_export_fenced/workspace/provenance?path=worker.txt", Some(&read_token), None).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "GET", "/api/threads/thr_export_git/workspace/provenance?path=worker.txt", Some(&read_token), None).await.0,
+        409
+    );
+    for bad_path in ["", "..", "a/../b", "/etc/passwd", "a%00b"] {
+        let uri = format!("/api/threads/thr_export_lfs/workspace/provenance?path={bad_path}");
+        let (status, resp) = http_request(addr, "GET", &uri, Some(&read_token), None).await;
+        assert_eq!(status, 400, "path={bad_path} resp={resp}");
+    }
+
+    let (status, prov) = http_request(
+        addr,
+        "GET",
+        "/api/threads/thr_export_lfs/workspace/provenance?path=./src/worker.txt",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{prov}");
+    assert_eq!(prov["path"], "src/worker.txt");
+    assert_eq!(prov["truncated"], false);
+    assert_eq!(prov["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(prov["entries"][0]["commit"], "c2");
+    assert_eq!(prov["entries"][0]["createdAt"], "2027-01-01T00:00:00Z");
+    assert_eq!(
+        recorded_prov.lock().unwrap().as_slice(),
+        &[("src/worker.txt".to_owned(), "thread:thr_export_lfs".to_owned())]
+    );
+
+    server.abort();
+}

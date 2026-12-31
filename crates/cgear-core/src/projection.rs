@@ -5598,7 +5598,7 @@ fn map_thread_issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadIssue
     })
 }
 
-fn sanitize_layerfs_caller_segment(raw: &str) -> String {
+pub(crate) fn sanitize_layerfs_caller_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {

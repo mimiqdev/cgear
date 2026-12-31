@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    ThreadId, WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding,
-    WorktreePullRequest,
+    LayerfsFileHistoryPage, ThreadId, WorkspaceBackend, WorkspaceBackendError,
+    WorkspaceBackendKind, WorkspaceBinding, WorktreePullRequest,
 };
 
 #[derive(Clone)]
@@ -257,6 +257,56 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
             .await
     }
 
+    async fn prepare_child_from_parent(
+        &self,
+        parent_binding: &WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.prepare_child_from_parent_for(
+            self.default_backend,
+            parent_binding,
+            child_thread_id,
+            at_commit,
+            caller,
+            new_branch,
+        )
+        .await
+    }
+
+    async fn prepare_child_from_parent_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        parent_binding: &WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.for_kind(backend)?
+            .prepare_child_from_parent(
+                parent_binding,
+                child_thread_id,
+                at_commit,
+                caller,
+                new_branch,
+            )
+            .await
+    }
+
+    async fn file_history_provenance(
+        &self,
+        binding: &WorkspaceBinding,
+        rel_path: &str,
+        caller: &str,
+    ) -> Result<LayerfsFileHistoryPage, WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .file_history_provenance(binding, rel_path, caller)
+            .await
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -481,6 +531,29 @@ mod tests {
         assert_eq!(
             router
                 .refresh_project_base("/repo", "system:cgear")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .prepare_child_from_parent_for(
+                    WorkspaceBackendKind::Layerfs,
+                    &layerfs_binding,
+                    &ThreadId::new("child1"),
+                    Some("c0"),
+                    "topic:top1:worker:child1",
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .file_history_provenance(&layerfs_binding, "src/lib.rs", "thread:t1")
                 .await
                 .unwrap_err()
                 .code(),

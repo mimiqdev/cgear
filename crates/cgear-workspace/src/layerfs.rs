@@ -25,6 +25,7 @@ use cgear_contracts::{
     LayerfsBindingMeta, LayerfsStoreKind, ThreadId, WorkspaceBackend, WorkspaceBackendError,
     WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreePullRequest,
 };
+pub use cgear_contracts::{LayerfsFileHistoryEntry, LayerfsFileHistoryPage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -126,29 +127,6 @@ pub struct LayerfsCommitResult {
     pub branch: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
-}
-
-/// Single provenance history entry returned by [`LayerfsBackend::file_history_provenance`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerfsFileHistoryEntry {
-    pub commit: String,
-    #[serde(default)]
-    pub change: Option<String>,
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    #[serde(default, rename = "created_at", alias = "createdAt")]
-    pub created_at: Option<String>,
-}
-
-/// Paginated provenance history result returned by [`LayerfsBackend::file_history_provenance`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerfsFileHistoryPage {
-    pub entries: Vec<LayerfsFileHistoryEntry>,
-    pub truncated: bool,
 }
 
 /// Explicit runtime health classification distinguishing normal idle exit, broken mounts, and capacity limits.
@@ -2261,6 +2239,34 @@ impl WorkspaceBackend for LayerfsBackend {
             .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
     }
 
+    async fn prepare_child_from_parent(
+        &self,
+        parent_binding: &WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let parent_meta = require_layerfs_meta(parent_binding)?;
+        self.prepare_child_workspace_from_parent(
+            parent_meta,
+            child_thread_id,
+            at_commit,
+            caller,
+            new_branch,
+        )
+        .await
+    }
+
+    async fn file_history_provenance(
+        &self,
+        binding: &WorkspaceBinding,
+        rel_path: &str,
+        caller: &str,
+    ) -> Result<LayerfsFileHistoryPage, WorkspaceBackendError> {
+        LayerfsBackend::file_history_provenance(self, binding, rel_path, caller).await
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -2711,6 +2717,11 @@ fn unique_layerfs_name(prefix: &str, thread_id: &ThreadId) -> String {
 }
 
 fn normalize_project_path(rel_path: &str) -> Result<String, WorkspaceBackendError> {
+    if rel_path.contains('\0') {
+        return Err(WorkspaceBackendError::CommandFailed(
+            "file history path must not contain NUL bytes".to_owned(),
+        ));
+    }
     let trimmed = rel_path.trim().trim_start_matches('/');
     if trimmed.is_empty() {
         return Err(WorkspaceBackendError::CommandFailed(

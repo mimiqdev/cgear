@@ -183,6 +183,19 @@ export interface LayerfsBindingMeta {
   lastCommitId?: string;
 }
 
+export interface LayerfsFileHistoryEntry {
+  commit: string;
+  change?: string | null;
+  message?: string | null;
+  parent?: string | null;
+  createdAt?: string | null;
+}
+
+export interface LayerfsFileHistoryPage {
+  entries: LayerfsFileHistoryEntry[];
+  truncated: boolean;
+}
+
 export interface LayerfsCapability {
   available: boolean;
   version?: string;

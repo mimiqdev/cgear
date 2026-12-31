@@ -96,6 +96,29 @@ pub struct LayerfsBindingMeta {
     pub last_commit_id: Option<String>,
 }
 
+/// Single provenance history entry returned by `WorkspaceBackend::file_history_provenance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsFileHistoryEntry {
+    pub commit: String,
+    #[serde(default)]
+    pub change: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+}
+
+/// Paginated provenance history result returned by `WorkspaceBackend::file_history_provenance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsFileHistoryPage {
+    pub entries: Vec<LayerfsFileHistoryEntry>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerfsCapability {
@@ -469,6 +492,59 @@ pub trait WorkspaceBackend: Send + Sync {
         Err(WorkspaceBackendError::Unsupported {
             backend: self.kind(),
             operation: "refresh_project_base".to_owned(),
+        })
+    }
+
+    /// Fork a child isolated workspace from an existing parent binding (Lead -> Worker / Arena).
+    async fn prepare_child_from_parent(
+        &self,
+        _parent_binding: &WorkspaceBinding,
+        _child_thread_id: &ThreadId,
+        _at_commit: Option<&str>,
+        _caller: &str,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "prepare_child_from_parent".to_owned(),
+        })
+    }
+
+    async fn prepare_child_from_parent_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        parent_binding: &WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.prepare_child_from_parent(
+            parent_binding,
+            child_thread_id,
+            at_commit,
+            caller,
+            new_branch,
+        )
+        .await
+    }
+
+    /// Query file provenance history across parent/child branches (`--traversal provenance`).
+    async fn file_history_provenance(
+        &self,
+        _binding: &WorkspaceBinding,
+        _rel_path: &str,
+        _caller: &str,
+    ) -> Result<LayerfsFileHistoryPage, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "file_history_provenance".to_owned(),
         })
     }
 
