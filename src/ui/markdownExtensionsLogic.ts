@@ -8,6 +8,10 @@ import type {
   TextViewTable,
 } from "nsh/base";
 
+import { parseCssColorLiteral } from "./colorSwatchLogic";
+
+export const COLOR_SWATCH_CUSTOM_NAME = "color-swatch";
+
 export const HTML_PREVIEW_MIN_ZOOM = 0.25;
 export const HTML_PREVIEW_MAX_ZOOM = 2;
 export const HTML_PREVIEW_ZOOM_STEP = 0.25;
@@ -1558,4 +1562,202 @@ export function resolveMarkdownImageTarget(
     return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
   }
   return { kind: "workspace", path: resolvedPath, url };
+}
+
+function injectSwatchesIntoInlines(nodes: readonly TextViewInline[]): TextViewInline[] {
+  let changed = false;
+  const out: TextViewInline[] = [];
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    switch (node.type) {
+      case "code": {
+        out.push(node);
+        const color = parseCssColorLiteral(node.code);
+        const next = nodes[i + 1];
+        const alreadySwatched =
+          next !== undefined &&
+          next.type === "custom" &&
+          next.name === COLOR_SWATCH_CUSTOM_NAME;
+        if (color !== null && !alreadySwatched) {
+          out.push({
+            type: "custom",
+            name: COLOR_SWATCH_CUSTOM_NAME,
+            attributes: { color, raw: node.code },
+          });
+          changed = true;
+        }
+        break;
+      }
+      case "strong":
+      case "emphasis":
+      case "strikethrough":
+      case "underline":
+      case "superscript":
+      case "subscript":
+      case "small": {
+        const content = injectSwatchesIntoInlines(node.content);
+        if (content !== node.content) {
+          changed = true;
+          out.push({ ...node, content });
+        } else {
+          out.push(node);
+        }
+        break;
+      }
+      case "highlight":
+      case "textStyle":
+      case "link": {
+        const content = injectSwatchesIntoInlines(node.content);
+        if (content !== node.content) {
+          changed = true;
+          out.push({ ...node, content });
+        } else {
+          out.push(node);
+        }
+        break;
+      }
+      case "custom": {
+        const nextContent =
+          node.content !== undefined ? injectSwatchesIntoInlines(node.content) : undefined;
+        const nextChildren =
+          node.children !== undefined ? injectSwatchesIntoBlocks(node.children) : undefined;
+        if (nextContent !== node.content || nextChildren !== node.children) {
+          changed = true;
+          out.push({
+            ...node,
+            ...(nextContent !== undefined ? { content: nextContent } : {}),
+            ...(nextChildren !== undefined ? { children: nextChildren } : {}),
+          });
+        } else {
+          out.push(node);
+        }
+        break;
+      }
+      case "text":
+      case "image":
+      case "math":
+      case "keyboard":
+      case "break":
+      case "footnoteReference":
+        out.push(node);
+        break;
+    }
+  }
+
+  return changed ? out : (nodes as TextViewInline[]);
+}
+
+function injectSwatchesIntoListItems(items: readonly TextViewListItem[]): TextViewListItem[] {
+  let changed = false;
+  const out = items.map((item) => {
+    const children = injectSwatchesIntoBlocks(item.children);
+    if (children === item.children) return item;
+    changed = true;
+    return { ...item, children };
+  });
+  return changed ? out : (items as TextViewListItem[]);
+}
+
+function injectSwatchesIntoTable(table: TextViewTable): TextViewTable {
+  let changed = false;
+  const head = table.head.map((cell) => {
+    const content = injectSwatchesIntoInlines(cell.content);
+    if (content === cell.content) return cell;
+    changed = true;
+    return { ...cell, content };
+  });
+  const rows = table.rows?.map((row) =>
+    row.map((cell) => {
+      const content = injectSwatchesIntoInlines(cell.content);
+      if (content === cell.content) return cell;
+      changed = true;
+      return { ...cell, content };
+    }),
+  );
+  if (!changed) return table;
+  return {
+    ...table,
+    head,
+    ...(rows !== undefined ? { rows } : {}),
+  };
+}
+
+function injectSwatchesIntoBlocks(blocks: readonly TextViewBlock[]): TextViewBlock[] {
+  let changed = false;
+  const out = blocks.map((block): TextViewBlock => {
+    switch (block.type) {
+      case "paragraph":
+      case "heading": {
+        const content = injectSwatchesIntoInlines(block.content);
+        if (content === block.content) return block;
+        changed = true;
+        return { ...block, content };
+      }
+      case "blockquote": {
+        const children = injectSwatchesIntoBlocks(block.children);
+        if (children === block.children) return block;
+        changed = true;
+        return { ...block, children };
+      }
+      case "list": {
+        const items = injectSwatchesIntoListItems(block.items);
+        if (items === block.items) return block;
+        changed = true;
+        return { ...block, items };
+      }
+      case "table": {
+        const nextTable = injectSwatchesIntoTable(block);
+        if (nextTable === block) return block;
+        changed = true;
+        return { ...nextTable, type: "table" };
+      }
+      case "details": {
+        const summary = injectSwatchesIntoInlines(block.summary);
+        const children = injectSwatchesIntoBlocks(block.children);
+        if (summary === block.summary && children === block.children) return block;
+        changed = true;
+        return { ...block, summary, children };
+      }
+      case "custom": {
+        const content =
+          block.content !== undefined ? injectSwatchesIntoInlines(block.content) : undefined;
+        const children =
+          block.children !== undefined ? injectSwatchesIntoBlocks(block.children) : undefined;
+        if (content === block.content && children === block.children) return block;
+        changed = true;
+        return {
+          ...block,
+          ...(content !== undefined ? { content } : {}),
+          ...(children !== undefined ? { children } : {}),
+        };
+      }
+      case "codeBlock":
+      case "math":
+      case "rule":
+        return block;
+    }
+  });
+  return changed ? out : (blocks as TextViewBlock[]);
+}
+
+/**
+ * Inserts an inline `{ type: "custom", name: "color-swatch", attributes: { color, raw } }`
+ * node immediately after every inline code span whose content is a valid CSS color literal.
+ * Fenced code blocks and plain text tokens (like `#414`) are never touched.
+ */
+export function injectInlineColorSwatches(doc: TextViewDocument): TextViewDocument {
+  const blocks = injectSwatchesIntoBlocks(doc.blocks);
+  let footnotesChanged = false;
+  const footnotes: TextViewFootnote[] | undefined = doc.footnotes?.map((footnote) => {
+    const children = injectSwatchesIntoBlocks(footnote.children);
+    if (children === footnote.children) return footnote;
+    footnotesChanged = true;
+    return { ...footnote, children };
+  });
+  if (blocks === doc.blocks && !footnotesChanged) return doc;
+  return {
+    blocks,
+    ...(footnotes !== undefined ? { footnotes } : {}),
+  };
 }

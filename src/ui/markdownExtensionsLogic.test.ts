@@ -1,6 +1,11 @@
+import { TextView, type TextViewBlock, type TextViewDocument, type TextViewInline } from "nsh/base";
 import { expect, test } from "nsh/test";
 
-import { sanitizeStaticSvg } from "./markdownExtensionsLogic";
+import {
+  COLOR_SWATCH_CUSTOM_NAME,
+  injectInlineColorSwatches,
+  sanitizeStaticSvg,
+} from "./markdownExtensionsLogic";
 
 test("sanitizeStaticSvg encodes clean static SVG and infers dimensions from viewBox", () => {
   const result = sanitizeStaticSvg(
@@ -103,4 +108,113 @@ test("sanitizeStaticSvg keeps safe CSS inside <style> and wraps < or & in CDATA"
   expect(result.stripped).toEqual([]);
   expect(result.svg).toContain("<![CDATA[");
   expect(result.svg).toContain("fill: #2563eb");
+});
+
+function collectCustomSwatches(doc: TextViewDocument): Array<{ color: string; raw: string }> {
+  const found: Array<{ color: string; raw: string }> = [];
+
+  const visitInlines = (nodes: readonly TextViewInline[]) => {
+    for (const node of nodes) {
+      if (node.type === "custom" && node.name === COLOR_SWATCH_CUSTOM_NAME) {
+        found.push({
+          color: node.attributes?.color ?? "",
+          raw: node.attributes?.raw ?? "",
+        });
+        continue;
+      }
+      if ("content" in node && Array.isArray(node.content)) {
+        visitInlines(node.content);
+      }
+      if (node.type === "custom" && node.children !== undefined) {
+        visitBlocks(node.children);
+      }
+    }
+  };
+
+  const visitBlocks = (blocks: readonly TextViewBlock[]) => {
+    for (const block of blocks) {
+      switch (block.type) {
+        case "paragraph":
+        case "heading":
+          visitInlines(block.content);
+          break;
+        case "blockquote":
+          visitBlocks(block.children);
+          break;
+        case "list":
+          for (const item of block.items) visitBlocks(item.children);
+          break;
+        case "table":
+          for (const cell of block.head) visitInlines(cell.content);
+          for (const row of block.rows ?? []) {
+            for (const cell of row) visitInlines(cell.content);
+          }
+          break;
+        case "details":
+          visitInlines(block.summary);
+          visitBlocks(block.children);
+          break;
+        case "custom":
+          if (block.content !== undefined) visitInlines(block.content);
+          if (block.children !== undefined) visitBlocks(block.children);
+          break;
+        case "codeBlock":
+        case "math":
+        case "rule":
+          break;
+      }
+    }
+  };
+
+  visitBlocks(doc.blocks);
+  for (const footnote of doc.footnotes ?? []) visitBlocks(footnote.children);
+  return found;
+}
+
+test("injectInlineColorSwatches inserts swatches after inline color code spans across blocks", () => {
+  const md = [
+    "## Accent `#E4D7F5`",
+    "",
+    "Primary `#11131A` and issue #414 plus plain #143BC7 stay text, while **bold `rgb(20, 59, 199)`** works.",
+    "",
+    "- Bullet `hsl(220, 80%, 50%)` and `not-a-color`",
+    "",
+    "> Quote `#fff`",
+    "",
+    "| Token | Color |",
+    "| --- | --- |",
+    "| bg | `#143BC780` |",
+    "",
+    "```css",
+    ".x { color: #E4D7F5; background: `#11131A`; }",
+    "```",
+  ].join("\n");
+
+  const doc = TextView.parse(md);
+  const withSwatches = injectInlineColorSwatches(doc);
+
+  // Plain text must remain identical so copy and citation offsets never shift.
+  expect(TextView.plainText(withSwatches)).toBe(TextView.plainText(doc));
+
+  expect(collectCustomSwatches(withSwatches)).toEqual([
+    { color: "#e4d7f5", raw: "#E4D7F5" },
+    { color: "#11131a", raw: "#11131A" },
+    { color: "#143bc7", raw: "rgb(20, 59, 199)" },
+    { color: "#195ee6", raw: "hsl(220, 80%, 50%)" },
+    { color: "#ffffff", raw: "#fff" },
+    { color: "#143bc780", raw: "#143BC780" },
+  ]);
+
+  // Idempotent if called twice.
+  expect(collectCustomSwatches(injectInlineColorSwatches(withSwatches))).toHaveLength(6);
+
+  // Fenced code blocks are never touched.
+  const codeBlock = withSwatches.blocks.find((block) => block.type === "codeBlock");
+  const origCodeBlock = doc.blocks.find((block) => block.type === "codeBlock");
+  expect(codeBlock).toEqual(origCodeBlock);
+});
+
+test("injectInlineColorSwatches returns the original doc reference when no colors are present", () => {
+  const doc = TextView.parse("Plain text #414 and `src/ui/Sidebar.tsx` and `npm test`.");
+  expect(injectInlineColorSwatches(doc)).toBe(doc);
 });

@@ -25,6 +25,8 @@ import {
 import {
   Dialog,
   TextView,
+  type TextViewDocument,
+  type TextViewInline,
   type TextViewRange,
   type TextViewRef,
   type TextViewSelectionEvent,
@@ -158,13 +160,19 @@ import {
   USER_MESSAGE_ENTRANCE_SPEC,
 } from "./timelineMotion";
 import {
+  hasInlineColorCode,
+  parseCssColorLiteral,
+  splitTextWithInlineColorCodes,
+} from "./colorSwatchLogic";
+import {
+  COLOR_SWATCH_CUSTOM_NAME,
   isSafeMarkdownLinkUrl,
   resolveMarkdownImageTarget,
   type HtmlPreviewRequest,
 } from "./markdownExtensionsLogic";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { parseHtmlRenderCard, type HtmlRenderCardData } from "./htmlRenderCards";
-import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
+import { HtmlPreviewDialog, InlineColorSwatch, TimelineMarkdown } from "./MarkdownExtensions";
 import {
   ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS,
   AssistantCitationEmbed,
@@ -4018,6 +4026,65 @@ function NonUserPromptRow(props: {
   );
 }
 
+function buildUserColorCodeDocument(text: string): TextViewDocument {
+  const segments = splitTextWithInlineColorCodes(text);
+  const content: TextViewInline[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "colorCode") {
+      content.push({ type: "code", code: seg.raw });
+      content.push({
+        type: "custom",
+        name: COLOR_SWATCH_CUSTOM_NAME,
+        attributes: { color: seg.color, raw: seg.raw },
+      });
+      continue;
+    }
+    const lines = seg.text.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      if (i > 0) content.push({ type: "break" });
+      if (lines[i] !== "") {
+        content.push({ type: "text", text: lines[i]! });
+      }
+    }
+  }
+  return { blocks: [{ type: "paragraph", content }] };
+}
+
+function UserMessageText(props: { text: string }) {
+  const colorDoc = computed(() =>
+    hasInlineColorCode(props.text) ? buildUserColorCodeDocument(props.text) : null,
+  );
+  return (
+    <If
+      when={colorDoc() !== null}
+      else={
+        <Text class="text-sm leading-relaxed text-message-foreground">
+          {props.text}
+        </Text>
+      }
+    >
+      <TextView
+        document={colorDoc()!}
+        selectable
+        class="text-sm leading-relaxed text-message-foreground"
+        classes={{
+          paragraph: "text-sm leading-relaxed text-message-foreground",
+          code: "rounded bg-foreground/10 px-1 py-0.5 font-mono text-xs text-message-foreground",
+        }}
+        renderCustom={(node) => {
+          if (node.name === COLOR_SWATCH_CUSTOM_NAME) {
+            const color = parseCssColorLiteral(node.attributes?.color ?? "");
+            if (color !== null) {
+              return <InlineColorSwatch color={color} raw={node.attributes?.raw ?? color} />;
+            }
+          }
+          return <View />;
+        }}
+      />
+    </If>
+  );
+}
+
 function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
   groupedWithPrevious: Accessor<boolean>;
@@ -4096,9 +4163,7 @@ function UserMessageRow(props: {
                     onOpenFile={props.onOpenFile}
                   />
                   <If when={!hasCitations()}>
-                    <Text class="text-sm leading-relaxed text-message-foreground">
-                      {props.item().text}
-                    </Text>
+                    <UserMessageText text={props.item().text} />
                   </If>
                   <If when={hasCitations()}>
                     <View class="min-w-0 max-w-full">
@@ -4134,11 +4199,7 @@ function UserMessageRow(props: {
                                       { kind: "text" }
                                     >,
                                 );
-                                return (
-                                  <Text class="text-sm leading-relaxed text-message-foreground">
-                                    {txtSeg().text}
-                                  </Text>
-                                );
+                                return <UserMessageText text={txtSeg().text} />;
                               }}
                             </If>
                           </>
