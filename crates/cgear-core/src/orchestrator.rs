@@ -1158,6 +1158,16 @@ impl Orchestrator {
                 });
                 return Ok(InternalWrite::default());
             };
+            if source_topic.automation_paused {
+                outcome = Some(TopicHandoffSubmitOutcome::Rejected {
+                    code: "source_paused",
+                    message: format!(
+                        "Cannot hand off task while Topic `{}` ({}) automation is paused.",
+                        source_topic.title, source_topic.id
+                    ),
+                });
+                return Ok(InternalWrite::default());
+            }
             let Some(target_topic) =
                 ProjectionStore::get_topic_shell(tx, &input.target_topic_id)?
             else {
@@ -5754,6 +5764,13 @@ impl Orchestrator {
                             candidate.completed_at = Some(completed_at.clone());
                             let _ = take_topic_broadcast_lead_run(tx, &cancelled_run_id)?;
                             ProjectionStore::upsert_run(tx, &candidate)?;
+                            topic_handoffs::settle_target_run_failed_tx(
+                                tx,
+                                &cancelled_run_id,
+                                topic_handoffs::TopicHandoffFailureKind::Cancelled,
+                                &completed_at,
+                                &mut events,
+                            )?;
                             events.push(thread_event(
                                 &thread_id,
                                 OrchestrationEvent::RunUpdated { run: candidate },

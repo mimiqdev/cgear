@@ -1,7 +1,7 @@
 use cgear_contracts::{
-    Actor, AttentionRequestKind, CommandId, CommandReceiptStatus, CreationSource,
-    DelegatedNotification, DelegatedTaskId, DelegatedWakePolicy, DelegationGrant, InteractionMode,
-    IsoDateTime, ModelSelection, OrchestrationCommand, ProjectId, ProviderEvent,
+    Actor, AttentionRequestKind, AutomationPauseReason, CommandId, CommandReceiptStatus,
+    CreationSource, DelegatedNotification, DelegatedTaskId, DelegatedWakePolicy, DelegationGrant,
+    InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand, ProjectId, ProviderEvent,
     ProviderInstanceId, RunId, RunStatus, RuntimeMode, ThreadId, TopicAskGrantScope,
     TopicHandoffApprovalDecision, TopicHandoffDeliverable, TopicHandoffGrantScope,
     TopicHandoffStatus, TopicId, TopicLeadMode, TopicProjectLinkInput, TurnItem, TurnItemId,
@@ -1072,4 +1072,308 @@ async fn handoff_and_reply_runs_excluded_from_restart_auto_resume() {
             .len()
     };
     assert_eq!(runs_a_after, runs_a_before);
+}
+
+#[tokio::test]
+async fn paused_source_topic_rejects_handoff_without_charging_budget_or_dispatching() {
+    let db = Database::open_in_memory().unwrap();
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+
+    let (topic_a, lead_a) = create_topic(&orch, "Paused Source", "paused-src", 1).await;
+    let (topic_b, lead_b) = create_topic(&orch, "Target Beta", "paused-dst", 5).await;
+    let run_a = seed_human_run(&orch, &lead_a);
+
+    orch.create_topic_handoff_grant(&topic_a, &topic_b, TopicHandoffGrantScope::Always)
+        .unwrap();
+
+    let pause = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_a.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+
+    let rejected = orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a.clone(),
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a.clone(),
+            target_topic_id: topic_b.clone(),
+            sender_agent: Some("Coordinator".to_owned()),
+            task_brief: "Should be blocked while paused".to_owned(),
+            expected_output: "Nothing".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rejected,
+            TopicHandoffSubmitOutcome::Rejected {
+                code: "source_paused",
+                ..
+            }
+        ),
+        "expected source_paused rejection, got {rejected:?}"
+    );
+
+    let shell_a = orch.get_topic_shell(&topic_a).unwrap().unwrap();
+    assert!(shell_a.automation_paused);
+    assert_eq!(shell_a.automation_pause_reason, Some(AutomationPauseReason::Manual));
+
+    let (budget_used, handoff_count, target_runs) = {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let key = format!("topic_auto_turns_used:{topic_a}");
+        let used: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT value FROM environment_meta WHERE key = ?1",
+                [key.as_str()],
+                |row| row.get(0),
+            )
+            .ok();
+        let count: i64 = db
+            .connection()
+            .query_row("SELECT COUNT(*) FROM topic_handoffs", [], |row| row.get(0))
+            .unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &lead_b)
+            .unwrap()
+            .len();
+        (used.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), count, runs)
+    };
+    assert_eq!(budget_used, 0, "paused rejection must not charge auto-turn budget");
+    assert_eq!(handoff_count, 0, "paused rejection must not create handoff records");
+    assert_eq!(target_runs, 0, "paused rejection must not dispatch target runs");
+
+    // Resume Topic A and verify the pre-authorized Always grant still dispatches normally.
+    let resume = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_a.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(false),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resume.status, CommandReceiptStatus::Accepted);
+
+    let dispatched = orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a,
+            source_thread_id: lead_a,
+            source_run_id: run_a,
+            target_topic_id: topic_b,
+            sender_agent: Some("Coordinator".to_owned()),
+            task_brief: "Now allowed after resume".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(dispatched, TopicHandoffSubmitOutcome::Dispatched { .. }));
+}
+
+#[tokio::test]
+async fn queued_handoff_cancelled_for_revoked_grant_settles_source_card_failed() {
+    let db = Database::open_in_memory().unwrap();
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+
+    let (topic_a, lead_a) = create_topic(&orch, "Alpha", "alpha-revoked-queue", 10).await;
+    let (topic_b, lead_b) = create_topic(&orch, "Beta", "beta-revoked-queue", 10).await;
+    let rev_a = orch.get_topic_shell(&topic_a).unwrap().unwrap().revision;
+
+    let session_id = "sess_queued_handoff_revoke";
+    let run_a = RunId::generate();
+    let active_run_b = RunId::generate();
+    {
+        let now = IsoDateTime::now();
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+                 VALUES (?1, 'hash', 'test', '[\"orchestration:operate\"]', 'auto', ?2, ?3, NULL)",
+                rusqlite::params![session_id, now.as_str(), expires],
+            )?;
+            let ord_a = ProjectionStore::next_run_ordinal(tx, &lead_a)?;
+            ProjectionStore::upsert_run(
+                tx,
+                &cgear_contracts::RunRecord {
+                    id: run_a.clone(),
+                    thread_id: lead_a.clone(),
+                    ordinal: ord_a,
+                    status: RunStatus::Running,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: Some(now.clone()),
+                    completed_at: None,
+                    error: None,
+                    attachments: Vec::new(),
+                    usage: None,
+                    queue_order: None,
+                    follows_thread_selection: true,
+                    fresh_context: false,
+                    output_schema: None,
+                    structured_output: None,
+                    delegation_grant: Some(DelegationGrant {
+                        runtime_ceiling: RuntimeMode::AutoAcceptEdits,
+                        granted_by_session_id: Some(session_id.to_owned()),
+                        peer_ceiling: None,
+                        topic_revision: Some(rev_a),
+                    }),
+                },
+            )?;
+            let ord_b = ProjectionStore::next_run_ordinal(tx, &lead_b)?;
+            ProjectionStore::upsert_run(
+                tx,
+                &cgear_contracts::RunRecord {
+                    id: active_run_b.clone(),
+                    thread_id: lead_b.clone(),
+                    ordinal: ord_b,
+                    status: RunStatus::Running,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: Some(now.clone()),
+                    completed_at: None,
+                    error: None,
+                    attachments: Vec::new(),
+                    usage: None,
+                    queue_order: None,
+                    follows_thread_selection: true,
+                    fresh_context: false,
+                    output_schema: None,
+                    structured_output: None,
+                    delegation_grant: None,
+                },
+            )?;
+            let mut shell_b = ProjectionStore::get_thread_shell(tx, &lead_b)?.unwrap();
+            shell_b.status = cgear_contracts::ThreadStatus::Running;
+            shell_b.active_run_id = Some(active_run_b.clone());
+            shell_b.latest_run_id = Some(active_run_b.clone());
+            shell_b.updated_at = now;
+            ProjectionStore::upsert_thread(tx, &shell_b)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    orch.create_topic_handoff_grant(&topic_a, &topic_b, TopicHandoffGrantScope::Always)
+        .unwrap();
+
+    let handoff = match orch
+        .submit_topic_handoff(SubmitTopicHandoffInput {
+            source_topic_id: topic_a,
+            source_thread_id: lead_a.clone(),
+            source_run_id: run_a,
+            target_topic_id: topic_b,
+            sender_agent: Some("Alpha Lead".to_owned()),
+            task_brief: "Queued task whose grant will be revoked".to_owned(),
+            expected_output: "Summary".to_owned(),
+            deliverables: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        TopicHandoffSubmitOutcome::Dispatched { handoff, .. } => handoff,
+        other => panic!("expected Dispatched, got {other:?}"),
+    };
+    let queued_target_run_id = handoff.target_run_id.clone().expect("target run id");
+    {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        let queued = ProjectionStore::get_run(db.connection(), &queued_target_run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.status, RunStatus::Queued);
+    }
+
+    // Revoke the granting session before the queued handoff run is promoted.
+    {
+        let now = IsoDateTime::now();
+        let db = orch.db();
+        let mut db = db.lock().unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2",
+                rusqlite::params![now.as_str(), session_id],
+            )?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_b,
+        run_id: active_run_b,
+        native_turn_id: None,
+        summary: Some("Active turn finished".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let cancelled_run = {
+        let db = orch.db();
+        let db = db.lock().unwrap();
+        ProjectionStore::get_run(db.connection(), &queued_target_run_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(cancelled_run.status, RunStatus::Cancelled);
+
+    let settled = orch.get_topic_handoff(&handoff.id).unwrap().unwrap();
+    assert_eq!(settled.status, TopicHandoffStatus::Failed);
+
+    let src_items = items_for_thread(&orch, &lead_a);
+    let outgoing_status = src_items.iter().find_map(|item| match item {
+        TurnItem::UserMessage {
+            notification:
+                Some(DelegatedNotification::TopicHandoffOutgoing {
+                    handoff_id,
+                    status,
+                    ..
+                }),
+            ..
+        } if handoff_id == &handoff.id => Some(*status),
+        _ => None,
+    });
+    assert_eq!(outgoing_status, Some(TopicHandoffStatus::Failed));
 }
