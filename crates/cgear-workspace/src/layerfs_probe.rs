@@ -223,6 +223,195 @@ fn check_platform_mount_prerequisites() -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
+struct NonBlockingPipe {
+    file: Option<std::fs::File>,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+#[cfg(unix)]
+impl NonBlockingPipe {
+    fn from_raw<R>(pipe: Option<R>) -> Self
+    where
+        R: Into<std::os::unix::io::OwnedFd>,
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let Some(pipe) = pipe else {
+            return Self {
+                file: None,
+                buf: Vec::new(),
+                done: true,
+            };
+        };
+        let file = std::fs::File::from(pipe.into());
+        let fd = file.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        Self {
+            file: Some(file),
+            buf: Vec::new(),
+            done: false,
+        }
+    }
+
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd as _;
+        self.file.as_ref().map(|f| f.as_raw_fd())
+    }
+
+    fn drain_ready(&mut self) {
+        let Some(file) = self.file.as_mut() else {
+            self.done = true;
+            return;
+        };
+        let mut tmp = [0u8; 1024];
+        loop {
+            match file.read(&mut tmp) {
+                Ok(0) => {
+                    self.done = true;
+                    self.file = None;
+                    return;
+                }
+                Ok(n) => {
+                    let remaining = 4096usize.saturating_sub(self.buf.len());
+                    if remaining > 0 {
+                        self.buf.extend_from_slice(&tmp[..n.min(remaining)]);
+                    }
+                    if self.buf.len() >= 4096 {
+                        self.done = true;
+                        self.file = None;
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.done = true;
+                    self.file = None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to execute {}: {err}", binary.display()))?;
+
+    let mut stdout = NonBlockingPipe::from_raw(child.stdout.take());
+    let mut stderr = NonBlockingPipe::from_raw(child.stderr.take());
+    let mut exit_status = None;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed while waiting for `layerfs --version`: {err}"));
+                }
+            }
+        }
+
+        stdout.drain_ready();
+        stderr.drain_ready();
+
+        if exit_status.is_some() && stdout.done && stderr.done {
+            break;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            if exit_status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(format!(
+                "`layerfs --version` timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+
+        let remaining = deadline.duration_since(now);
+        let wait_ms = if exit_status.is_some() {
+            remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+        } else {
+            remaining.as_millis().clamp(1, 15) as i32
+        };
+
+        let mut pollfds = Vec::with_capacity(2);
+        if let Some(fd) = stdout.raw_fd() {
+            pollfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = stderr.raw_fd() {
+            pollfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+
+        if pollfds.is_empty() {
+            std::thread::sleep(Duration::from_millis(wait_ms as u64));
+        } else {
+            let rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    wait_ms,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    if exit_status.is_none() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(format!("failed while polling `layerfs --version`: {err}"));
+                }
+            }
+        }
+    }
+
+    let status = exit_status.expect("loop exits only after child exits");
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr.buf).trim().to_owned();
+        let detail = if detail.is_empty() {
+            format!("exit status {status}")
+        } else {
+            detail
+        };
+        return Err(format!("`layerfs --version` failed: {detail}"));
+    }
+    let combined = if !stdout.buf.is_empty() {
+        String::from_utf8_lossy(&stdout.buf).into_owned()
+    } else {
+        String::from_utf8_lossy(&stderr.buf).into_owned()
+    };
+    Ok(combined)
+}
+
+#[cfg(not(unix))]
 fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(binary)
         .arg("--version")
@@ -444,5 +633,43 @@ mod tests {
         assert!(!cap.available);
         assert_eq!(cap.version.as_deref(), Some("2.0.1-rc.1"));
         assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn times_out_when_descendant_holds_stdout_open() {
+        let dir =
+            std::env::temp_dir().join(format!("cgear-lfs-probe-hang-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("sleep.pid");
+        let script = format!(
+            "#!/bin/sh\necho 'layerfs 2.0.1'\nsleep 10 &\necho $! > '{}'\nexit 0\n",
+            pid_file.display()
+        );
+        let bin = write_fake_layerfs(&dir, &script);
+
+        let start = Instant::now();
+        let cap = probe_layerfs_capability(Some(bin.to_str().unwrap()));
+        let elapsed = start.elapsed();
+
+        if let Ok(pid_raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_raw.trim().parse::<libc::pid_t>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!cap.available);
+        assert!(
+            cap.reason.as_deref().unwrap_or("").contains("timed out"),
+            "expected timeout reason, got {:?}",
+            cap.reason
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected probe to time out within ~2s, took {elapsed:?}"
+        );
     }
 }

@@ -168,12 +168,17 @@ export interface TaskFolderInspection {
   checkouts: TaskCheckoutInspection[];
 }
 
+export type LayerfsStoreKind = "sqlite" | "postgres";
+
 export interface LayerfsBindingMeta {
   store: string;
+  storeKind?: LayerfsStoreKind;
   project: string;
   branch: string;
+  parentBranch?: string;
   workspaceHandle: string;
-  mountId?: string;
+  workspaceId?: string;
+  caller?: string;
   baseLayerfsCommit?: string;
   lastCommitId?: string;
 }

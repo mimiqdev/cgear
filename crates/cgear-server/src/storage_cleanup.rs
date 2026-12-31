@@ -526,6 +526,16 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn canonical_parent_or_lexical(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    match (normalized.parent(), normalized.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            canonical_or_lexical(parent).join(name)
+        }
+        _ => normalized,
+    }
+}
+
 fn canonicalize_set(paths: &HashSet<PathBuf>) -> HashSet<PathBuf> {
     paths.iter().map(|p| canonical_or_lexical(p)).collect()
 }
@@ -569,7 +579,12 @@ fn load_worktree_usage(conn: &Connection) -> Result<HashMap<PathBuf, WorktreeUsa
         if root_path.is_empty() {
             continue;
         }
-        let key = canonical_or_lexical(Path::new(root_path));
+        let is_layerfs = binding.backend == WorkspaceBackendKind::Layerfs;
+        let key = if is_layerfs {
+            canonical_parent_or_lexical(Path::new(root_path))
+        } else {
+            canonical_or_lexical(Path::new(root_path))
+        };
         let entry = usage_map.entry(key).or_default();
         entry.thread_count += 1;
         if archived_at.is_some() {
@@ -581,7 +596,7 @@ fn load_worktree_usage(conn: &Connection) -> Result<HashMap<PathBuf, WorktreeUsa
         {
             entry.has_active = true;
         }
-        if binding.backend == WorkspaceBackendKind::Layerfs {
+        if is_layerfs {
             entry.has_layerfs = true;
         }
     }
@@ -781,12 +796,20 @@ struct WorktreeStats {
     archived_clean_count: u64,
 }
 
-fn managed_worktree_dirs(worktrees_root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+fn managed_worktree_dirs(
+    worktrees_root: &Path,
+    usage_map: &HashMap<PathBuf, WorktreeUsage>,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
     let canonical_root = fs::canonicalize(worktrees_root).ok()?;
     let read_dir = fs::read_dir(&canonical_root).ok()?;
     let mut dirs = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
+        if usage_map.get(&path).is_some_and(|u| u.has_layerfs) {
+            // Avoid stat/canonicalize on LayerFS mount roots so a stalled FUSE mount cannot block cleanup.
+            dirs.push(path);
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -828,7 +851,7 @@ fn inspect_worktrees(
     usage_map: &HashMap<PathBuf, WorktreeUsage>,
 ) -> WorktreeStats {
     let mut stats = WorktreeStats::default();
-    let Some((_canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((_canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return stats;
     };
     for dir in dirs {
@@ -911,7 +934,7 @@ fn cleanup_archived_worktrees(
 ) -> (Vec<StorageCleanupEntry>, HashSet<PathBuf>) {
     let mut entries = Vec::new();
     let mut handled = HashSet::new();
-    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return (entries, handled);
     };
     for dir in dirs {
@@ -1009,7 +1032,7 @@ fn cleanup_worktree_targets(
     dry_run: bool,
 ) -> Vec<StorageCleanupEntry> {
     let mut entries = Vec::new();
-    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return entries;
     };
     for dir in dirs {

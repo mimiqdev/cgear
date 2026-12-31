@@ -324,10 +324,13 @@ mod tests {
                 layerfs: (self.kind == WorkspaceBackendKind::Layerfs).then(|| {
                     LayerfsBindingMeta {
                         store: "cgear".to_owned(),
+                        store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
                         project: "cgear/p1".to_owned(),
                         branch: format!("thread-{thread_id}"),
+                        parent_branch: None,
                         workspace_handle: format!("host:thread-{thread_id}"),
-                        mount_id: None,
+                        workspace_id: None,
+                        caller: None,
                         base_layerfs_commit: None,
                         last_commit_id: None,
                     }
@@ -394,10 +397,13 @@ mod tests {
             repositories: Vec::new(),
             layerfs: Some(LayerfsBindingMeta {
                 store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
                 project: "cgear/p1".to_owned(),
                 branch: "thread-t1".to_owned(),
+                parent_branch: None,
                 workspace_handle: "host:thread-t1".to_owned(),
-                mount_id: None,
+                workspace_id: None,
+                caller: None,
                 base_layerfs_commit: None,
                 last_commit_id: None,
             }),

@@ -314,8 +314,12 @@ fn resolve_thread_raw_file_access(
 
 fn map_workspace_backend_err(err: cgear_contracts::WorkspaceBackendError) -> ApiError {
     let status = match &err {
-        cgear_contracts::WorkspaceBackendError::MountUnavailable { .. } => {
+        cgear_contracts::WorkspaceBackendError::MountUnavailable { .. }
+        | cgear_contracts::WorkspaceBackendError::MountBroken { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
+        }
+        cgear_contracts::WorkspaceBackendError::CapacityExceeded { .. } => {
+            StatusCode::INSUFFICIENT_STORAGE
         }
         cgear_contracts::WorkspaceBackendError::Unavailable { .. }
         | cgear_contracts::WorkspaceBackendError::Unsupported { .. } => StatusCode::CONFLICT,

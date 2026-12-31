@@ -68,15 +68,28 @@ pub enum WorkspaceBackendKind {
     Layerfs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayerfsStoreKind {
+    Sqlite,
+    Postgres,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerfsBindingMeta {
     pub store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_kind: Option<LayerfsStoreKind>,
     pub project: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_branch: Option<String>,
     pub workspace_handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mount_id: Option<String>,
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_layerfs_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +149,15 @@ pub enum WorkspaceBackendError {
         reason: String,
         remediation: Option<String>,
     },
+    MountBroken {
+        path: String,
+        reason: String,
+        remediation: Option<String>,
+    },
+    CapacityExceeded {
+        reason: String,
+        remediation: Option<String>,
+    },
     NotARepository(String),
     Io(String),
     CommandFailed(String),
@@ -146,6 +168,8 @@ impl WorkspaceBackendError {
         match self {
             Self::Unsupported { .. } | Self::Unavailable { .. } => "workspace_backend_unavailable",
             Self::MountUnavailable { .. } => "workspace_mount_unavailable",
+            Self::MountBroken { .. } => "workspace_mount_broken",
+            Self::CapacityExceeded { .. } => "workspace_capacity_exceeded",
             Self::NotARepository(_) => "workspace_not_a_repository",
             Self::Io(_) => "workspace_io_error",
             Self::CommandFailed(_) => "workspace_command_failed",
@@ -171,6 +195,27 @@ impl fmt::Display for WorkspaceBackendError {
                     write!(f, "workspace mount unavailable at {path}: {reason} ({hint})")
                 } else {
                     write!(f, "workspace mount unavailable at {path}: {reason}")
+                }
+            }
+            Self::MountBroken {
+                path,
+                reason,
+                remediation,
+            } => {
+                if let Some(hint) = remediation {
+                    write!(f, "workspace mount broken at {path}: {reason} ({hint})")
+                } else {
+                    write!(f, "workspace mount broken at {path}: {reason}")
+                }
+            }
+            Self::CapacityExceeded {
+                reason,
+                remediation,
+            } => {
+                if let Some(hint) = remediation {
+                    write!(f, "workspace capacity exceeded: {reason} ({hint})")
+                } else {
+                    write!(f, "workspace capacity exceeded: {reason}")
                 }
             }
             Self::NotARepository(path) => write!(f, "{path} is not a git repository"),
@@ -1681,4 +1726,70 @@ pub struct LinkIssueRequest {
     pub number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layerfs_binding_meta_round_trips_positioning_b_fields() {
+        let meta = LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/app".to_owned(),
+            branch: "worker/task_1".to_owned(),
+            parent_branch: Some("topic/topic_1".to_owned()),
+            workspace_handle: "host:worker-task_1".to_owned(),
+            workspace_id: Some("ws_123".to_owned()),
+            caller: Some("topic:topic_1:worker:thread_1".to_owned()),
+            base_layerfs_commit: Some("abc".to_owned()),
+            last_commit_id: Some("def".to_owned()),
+        };
+        let value = serde_json::to_value(&meta).expect("serialize");
+        assert_eq!(value["storeKind"], "sqlite");
+        assert_eq!(value["parentBranch"], "topic/topic_1");
+        assert_eq!(value["workspaceId"], "ws_123");
+        assert_eq!(value["caller"], "topic:topic_1:worker:thread_1");
+        assert!(value.get("mountId").is_none());
+
+        let parsed: LayerfsBindingMeta = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(parsed, meta);
+
+        let pg: LayerfsStoreKind = serde_json::from_str("\"postgres\"").expect("deserialize pg");
+        assert_eq!(pg, LayerfsStoreKind::Postgres);
+        assert_eq!(serde_json::to_string(&pg).expect("serialize pg"), "\"postgres\"");
+
+        let minimal: LayerfsBindingMeta = serde_json::from_value(serde_json::json!({
+            "store": "cgear",
+            "project": "cgear/app",
+            "branch": "thread/t1",
+            "workspaceHandle": "host:thread-t1"
+        }))
+        .expect("deserialize minimal");
+        assert_eq!(minimal.store_kind, None);
+        assert_eq!(minimal.parent_branch, None);
+        assert_eq!(minimal.workspace_id, None);
+        assert_eq!(minimal.caller, None);
+    }
+
+    #[test]
+    fn workspace_backend_error_codes_cover_layerfs_runtime_states() {
+        let broken = WorkspaceBackendError::MountBroken {
+            path: "/mnt/lfs/t1".to_owned(),
+            reason: "EIO after parallel rm".to_owned(),
+            remediation: Some("remount workspace".to_owned()),
+        };
+        assert_eq!(broken.code(), "workspace_mount_broken");
+        assert!(broken.to_string().contains("EIO after parallel rm"));
+        assert!(broken.to_string().contains("remount workspace"));
+
+        let capacity = WorkspaceBackendError::CapacityExceeded {
+            reason: "daemon workspace slots full".to_owned(),
+            remediation: Some("unmount idle workspaces".to_owned()),
+        };
+        assert_eq!(capacity.code(), "workspace_capacity_exceeded");
+        assert!(capacity.to_string().contains("daemon workspace slots full"));
+        assert!(capacity.to_string().contains("unmount idle workspaces"));
+    }
 }

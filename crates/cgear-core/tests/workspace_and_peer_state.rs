@@ -1425,9 +1425,9 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
 
         // 1. ThreadCreate with explicit LayerFS never creates a host-checkout thread.
         for (mode, expected_substr) in [
-            (None, "unavailable"),
+            (None, "workspace_backend_unavailable"),
             (Some(WorkspaceMode::Shared), "requires isolated workspace mode"),
-            (Some(WorkspaceMode::Worktree), "unavailable"),
+            (Some(WorkspaceMode::Worktree), "workspace_backend_unavailable"),
         ] {
             let thread_id = ThreadId::generate();
             let receipt = orch
@@ -1520,9 +1520,9 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
 
         // 2. ThreadFork with explicit LayerFS fails closed for None, Shared, Worktree, and side_chat.
         for (mode, side_chat, expected_substr) in [
-            (None, false, "unavailable"),
+            (None, false, "workspace_backend_unavailable"),
             (Some(WorkspaceMode::Shared), false, "requires isolated workspace mode"),
-            (Some(WorkspaceMode::Worktree), false, "unavailable"),
+            (Some(WorkspaceMode::Worktree), false, "workspace_backend_unavailable"),
             (None, true, "requires isolated workspace mode"),
         ] {
             let fork_id = ThreadId::generate();
@@ -1556,45 +1556,49 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
             assert!(orch.get_thread_shell(&fork_id).unwrap().is_none());
         }
 
-        // 3. DelegatedTaskCreate with explicit LayerFS fails closed for None, Shared, and Worktree.
+        // 3. DelegatedTaskCreate with explicit LayerFS fails closed for None, Shared, and Worktree,
+        // and records the parent thread ID on rejection receipts so command-ID replay succeeds.
         for (isolation, expected_substr) in [
-            (None, "unavailable"),
+            (None, "workspace_backend_unavailable"),
             (Some(WorkspaceMode::Shared), "requires isolated workspace mode"),
-            (Some(WorkspaceMode::Worktree), "unavailable"),
+            (Some(WorkspaceMode::Worktree), "workspace_backend_unavailable"),
         ] {
             let child_id = ThreadId::generate();
             let child_run_id = RunId::generate();
-            let receipt = orch
-                .dispatch(OrchestrationCommand::DelegatedTaskCreate {
-                    command_id: CommandId::generate(),
-                    task_id: DelegatedTaskId::generate(),
-                    parent_thread_id: parent_thread_id.clone(),
-                    parent_run_id: parent_run_id.clone(),
-                    child_thread_id: child_id.clone(),
-                    child_run_id,
-                    title: "LayerFS child".into(),
-                    task: "do work".into(),
-                    role: None,
-                    model_selection: model_selection("pi-mock"),
-                    runtime_mode: RuntimeMode::Auto,
-                    interaction_mode: InteractionMode::Default,
-                    client_request_id: None,
-                    isolation,
-                    workspace_backend: Some(WorkspaceBackendKind::Layerfs),
-                    wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
-                    target_project_id: None,
-                    target_thread_id: None,
-                    context_policy: None,
-                    preset: None,
-                    acceptance: None,
-                    reviews_task_id: None,
-                })
-                .await
-                .unwrap();
+            let cmd = OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: parent_thread_id.clone(),
+                parent_run_id: parent_run_id.clone(),
+                child_thread_id: child_id.clone(),
+                child_run_id,
+                title: "LayerFS child".into(),
+                task: "do work".into(),
+                role: None,
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation,
+                workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            };
+            let receipt = orch.dispatch(cmd.clone()).await.unwrap();
             assert_eq!(
                 receipt.status,
                 CommandReceiptStatus::Rejected,
                 "DelegatedTaskCreate with_backend={with_backend} isolation={isolation:?} must reject"
+            );
+            assert_eq!(
+                receipt.aggregate_id,
+                parent_thread_id.to_string(),
+                "DelegatedTaskCreate rejection receipt must record parent_thread_id for replay"
             );
             assert!(
                 receipt
@@ -1605,6 +1609,13 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
                 "unexpected error for DelegatedTaskCreate isolation={isolation:?}: {:?}",
                 receipt.error
             );
+            let replayed = orch
+                .dispatch(cmd)
+                .await
+                .expect("replaying rejected DelegatedTaskCreate must not raise CommandIdConflict");
+            assert_eq!(replayed.status, CommandReceiptStatus::Rejected);
+            assert_eq!(replayed.command_id, receipt.command_id);
+            assert_eq!(replayed.error, receipt.error);
             assert!(orch.get_thread_shell(&child_id).unwrap().is_none());
         }
 

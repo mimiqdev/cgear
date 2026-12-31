@@ -2480,12 +2480,12 @@ impl Orchestrator {
                     ));
                 }
                 OrchestrationCommand::DelegatedTaskCreate {
-                    child_thread_id,
+                    parent_thread_id,
                     isolation: Some(WorkspaceMode::Shared),
                     ..
                 } => {
                     return Err((
-                        child_thread_id.to_string(),
+                        parent_thread_id.to_string(),
                         "layerfs workspace backend requires isolated workspace mode".to_owned(),
                     ));
                 }
@@ -2701,7 +2701,7 @@ impl Orchestrator {
                         .flatten()
                         .map(|project| project.workspace_root))
                 })
-                .map_err(|err| (child_thread_id.to_string(), err.to_string()))?
+                .map_err(|err| (parent_thread_id.to_string(), err.to_string()))?
                 else {
                     return Ok(None);
                 };
@@ -2711,18 +2711,24 @@ impl Orchestrator {
         };
 
         let (target_thread_id, repo_root) = target;
+        let receipt_aggregate_id = match command {
+            OrchestrationCommand::DelegatedTaskCreate {
+                parent_thread_id, ..
+            } => parent_thread_id.to_string(),
+            _ => target_thread_id.to_string(),
+        };
         let pinned_revision;
         let base_ref = match command {
             OrchestrationCommand::ThreadCreate {
                 worktree_pull_request: Some(selection), worktree_base_ref, worktree_repositories, ..
             } => {
-                let reject = |message: &str| (target_thread_id.to_string(), message.to_owned());
+                let reject = |message: &str| (receipt_aggregate_id.clone(), message.to_owned());
                 if worktree_base_ref.is_some() || !worktree_repositories.is_empty() {
                     return Err(reject("Choose either a pull request or a branch and repositories"));
                 }
                 let (_, fetched) = pr_base.filter(|(root, _)| root == &repo_root)
                     .ok_or_else(|| reject("Project changed before pull request checkout"))?;
-                let sha = fetched.map_err(|err| reject(&err.to_string()))?;
+                let sha = fetched.map_err(|err| reject(&format!("{}: {err}", err.code())))?;
                 if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
                     || sha != selection.head_sha {
                     return Err(reject("Pull request head changed. Refresh before creating a thread."));
@@ -2733,7 +2739,7 @@ impl Orchestrator {
             }
             OrchestrationCommand::ThreadCreate { worktree_base_ref: Some(name), .. } => {
                 if name.trim() != name || !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")) {
-                    return Err((target_thread_id.to_string(), "expected a qualified local or remote branch".to_owned()));
+                    return Err((receipt_aggregate_id.clone(), "expected a qualified local or remote branch".to_owned()));
                 }
                 Some(name.as_str())
             }
@@ -2750,7 +2756,7 @@ impl Orchestrator {
                 worktree_repositories, worktree_pull_request, ..
             } => {
                 if base_ref.is_some() || worktree_pull_request.is_some() || !worktree_repositories.is_empty() {
-                    return Err((target_thread_id.to_string(), "An existing branch requires a single checkout with no separate base or pull request".to_owned()));
+                    return Err((receipt_aggregate_id, "An existing branch requires a single checkout with no separate base or pull request".to_owned()));
                 }
                 backend
                     .checkout_existing_branch_for(
@@ -2766,7 +2772,7 @@ impl Orchestrator {
                 if !worktree_repositories.is_empty() =>
             {
                 if worktree_repositories.len() > 128 {
-                    return Err((target_thread_id.to_string(), "select at most 128 repositories".to_owned()));
+                    return Err((receipt_aggregate_id, "select at most 128 repositories".to_owned()));
                 }
                 backend
                     .prepare_task_folder_for(
@@ -2795,18 +2801,18 @@ impl Orchestrator {
             Ok(binding) if matches!(command,
                 OrchestrationCommand::ThreadCreate { worktree_pull_request: Some(pr), .. }
                     if binding.base_commit.as_deref() != Some(pr.head_sha.as_str())
-            ) => Err((target_thread_id.to_string(),
+            ) => Err((receipt_aggregate_id,
                 "Existing worktree does not match the confirmed pull request commit".to_owned())),
             Ok(binding) => {
                 if let OrchestrationCommand::ThreadCreate { worktree_pull_request: Some(pr), .. } = command {
                     backend.finish_pull_request_checkout(&binding, pr)
-                        .map_err(|err| (target_thread_id.to_string(), err.to_string()))?;
+                        .map_err(|err| (receipt_aggregate_id, format!("{}: {err}", err.code())))?;
                 }
                 Ok(Some((binding, created_fresh)))
             }
             Err(err) => Err((
-                target_thread_id.to_string(),
-                format!("failed to prepare worktree: {err}"),
+                receipt_aggregate_id,
+                format!("{}: failed to prepare worktree: {err}", err.code()),
             )),
         }
     }
