@@ -89,6 +89,14 @@ export function DelegatedResultCard(props: {
                     {`rev ${v().revision ?? ""}`}
                   </Text>
                 </If>
+                <If when={v().reworkLabel !== null}>
+                  <Text
+                    testID={`${testID()}-rework`}
+                    class="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+                  >
+                    {v().reworkLabel ?? ""}
+                  </Text>
+                </If>
                 <If when={detailSummary() !== null}>
                   <Text
                     testID={`${testID()}-summary`}
@@ -129,6 +137,14 @@ export function DelegatedResultCard(props: {
             <If when={v().outcome !== null}>
               <Text class="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
                 {v().outcome ?? ""}
+              </Text>
+            </If>
+            <If when={v().reworkReason !== null}>
+              <Text
+                testID={`${testID()}-rework-reason`}
+                class="text-[11px] leading-snug text-destructive"
+              >
+                {v().reworkReason ?? ""}
               </Text>
             </If>
 

@@ -323,5 +323,101 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
         assert_eq!(acceptance.state, DelegatedAcceptanceState::Accepted);
         assert_eq!(acceptance.decision.unwrap().actor, actor);
     }
+
+    // Rework via MCP `delegate_task` with top-level `reworkOfTaskId` (no `acceptance` object)
+    // inherits the prior task's acceptance policy and rework cap, and refuses once exhausted.
+    let (capped_task, capped_child, capped_run) =
+        (DelegatedTaskId::generate(), ThreadId::generate(), RunId::generate());
+    orchestrator
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: capped_task.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: capped_child.clone(),
+            child_run_id: capped_run.clone(),
+            title: "Capped report".to_owned(),
+            task: "write report.md".to_owned(),
+            role: None,
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::Silent,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            acceptance: Some(Box::new(DelegatedAcceptancePolicy {
+                required_artifacts: vec!["report.md".to_owned()],
+                max_rework_attempts: Some(0),
+                acceptor: DelegatedAcceptor::Lead,
+                ..Default::default()
+            })),
+            reviews_task_id: None,
+            preset: None,
+        })
+        .await
+        .expect("delegate capped");
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSubmitOutput {
+            command_id: CommandId::generate(),
+            thread_id: capped_child.clone(),
+            run_id: capped_run.clone(),
+            output: json!({ "evidence": {} }),
+        })
+        .await
+        .expect("submit capped");
+    orchestrator
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: capped_child,
+            run_id: capped_run.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle capped");
+    orchestrator
+        .record_delegated_evidence(
+            &capped_run,
+            EvidenceLookup::Checked {
+                revision: "tree_cap".to_owned(),
+                paths: vec![false],
+                commits: vec![],
+            },
+        )
+        .await
+        .expect("evidence capped");
+    let (_, rework_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "delegate_task", "arguments": {
+                "task": "retry report",
+                "reworkOfTaskId": capped_task
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(rework_refused["result"]["isError"], true, "{rework_refused}");
+    let refused_text = rework_refused["result"].to_string();
+    assert!(refused_text.contains("Rework budget exhausted"), "{refused_text}");
+    let (_, lead_escalation_refused) = http_post_json(
+        addr,
+        "/mcp",
+        &mcp_token,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "tool_call", "arguments": { "name": "cgear_task_accept", "arguments": {
+                "taskId": capped_task, "childRunId": capped_run, "revision": "tree_cap", "decision": "blocked"
+            }}}
+        }),
+    )
+    .await;
+    assert_eq!(lead_escalation_refused["result"]["isError"], true, "{lead_escalation_refused}");
     server.abort();
 }

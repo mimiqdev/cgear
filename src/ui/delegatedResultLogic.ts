@@ -32,6 +32,10 @@ export interface ResultCardView {
   missing: string[];
   notChecked: string | null;
   note: string | null;
+  /** Compact rework chain counter (e.g. `attempt 2 · 1/3 reworks`), when beyond attempt 1 or halted. */
+  reworkLabel: string | null;
+  /** Explanation shown when automatic rework stopped due to budget exhaustion or no progress. */
+  reworkReason: string | null;
   /** Set only when the user is the acceptor and owes a decision now. */
   userDecision: { canAccept: boolean } | null;
 }
@@ -70,12 +74,29 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
       : undefined;
   const finished = task.status !== "queued" && task.status !== "running";
   const acceptor = acceptance.policy.acceptor;
+  const rework = acceptance.rework;
+  const escalatedToUser =
+    rework?.stopReason !== undefined &&
+    ((acceptance.state === "blocked" && acceptance.decision === undefined) ||
+      (acceptance.state === "changes_requested" && acceptance.decision?.actor !== "user"));
 
   let headline: string;
   let tone: ResultTone;
   let userDecision: ResultCardView["userDecision"] = null;
   const decidedBy = acceptance.decision !== undefined ? acceptorName(acceptance.decision.actor) : "";
-  switch (acceptance.state) {
+  if (escalatedToUser) {
+    headline =
+      rework?.stopReason === "no_progress"
+        ? "No progress detected — needs your decision"
+        : "Rework limit reached — needs your decision";
+    tone = "destructive";
+    userDecision = {
+      canAccept:
+        task.status === "completed" &&
+        evidence !== undefined &&
+        (evidence.missing ?? []).length === 0,
+    };
+  } else switch (acceptance.state) {
     case "accepted":
       headline = `Accepted by ${decidedBy}`;
       tone = "success";
@@ -156,6 +177,16 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
     requirements.push({ text: criterion, origin: "Added by the Lead", sourceItemId: null });
   }
   const waive = acceptance.policy.waive;
+  const reworkLabel =
+    rework !== undefined && (rework.attempt > 1 || rework.stopReason !== undefined)
+      ? `attempt ${rework.attempt} · ${rework.reworkAttemptsUsed}/${rework.maxReworkAttempts} reworks`
+      : null;
+  const reworkReason =
+    rework?.stopReason === "budget_exhausted"
+      ? `Rework budget exhausted (${rework.reworkAttemptsUsed}/${rework.maxReworkAttempts} reworks used) — human decision required.`
+      : rework?.stopReason === "no_progress"
+        ? `Stopped after ${(rework.noProgressStreak ?? 0) + 1} consecutive attempts with no progress — human decision required.`
+        : null;
 
   return {
     headline,
@@ -169,6 +200,8 @@ export function resultCardView(task: DelegatedTaskRecord): ResultCardView | null
     missing: evidence?.missing ?? [],
     notChecked: evidence?.unavailableReason ?? null,
     note: acceptance.decision?.note ?? null,
+    reworkLabel,
+    reworkReason,
     userDecision,
   };
 }

@@ -10,16 +10,30 @@
 use cgear_contracts::{
     DelegatedAcceptance, DelegatedAcceptanceDecision, DelegatedAcceptancePolicy,
     DelegatedAcceptanceState, DelegatedAcceptor, DelegatedEvidence, DelegatedEvidenceCheck,
-    DelegatedEvidenceRef, DelegatedReviewTarget, DelegatedTaskRecord, IsoDateTime, RunId,
-    RunStatus,
+    DelegatedEvidenceRef, DelegatedReviewTarget, DelegatedReworkAttemptSummary,
+    DelegatedReworkState, DelegatedReworkStopReason, DelegatedTaskId, DelegatedTaskRecord,
+    IsoDateTime, RunId, RunStatus,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 const MAX_ITEMS: usize = 50;
 const MAX_PATH_BYTES: usize = 512;
 const MAX_CRITERION_CHARS: usize = 1000;
 const MAX_NOTE_CHARS: usize = 2000;
 const MAX_CHECK_OUTPUT_CHARS: usize = 4000;
+const MAX_FAILURE_SIG_CHARS: usize = 500;
+const MAX_REWORK_HISTORY: usize = 20;
+
+/// Default rework cap (excluding the initial attempt) when neither the policy nor a
+/// Topic's `max_auto_turns_per_human_turn` supplies one.
+pub const DEFAULT_MAX_REWORK_ATTEMPTS: u32 = 3;
+/// Upper bound accepted for `acceptance.maxReworkAttempts`.
+pub const MAX_REWORK_ATTEMPTS: u32 = 100;
+/// Consecutive identical unresolved progress fingerprints required to halt rework early.
+/// With `2`, attempt N matching attempt N-1 sets `no_progress_streak = 1` (warning/tracking);
+/// a third consecutive identical unresolved attempt (`streak == 2`) triggers `NoProgress`.
+pub const NO_PROGRESS_STREAK_LIMIT: u32 = 2;
 
 /// What the server looked up in a Worker run's checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +92,13 @@ pub fn validate_policy(policy: &DelegatedAcceptancePolicy) -> Result<(), String>
     {
         return Err(format!(
             "acceptance.waive.reason must be non-empty and at most {MAX_NOTE_CHARS} characters."
+        ));
+    }
+    if let Some(max_rework) = policy.max_rework_attempts
+        && max_rework > MAX_REWORK_ATTEMPTS
+    {
+        return Err(format!(
+            "acceptance.maxReworkAttempts must be at most {MAX_REWORK_ATTEMPTS}."
         ));
     }
     crate::run_output::validate_output_schema(&evidence_output_schema(policy))
@@ -184,15 +205,265 @@ pub fn review_output_schema(target: &DelegatedReviewTarget) -> Value {
     })
 }
 
-/// A new pending acceptance record for `policy`.
-pub fn pending(policy: DelegatedAcceptancePolicy) -> DelegatedAcceptance {
+/// Builds the initial rework state for attempt 1 of a logical task chain.
+pub fn initial_rework(
+    task_id: &DelegatedTaskId,
+    policy: &DelegatedAcceptancePolicy,
+    topic_max_auto_turns: Option<u32>,
+) -> DelegatedReworkState {
+    let max_rework_attempts = policy
+        .max_rework_attempts
+        .or_else(|| topic_max_auto_turns.filter(|n| *n > 0).map(|n| n.min(MAX_REWORK_ATTEMPTS)))
+        .unwrap_or(DEFAULT_MAX_REWORK_ATTEMPTS);
+    DelegatedReworkState {
+        logical_task_id: task_id.clone(),
+        attempt: 1,
+        rework_attempts_used: 0,
+        max_rework_attempts,
+        no_progress_streak: 0,
+        stop_reason: None,
+        history: Vec::new(),
+    }
+}
+
+/// Validates and advances rework state for a follow-up task in the same logical chain.
+/// A follow-up can tighten `maxReworkAttempts` but can never raise the chain cap or
+/// bypass a halted chain.
+pub fn next_rework(
+    prior: &DelegatedReworkState,
+    policy: &DelegatedAcceptancePolicy,
+) -> Result<DelegatedReworkState, String> {
+    if let Some(reason) = prior.stop_reason {
+        return Err(rework_halted_error(prior, reason));
+    }
+    let effective_max = policy
+        .max_rework_attempts
+        .map_or(prior.max_rework_attempts, |cap| cap.min(prior.max_rework_attempts));
+    let next_attempt = prior.attempt.saturating_add(1);
+    let next_rework_used = next_attempt.saturating_sub(1);
+    if next_rework_used > effective_max {
+        let mut exhausted = prior.clone();
+        exhausted.max_rework_attempts = effective_max;
+        return Err(rework_halted_error(
+            &exhausted,
+            DelegatedReworkStopReason::BudgetExhausted,
+        ));
+    }
+    Ok(DelegatedReworkState {
+        logical_task_id: prior.logical_task_id.clone(),
+        attempt: next_attempt,
+        rework_attempts_used: next_rework_used,
+        max_rework_attempts: effective_max,
+        no_progress_streak: prior.no_progress_streak,
+        stop_reason: None,
+        history: prior.history.clone(),
+    })
+}
+
+/// Human-readable error explaining why automated rework cannot continue.
+pub fn rework_halted_error(
+    rework: &DelegatedReworkState,
+    reason: DelegatedReworkStopReason,
+) -> String {
+    match reason {
+        DelegatedReworkStopReason::BudgetExhausted => format!(
+            "Rework budget exhausted for logical task {} ({}/{} rework attempts used, {} attempts total). A human decision is required before dispatching further work.",
+            rework.logical_task_id,
+            rework.rework_attempts_used,
+            rework.max_rework_attempts,
+            rework.attempt,
+        ),
+        DelegatedReworkStopReason::NoProgress => format!(
+            "Automatic rework stopped for logical task {}: repeated non-progress detected ({} consecutive repeat attempts without advancing, {}/{} reworks used). A human decision is required before dispatching further work.",
+            rework.logical_task_id,
+            rework.no_progress_streak,
+            rework.rework_attempts_used,
+            rework.max_rework_attempts,
+        ),
+    }
+}
+
+/// A new pending acceptance record for `policy` and its rework chain state.
+pub fn pending(
+    policy: DelegatedAcceptancePolicy,
+    rework: Option<DelegatedReworkState>,
+) -> DelegatedAcceptance {
     DelegatedAcceptance {
         policy,
         state: DelegatedAcceptanceState::Pending,
         evidence: None,
         decision: None,
         reviewer_task_id: None,
+        rework,
     }
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = Map::new();
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                if let Some(v) = map.get(key) {
+                    sorted.insert(key.to_owned(), canonical_json(v));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn sorted_unique(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().map(|s| s.trim().to_owned()).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn sha256_hex(payload: &Value) -> String {
+    let encoded = serde_json::to_vec(payload).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&encoded);
+    hex::encode(hasher.finalize())
+}
+
+fn normalize_failure_signature(status: RunStatus, message: &str) -> String {
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed.chars().take(MAX_FAILURE_SIG_CHARS).collect();
+    format!("{status:?}:{clipped}").to_ascii_lowercase()
+}
+
+/// Deterministic progress fingerprint for a completed run's checked evidence.
+/// Deliberately excludes `child_run_id`, timestamps, and free-form summary prose.
+pub fn evidence_fingerprint(evidence: &DelegatedEvidence) -> String {
+    let missing = sorted_unique(&evidence.missing);
+    let unverified = sorted_unique(&evidence.unverified);
+    let mut commits: Vec<(String, Option<bool>)> = evidence
+        .commits
+        .iter()
+        .map(|c| (c.reference.clone(), c.present))
+        .collect();
+    commits.sort();
+    let mut failing_checks: Vec<(String, Option<i64>)> = evidence
+        .checks
+        .iter()
+        .filter(|c| c.exit_code != Some(0))
+        .map(|c| (c.name.clone(), c.exit_code))
+        .collect();
+    failing_checks.sort();
+    let payload = json!({
+        "kind": "evidence",
+        "revision": evidence.revision,
+        "unavailableReason": evidence.unavailable_reason,
+        "missing": missing,
+        "unverified": unverified,
+        "commits": commits,
+        "failingChecks": failing_checks,
+        "result": evidence.result.as_ref().map(canonical_json),
+    });
+    sha256_hex(&payload)
+}
+
+/// Deterministic progress fingerprint for a failed, interrupted, or cancelled Worker run.
+pub fn failure_fingerprint(status: RunStatus, message: &str) -> String {
+    let payload = json!({
+        "kind": "terminal_error",
+        "status": format!("{status:?}"),
+        "failureSignature": normalize_failure_signature(status, message),
+    });
+    sha256_hex(&payload)
+}
+
+fn apply_progress_entry(
+    acceptance: &mut DelegatedAcceptance,
+    entry: DelegatedReworkAttemptSummary,
+    unresolved: bool,
+) {
+    let Some(rework) = acceptance.rework.as_mut() else {
+        return;
+    };
+    if rework.history.iter().any(|h| h.child_run_id == entry.child_run_id) {
+        return;
+    }
+    let prev_fp = rework.history.last().map(|h| h.fingerprint.as_str());
+    if unresolved {
+        if prev_fp == Some(entry.fingerprint.as_str()) {
+            rework.no_progress_streak = rework.no_progress_streak.saturating_add(1);
+        } else {
+            rework.no_progress_streak = 0;
+        }
+    } else {
+        rework.no_progress_streak = 0;
+    }
+    rework.history.push(entry);
+    if rework.history.len() > MAX_REWORK_HISTORY {
+        let drop_count = rework.history.len() - MAX_REWORK_HISTORY;
+        rework.history.drain(0..drop_count);
+    }
+    if unresolved && rework.stop_reason.is_none() {
+        if rework.no_progress_streak >= NO_PROGRESS_STREAK_LIMIT {
+            rework.stop_reason = Some(DelegatedReworkStopReason::NoProgress);
+            acceptance.state = DelegatedAcceptanceState::Blocked;
+        } else if rework.rework_attempts_used >= rework.max_rework_attempts {
+            rework.stop_reason = Some(DelegatedReworkStopReason::BudgetExhausted);
+            acceptance.state = DelegatedAcceptanceState::Blocked;
+        }
+    }
+}
+
+/// Records progress from `task.acceptance.evidence` into the rework chain and halts
+/// automatic rework when no-progress or budget exhaustion is reached.
+pub fn record_evidence_progress(task: &mut DelegatedTaskRecord) {
+    let task_id = task.task_id.clone();
+    let Some(acceptance) = task.acceptance.as_mut() else {
+        return;
+    };
+    let Some(evidence) = acceptance.evidence.as_ref() else {
+        return;
+    };
+    let attempt = acceptance.rework.as_ref().map_or(1, |r| r.attempt);
+    let fingerprint = evidence_fingerprint(evidence);
+    let unresolved = !evidence.missing.is_empty();
+    let entry = DelegatedReworkAttemptSummary {
+        task_id,
+        child_run_id: evidence.child_run_id.clone(),
+        attempt,
+        revision: evidence.revision.clone(),
+        fingerprint,
+        missing: evidence.missing.clone(),
+        unverified: evidence.unverified.clone(),
+        failure_signature: None,
+    };
+    apply_progress_entry(acceptance, entry, unresolved);
+}
+
+/// Records progress for a non-completed terminal Worker run (`failed`/`interrupted`/`cancelled`)
+/// and halts automatic rework when no-progress or budget exhaustion is reached.
+pub fn record_terminal_failure(task: &mut DelegatedTaskRecord, message: &str) {
+    let task_id = task.task_id.clone();
+    let status = task.status;
+    let Some(child_run_id) = task.child_run_id.clone() else {
+        return;
+    };
+    let Some(acceptance) = task.acceptance.as_mut() else {
+        return;
+    };
+    let attempt = acceptance.rework.as_ref().map_or(1, |r| r.attempt);
+    let failure_sig = normalize_failure_signature(status, message);
+    let entry = DelegatedReworkAttemptSummary {
+        task_id,
+        child_run_id,
+        attempt,
+        revision: None,
+        fingerprint: failure_fingerprint(status, message),
+        missing: Vec::new(),
+        unverified: Vec::new(),
+        failure_signature: Some(failure_sig),
+    };
+    apply_progress_entry(acceptance, entry, true);
 }
 
 /// Paths and commits to look up for `output`: required artifacts first, then reported ones.
@@ -400,7 +671,21 @@ pub fn apply_decision(
     let Some(acceptance) = task.acceptance.as_mut() else {
         return Err(format!("Delegated task {task_id} has no acceptance policy."));
     };
-    if actor != acceptance.policy.acceptor {
+    let escalated_to_user = acceptance
+        .rework
+        .as_ref()
+        .is_some_and(|r| r.stop_reason.is_some())
+        && acceptance
+            .decision
+            .as_ref()
+            .is_none_or(|d| d.actor != DelegatedAcceptor::User);
+    if escalated_to_user {
+        if actor != DelegatedAcceptor::User {
+            return Err(format!(
+                "Rework halted for delegated task {task_id}; only the user can record the escalation decision."
+            ));
+        }
+    } else if actor != acceptance.policy.acceptor {
         return Err(format!(
             "Only {} can record acceptance for delegated task {task_id}.",
             acceptor_label(acceptance.policy.acceptor)
@@ -463,5 +748,13 @@ pub fn apply_decision(
         note,
         decided_at: now.clone(),
     });
+    if state == DelegatedAcceptanceState::ChangesRequested
+        && actor != DelegatedAcceptor::User
+        && let Some(rework) = acceptance.rework.as_mut()
+        && rework.stop_reason.is_none()
+        && rework.rework_attempts_used >= rework.max_rework_attempts
+    {
+        rework.stop_reason = Some(DelegatedReworkStopReason::BudgetExhausted);
+    }
     Ok(())
 }

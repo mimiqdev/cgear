@@ -1220,6 +1220,8 @@ export interface DelegatedAcceptancePolicy {
   criteria?: string[];
   fromRequest?: DelegatedRequestCriterion[];
   waive?: DelegatedRequestWaiver;
+  maxReworkAttempts?: number;
+  reworkOfTaskId?: DelegatedTaskId;
   acceptor: DelegatedAcceptor;
 }
 
@@ -1281,12 +1283,36 @@ export interface DelegatedAcceptanceDecision {
   decidedAt: IsoDateTime;
 }
 
+export type DelegatedReworkStopReason = "budget_exhausted" | "no_progress";
+
+export interface DelegatedReworkAttemptSummary {
+  taskId: DelegatedTaskId;
+  childRunId: RunId;
+  attempt: number;
+  revision?: string;
+  fingerprint: string;
+  missing?: string[];
+  unverified?: string[];
+  failureSignature?: string;
+}
+
+export interface DelegatedReworkState {
+  logicalTaskId: DelegatedTaskId;
+  attempt: number;
+  reworkAttemptsUsed: number;
+  maxReworkAttempts: number;
+  noProgressStreak?: number;
+  stopReason?: DelegatedReworkStopReason;
+  history?: DelegatedReworkAttemptSummary[];
+}
+
 export interface DelegatedAcceptance {
   policy: DelegatedAcceptancePolicy;
   state: DelegatedAcceptanceState;
   evidence?: DelegatedEvidence;
   decision?: DelegatedAcceptanceDecision;
   reviewerTaskId?: DelegatedTaskId;
+  rework?: DelegatedReworkState;
 }
 
 export interface DelegatedReviewTarget {
@@ -2483,6 +2509,15 @@ export interface AcceptanceDecisionAttention {
   canAccept: boolean;
   /** Number of missing required evidence items. */
   missingCount?: number;
+  /** 1-based attempt number in the logical rework chain, when tracked. */
+  attempt?: number;
+  reworkAttemptsUsed?: number;
+  maxReworkAttempts?: number;
+  noProgressStreak?: number;
+  /** Set when this decision was escalated because bounded rework halted. */
+  stopReason?: DelegatedReworkStopReason;
+  /** Distinct revisions recorded across attempts in this logical chain (oldest first). */
+  priorRevisions?: string[];
 }
 
 export interface PendingAttentionItem {

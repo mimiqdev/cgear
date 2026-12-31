@@ -12,6 +12,7 @@ import {
   holdsBackThreadRequests,
   IDLE_ATTENTION_FOCUS,
   nextAttentionItem,
+  formatAcceptanceReworkBadge,
   formatAttentionKindLabel,
   isHighAttentionKind,
   dispatchAcceptanceDecision,
@@ -487,5 +488,70 @@ describe("needsYouLogic", () => {
     expect(refused).toBe("Stale decision");
     expect(refreshed).toEqual(["env_1"]);
     expect(sent).toEqual([["env_1", "task_1", "run_1", "rev_a", "accepted", "user"]]);
+  });
+
+  test("formats rework badges for halted and multi-attempt acceptance items", () => {
+    const baseItem = {
+      threadId: "th_w",
+      requestKind: "acceptance_decision" as const,
+      requestId: "acceptance:t1:r1",
+      title: "Rework limit reached: Report",
+      createdAt: "2026-12-31T00:00:00Z",
+    };
+    expect(
+      formatAcceptanceReworkBadge({
+        ...baseItem,
+        acceptanceDecision: {
+          taskId: "t1",
+          childRunId: "r1",
+          canAccept: false,
+          attempt: 1,
+          reworkAttemptsUsed: 0,
+          maxReworkAttempts: 3,
+        },
+      }),
+    ).toBe(null);
+    expect(
+      formatAcceptanceReworkBadge({
+        ...baseItem,
+        acceptanceDecision: {
+          taskId: "t1",
+          childRunId: "r1",
+          canAccept: false,
+          attempt: 2,
+          reworkAttemptsUsed: 1,
+          maxReworkAttempts: 3,
+        },
+      }),
+    ).toBe("Attempt 2 · 1/3");
+    expect(
+      formatAcceptanceReworkBadge({
+        ...baseItem,
+        acceptanceDecision: {
+          taskId: "t1",
+          childRunId: "r1",
+          canAccept: false,
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 2,
+          stopReason: "budget_exhausted",
+        },
+      }),
+    ).toBe("Rework limit 2/2");
+    expect(
+      formatAcceptanceReworkBadge({
+        ...baseItem,
+        acceptanceDecision: {
+          taskId: "t1",
+          childRunId: "r1",
+          canAccept: false,
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 5,
+          noProgressStreak: 2,
+          stopReason: "no_progress",
+        },
+      }),
+    ).toBe("No progress");
   });
 });

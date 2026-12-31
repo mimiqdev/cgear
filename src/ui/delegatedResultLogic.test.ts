@@ -188,4 +188,46 @@ describe("resultCardView", () => {
     expect(hasResultCardDetails(noteOnly)).toBe(true);
     expect(summarizeResultCardDetails(noteOnly)).toBe("note");
   });
+
+  test("escalates halted rework chains to the user with attempt count and stop reason", () => {
+    const budgetView = resultCardView(
+      makeTask({
+        ...userPolicyWithEvidence("run_2", ["Required artifact `docs/report.md` missing."]),
+        policy: { acceptor: "lead", requiredArtifacts: ["docs/report.md"] },
+        state: "blocked",
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 2,
+          noProgressStreak: 0,
+          stopReason: "budget_exhausted",
+        },
+      }),
+    )!;
+    expect(budgetView.headline).toBe("Rework limit reached — needs your decision");
+    expect(budgetView.tone).toBe("destructive");
+    expect(budgetView.reworkLabel).toBe("attempt 3 · 2/2 reworks");
+    expect(budgetView.reworkReason).toContain("2/2 reworks used");
+    expect(budgetView.userDecision).toEqual({ canAccept: false });
+
+    const noProgressView = resultCardView(
+      makeTask({
+        policy: { acceptor: "lead" },
+        state: "blocked",
+        rework: {
+          logicalTaskId: "dt_root",
+          attempt: 3,
+          reworkAttemptsUsed: 2,
+          maxReworkAttempts: 5,
+          noProgressStreak: 2,
+          stopReason: "no_progress",
+        },
+      }),
+    )!;
+    expect(noProgressView.headline).toBe("No progress detected — needs your decision");
+    expect(noProgressView.reworkLabel).toBe("attempt 3 · 2/5 reworks");
+    expect(noProgressView.reworkReason).toContain("3 consecutive attempts");
+    expect(noProgressView.userDecision).toEqual({ canAccept: false });
+  });
 });

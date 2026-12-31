@@ -429,6 +429,28 @@ export function formatAttentionKindLabel(kind: AttentionRequestKind): string {
   }
 }
 
+export function formatAcceptanceReworkBadge(item: PendingAttentionItem): string | null {
+  const decision = item.acceptanceDecision;
+  if (item.requestKind !== "acceptance_decision" || decision === undefined) return null;
+  if (decision.stopReason === "budget_exhausted") {
+    return decision.reworkAttemptsUsed !== undefined && decision.maxReworkAttempts !== undefined
+      ? `Rework limit ${decision.reworkAttemptsUsed}/${decision.maxReworkAttempts}`
+      : "Rework limit";
+  }
+  if (decision.stopReason === "no_progress") {
+    return "No progress";
+  }
+  if (
+    decision.attempt !== undefined &&
+    decision.attempt > 1 &&
+    decision.reworkAttemptsUsed !== undefined &&
+    decision.maxReworkAttempts !== undefined
+  ) {
+    return `Attempt ${decision.attempt} · ${decision.reworkAttemptsUsed}/${decision.maxReworkAttempts}`;
+  }
+  return null;
+}
+
 export function isHighAttentionKind(kind: AttentionRequestKind): boolean {
   return (
     kind === "secret_request" ||

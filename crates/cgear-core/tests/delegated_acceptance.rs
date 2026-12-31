@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use cgear_contracts::{
     Actor, AttentionRequestKind, CheckpointRollbackSafety, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedAcceptancePolicy,
-    DelegatedAcceptanceState, DelegatedAcceptor, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, DelegatedWakePolicy, InteractionMode, IsoDateTime, ModelSelection,
-    OrchestrationCommand, ProjectId, ProviderEvent, ProviderInstanceId, RunId, RuntimeMode,
-    ThreadContextPolicy, ThreadId,
+    DelegatedAcceptanceState, DelegatedAcceptor, DelegatedReworkStopReason, DelegatedTaskId,
+    DelegatedTaskRecord, DelegatedTaskWorkState, DelegatedWakePolicy, InteractionMode,
+    IsoDateTime, ModelSelection, OrchestrationCommand, ProjectId, ProviderEvent,
+    ProviderInstanceId, RunId, RuntimeMode, ThreadContextPolicy, ThreadId,
 };
 use cgear_core::acceptance::EvidenceLookup;
 use cgear_core::{
@@ -722,4 +722,403 @@ async fn pending_user_acceptance_projects_into_attention_and_clears_on_decision(
         .await;
     assert_eq!(accept.status, CommandReceiptStatus::Accepted, "{:?}", accept.error);
     assert!(pending_acceptance_items(&fx).is_empty());
+}
+
+fn policy_with_budget(
+    acceptor: DelegatedAcceptor,
+    max_rework_attempts: Option<u32>,
+    rework_of_task_id: Option<DelegatedTaskId>,
+) -> DelegatedAcceptancePolicy {
+    DelegatedAcceptancePolicy {
+        required_artifacts: vec!["docs/report.md".to_owned()],
+        max_rework_attempts,
+        rework_of_task_id,
+        acceptor,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn follow_up_task_inherits_rework_chain_and_cannot_bypass_budget() {
+    let fx = Fixture::new().await;
+
+    // Attempt 1 with max_rework_attempts = 2.
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(2), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "attempt 1").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_1", vec![false])).await.unwrap();
+
+    // Attempt 2 on a brand-new thread referencing t1 and trying to raise max_rework_attempts to 99.
+    let (_, t2, c2, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, Some(99), Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await;
+    let rw2 = fx.task(&t2).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw2.logical_task_id, t1);
+    assert_eq!(rw2.attempt, 2);
+    assert_eq!(rw2.rework_attempts_used, 1);
+    assert_eq!(rw2.max_rework_attempts, 2, "follow-up must never raise the chain cap");
+    accepted(Ok(fx.submit(&c2, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c2, &r2, "attempt 2").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_2", vec![false])).await.unwrap();
+
+    // Attempt 3 tries to fork from t1 (not t2); must resolve the chain's latest attempt (t2).
+    let (_, t3, c3, r3) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            None,
+            None,
+            None,
+        )
+        .await;
+    let rw3 = fx.task(&t3).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw3.logical_task_id, t1);
+    assert_eq!(rw3.attempt, 3);
+    assert_eq!(rw3.rework_attempts_used, 2);
+    assert_eq!(rw3.max_rework_attempts, 2);
+    accepted(Ok(fx.submit(&c3, &r3, json!({ "evidence": {} })).await));
+    fx.settle(&c3, &r3, "attempt 3").await;
+    fx.orch.record_delegated_evidence(&r3, checked("tree_3", vec![false])).await.unwrap();
+
+    let acc3 = fx.task(&t3).acceptance.unwrap();
+    assert_eq!(acc3.state, DelegatedAcceptanceState::Blocked);
+    assert_eq!(acc3.rework.unwrap().stop_reason, Some(DelegatedReworkStopReason::BudgetExhausted));
+
+    // Trying to bypass via t1, t3, or reusing c3 must all be rejected.
+    let bypass_via_root = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&bypass_via_root, "Rework budget exhausted");
+    let bypass_via_latest = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t3))),
+            None,
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&bypass_via_latest, "Rework budget exhausted");
+    let bypass_via_thread = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, None)),
+            Some(c3),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&bypass_via_thread, "Rework budget exhausted");
+}
+
+#[tokio::test]
+async fn exhausted_rework_budget_reuses_topic_limit_and_surfaces_single_human_attention() {
+    let mut fx = Fixture::new().await;
+    // Create a Topic whose Lead thread has max_auto_turns_per_human_turn = 1.
+    let topic_id = cgear_contracts::TopicId::generate();
+    let lead_thread = ThreadId::generate();
+    let lead_run = RunId::generate();
+    let project_id = {
+        let db = fx.orch.db().lock().unwrap();
+        ProjectionStore::get_thread_shell(db.connection(), &fx.parent_thread)
+            .unwrap()
+            .unwrap()
+            .project_id
+            .unwrap()
+    };
+    accepted(
+        fx.orch
+            .dispatch(OrchestrationCommand::TopicCreate {
+                command_id: CommandId::generate(),
+                topic_id,
+                slug: "rework-budget-topic".to_owned(),
+                title: "Rework Budget".to_owned(),
+                brief_md: String::new(),
+                lead_thread_id: lead_thread.clone(),
+                provider_instance_id: ProviderInstanceId::new("mock"),
+                model_selection: model_selection(),
+                lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+                strict_enforcement: false,
+                worker_runtime_ceiling: None,
+                max_auto_turns_per_human_turn: Some(1),
+                projects: vec![cgear_contracts::TopicProjectLinkInput {
+                    project_id,
+                    is_primary: true,
+                    note: String::new(),
+                }],
+            })
+            .await,
+    );
+    accepted(
+        fx.orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_thread.clone(),
+                run_id: lead_run.clone(),
+                text: "delegate bounded work".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            })
+            .await,
+    );
+    fx.parent_thread = lead_thread;
+    fx.parent_run = lead_run;
+    // Grant delegation authority on parent_run (simulating a Topic Lead turn).
+    let run_with_grant = {
+        let mut db = fx.orch.db().lock().unwrap();
+        let mut run = ProjectionStore::get_run(db.connection(), &fx.parent_run).unwrap().unwrap();
+        run.delegation_grant = Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: RuntimeMode::FullAccess,
+            granted_by_session_id: None,
+            peer_ceiling: None,
+            topic_revision: Some(1),
+        });
+        db.transaction(|tx| ProjectionStore::upsert_run(tx, &run)).unwrap();
+        run
+    };
+    assert!(run_with_grant.delegation_grant.is_some());
+
+    // Attempt 1 (Lead acceptor, maxReworkAttempts omitted -> inherits Topic limit = 1).
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, None, None)), None, None, None)
+        .await;
+    let rw1 = fx.task(&t1).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw1.max_rework_attempts, 1, "must inherit Topic max_auto_turns_per_human_turn");
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "attempt 1").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_rev1", vec![false])).await.unwrap();
+    assert!(pending_acceptance_items(&fx).is_empty(), "attempt 1 still has rework budget");
+
+    // Attempt 2 reuses the same idle Worker thread without explicitly passing reworkOfTaskId.
+    let (_, t2, _, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, None)),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    accepted(Ok(fx.submit(&c1, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r2, "attempt 2").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_rev2", vec![false])).await.unwrap();
+
+    // Exactly one escalated human attention item appears with collected evidence.
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let meta = items[0].acceptance_decision.as_ref().unwrap();
+    assert_eq!(meta.task_id, t2);
+    assert_eq!(meta.stop_reason, Some(DelegatedReworkStopReason::BudgetExhausted));
+    assert_eq!(meta.attempt, Some(2));
+    assert_eq!(meta.rework_attempts_used, Some(1));
+    assert_eq!(meta.max_rework_attempts, Some(1));
+    assert!(!meta.can_accept);
+    assert_eq!(meta.prior_revisions, vec!["tree_rev1".to_owned(), "tree_rev2".to_owned()]);
+    let summary = items[0].summary.as_deref().unwrap_or_default();
+    assert!(summary.contains("1/1 reworks used"), "{summary}");
+    assert!(summary.contains("tree_rev"), "{summary}");
+
+    // Lead cannot override a halted escalation; only the user can decide.
+    let lead_try = fx
+        .lead_decides(&t2, &r2, Some("tree_rev2"), DelegatedAcceptanceState::Blocked)
+        .await;
+    rejected_with(&lead_try, "only the user");
+    let user_ok = fx
+        .decide(
+            &t2,
+            &r2,
+            Some("tree_rev2"),
+            DelegatedAcceptanceState::Blocked,
+            DelegatedAcceptor::User,
+            None,
+        )
+        .await;
+    assert_eq!(user_ok.status, CommandReceiptStatus::Accepted, "{:?}", user_ok.error);
+    assert!(pending_acceptance_items(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn repeated_non_progress_halts_early_with_single_attention_item() {
+    let fx = Fixture::new().await;
+    let (_, t1, c1, r1) = fx
+        .delegate(Some(policy_with_budget(DelegatedAcceptor::Lead, Some(5), None)), None, None, None)
+        .await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "I wrote the report.").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_same", vec![false])).await.unwrap();
+    assert_eq!(fx.task(&t1).acceptance.unwrap().rework.unwrap().no_progress_streak, 0);
+
+    // Attempt 2: different misleading prose, identical evidence fingerprint -> streak 1.
+    let (_, t2, _, r2) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1.clone()))),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    accepted(Ok(fx.submit(&c1, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r2, "Really fixed now!").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_same", vec![false])).await.unwrap();
+    let rw2 = fx.task(&t2).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw2.no_progress_streak, 1);
+    assert_eq!(rw2.stop_reason, None);
+    assert!(pending_acceptance_items(&fx).is_empty());
+
+    // Attempt 3: still identical evidence fingerprint -> streak 2 -> early NoProgress halt (2/5 reworks).
+    let (_, t3, _, r3) = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t1))),
+            Some(c1.clone()),
+            None,
+            None,
+        )
+        .await;
+    accepted(Ok(fx.submit(&c1, &r3, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r3, "Third time is the charm!").await;
+    fx.orch.record_delegated_evidence(&r3, checked("tree_same", vec![false])).await.unwrap();
+    let acc3 = fx.task(&t3).acceptance.unwrap();
+    assert_eq!(acc3.state, DelegatedAcceptanceState::Blocked);
+    let rw3 = acc3.rework.unwrap();
+    assert_eq!(rw3.stop_reason, Some(DelegatedReworkStopReason::NoProgress));
+    assert_eq!(rw3.no_progress_streak, 2);
+    assert_eq!(rw3.rework_attempts_used, 2);
+    assert_eq!(rw3.max_rework_attempts, 5);
+
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].acceptance_decision.as_ref().unwrap().stop_reason,
+        Some(DelegatedReworkStopReason::NoProgress)
+    );
+
+    // Further rework is rejected even though 3 rework slots remain unused.
+    let blocked = fx
+        .delegate(
+            Some(policy_with_budget(DelegatedAcceptor::Lead, None, Some(t3))),
+            Some(c1),
+            None,
+            None,
+        )
+        .await
+        .0;
+    rejected_with(&blocked, "repeated non-progress");
+}
+
+#[tokio::test]
+async fn genuine_progress_resets_no_progress_streak_while_counting_budget() {
+    let fx = Fixture::new().await;
+    let two_artifacts = |rework_of: Option<DelegatedTaskId>| DelegatedAcceptancePolicy {
+        required_artifacts: vec!["docs/a.md".to_owned(), "docs/b.md".to_owned()],
+        max_rework_attempts: Some(4),
+        rework_of_task_id: rework_of,
+        acceptor: DelegatedAcceptor::Lead,
+        ..Default::default()
+    };
+
+    // Attempt 1: missing both a & b at tree_1 -> streak 0.
+    let (_, t1, c1, r1) = fx.delegate(Some(two_artifacts(None)), None, None, None).await;
+    accepted(Ok(fx.submit(&c1, &r1, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r1, "a1").await;
+    fx.orch.record_delegated_evidence(&r1, checked("tree_1", vec![false, false])).await.unwrap();
+    assert_eq!(fx.task(&t1).acceptance.unwrap().rework.unwrap().no_progress_streak, 0);
+
+    // Attempt 2: identical -> streak 1.
+    let (_, t2, _, r2) = fx.delegate(Some(two_artifacts(Some(t1.clone()))), Some(c1.clone()), None, None).await;
+    accepted(Ok(fx.submit(&c1, &r2, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r2, "a2").await;
+    fx.orch.record_delegated_evidence(&r2, checked("tree_1", vec![false, false])).await.unwrap();
+    assert_eq!(fx.task(&t2).acceptance.unwrap().rework.unwrap().no_progress_streak, 1);
+
+    // Attempt 3: docs/a.md now exists (shrinking missing set) -> streak resets to 0, reworks = 2.
+    let (_, t3, _, r3) = fx.delegate(Some(two_artifacts(Some(t1.clone()))), Some(c1.clone()), None, None).await;
+    accepted(Ok(fx.submit(&c1, &r3, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r3, "a3").await;
+    fx.orch.record_delegated_evidence(&r3, checked("tree_1", vec![true, false])).await.unwrap();
+    let rw3 = fx.task(&t3).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw3.no_progress_streak, 0);
+    assert_eq!(rw3.rework_attempts_used, 2);
+    assert_eq!(rw3.stop_reason, None);
+
+    // Attempt 4: new revision tree_2 -> streak stays 0, reworks = 3.
+    let (_, t4, _, r4) = fx.delegate(Some(two_artifacts(Some(t1.clone()))), Some(c1.clone()), None, None).await;
+    accepted(Ok(fx.submit(&c1, &r4, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r4, "a4").await;
+    fx.orch.record_delegated_evidence(&r4, checked("tree_2", vec![true, false])).await.unwrap();
+    let rw4 = fx.task(&t4).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw4.no_progress_streak, 0);
+    assert_eq!(rw4.rework_attempts_used, 3);
+    assert_eq!(rw4.stop_reason, None);
+
+    // Attempt 5: budget reached (4/4 reworks used) while still missing b -> halts with BudgetExhausted.
+    let (_, t5, _, r5) = fx.delegate(Some(two_artifacts(Some(t1))), Some(c1.clone()), None, None).await;
+    accepted(Ok(fx.submit(&c1, &r5, json!({ "evidence": {} })).await));
+    fx.settle(&c1, &r5, "a5").await;
+    fx.orch.record_delegated_evidence(&r5, checked("tree_2", vec![true, false])).await.unwrap();
+    let rw5 = fx.task(&t5).acceptance.unwrap().rework.unwrap();
+    assert_eq!(rw5.no_progress_streak, 1);
+    assert_eq!(rw5.rework_attempts_used, 4);
+    assert_eq!(rw5.stop_reason, Some(DelegatedReworkStopReason::BudgetExhausted));
+    assert_eq!(pending_acceptance_items(&fx).len(), 1);
+}
+
+#[tokio::test]
+async fn repeated_terminal_failures_trigger_no_progress_and_escalate() {
+    let fx = Fixture::new().await;
+    let mut last_task = DelegatedTaskId::generate();
+    let mut worker = None;
+    for attempt in 1..=3 {
+        let (_, tid, cid, rid) = fx
+            .delegate(
+                Some(policy_with_budget(
+                    DelegatedAcceptor::Lead,
+                    Some(5),
+                    if attempt == 1 { None } else { Some(last_task.clone()) },
+                )),
+                worker.clone(),
+                None,
+                None,
+            )
+            .await;
+        fx.orch
+            .ingest_provider_event(ProviderEvent::TurnFailed {
+                thread_id: cid.clone(),
+                run_id: rid,
+                native_turn_id: None,
+                message: "compiler crashed with exit 101".to_owned(),
+                code: None,
+                retryable: false,
+                failed_at: IsoDateTime::now(),
+            })
+            .await
+            .expect("fail turn");
+        worker = Some(cid);
+        last_task = tid;
+    }
+    let acc = fx.task(&last_task).acceptance.unwrap();
+    assert_eq!(acc.state, DelegatedAcceptanceState::Blocked);
+    let rw = acc.rework.unwrap();
+    assert_eq!(rw.stop_reason, Some(DelegatedReworkStopReason::NoProgress));
+    assert_eq!(rw.no_progress_streak, 2);
+    let items = pending_acceptance_items(&fx);
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].acceptance_decision.as_ref().unwrap().can_accept);
 }

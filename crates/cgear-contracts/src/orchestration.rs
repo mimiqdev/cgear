@@ -440,6 +440,15 @@ pub struct DelegatedAcceptancePolicy {
     /// Why this task does not cover the request's labeled requirements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waive: Option<DelegatedRequestWaiver>,
+    /// Optional cap on rework attempts allowed for this logical task chain (excluding the
+    /// initial attempt). When omitted, defaults from the Topic's
+    /// `max_auto_turns_per_human_turn` limit (or the built-in default outside a Topic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rework_attempts: Option<u32>,
+    /// Links this task into an existing logical task's rework chain so creating a new
+    /// `DelegatedTask` inherits its rework count, budget cap, and progress history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_of_task_id: Option<DelegatedTaskId>,
     #[serde(default)]
     pub acceptor: DelegatedAcceptor,
 }
@@ -548,6 +557,54 @@ pub struct DelegatedAcceptanceDecision {
     pub decided_at: IsoDateTime,
 }
 
+/// Why automatic/quiet rework was halted for a logical task chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedReworkStopReason {
+    BudgetExhausted,
+    NoProgress,
+}
+
+/// Compact progress snapshot recorded for one terminal attempt in a rework chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedReworkAttemptSummary {
+    pub task_id: DelegatedTaskId,
+    pub child_run_id: RunId,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Deterministic SHA-256 hex digest of revision, missing/unverified items, and output/failure signature.
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_signature: Option<String>,
+}
+
+/// Bounded rework-chain state shared across follow-up attempts of the same logical task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedReworkState {
+    pub logical_task_id: DelegatedTaskId,
+    /// 1-based attempt number within the logical chain (1 = initial attempt).
+    pub attempt: u32,
+    /// Rework attempts consumed so far (`attempt.saturating_sub(1)`).
+    pub rework_attempts_used: u32,
+    /// Maximum rework attempts allowed (excluding the initial attempt).
+    pub max_rework_attempts: u32,
+    /// Consecutive unresolved attempts sharing the same progress fingerprint.
+    #[serde(default)]
+    pub no_progress_streak: u32,
+    /// Set once automatic/quiet rework has halted and escalated to a human decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<DelegatedReworkStopReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<DelegatedReworkAttemptSummary>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedAcceptance {
@@ -560,6 +617,9 @@ pub struct DelegatedAcceptance {
     /// Blind review task whose verdict is the only one this task accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_task_id: Option<DelegatedTaskId>,
+    /// Rework-chain budget and no-progress tracking for this logical task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework: Option<DelegatedReworkState>,
 }
 
 /// The exact result a blind review task judges.
@@ -2500,6 +2560,21 @@ pub struct AcceptanceDecisionAttention {
     /// Number of missing required evidence items.
     #[serde(default)]
     pub missing_count: u32,
+    /// 1-based attempt number in the logical rework chain, when tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_attempts_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rework_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_progress_streak: Option<u32>,
+    /// Set when this decision was escalated because bounded rework halted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<DelegatedReworkStopReason>,
+    /// Distinct revisions recorded across attempts in this logical chain (oldest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_revisions: Vec<String>,
 }
 
 impl AcceptanceDecisionAttention {

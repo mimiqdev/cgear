@@ -14,6 +14,7 @@ import {
   dispatchAcceptanceDecision,
   dispatchResummarize,
   filterAttentionByTopic,
+  formatAcceptanceReworkBadge,
   formatAttentionKindLabel,
   isHighAttentionKind,
   linkedAttentionTarget,
@@ -252,6 +253,17 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                       }
                       label={formatAttentionKindLabel(entry().item.requestKind)}
                     />
+                    <If when={formatAcceptanceReworkBadge(entry().item) !== null}>
+                      <Badge
+                        variant="outline"
+                        class={
+                          entry().item.acceptanceDecision?.stopReason !== undefined
+                            ? SOFT_DANGER_BADGE_CLASS
+                            : undefined
+                        }
+                        label={formatAcceptanceReworkBadge(entry().item) ?? ""}
+                      />
+                    </If>
                     <If when={entry().topicTitle !== undefined}>
                       <Badge variant="outline" label={entry().topicTitle ?? ""} />
                     </If>

@@ -266,9 +266,14 @@ CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
 -- reading or acknowledging a result never writes here.
 CREATE TABLE IF NOT EXISTS delegated_task_acceptance (
     task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    logical_task_id TEXT,
     acceptance_json TEXT CHECK (acceptance_json IS NULL OR json_valid(acceptance_json)),
     review_target_json TEXT CHECK (review_target_json IS NULL OR json_valid(review_target_json))
 );
+
+CREATE INDEX IF NOT EXISTS idx_delegated_task_acceptance_logical_task
+    ON delegated_task_acceptance(logical_task_id)
+    WHERE logical_task_id IS NOT NULL;
 
 -- Which Lead run owes the report for one delegated result, identified by
 -- (task_id, child_run_id). Independent of transport acceptance and result reads:
