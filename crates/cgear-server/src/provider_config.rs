@@ -797,3 +797,34 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgear_core::ProviderRegistry;
+
+    #[tokio::test]
+    async fn provider_registry_marks_missing_antigravity_cli_not_ready() {
+        let missing_bin = "/nonexistent/path/to/agy-missing-cli";
+        let adapter = Arc::new(AntigravityProviderAdapter::new(
+            AntigravityAdapterConfig::new(ProviderInstanceId::new(ANTIGRAVITY_INSTANCE_ID))
+                .with_binary_path(missing_bin),
+        ));
+        let registry = ProviderRegistry::new();
+        registry.register(adapter, "Antigravity", true);
+
+        let descriptors = registry.list_descriptors().await;
+        assert_eq!(descriptors.len(), 1);
+        let desc = &descriptors[0];
+        assert!(desc.models.is_empty(), "expected no fallback models when agy is missing");
+        match &desc.status {
+            ProviderStatus::Error { message } => {
+                assert!(
+                    message.contains(missing_bin) && message.contains("PATH"),
+                    "expected missing binary and PATH guidance, got: {message}"
+                );
+            }
+            other => panic!("expected non-Ready status when agy is missing, got: {other:?}"),
+        }
+    }
+}
