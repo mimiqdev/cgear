@@ -888,6 +888,25 @@ export async function getDraft(
   return drafts[draftKey(environmentId, threadId)] ?? "";
 }
 
+/** Merges a patch of modified draft entries into the latest persisted drafts snapshot. */
+export async function mergeDraftsSnapshot(
+  patch: Readonly<Record<string, string>>,
+): Promise<void> {
+  const entries = Object.entries(patch);
+  if (entries.length === 0) return;
+  return enqueueMutation(async () => {
+    const drafts = await readDrafts();
+    for (const [key, text] of entries) {
+      if (text === "") {
+        delete drafts[key];
+      } else {
+        drafts[key] = text;
+      }
+    }
+    await writeDrafts(drafts);
+  });
+}
+
 export async function setDraft(
   environmentId: EnvironmentId,
   threadId: ThreadId,

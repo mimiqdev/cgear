@@ -138,7 +138,8 @@ export type FilesEditorRegistry = AttachmentMediaRegistry &
     | "setDraft"
     | "draftRevision"
     | "fetchWorkspaceRawFileBytes"
-  >;
+  > &
+  Partial<Pick<ClientRegistry, "draftSyncRevision">>;
 
 export interface CreateFilesEditorControllerOptions {
   registry: FilesEditorRegistry;
@@ -550,6 +551,7 @@ export function createFilesEditorController(
   );
   const draftReferences = computed<FileLineReference[]>(() => {
     registry.draftRevision();
+    registry.draftSyncRevision?.();
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return [];

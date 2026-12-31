@@ -13,6 +13,7 @@ import {
   loadRecentModels,
   loadSavedEnvironments,
   loadTheme,
+  mergeDraftsSnapshot,
   recordRecentModel,
   removeEnvironment,
   saveEnvironment,
@@ -61,6 +62,25 @@ test("storage persists environments, selection, and per-environment drafts", asy
   expect((await loadSavedEnvironments()).length).toBe(0);
   expect((await loadLastSelection()).environmentId).toBeNull();
   expect(await getDraft("env-1", "t2")).toBe("");
+});
+
+test("mergeDraftsSnapshot applies only dirty keys without clobbering unrelated drafts", async () => {
+  await Storage.clear();
+  await setDraft("env-1", "t1", "one");
+  await setDraft("env-1", "t2", "two");
+  await setDraft("env-1", "t3", "three");
+
+  await mergeDraftsSnapshot({
+    [JSON.stringify(["env-1", "t2"])]: "updated",
+    [JSON.stringify(["env-1", "t3"])]: "",
+    [JSON.stringify(["env-1", "t4"])]: "four",
+  });
+
+  const drafts = await loadDrafts();
+  expect(drafts[JSON.stringify(["env-1", "t1"])]).toBe("one");
+  expect(drafts[JSON.stringify(["env-1", "t2"])]).toBe("updated");
+  expect(drafts[JSON.stringify(["env-1", "t3"])]).toBeUndefined();
+  expect(drafts[JSON.stringify(["env-1", "t4"])]).toBe("four");
 });
 
 test("preferences persist theme, recent models, and per-environment settings", async () => {

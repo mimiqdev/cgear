@@ -1,6 +1,6 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import type { Bounds } from "nsh";
-import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, keymap, signal, Text, untracked, View } from "nsh";
 import { Alert, AlertDescription, Card, CardContent, Spinner } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectId, RuntimeMode, ThreadId } from "../contracts";
@@ -251,16 +251,18 @@ export function ChatComposer(props: ChatComposerProps) {
       environmentId !== null && threadId !== null
         ? composerContextKey(environmentId, threadId)
         : null;
-    draft.set(value);
-    draftKey.set(key);
-    activeRowSetDraft?.(value);
-    if (environmentId !== null && threadId !== null) {
-      if (value.length > 0) {
-        props.onUserInputActivity?.(environmentId, threadId);
+    batch(() => {
+      draft.set(value);
+      draftKey.set(key);
+      if (environmentId !== null && threadId !== null) {
+        void props.registry
+          .setDraft(environmentId, threadId, value, { debounce: true, notifySync: false })
+          .catch((persistError) => error.set(describeError(persistError)));
       }
-      void props.registry
-        .setDraft(environmentId, threadId, value)
-        .catch((persistError) => error.set(describeError(persistError)));
+    });
+    activeRowSetDraft?.(value);
+    if (environmentId !== null && threadId !== null && value.length > 0) {
+      props.onUserInputActivity?.(environmentId, threadId);
     }
   };
 
@@ -339,8 +341,12 @@ export function ChatComposer(props: ChatComposerProps) {
       inlineCitationEditor.set(null);
     }
 
-    if (shouldClearDraftText && environmentId !== null && threadId !== null) {
-      void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
+    if (environmentId !== null && threadId !== null) {
+      if (shouldClearDraftText) {
+        void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
+      } else {
+        void props.registry.flushDrafts().catch(() => undefined);
+      }
     }
   };
 
@@ -542,6 +548,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   effect(() => {
     props.registry.draftRevision();
+    props.registry.draftSyncRevision();
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
     if (environmentId === null || threadId === null) return;
