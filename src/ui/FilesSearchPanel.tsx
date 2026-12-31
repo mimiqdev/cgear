@@ -42,8 +42,8 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
   const { search } = props;
 
   return (
-    <View class="shrink-0 gap-1 border-b border-border/60 px-2 py-1.5">
-      <View class="flex-row items-center gap-1">
+    <View class="shrink-0 border-b border-border/60">
+      <View class="h-9 flex-row items-center gap-1.5 border-b border-border/40 px-3">
         <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
         <BaseInput
           ref={(el) => {
@@ -121,7 +121,7 @@ export function FilesSearchHeader(props: FilesSearchHeaderProps) {
         />
       </View>
 
-      <View class="flex-row items-center gap-1">
+      <View class="flex-row items-center gap-1 px-3 py-1.5">
         <Tabs
           value={search.searchMode()}
           onValueChange={({ value }) => search.handleSearchModeChange(value)}
@@ -234,7 +234,7 @@ export function FilesSearchResults(props: FilesSearchResultsProps) {
   return (
     <Scroll
       class="flex-1 min-h-0"
-      contentClass="gap-0.5 p-1.5"
+      contentClass="gap-0.5 px-3 py-1.5"
       onScroll={search.handleFilesScroll}
       scrollEventThrottle={80}
       testID="files-scroll"

@@ -7,11 +7,13 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
 } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import {
   Alert,
   AlertDescription,
+  Dialog,
+  DialogContent,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -76,6 +78,12 @@ export function FilesTab(props: FilesTabProps) {
     }),
   );
   const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const dialogWidth = computed(() =>
+    Math.max(280, Math.min(1024, windowSize().width - 32, Math.round(windowSize().width * 0.88))),
+  );
+  const dialogHeight = computed(() =>
+    Math.max(420, Math.min(820, windowSize().height - 96)),
+  );
 
   let contextEpoch = 0;
   let mounted = true;
@@ -194,7 +202,6 @@ export function FilesTab(props: FilesTabProps) {
     const unbound = needsBoundProject();
     const contextKey = JSON.stringify([env, tid, storageProjectId, unbound]);
     if (contextKey === lastContext) return;
-    const focusWasEditor = editor.isEditorFocused();
     editor.captureCurrentFileState();
     editor.persistCurrentSession();
     untracked(rememberCurrentView);
@@ -211,10 +218,6 @@ export function FilesTab(props: FilesTabProps) {
     if (env !== null && tid !== null && !unbound) {
       void tree.loadDirectory(env, tid, null);
       untracked(() => restoreView(env, tid, storageProjectId));
-      editor.restoreLastOpenedFile(env, tid, contextEpoch, {
-        focusEditor: focusWasEditor,
-        hasRequestedFile: () => (props.requestedFilePath ?? null) !== null,
-      });
     }
   });
 
@@ -280,7 +283,7 @@ export function FilesTab(props: FilesTabProps) {
   });
 
   effect(() => {
-    if (!search.searchActive() || search.searchInputFocused()) return;
+    if (!search.searchActive() || search.searchInputFocused() || editor.hasEditorPane()) return;
     const unbinders = [
       keymap.bind("down", () => search.moveResultHighlight(1, true), {
         when: "notEditing",
@@ -342,9 +345,9 @@ export function FilesTab(props: FilesTabProps) {
         <If when={editor.draftReferences().length > 0}>
           <View
             testID="files-draft-references"
-            class="shrink-0 gap-0.5 border-b border-border/60 bg-muted/30 px-2 py-1.5"
+            class="shrink-0 gap-0.5 border-b border-border/60 bg-muted/30 px-3 py-1.5"
           >
-            <Text class="px-1 text-[11px] font-medium text-muted-foreground">
+            <Text class="text-[11px] font-medium text-muted-foreground">
               Draft references
             </Text>
             <Each
@@ -378,7 +381,7 @@ export function FilesTab(props: FilesTabProps) {
         </If>
 
         <If when={!search.searchActive() && tree.rootError() !== null}>
-          <View class="shrink-0 px-2 pt-2">
+          <View class="shrink-0 px-3 pt-2">
             <Alert variant="destructive" class="grid-cols-[1rem_1fr] gap-x-3 py-1.5">
               <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
               <AlertDescription description={tree.rootError()} />
@@ -386,120 +389,109 @@ export function FilesTab(props: FilesTabProps) {
           </View>
         </If>
 
-        <ResizablePanelGroup
-          axis="vertical"
-          class="flex-1 min-h-0 w-full"
-          handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
-          handleAccessibilityLabel="Resize file tree and editor"
-          onResize={({ sizes }) => {
-            if (!editor.hasEditorPane() || sizes.length !== 2) return;
-            const top = sizes[0];
-            const bottom = sizes[1];
-            if (
-              top !== undefined &&
-              bottom !== undefined &&
-              top > 0 &&
-              bottom > 0
-            ) {
-              editor.treePaneSize.set(Math.round(top));
-              editor.editorPaneSize.set(Math.round(bottom));
+        <View class="flex-1 min-h-0 w-full flex-col">
+          <If when={search.searchActive()}>
+            <FilesSearchResults
+              search={search}
+              onOpenFile={(path, line) => void editor.openFile(path, line ?? null)}
+              onRevealDirectory={(dirPath) => tree.revealDirectory(dirPath)}
+            />
+          </If>
+
+          <If when={!search.searchActive()}>
+            <FilesTreePanel tree={tree} />
+          </If>
+        </View>
+
+        <Dialog
+          open={editor.hasEditorPane()}
+          onOpenChange={({ open }) => {
+            if (open) return;
+            if (editor.markdownPreviewImage() !== null || editor.markdownHtmlPreview() !== null) {
+              return;
             }
+            editor.closeFile();
           }}
         >
-          <ResizablePanel
-            size={editor.hasEditorPane() ? editor.treePaneSize() : undefined}
-            minSize={120}
-            class="w-full min-h-0 flex-col"
+          <DialogContent
+            showCloseButton={false}
+            class="w-full max-w-5xl gap-0 overflow-hidden border-border/80 bg-popover p-0 shadow-2xl sm:max-w-5xl"
+            style={{ width: dialogWidth() }}
           >
-            <If when={search.searchActive()}>
-              <FilesSearchResults
-                search={search}
-                onOpenFile={(path, line) => void editor.openFile(path, line ?? null)}
-                onRevealDirectory={(dirPath) => tree.revealDirectory(dirPath)}
-              />
-            </If>
-
-            <If when={!search.searchActive()}>
-              <FilesTreePanel tree={tree} />
-            </If>
-          </ResizablePanel>
-
-          <ResizablePanel
-            size={editor.editorPaneSize()}
-            minSize={120}
-            visible={editor.hasEditorPane()}
-            class="w-full min-h-0 flex-col"
-          >
-            <If when={editor.hasEditorPane()}>
-              <FilesEditorPane editor={editor} />
-            </If>
-          </ResizablePanel>
-        </ResizablePanelGroup>
-
-        <If when={editor.floatingSelection()}>
-          {(snap) => (
-            <Overlay
-              anchor={snap().pageBounds}
-              placement="bottom"
-              align="end"
-              offset={6}
-              margin={8}
-              onPressOutside={editor.dismissFloatingSelection}
-              onCancel={editor.dismissFloatingSelection}
+            <View
+              testID="files-preview-dialog"
+              class="w-full min-h-0 flex-col bg-background"
+              style={{ height: dialogHeight() }}
             >
-              <View
-                role="toolbar"
-                accessibilityLabel="File selection actions"
-                testID="file-selection-toolbar"
-                onMouseEnter={() => editor.setToolbarPointerInside(true)}
-                onMouseLeave={() => editor.setToolbarPointerInside(false)}
-                class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
-              >
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Quote"
-                  accessibilityLabel="Quote selection in composer"
-                  disabled={editor.quoting()}
-                  onPress={() => {
-                    const selected = snap();
-                    editor.dismissFloatingSelection();
-                    void editor.appendQuoteToDraft(
-                      selected.path,
-                      selected.startLine,
-                      selected.endLine,
-                      selected.text,
-                      "",
-                    );
-                  }}
-                  testID="file-selection-quote"
-                  leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
-                />
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Comment"
-                  accessibilityLabel="Comment on selection"
-                  disabled={editor.quoting()}
-                  onPress={() => {
-                    const selected = snap();
-                    editor.dismissFloatingSelection();
-                    editor.quoteStartLine.set(String(selected.startLine));
-                    editor.quoteEndLine.set(String(selected.endLine));
-                    editor.quoteNote.set("");
-                    editor.quoteOpen.set(true);
-                    editor.recordQuoteState();
-                    queueMicrotask(() => {
-                      editor.focusQuoteNoteInput();
-                    });
-                  }}
-                  testID="file-selection-comment"
-                  leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
-                />
-              </View>
-            </Overlay>
-          )}
-        </If>
+              <FilesEditorPane editor={editor} />
+
+              <If when={editor.floatingSelection()}>
+                {(snap) => (
+                  <Overlay
+                    anchor={snap().pageBounds}
+                    placement="bottom"
+                    align="end"
+                    offset={6}
+                    margin={8}
+                    onPressOutside={editor.dismissFloatingSelection}
+                    onCancel={editor.dismissFloatingSelection}
+                  >
+                    <View
+                      role="toolbar"
+                      accessibilityLabel="File selection actions"
+                      testID="file-selection-toolbar"
+                      onMouseEnter={() => editor.setToolbarPointerInside(true)}
+                      onMouseLeave={() => editor.setToolbarPointerInside(false)}
+                      class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                    >
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label="Quote"
+                        accessibilityLabel="Quote selection in composer"
+                        disabled={editor.quoting()}
+                        onPress={() => {
+                          const selected = snap();
+                          editor.dismissFloatingSelection();
+                          void editor.appendQuoteToDraft(
+                            selected.path,
+                            selected.startLine,
+                            selected.endLine,
+                            selected.text,
+                            "",
+                          );
+                        }}
+                        testID="file-selection-quote"
+                        leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
+                      />
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label="Comment"
+                        accessibilityLabel="Comment on selection"
+                        disabled={editor.quoting()}
+                        onPress={() => {
+                          const selected = snap();
+                          editor.dismissFloatingSelection();
+                          editor.quoteStartLine.set(String(selected.startLine));
+                          editor.quoteEndLine.set(String(selected.endLine));
+                          editor.quoteNote.set("");
+                          editor.quoteOpen.set(true);
+                          editor.recordQuoteState();
+                          queueMicrotask(() => {
+                            editor.focusQuoteNoteInput();
+                          });
+                        }}
+                        testID="file-selection-comment"
+                        leading={<UiIcon name="messageSquare" class="size-3 shrink-0 text-current" />}
+                      />
+                    </View>
+                  </Overlay>
+                )}
+              </If>
+            </View>
+          </DialogContent>
+        </Dialog>
 
         <AttachmentPreviewDialog
           open={editor.markdownPreviewImage() !== null}

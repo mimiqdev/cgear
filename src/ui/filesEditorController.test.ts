@@ -273,3 +273,85 @@ test("needsBoundProject suppresses openFile and forgetEnvironment resets only ma
   normal.editor.forgetEnvironment("env-1");
   expect(normal.editor.openedFile()).toBeNull();
 });
+
+test("closeFile closes clean and error states immediately and guards unsaved drafts", async () => {
+  const { editor, writeCalls, setNextRead, setNextWrite } = setup();
+
+  await editor.openFile("src/app.ts");
+  expect(editor.hasEditorPane()).toBe(true);
+  editor.closeFile();
+  expect(editor.hasEditorPane()).toBe(false);
+  expect(editor.openedFile()).toBeNull();
+  expect(editor.closeConfirmOpen()).toBe(false);
+
+  setNextRead(async () => {
+    throw new Error("missing");
+  });
+  await editor.openFile("src/missing.ts");
+  expect(editor.fileError()).not.toBeNull();
+  expect(editor.hasEditorPane()).toBe(true);
+  editor.closeFile();
+  expect(editor.hasEditorPane()).toBe(false);
+  expect(editor.fileError()).toBeNull();
+
+  setNextRead(async (path) => fileContent({ path }));
+  await editor.openFile("src/app.ts");
+  editor.handleEditorChange("line 1\nmodified");
+  expect(editor.draftDirty()).toBe(true);
+
+  editor.floatingSelection.set({
+    path: "src/app.ts",
+    text: "line 1",
+    startLine: 1,
+    endLine: 1,
+    startOffset: 0,
+    endOffset: 6,
+    pageBounds: { origin: { x: 10, y: 10 }, size: { width: 40, height: 16 } },
+  });
+  editor.closeFile();
+  expect(editor.floatingSelection()).toBeNull();
+  expect(editor.closeConfirmOpen()).toBe(false);
+  expect(editor.hasEditorPane()).toBe(true);
+
+  editor.closeFile();
+  expect(editor.closeConfirmOpen()).toBe(true);
+  expect(editor.hasEditorPane()).toBe(true);
+
+  editor.closeFile();
+  expect(editor.closeConfirmOpen()).toBe(false);
+  expect(editor.hasEditorPane()).toBe(true);
+
+  editor.closeFile();
+  expect(editor.closeConfirmOpen()).toBe(true);
+  await editor.saveAndClose();
+  expect(writeCalls).toHaveLength(1);
+  expect(editor.hasEditorPane()).toBe(false);
+  expect(editor.closeConfirmOpen()).toBe(false);
+
+  await editor.openFile("src/app.ts");
+  editor.handleEditorChange("line 1\nconflict");
+  setNextWrite(async (req) => ({
+    path: req.path,
+    sha256: "sha-disk",
+    conflict: true,
+    missing: false,
+    diskContent: "line 1\ndisk",
+  }));
+  editor.closeFile();
+  expect(editor.closeConfirmOpen()).toBe(true);
+  await editor.saveAndClose();
+  expect(editor.hasEditorPane()).toBe(true);
+  expect(editor.closeConfirmOpen()).toBe(false);
+  expect(editor.conflict()?.conflict).toBe(true);
+
+  editor.requestConflictDiscard();
+  expect(editor.conflictDiscardConfirm()).toBe(true);
+  editor.closeFile();
+  expect(editor.conflictDiscardConfirm()).toBe(false);
+  expect(editor.hasEditorPane()).toBe(true);
+
+  editor.discardDraftAndClose();
+  expect(editor.hasEditorPane()).toBe(false);
+  expect(editor.draftDirty()).toBe(false);
+  expect(editor.conflict()).toBeNull();
+});

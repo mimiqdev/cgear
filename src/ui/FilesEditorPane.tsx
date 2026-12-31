@@ -35,27 +35,9 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
   const { editor } = props;
 
   return (
-    <View class="flex-1 min-h-0 flex-col gap-1.5 bg-background p-2">
-      <If when={editor.fileError() !== null}>
-        <Alert
-          variant="destructive"
-          testID="files-file-error"
-          class="grid-cols-[1rem_1fr] gap-x-3 py-1.5"
-        >
-          <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-          <AlertDescription description={editor.fileError()} />
-        </Alert>
-      </If>
-
-      <If when={editor.fileLoading() && editor.openedFile() === null}>
-        <View class="flex-row items-center gap-1.5 py-1">
-          <Spinner class="size-3.5 text-muted-foreground" />
-          <Text class="text-xs text-muted-foreground">Opening file…</Text>
-        </View>
-      </If>
-
-      <If when={editor.openedFile() !== null}>
-        <View class="flex-row flex-wrap items-center gap-1.5">
+    <View class="flex-1 min-h-0 flex-col bg-background">
+      <View class="shrink-0 min-h-10 flex-row flex-wrap items-center gap-1.5 border-b border-border/60 bg-background px-3 py-1.5">
+        <If when={editor.openedFile() !== null}>
           <UiIcon
             name={previewCategoryIconName(editor.openedFile()?.path ?? "", editor.openedFile()?.binary)}
             class="size-3.5 shrink-0 tint-muted-foreground"
@@ -180,7 +162,94 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
               testID="files-save"
             />
           </If>
-        </View>
+        </If>
+        <If when={editor.openedFile() === null}>
+          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+            <If when={editor.fileLoading()}>
+              <Spinner class="size-3.5 text-muted-foreground" />
+              <Text class="text-xs text-muted-foreground">Opening file…</Text>
+            </If>
+            <If when={!editor.fileLoading()}>
+              <UiIcon name="fileText" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text class="text-xs font-medium text-foreground">File preview</Text>
+            </If>
+          </View>
+        </If>
+        <Tooltip
+          trigger={
+            <UiIconButton
+              icon="x"
+              size="xs"
+              accessibilityLabel="Close file preview"
+              onPress={() => editor.closeFile()}
+              testID="files-close"
+            />
+          }
+        >
+          <TooltipContent text="Close (Esc)" />
+        </Tooltip>
+      </View>
+
+      <View class="flex-1 min-h-0 flex-col gap-1.5 p-3">
+        <If when={editor.fileError() !== null}>
+          <Alert
+            variant="destructive"
+            testID="files-file-error"
+            class="grid-cols-[1rem_1fr] gap-x-3 py-1.5"
+          >
+            <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
+            <AlertDescription description={editor.fileError()} />
+          </Alert>
+        </If>
+
+        <If when={editor.closeConfirmOpen()}>
+          <View
+            testID="files-close-confirm"
+            role="alert"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") editor.cancelClose();
+            }}
+            class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2"
+          >
+            <Text
+              testID="files-close-confirm-message"
+              role="status"
+              class="min-w-0 flex-1 text-xs text-amber-800 dark:text-amber-200"
+            >
+              You have unsaved changes. Save, discard, or keep editing?
+            </Text>
+            <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
+              <If when={editor.canSave()}>
+                <UiButton
+                  size="xs"
+                  variant="primary"
+                  label={editor.saving() ? "Saving…" : "Save & close"}
+                  disabled={editor.saving()}
+                  busy={editor.saving()}
+                  onPress={() => void editor.saveAndClose()}
+                  testID="files-close-save"
+                />
+              </If>
+              <UiButton
+                size="xs"
+                variant="danger"
+                label="Discard & close"
+                disabled={editor.saving()}
+                onPress={editor.discardDraftAndClose}
+                testID="files-close-discard"
+              />
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label="Keep editing"
+                onPress={editor.cancelClose}
+                testID="files-close-cancel"
+              />
+            </View>
+          </View>
+        </If>
+
+        <If when={editor.openedFile() !== null}>
 
         <If when={editor.draftRestored() || editor.draftDirty()}>
           <View
@@ -500,6 +569,7 @@ export function FilesEditorPane(props: FilesEditorPaneProps) {
           />
         </If>
       </If>
+      </View>
     </View>
   );
 }
