@@ -101,6 +101,9 @@ export type ThemePreference = "system" | "dark" | "light";
 /** The look applied over the color mode: the neutral Clean theme or the C-Gear homage. */
 export type ThemeStyle = "clean" | "cgear";
 
+/** Default behavior when sending a message while a run is already active. */
+export type FollowUpBehavior = "steer" | "queue";
+
 export interface RecentModelEntry {
   instanceId: ProviderInstanceId;
   model: string;
@@ -112,6 +115,7 @@ const LAST_SELECTION_KEY = "cgear.lastSelection";
 const DRAFTS_KEY = "cgear.drafts";
 const THEME_KEY = "cgear.theme";
 const THEME_STYLE_KEY = "cgear.themeStyle";
+const FOLLOW_UP_BEHAVIOR_KEY = "cgear.followUpBehavior";
 const COLLAPSED_PROJECTS_KEY = "cgear.collapsedProjects";
 const RECENT_MODELS_KEY_PREFIX = "cgear.recentModels.";
 const PROJECT_MODELS_KEY_PREFIX = "cgear.projectModels.";
@@ -120,6 +124,7 @@ const RUNTIME_MODE_KEY_PREFIX = "cgear.runtimeMode.";
 export const MAX_RECENT_MODELS = 8;
 export const DEFAULT_THEME: ThemePreference = "system";
 export const DEFAULT_THEME_STYLE: ThemeStyle = "clean";
+export const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
 
 const RUNTIME_MODES: ReadonlySet<string> = new Set<RuntimeMode>([
   "approval-required",
@@ -931,6 +936,17 @@ export async function loadThemeStyle(): Promise<ThemeStyle> {
 export async function saveThemeStyle(style: ThemeStyle): Promise<void> {
   return enqueueMutation(async () => {
     await Storage.setItem(THEME_STYLE_KEY, JSON.stringify(style));
+  });
+}
+
+export async function loadFollowUpBehavior(): Promise<FollowUpBehavior> {
+  const value = await readStorageJson(FOLLOW_UP_BEHAVIOR_KEY);
+  return value === "steer" || value === "queue" ? value : DEFAULT_FOLLOW_UP_BEHAVIOR;
+}
+
+export async function saveFollowUpBehavior(mode: FollowUpBehavior): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(FOLLOW_UP_BEHAVIOR_KEY, JSON.stringify(mode));
   });
 }
 

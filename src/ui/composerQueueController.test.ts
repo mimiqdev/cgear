@@ -2,7 +2,7 @@ import { signal } from "nsh";
 import { describe, expect, test } from "nsh/test";
 
 import type { EnvironmentId, RunRecord, ThreadDetail, ThreadId, ThreadShell } from "../contracts";
-import type { ClientRegistry, EnvironmentStore } from "../runtime";
+import type { ClientRegistry, EnvironmentStore, FollowUpBehavior } from "../runtime";
 import { composerContextKey } from "./composerDraftState";
 import { createComposerQueueController } from "./composerQueueController";
 
@@ -22,13 +22,14 @@ function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
   } as unknown as RunRecord;
 }
 
-function setup() {
+function setup(options?: { followUpBehavior?: FollowUpBehavior }) {
   const envId = "env-q" as EnvironmentId;
   const threadId = `th-q-${Math.random().toString(36).slice(2)}` as ThreadId;
   const ctxKey = composerContextKey(envId, threadId);
   const draft = signal("");
   const error = signal<string | null>(null);
   const busyAction = signal<string | null>(null);
+  const followUpBehavior = signal<FollowUpBehavior>(options?.followUpBehavior ?? "steer");
   const edits: Array<{ runId: string; text: string }> = [];
   const reorders: string[][] = [];
   const storage = new Map<string, string>();
@@ -71,6 +72,7 @@ function setup() {
   const registry = {
     activeEnvironmentId: () => envId,
     activeStore: () => store,
+    followUpBehavior,
     getStorageValue: (k: string) => storage.get(k) ?? null,
     setStorageValue: async (k: string, v: string) => {
       storage.set(k, v);
@@ -104,7 +106,7 @@ function setup() {
     restorePreviewFocus: () => undefined,
   });
 
-  return { ctrl, thread, detail, draft, edits, reorders };
+  return { ctrl, thread, detail, draft, edits, reorders, followUpBehavior };
 }
 
 describe("createComposerQueueController", () => {
@@ -227,5 +229,57 @@ describe("createComposerQueueController", () => {
     s.ctrl.restoreFromSnapshot(keyB);
     expect(s.ctrl.runningSendMode()).toBe("steer");
     expect(s.ctrl.effectiveRunningMode()).toBe("steer");
+  });
+
+  test("initializes and syncs runningSendMode from registry.followUpBehavior", () => {
+    const s = setup({ followUpBehavior: "queue" });
+    const envId = "env-q" as EnvironmentId;
+    const keyA = composerContextKey(envId, `th-fa-${Math.random().toString(36).slice(2)}` as ThreadId);
+    const keyB = composerContextKey(envId, `th-fb-${Math.random().toString(36).slice(2)}` as ThreadId);
+
+    // Starts on saved default ("queue").
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+    expect(s.ctrl.effectiveRunningMode()).toBe("queue");
+
+    // New context inherits saved default.
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+
+    // Temporary toolbar toggle stays sticky for thread A while default is unchanged.
+    s.ctrl.runningSendMode.set("steer");
+    s.ctrl.syncFollowUpBehavior();
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    s.ctrl.saveContextState(keyA);
+
+    // Unvisited thread B still starts on saved default ("queue").
+    s.ctrl.restoreFromSnapshot(keyB);
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+
+    // Returning to thread A restores its temporary override ("steer").
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+
+    // Changing default in Settings syncs active composer and invalidates stale overrides.
+    s.followUpBehavior.set("steer");
+    s.ctrl.syncFollowUpBehavior();
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+
+    s.followUpBehavior.set("queue");
+    s.ctrl.syncFollowUpBehavior();
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+
+    // Stale override saved under an older default is cleared when restoring.
+    s.ctrl.runningSendMode.set("steer");
+    s.ctrl.saveContextState(keyA);
+    s.followUpBehavior.set("steer");
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("steer");
+    s.followUpBehavior.set("queue");
+    s.ctrl.restoreFromSnapshot(keyA);
+    expect(s.ctrl.runningSendMode()).toBe("queue");
+
+    // Empty reset also reflects current saved default.
+    s.ctrl.resetEmpty();
+    expect(s.ctrl.runningSendMode()).toBe("queue");
   });
 });

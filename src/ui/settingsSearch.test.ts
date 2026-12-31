@@ -56,6 +56,7 @@ describe("settingsSearch", () => {
     expect(resolveSectionForTarget("theme-style")).toBe("appearance");
     expect(resolveSectionForTarget("notifications")).toBe("appearance");
     expect(resolveSectionForTarget("keybindings-reference")).toBe("keybindings");
+    expect(resolveSectionForTarget("follow-up-behavior")).toBe("general");
     expect(resolveSectionForTarget("default-runtime-mode")).toBe("general");
     expect(resolveSectionForTarget("path-pi")).toBe("providers");
     expect(resolveSectionForTarget("worker-presets")).toBe("workers");
@@ -84,6 +85,11 @@ describe("settingsSearch", () => {
 
     const resourceHits = searchSettingsItems("host resources");
     expect(resourceHits.some((h) => h.item.section === "storage")).toBe(true);
+
+    for (const query of ["follow-up", "steer", "queue"]) {
+      const hits = searchSettingsItems(query);
+      expect(hits.some((h) => h.item.id === "follow-up-behavior" && h.item.section === "general")).toBe(true);
+    }
 
     // Every item references a valid section.
     for (const item of SETTINGS_SEARCH_ITEMS) {

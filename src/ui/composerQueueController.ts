@@ -10,7 +10,7 @@ import type {
   ThreadDetail,
   ThreadShell,
 } from "../contracts";
-import type { ClientRegistry, EnvironmentStore } from "../runtime";
+import type { ClientRegistry, EnvironmentStore, FollowUpBehavior } from "../runtime";
 import { formatPromptPreviewWithCitations } from "./assistantCitations";
 import {
   composerContextKey,
@@ -70,7 +70,7 @@ export interface CreateComposerQueueControllerOptions {
 }
 
 export interface ComposerQueueController {
-  runningSendMode: Signal<"steer" | "queue">;
+  runningSendMode: Signal<FollowUpBehavior>;
   editingQueuedRunId: Signal<string | null>;
   editingQueuedOriginalText: Signal<string>;
   editingQueuedText: Signal<string>;
@@ -111,6 +111,7 @@ export interface ComposerQueueController {
   ) => void;
   saveContextState: (contextKey: string) => void;
   restoreFromSnapshot: (contextKey: string) => void;
+  syncFollowUpBehavior: () => void;
   resetForContext: () => void;
   resetEmpty: () => void;
   reconcileDepartedRuns: () => void;
@@ -154,7 +155,8 @@ export function createComposerQueueController(
     restorePreviewFocus,
   } = options;
 
-  const runningSendMode = signal<"steer" | "queue">("steer");
+  let lastFollowUpDefault: FollowUpBehavior = untracked(() => registry.followUpBehavior());
+  const runningSendMode = signal<FollowUpBehavior>(lastFollowUpDefault);
   const queuedEditIme = createImeCompositionTracker();
 
   // Inline queued-run editing, undo, recovery, and collapse state (mirrored per context)
@@ -337,8 +339,16 @@ export function createComposerQueueController(
     );
 
   const saveContextState = (contextKey: string) => {
+    const defaultMode = untracked(() => registry.followUpBehavior());
+    const currentMode = untracked(() => runningSendMode());
     const snapshot = getComposerSnapshot(registry, contextKey);
-    snapshot.runningSendMode = untracked(() => runningSendMode());
+    if (currentMode === defaultMode) {
+      snapshot.runningSendMode = null;
+      snapshot.runningSendModeBase = null;
+    } else {
+      snapshot.runningSendMode = currentMode;
+      snapshot.runningSendModeBase = defaultMode;
+    }
     const qState = getQueuedContextState(registry, contextKey);
     qState.showAll = untracked(() => queueShowAll());
     qState.queueError = untracked(() => queueError());
@@ -362,9 +372,17 @@ export function createComposerQueueController(
   };
 
   const restoreFromSnapshot = (contextKey: string) => {
+    const defaultMode = untracked(() => registry.followUpBehavior());
+    lastFollowUpDefault = defaultMode;
     const snapshot = getComposerSnapshot(registry, contextKey);
     const qState = getQueuedContextState(registry, contextKey);
-    runningSendMode.set(snapshot.runningSendMode);
+    if (snapshot.runningSendMode !== null && snapshot.runningSendModeBase === defaultMode) {
+      runningSendMode.set(snapshot.runningSendMode);
+    } else {
+      snapshot.runningSendMode = null;
+      snapshot.runningSendModeBase = null;
+      runningSendMode.set(defaultMode);
+    }
     queueError.set(qState.queueError);
     queueUndoOffer.set(qState.undoOffer);
     queueRecoveryNotice.set(qState.recoveryNotice);
@@ -373,8 +391,23 @@ export function createComposerQueueController(
     queueHydratedForKey.set(qState.hydrated ? contextKey : null);
   };
 
+  const syncFollowUpBehavior = () => {
+    const nextDefault = registry.followUpBehavior();
+    if (nextDefault === lastFollowUpDefault) return;
+    lastFollowUpDefault = nextDefault;
+    runningSendMode.set(nextDefault);
+    const key = untracked(() => activeContextKey());
+    if (key !== null) {
+      const snapshot = getComposerSnapshot(registry, key);
+      snapshot.runningSendMode = null;
+      snapshot.runningSendModeBase = null;
+    }
+  };
+
   const resetEmpty = () => {
-    runningSendMode.set("steer");
+    const defaultMode = untracked(() => registry.followUpBehavior());
+    lastFollowUpDefault = defaultMode;
+    runningSendMode.set(defaultMode);
     queueError.set(null);
     queueUndoOffer.set(null);
     queueRecoveryNotice.set(null);
@@ -1048,6 +1081,7 @@ export function createComposerQueueController(
     syncSavedQueuedEditDraft,
     saveContextState,
     restoreFromSnapshot,
+    syncFollowUpBehavior,
     resetForContext,
     resetEmpty,
     reconcileDepartedRuns,

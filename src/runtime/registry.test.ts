@@ -26,6 +26,7 @@ import type {
 } from "../contracts";
 import {
   loadDrafts,
+  loadFollowUpBehavior,
   loadLastModelForProject,
   loadLastRuntimeMode,
   loadRecentModels,
@@ -33,6 +34,7 @@ import {
   loadTheme,
   recordRecentModel,
   saveEnvironment,
+  saveFollowUpBehavior,
   saveLastModelForProject,
   saveLastRuntimeMode,
   saveTheme,
@@ -568,6 +570,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
 test("registry loads and updates theme, recent models, project model, and runtime mode", async () => {
   await Storage.clear();
   await saveTheme("light");
+  await saveFollowUpBehavior("queue");
   await saveEnvironment(savedEnv);
   await saveEnvironment({
     ...savedEnv,
@@ -595,6 +598,7 @@ test("registry loads and updates theme, recent models, project model, and runtim
     await registry.init();
 
     expect(registry.theme()).toBe("light");
+    expect(registry.followUpBehavior()).toBe("queue");
     expect(registry.getRecentModels("env-1")[0]?.model).toBe("saved-recent");
     expect(registry.getPreferredModelForProject("env-1", "p1")).toEqual({
       instanceId: "pi",
@@ -626,6 +630,26 @@ test("registry loads and updates theme, recent models, project model, and runtim
     await registry.setTheme("dark");
     expect(registry.theme()).toBe("dark");
     expect(await loadTheme()).toBe("dark");
+
+    await registry.setFollowUpBehavior("steer");
+    expect(registry.followUpBehavior()).toBe("steer");
+    expect(await loadFollowUpBehavior()).toBe("steer");
+
+    let followUpFailed = false;
+    try {
+      Storage.setItem = async (key, value) => {
+        if (key === "cgear.followUpBehavior") throw new Error("follow-up write refused");
+        await write(key, value);
+      };
+      await registry.setFollowUpBehavior("queue");
+    } catch {
+      followUpFailed = true;
+    } finally {
+      Storage.setItem = write;
+    }
+    expect(followUpFailed).toBe(true);
+    expect(registry.followUpBehavior()).toBe("steer");
+    expect(await loadFollowUpBehavior()).toBe("steer");
 
     await registry.recordModelUsage("env-1", "p1", {
       instanceId: "codex",

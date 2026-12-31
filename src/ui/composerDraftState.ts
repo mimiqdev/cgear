@@ -1,5 +1,5 @@
 import { Storage } from "nsh";
-import { draftKey, draftPrefix } from "../runtime/storage";
+import { draftKey, draftPrefix, type FollowUpBehavior } from "../runtime/storage";
 
 import type { ChatAttachment, EnvironmentId, ThreadId } from "../contracts";
 import { formatPromptPreviewWithCitations } from "./assistantCitations";
@@ -108,7 +108,8 @@ export interface ComposerContextSnapshot {
   attachImageName: string;
   attachImageData: string;
   stashPanelOpen: boolean;
-  runningSendMode: "steer" | "queue";
+  runningSendMode: FollowUpBehavior | null;
+  runningSendModeBase: FollowUpBehavior | null;
 }
 
 /**
@@ -754,7 +755,8 @@ function createEmptySnapshot(): ComposerContextSnapshot {
     attachImageName: "",
     attachImageData: "",
     stashPanelOpen: false,
-    runningSendMode: "steer",
+    runningSendMode: null,
+    runningSendModeBase: null,
   };
 }
 
