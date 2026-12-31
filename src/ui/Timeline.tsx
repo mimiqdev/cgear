@@ -4024,19 +4024,22 @@ function UserMessageRow(props: {
       <Message align="end">
         <MessageContent class="gap-1">
           <If when={props.item().text !== ""}>
-            <Bubble variant="default" align="end">
-              <BubbleContent
-                style={cgearChamferStyle(activeThemeStyle(), 8)}
-                class={
-                  activeThemeStyle() === "cgear"
-                    ? "rounded-none border-transparent bg-message-surface px-3.5 py-2.5 text-sm text-message-foreground"
-                    : "rounded-xl border-transparent bg-message-surface px-3.5 py-2.5 text-sm text-message-foreground"
-                }
-                classList={{
-                  "rounded-tr-md": activeThemeStyle() !== "cgear" && props.groupedWithPrevious(),
-                  "rounded-br-md": activeThemeStyle() !== "cgear" && props.groupedWithNext(),
-                }}
-              >
+            {/* Avoid nested w-fit inside Bubble+BubbleContent: Taffy 0.16.1 discards the
+                max-w-[80%] clamp when resolving fit-content on the cross axis, causing
+                unbreakable text to measure as one line and overlap MessageFooter (#335). */}
+            <View
+              testID={`timeline-user-bubble-${props.item().id}`}
+              style={cgearChamferStyle(activeThemeStyle(), 8)}
+              class={
+                activeThemeStyle() === "cgear"
+                  ? "self-end max-w-[80%] min-w-0 overflow-hidden rounded-none border border-transparent bg-message-surface px-3.5 py-2.5 text-sm leading-relaxed text-message-foreground"
+                  : "self-end max-w-[80%] min-w-0 overflow-hidden rounded-xl border border-transparent bg-message-surface px-3.5 py-2.5 text-sm leading-relaxed text-message-foreground"
+              }
+              classList={{
+                "rounded-tr-md": activeThemeStyle() !== "cgear" && props.groupedWithPrevious(),
+                "rounded-br-md": activeThemeStyle() !== "cgear" && props.groupedWithNext(),
+              }}
+            >
                 <View class="min-w-0 max-w-full gap-1.5" selectable>
                   <FileQuoteLinks
                     text={props.item().text}
@@ -4095,8 +4098,7 @@ function UserMessageRow(props: {
                     </View>
                   </If>
                 </View>
-              </BubbleContent>
-            </Bubble>
+            </View>
           </If>
           <If when={attachments().length > 0}>
             <MessageAttachments
