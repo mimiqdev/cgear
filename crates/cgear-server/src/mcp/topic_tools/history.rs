@@ -1,9 +1,11 @@
 //! Bounded, position-cursored thread history reads behind `cgear_topic_thread_read`.
 //!
-//! Positions are `turn_items.ordinal`: assigned once per thread, preserved when an item is
-//! updated, and only ever appended. A cursor is therefore a boundary position plus the
-//! newest position that existed when pagination started (the snapshot), so appends never
-//! shift a page. Rewound items are filtered on every call.
+//! Positions are `turn_items.history_seq`: assigned once per thread in insertion order,
+//! preserved across item updates and queued-message display-order promotions (`ordinal`
+//! moves to `MAX(ordinal) + 1`), and only ever appended. A cursor is therefore a boundary
+//! position plus the newest position that existed when pagination started (the snapshot),
+//! so neither appends nor queued-message promotions shift a page. Rewound items are
+//! filtered on every call.
 //!
 //! Persisted items have no size limit, and matching needs an item's whole text. So each
 //! payload's size is checked before it is loaded: a page holds at most
@@ -15,7 +17,7 @@ use cgear_contracts::{Actor, TurnItem};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// `turn_items.item_type` values the reader returns. Each is fetched through the
-/// `(thread_id, item_type, ordinal)` index, so tool calls and reasoning never use up a scan.
+/// `(thread_id, item_type, history_seq)` index, so tool calls and reasoning never use up a scan.
 const READABLE_TYPES: [&str; 4] = [
     "user_message",
     "assistant_message",
@@ -140,12 +142,12 @@ fn readable_positions(
     };
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT i.ordinal FROM turn_items i
+            "SELECT i.history_seq FROM turn_items i
              LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
              WHERE i.thread_id = ?1 AND i.item_type = ?2
-               AND i.ordinal {comparison} ?3 AND i.ordinal <= ?4
+               AND i.history_seq {comparison} ?3 AND i.history_seq <= ?4
                AND b.rewound_to IS NULL
-             ORDER BY i.ordinal {order}
+             ORDER BY i.history_seq {order}
              LIMIT ?5"
         ))
         .map_err(db_error)?;
@@ -182,7 +184,7 @@ fn payload_size(
 ) -> Result<usize, McpToolError> {
     // `octet_length` reads the record header, not the payload itself.
     conn.prepare_cached(
-        "SELECT octet_length(payload_json) FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
+        "SELECT octet_length(payload_json) FROM turn_items WHERE thread_id = ?1 AND history_seq = ?2",
     )
     .and_then(|mut stmt| {
         stmt.query_row(params![thread_id.as_str(), position], |row| {
@@ -198,7 +200,7 @@ fn load_payload(
     thread_id: &ThreadId,
     position: i64,
 ) -> Result<String, McpToolError> {
-    conn.prepare_cached("SELECT payload_json FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2")
+    conn.prepare_cached("SELECT payload_json FROM turn_items WHERE thread_id = ?1 AND history_seq = ?2")
         .and_then(|mut stmt| {
             stmt.query_row(params![thread_id.as_str(), position], |row| row.get(0))
         })
@@ -472,7 +474,7 @@ fn read_window(
 ) -> Result<Value, McpToolError> {
     let anchor = conn
         .query_row(
-            "SELECT i.ordinal, i.payload_json FROM turn_items i
+            "SELECT i.history_seq, i.payload_json FROM turn_items i
              LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
              WHERE i.thread_id = ?1 AND i.id = ?2 AND b.rewound_to IS NULL",
             params![thread_id.as_str(), item_id],
@@ -683,7 +685,7 @@ impl OrchestratorMcpService {
             .transpose()?;
         let latest_position = || -> Result<i64, McpToolError> {
             conn.query_row(
-                "SELECT COALESCE(MAX(ordinal), 0) FROM turn_items WHERE thread_id = ?1",
+                "SELECT COALESCE(MAX(history_seq), 0) FROM turn_items WHERE thread_id = ?1",
                 [target_tid.as_str()],
                 |row| row.get(0),
             )
