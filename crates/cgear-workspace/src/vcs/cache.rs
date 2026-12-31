@@ -1475,6 +1475,7 @@ mod tests {
     #[test]
     fn invalidate_clears_cached_status_and_forces_rebuild() {
         let dir = make_temp_repo("invalidate");
+        thread::sleep(Duration::from_millis(25));
         invalidate_vcs_cache(&dir);
         let calls = AtomicUsize::new(0);
 

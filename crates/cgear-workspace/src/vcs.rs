@@ -3067,18 +3067,6 @@ pub fn status_fetch_command(root: &Path) -> Option<((PathBuf, String), Command)>
         {
             return None;
         }
-        let specs = snap.config.remote_fetch_specs.get(remote)?;
-        let prefix = format!("refs/remotes/{remote}/");
-        if specs.is_empty()
-            || specs.iter().any(|spec| {
-                !spec.starts_with('^')
-                    && !spec
-                        .split_once(':')
-                        .is_some_and(|(_, dst)| dst.starts_with(&prefix))
-            })
-        {
-            return None;
-        }
         let common = fs::canonicalize(&snap.layout.common_dir).ok()?;
         (common, remote.clone())
     } else {
@@ -3110,24 +3098,25 @@ pub fn status_fetch_command(root: &Path) -> Option<((PathBuf, String), Command)>
             run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
                 .ok()?;
         let common = fs::canonicalize(common.trim_end_matches(['\r', '\n'])).ok()?;
-        // Only background-update configured tracking refs. Skip mirror and custom
-        // destinations that could update local branches, tags, or checkpoint refs.
-        let specs =
-            run_git_stdout(root, &["config", "--get-all", &format!("remote.{remote}.fetch")])
-                .ok()?;
-        let prefix = format!("refs/remotes/{remote}/");
-        if specs.trim().is_empty()
-            || specs.lines().any(|spec| {
-                !spec.starts_with('^')
-                    && !spec
-                        .split_once(':')
-                        .is_some_and(|(_, dst)| dst.starts_with(&prefix))
-            })
-        {
-            return None;
-        }
         (common, remote.to_owned())
     };
+    // Only background-update configured tracking refs. Always inspect effective
+    // config (global, system, includeIf, and local) so inherited mirror or
+    // custom destinations that could update local branches, tags, or checkpoint
+    // refs are rejected.
+    let specs =
+        run_git_stdout(root, &["config", "--get-all", &format!("remote.{remote}.fetch")]).ok()?;
+    let prefix = format!("refs/remotes/{remote}/");
+    if specs.trim().is_empty()
+        || specs.lines().any(|spec| {
+            !spec.starts_with('^')
+                && !spec
+                    .split_once(':')
+                    .is_some_and(|(_, dst)| dst.starts_with(&prefix))
+        })
+    {
+        return None;
+    }
     let mut cmd = git_base_command(root);
     cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false",
               "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-prune",
@@ -3302,5 +3291,101 @@ u UU N... 100644 100644 100644 100644 111 222 333 conflict.rs\0\
         assert_eq!(entries[3].status, GitChangeStatus::Conflicted);
         assert_eq!(entries[4].path, "untracked file.txt");
         assert_eq!(entries[4].status, GitChangeStatus::Untracked);
+    }
+
+    #[test]
+    fn status_fetch_command_rejects_global_refspec_overwriting_local_branch() {
+        struct LocalTempDir(PathBuf);
+        impl LocalTempDir {
+            fn new(prefix: &str) -> Self {
+                let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for LocalTempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe { std::env::set_var(key, val) };
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let dir = LocalTempDir::new("cgear-fetch-global-refspec");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        let global_cfg = dir.path().join("gitconfig");
+        fs::write(&global_cfg, "").expect("create empty global config");
+
+        let _global = EnvGuard::set("GIT_CONFIG_GLOBAL", &global_cfg);
+        let _nosystem = EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+
+        for args in [
+            &["init", "-b", "main"][..],
+            &["remote", "add", "origin", "https://example.com/org/repo.git"][..],
+            &["config", "branch.main.remote", "origin"][..],
+            &["config", "branch.main.merge", "refs/heads/main"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=T",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            assert!(
+                run_git_output(&repo, args).expect("run git").status.success(),
+                "git {:?} failed",
+                args
+            );
+        }
+
+        assert!(
+            matches!(
+                fast_refs::read_repo_snapshot(&repo),
+                fast_refs::FastLookup::Value(Some(_))
+            ),
+            "expected fast_refs snapshot fast path"
+        );
+        let ((_, remote), _) =
+            status_fetch_command(&repo).expect("tracking-only refspec should be allowed");
+        assert_eq!(remote, "origin");
+
+        fs::write(
+            &global_cfg,
+            "[remote \"origin\"]\n\tfetch = +refs/heads/main:refs/heads/vendor-main\n",
+        )
+        .expect("write global config with local-branch fetch refspec");
+
+        assert!(
+            status_fetch_command(&repo).is_none(),
+            "inherited global fetch refspec targeting refs/heads/ must be rejected"
+        );
     }
 }
