@@ -1,7 +1,18 @@
 // Attachments state, upload lifecycle, file picker, drag-drop/paste normalization,
 // and media preview state controller for ChatComposer.
 
-import { computed, Picker, signal, untracked, type Accessor, type Signal } from "nsh";
+import {
+  computed,
+  Picker,
+  signal,
+  untracked,
+  type Accessor,
+  type PickFilesOptions,
+  type PickImagesOptions,
+  type PickedFile,
+  type PickedImage,
+  type Signal,
+} from "nsh";
 import type { AttachmentState } from "nsh-shadcn";
 
 import type { ChatAttachment, EnvironmentId, ThreadId } from "../contracts";
@@ -27,6 +38,7 @@ import {
   formatAttachmentRejectionSummary,
   guessMimeTypeForName,
   isSupportedRasterImageMimeType,
+  normalizePickedFiles,
   parseDataUrlBase64,
   readLocalFileUris,
   resolveFileAttachmentMimeType,
@@ -195,6 +207,11 @@ export type ComposerAttachmentsRegistry = Pick<
   "activeEnvironmentId" | "activeThreadId" | "uploadAttachment" | "getConnection"
 >;
 
+export interface ComposerFilePickerLike {
+  pickFiles?: (options?: PickFilesOptions | null) => Promise<readonly PickedFile[]>;
+  pickImages?: (options?: PickImagesOptions | null) => Promise<readonly PickedImage[]>;
+}
+
 export interface CreateComposerAttachmentsControllerOptions {
   registry: ComposerAttachmentsRegistry;
   threadIdProp: () => ThreadId | null | undefined;
@@ -204,6 +221,7 @@ export interface CreateComposerAttachmentsControllerOptions {
   queuedEntries: Accessor<readonly QueuedAttachmentEntryRef[]>;
   setSnapshotStashNotice: (contextKey: string, value: StashNotice | null) => void;
   webHost?: WebHostGlobals;
+  picker?: ComposerFilePickerLike | null;
 }
 
 export interface ComposerAttachmentsController {
@@ -303,6 +321,7 @@ export function createComposerAttachmentsController(
     setSnapshotStashNotice,
   } = options;
   const webHost = options.webHost ?? (globalThis as unknown as WebHostGlobals);
+  const filePicker = options.picker === undefined ? Picker : options.picker;
   let filePickerInput: WebFileInputLike | null = null;
 
   // Attachments state (active-context reactive mirror backed by per-context ComposerContextSnapshot)
@@ -978,7 +997,12 @@ export function createComposerAttachmentsController(
     accept?: string;
     tab: "file" | "image";
     fallbackMessage: string;
-    onSelect: (originKey: string, envId: EnvironmentId | null, files: WebFileLike[]) => void;
+    onSelect: (
+      originKey: string,
+      envId: EnvironmentId | null,
+      files: WebFileLike[],
+      extraErrors?: readonly string[],
+    ) => void;
   }) => {
     const originKey = currentComposerKey();
     const envId = registry.activeEnvironmentId();
@@ -994,28 +1018,51 @@ export function createComposerAttachmentsController(
       snapshot.attachTab = pickerOptions.tab;
       setSnapshotAttachError(originKey, pickerOptions.fallbackMessage);
     };
-    const doc = webHost.document;
-    if (doc === undefined || typeof doc.createElement !== "function") {
-      void Picker.pickFiles({
-        multiple: true,
-        maxSize: MAX_ATTACHMENT_BYTES,
-        ...(pickerOptions.tab === "image"
-          ? {
-              filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp"] }],
-            }
-          : {}),
-      })
+
+    if (pickerOptions.tab === "image" && typeof filePicker?.pickImages === "function") {
+      void filePicker
+        .pickImages({
+          multiple: true,
+          format: "compatible",
+        })
         .then((picked) => {
           if (generation !== snapshot.attachmentGeneration || picked.length === 0) return;
-          pickerOptions.onSelect(
-            originKey,
-            envId,
-            picked.map((item) => item.file ?? item),
-          );
+          const files: WebFileLike[] = [];
+          for (const item of picked) {
+            if (item?.file !== null && item?.file !== undefined) {
+              files.push(item.file);
+            }
+          }
+          if (files.length === 0) return;
+          pickerOptions.onSelect(originKey, envId, files);
         })
         .catch(() => {
           if (generation === snapshot.attachmentGeneration) openFallback();
         });
+      return;
+    }
+
+    if (pickerOptions.tab === "file" && typeof filePicker?.pickFiles === "function") {
+      void filePicker
+        .pickFiles({
+          multiple: true,
+          maxSize: MAX_ATTACHMENT_BYTES,
+        })
+        .then((picked) => {
+          if (generation !== snapshot.attachmentGeneration || picked.length === 0) return;
+          const { files, errors } = normalizePickedFiles(picked);
+          if (files.length === 0 && errors.length === 0) return;
+          pickerOptions.onSelect(originKey, envId, files, errors);
+        })
+        .catch(() => {
+          if (generation === snapshot.attachmentGeneration) openFallback();
+        });
+      return;
+    }
+
+    const doc = webHost.document;
+    if (doc === undefined || typeof doc.createElement !== "function") {
+      openFallback();
       return;
     }
     const created = doc.createElement("input");
@@ -1066,8 +1113,8 @@ export function createComposerAttachmentsController(
     openFilePicker({
       tab: "file",
       fallbackMessage: PICKER_UNAVAILABLE_FILES_MESSAGE,
-      onSelect: (originKey, envId, selected) => {
-        void addPickedFiles(originKey, envId, selected);
+      onSelect: (originKey, envId, selected, extraErrors) => {
+        void addPickedFiles(originKey, envId, selected, extraErrors);
       },
     });
   };
@@ -1077,10 +1124,10 @@ export function createComposerAttachmentsController(
       accept: "image/png,image/jpeg,image/gif,image/webp",
       tab: "image",
       fallbackMessage: PICKER_UNAVAILABLE_IMAGES_MESSAGE,
-      onSelect: (originKey, envId, selected) => {
+      onSelect: (originKey, envId, selected, extraErrors = []) => {
         const snapshot = getComposerSnapshot(registry as ClientRegistry, originKey);
         const images: WebFileLike[] = [];
-        const errors: string[] = [];
+        const errors: string[] = [...extraErrors];
         let reservedCount = snapshot.attachments.length;
         for (const file of selected) {
           const kind = classifyAttachmentFile(file);

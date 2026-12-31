@@ -327,6 +327,27 @@ export interface NativeDroppedFile {
   readonly status: "read" | "tooLarge";
 }
 
+export type PickedFileLike = NativeDroppedFile;
+
+export function normalizePickedFiles(
+  picked: readonly PickedFileLike[],
+): { files: WebFileLike[]; errors: string[] } {
+  const files: WebFileLike[] = [];
+  const errors: string[] = [];
+
+  for (const entry of picked) {
+    if (entry.status === "tooLarge") {
+      errors.push(formatTooLargeFileError(entry));
+      continue;
+    }
+    if (entry.file !== null && entry.file !== undefined) {
+      files.push(entry.file);
+    }
+  }
+
+  return { files, errors };
+}
+
 export interface NativeFileDropEvent {
   readonly uris?: readonly string[];
   readonly mimeTypes?: readonly string[];

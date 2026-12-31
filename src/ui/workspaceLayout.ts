@@ -1,3 +1,5 @@
+import { effect, reduceMotion } from "nsh";
+
 import type { ThreadId } from "../contracts";
 import { TITLE_BAR_CONTROL_GAP } from "./desktopShell";
 import { uiStorage } from "./nshPersistence";
@@ -699,7 +701,22 @@ export function resolveEscapeOverlayAction(state: {
   return "interrupt-candidate";
 }
 
-export function readPrefersReducedMotion(): boolean {
+export function readPrefersReducedMotion(
+  nativeReduceMotion?: (() => boolean) | null,
+): boolean {
+  const readNative =
+    nativeReduceMotion === undefined
+      ? typeof reduceMotion === "function"
+        ? reduceMotion
+        : undefined
+      : nativeReduceMotion ?? undefined;
+  if (typeof readNative === "function") {
+    try {
+      return Boolean(readNative());
+    } catch {
+      // Fall through to matchMedia fallback.
+    }
+  }
   const win = (
     globalThis as {
       window?: {
@@ -715,7 +732,40 @@ export function readPrefersReducedMotion(): boolean {
   }
 }
 
-export function observePrefersReducedMotion(onChange: (matches: boolean) => void): () => void {
+export function observePrefersReducedMotion(
+  onChange: (matches: boolean) => void,
+  options?: { nativeReduceMotion?: (() => boolean) | null },
+): () => void {
+  const readNative =
+    options?.nativeReduceMotion === undefined
+      ? typeof reduceMotion === "function"
+        ? reduceMotion
+        : undefined
+      : options.nativeReduceMotion ?? undefined;
+  if (typeof readNative === "function") {
+    let active = true;
+    let hasInitial = false;
+    let last = false;
+    try {
+      effect(() => {
+        if (!active) return;
+        const next = Boolean(readNative());
+        if (!hasInitial) {
+          hasInitial = true;
+          last = next;
+          return;
+        }
+        if (next === last) return;
+        last = next;
+        onChange(next);
+      });
+      return () => {
+        active = false;
+      };
+    } catch {
+      // Fall through to matchMedia listener when reactive effects are unavailable.
+    }
+  }
   const win = (
     globalThis as {
       window?: {

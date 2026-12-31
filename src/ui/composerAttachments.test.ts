@@ -10,6 +10,7 @@ import {
   normalizeNativeFileDropEvent,
   normalizeNativePasteEvent,
   normalizePastedFileName,
+  normalizePickedFiles,
   readLocalFileUris,
   renameWebFile,
   validatePickedFile,
@@ -218,4 +219,24 @@ test("validatePickedFile reuses the same too-large message format as native even
   expect(validatePickedFile(withLargeSize, "file", 0)).toEqual({
     error: formatTooLargeFileError({ name: "bundle.zip", size: MAX_ATTACHMENT_BYTES + 1 }),
   });
+});
+
+test("normalizePickedFiles separates read files, tooLarge rejections, and null files", () => {
+  const doc = makeFile("report.pdf", "application/pdf");
+  const result = normalizePickedFiles([
+    { file: doc, name: "report.pdf", type: "application/pdf", size: SAMPLE_PNG.byteLength, status: "read" },
+    { file: null, name: "missing.bin", type: "application/octet-stream", size: 16, status: "read" },
+    {
+      file: null,
+      name: "recording.mov",
+      type: "video/quicktime",
+      size: MAX_ATTACHMENT_BYTES + 5,
+      status: "tooLarge",
+    },
+  ]);
+
+  expect(result.files).toEqual([doc]);
+  expect(result.errors).toEqual([
+    formatTooLargeFileError({ name: "recording.mov", size: MAX_ATTACHMENT_BYTES + 5 }),
+  ]);
 });
