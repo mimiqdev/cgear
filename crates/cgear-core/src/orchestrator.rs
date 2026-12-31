@@ -8035,7 +8035,9 @@ fn build_command(
                             &source_thread_id,
                         )?
                         .is_some());
-            if ProjectionStore::get_topic_by_lead_thread_id(tx, &source_thread_id)?.is_some() {
+            if !side_chat
+                && ProjectionStore::get_topic_by_lead_thread_id(tx, &source_thread_id)?.is_some()
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: source_thread_id.to_string(),
@@ -9410,8 +9412,9 @@ fn build_command(
             let topic_for_run = topic_for_thread(tx, &thread)?;
             let mut ceiling = max_mode;
             if let Some(ref parent_id) = thread.lineage.parent_thread_id {
-                if let Some(parent_topic) =
-                    ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
+                if !thread.side_chat
+                    && let Some(parent_topic) =
+                        ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
                 {
                     // Topic Workers inherit the Topic's worker_runtime_ceiling, not the Lead's read-only thread mode.
                     ceiling = narrow_runtime_mode(ceiling, parent_topic.worker_runtime_ceiling);
@@ -9738,15 +9741,7 @@ fn build_command(
             }
             // Prevent cross-privilege, cross-session, or revoked Steer into a running Topic Lead
             // or Topic Worker regardless of client-declared `created_by`.
-            let steer_topic = if let Some(topic) =
-                ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
-            {
-                Some(topic)
-            } else if let Some(ref pid) = thread.lineage.parent_thread_id {
-                ProjectionStore::get_topic_by_lead_thread_id(tx, pid)?
-            } else {
-                None
-            };
+            let steer_topic = topic_for_thread(tx, &thread)?;
             if let Some(topic) = steer_topic {
                 let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
                 let grant_matches = run.delegation_grant.as_ref().is_some_and(|grant| {
@@ -10941,15 +10936,7 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
-            let edit_topic = if let Some(topic) =
-                ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
-            {
-                Some(topic)
-            } else if let Some(ref pid) = thread.lineage.parent_thread_id {
-                ProjectionStore::get_topic_by_lead_thread_id(tx, pid)?
-            } else {
-                None
-            };
+            let edit_topic = topic_for_thread(tx, &thread)?;
             if let Some(topic) = edit_topic {
                 let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
                 if let Some(ref grant) = run.delegation_grant {
@@ -13433,7 +13420,9 @@ fn effective_queued_runtime_mode(
 ) -> Result<RuntimeMode> {
     let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
     if let Some(ref parent_id) = thread.lineage.parent_thread_id {
-        if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)? {
+        if !thread.side_chat
+            && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
+        {
             ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
             if let Some(ref grant) = queued_run.delegation_grant {
                 ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
@@ -13518,7 +13507,9 @@ fn topic_for_thread(
     if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)? {
         return Ok(Some(topic));
     }
-    if let Some(ref pid) = thread.lineage.parent_thread_id {
+    if !thread.side_chat
+        && let Some(ref pid) = thread.lineage.parent_thread_id
+    {
         return ProjectionStore::get_topic_by_lead_thread_id(tx, pid);
     }
     Ok(None)

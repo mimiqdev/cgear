@@ -1754,6 +1754,7 @@ impl OrchestratorMcpService {
                     None => {
                         if let Some(parent_id) = thread
                             .as_ref()
+                            .filter(|t| !t.side_chat)
                             .and_then(|t| t.lineage.parent_thread_id.as_ref())
                             && let Some(parent_topic) =
                                 ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)

@@ -827,7 +827,7 @@ export function ThreadRow(props: ThreadRowProps) {
   });
   const groupIcon = computed(() => resolveThreadGroupIcon(thread().group?.icon));
   const forkSideChatAllowed = computed(
-    () => !isTopicLead() && canForkAsSideChat(thread()),
+    () => canForkAsSideChat(thread()),
   );
   const pullRequest = computed(() =>
     isTopicLead()
@@ -1095,9 +1095,11 @@ export function ThreadRow(props: ThreadRowProps) {
         pinned: pinned(),
         archived: archived(),
         unread: unread(),
+        canForkSideChat: forkSideChatAllowed() && !archived(),
         onOpenOverview: openTopicOverview,
         onTogglePin: () => void togglePin(),
         onMarkUnread: () => void markUnread(),
+        onForkSideChat: () => void forkThread(true),
         onToggleArchive: () => void toggleArchive(),
         onCopyThreadId: () => void copyThreadId(),
       });

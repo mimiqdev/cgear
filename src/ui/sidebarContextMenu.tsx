@@ -217,9 +217,11 @@ export interface SidebarTopicLeadMenuInput {
   pinned: boolean;
   archived: boolean;
   unread?: boolean;
+  canForkSideChat?: boolean;
   onOpenOverview: () => void;
   onTogglePin: () => void;
   onMarkUnread?: () => void;
+  onForkSideChat?: () => void;
   onToggleArchive: () => void;
   onCopyThreadId: () => void;
 }
@@ -248,6 +250,14 @@ export function buildTopicLeadMenuEntries(
       id: "thread-mark-unread",
       label: "Mark as unread",
       onSelect: input.onMarkUnread,
+    });
+  }
+  if (input.canForkSideChat !== false && input.onForkSideChat !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-fork-side-chat",
+      label: "Fork as Side Chat",
+      onSelect: input.onForkSideChat,
     });
   }
   entries.push(
