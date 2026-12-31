@@ -118,11 +118,13 @@ impl AppState {
         registry: ProviderRegistry,
         listen_addr: SocketAddr,
     ) -> Self {
-        let default_worktrees = std::env::temp_dir().join(format!(
-            "cgear-server-worktrees-{}-{}",
-            std::process::id(),
-            listen_addr.port()
-        ));
+        let default_worktrees = std::env::temp_dir()
+            .join(format!(
+                "cgear-server-{}-{}",
+                std::process::id(),
+                listen_addr.port()
+            ))
+            .join("worktrees");
         Self::new_with_worktrees_root(orchestrator, registry, listen_addr, default_worktrees)
     }
 
@@ -151,9 +153,15 @@ impl AppState {
             .and_then(|p| p.parent())
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from);
-        let data_dir_for_ws = state_dir
-            .clone()
-            .unwrap_or_else(|| worktrees_root.parent().unwrap_or(&worktrees_root).to_path_buf());
+        let data_dir_for_ws = state_dir.clone().unwrap_or_else(|| {
+            let temp_root = std::env::temp_dir();
+            match worktrees_root.parent() {
+                Some(parent) if parent != temp_root.as_path() && !parent.as_os_str().is_empty() => {
+                    parent.to_path_buf()
+                }
+                _ => worktrees_root.join("layerfs-state"),
+            }
+        });
 
         let worktree_backend = Arc::new(GitWorktreeBackend::new(&worktrees_root));
         let configured_layerfs_bin = server_settings

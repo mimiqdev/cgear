@@ -1844,3 +1844,148 @@ async fn delegated_task_client_request_id_rejects_workspace_backend_mismatch() {
         "expected workspaceBackend mismatch error, got: {err}"
     );
 }
+
+#[derive(Default)]
+struct UnmountedLayerfsBackend {
+    ensure_ready_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl WorkspaceBackend for UnmountedLayerfsBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        self.ensure_ready_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if binding.backend == WorkspaceBackendKind::Layerfs {
+            return Err(cgear_contracts::WorkspaceBackendError::MountUnavailable {
+                path: binding.root_path.clone(),
+                reason: "daemon exited or mount unmounted".to_owned(),
+                remediation: Some("remount workspace".to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/layerfs-mnt/{thread_id}"),
+            branch: Some("feat".to_owned()),
+            base_commit: Some("deadbeef".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/proj".to_owned(),
+                branch: format!("thread-{thread_id}"),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: format!("host:cgear-{thread_id}"),
+                workspace_id: None,
+                caller: Some(format!("thread:{thread_id}")),
+                base_layerfs_commit: None,
+                last_commit_id: None,
+            }),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: path.to_owned(),
+            branch: None,
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn effect_worker_fails_closed_when_layerfs_workspace_is_unmounted() {
+    let orch = make_orchestrator();
+    let lfs = Arc::new(UnmountedLayerfsBackend::default());
+    orch.set_workspace_backend(lfs.clone());
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider.clone()), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_lfs_unmounted", "/repo/main").await;
+    let thread_id = ThreadId::new("thr_lfs_unmounted");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id: Some(project_id),
+            title: "Unmounted LayerFS thread".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("do not run in empty dir".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(3), || {
+        lfs.ensure_ready_calls.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && orch
+                .get_thread_shell(&thread_id)
+                .unwrap()
+                .is_some_and(|t| t.status != ThreadStatus::Running)
+    })
+    .await;
+
+    assert!(
+        provider.state.lock().unwrap().started_cwds.is_empty(),
+        "provider must NOT start when LayerFS mount is unavailable"
+    );
+    let detail = orch
+        .with_read_connection(|conn| {
+            let run_id = cgear_core::ProjectionStore::get_thread_shell(conn, &thread_id)?
+                .and_then(|t| t.latest_run_id)
+                .unwrap();
+            cgear_core::ProjectionStore::get_run(conn, &run_id)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.status, RunStatus::Failed);
+    let err = detail.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("workspace_mount_unavailable"),
+        "expected workspace_mount_unavailable on failed run, got: {err}"
+    );
+    worker.shutdown().await;
+}
