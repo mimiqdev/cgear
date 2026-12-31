@@ -95,6 +95,7 @@
       "runtimeOrigin": true
     },
     "clipboard": true,
+    "notifications": true,
     "network": {
       "hosts": [
         "*"

@@ -1,4 +1,18 @@
-import { cleanup, lifecycle, signal, untracked, Storage, type Accessor } from "nsh";
+import {
+  cleanup,
+  lifecycle,
+  Notifications,
+  platform as nshPlatform,
+  signal,
+  untracked,
+  Storage,
+  type Accessor,
+  type NotificationPermission,
+  type NotificationPress,
+  type NotificationsEvent,
+  type ShowNotificationOptions,
+} from "nsh";
+import { currentWindow, isAvailable as isDesktopAvailable } from "nsh/desktop";
 
 import type {
   EnvironmentId,
@@ -263,6 +277,7 @@ export interface SystemNotificationRequest {
   readonly tag: string;
   readonly silent: boolean;
   readonly requireInteraction: boolean;
+  readonly target?: NotificationTarget;
 }
 
 export interface SystemNotificationHandle {
@@ -270,10 +285,33 @@ export interface SystemNotificationHandle {
   onClick(handler: () => void): void;
 }
 
+export interface NotificationHostContext {
+  readonly isDesktop?: boolean;
+  readonly os?: string;
+}
+
+export interface NativeNotificationsLike {
+  permission(): Promise<NotificationPermission>;
+  requestPermission(): Promise<NotificationPermission>;
+  show(options: ShowNotificationOptions): Promise<boolean>;
+  close(id: string): Promise<void>;
+  closeAll(): Promise<void>;
+  setBadge(count: number): Promise<void>;
+  on(event: NotificationsEvent, listener: (press: NotificationPress) => void): () => void;
+}
+
+export interface BrowserNotificationCapabilitiesOptions {
+  readonly native?: NativeNotificationsLike | null;
+  readonly hostContext?: NotificationHostContext;
+}
+
 export interface NotificationCapabilities {
+  readonly hostContext?: NotificationHostContext;
   getPermission(): NotificationPermissionState;
+  refreshPermission?(): Promise<NotificationPermissionState>;
   requestPermission(): Promise<Exclude<NotificationPermissionState, "default">>;
   showSystemNotification(request: SystemNotificationRequest): SystemNotificationHandle | null;
+  onPress?(handler: (target: NotificationTarget) => void): () => void;
   unlockAudio(): void;
   playSound(kind: NotificationSoundKind, shouldPlay: () => boolean): Promise<boolean> | boolean;
   setBadge(count: number): void;
@@ -282,16 +320,114 @@ export interface NotificationCapabilities {
   isWindows(): boolean;
 }
 
+const NOTIFICATION_ID_PREFIX = "cgear:";
+const MAX_CLICK_HANDLERS = 200;
+
+export function encodeNotificationId(
+  tag: string,
+  target?: NotificationTarget,
+  useShortTag = false,
+): string {
+  if (useShortTag || !target) return tag;
+  const payload =
+    target.attentionKey !== null
+      ? [target.environmentId, target.projectId ?? "", target.threadId, target.attentionKey]
+      : [target.environmentId, target.projectId ?? "", target.threadId];
+  return `${NOTIFICATION_ID_PREFIX}${JSON.stringify(payload)}`;
+}
+
+export function decodeNotificationId(id: string): NotificationTarget | null {
+  if (!id.startsWith(NOTIFICATION_ID_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(id.slice(NOTIFICATION_ID_PREFIX.length)) as unknown;
+    if (!Array.isArray(parsed) || (parsed.length !== 3 && parsed.length !== 4)) return null;
+    const [environmentId, projectIdRaw, threadId, attentionKeyRaw] = parsed;
+    if (
+      typeof environmentId !== "string" ||
+      environmentId === "" ||
+      typeof projectIdRaw !== "string" ||
+      typeof threadId !== "string" ||
+      threadId === ""
+    ) {
+      return null;
+    }
+    if (parsed.length === 4 && typeof attentionKeyRaw !== "string") return null;
+    return {
+      environmentId,
+      projectId: projectIdRaw === "" ? null : projectIdRaw,
+      threadId,
+      attentionKey: parsed.length === 4 ? (attentionKeyRaw as AttentionKey) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getDefaultNotificationHostContext(): NotificationHostContext {
+  let isDesktop = false;
+  try {
+    isDesktop = Boolean(isDesktopAvailable);
+  } catch {
+    isDesktop = false;
+  }
+  let os: string | undefined;
+  try {
+    if (typeof nshPlatform?.os === "string") {
+      os = nshPlatform.os;
+    }
+  } catch {
+    os = undefined;
+  }
+  return { isDesktop, os };
+}
+
+function getDefaultNativeNotifications(): NativeNotificationsLike | null {
+  try {
+    if (typeof Notifications !== "object" || Notifications === null) return null;
+    if (
+      typeof Notifications.permission !== "function" ||
+      typeof Notifications.requestPermission !== "function" ||
+      typeof Notifications.show !== "function"
+    ) {
+      return null;
+    }
+    return Notifications;
+  } catch {
+    return null;
+  }
+}
+
 export function resolvePermissionDeniedMessage(
   state: Exclude<NotificationPermissionState, "granted" | "default"> | "error",
+  context?: NotificationHostContext,
 ): string {
+  const host = context ?? getDefaultNotificationHostContext();
+  const isDesktop = host.isDesktop === true;
+  const isMacos = host.os === "macos";
+
   switch (state) {
     case "insecure":
+      return "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.";
     case "unsupported":
+      if (isDesktop && isMacos) {
+        return "System notifications are unavailable in this desktop build (for example, an unsigned dev build). Sound only is still available.";
+      }
+      if (isDesktop) {
+        return "System notifications are unavailable on this platform or build. Sound only is still available.";
+      }
       return "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.";
     case "error":
+      if (isDesktop) {
+        return "Notifications are unavailable in this desktop build. Sound only is still available.";
+      }
       return "Notifications are unavailable in this browser. Sound only is still available.";
     case "denied":
+      if (isDesktop && isMacos) {
+        return "Notifications are blocked. Open System Settings → Notifications, allow C-Gear, then choose this option again. Sound only is still available.";
+      }
+      if (isDesktop) {
+        return "Notifications are blocked. Allow notifications for C-Gear in your system settings, then choose this option again. Sound only is still available.";
+      }
       return "Notifications are blocked. Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.";
   }
 }
@@ -331,14 +467,14 @@ export async function applyNotificationModeChange(
     return {
       ok: false,
       permissionState: currentPermission,
-      message: resolvePermissionDeniedMessage(currentPermission),
+      message: resolvePermissionDeniedMessage(currentPermission, capabilities.hostContext),
     };
   }
   if (currentPermission === "denied") {
     return {
       ok: false,
       permissionState: "denied",
-      message: resolvePermissionDeniedMessage("denied"),
+      message: resolvePermissionDeniedMessage("denied", capabilities.hostContext),
     };
   }
   if (currentPermission === "granted") {
@@ -350,7 +486,7 @@ export async function applyNotificationModeChange(
       return {
         ok: false,
         permissionState: resolved,
-        message: resolvePermissionDeniedMessage(resolved),
+        message: resolvePermissionDeniedMessage(resolved, capabilities.hostContext),
       };
     }
     return { ok: true, mode: nextMode, permissionState: "granted" };
@@ -358,7 +494,7 @@ export async function applyNotificationModeChange(
     return {
       ok: false,
       permissionState: "error",
-      message: resolvePermissionDeniedMessage("error"),
+      message: resolvePermissionDeniedMessage("error", capabilities.hostContext),
     };
   }
 }
@@ -477,20 +613,82 @@ function normalizePermissionValue(raw: unknown): NotificationPermissionState {
   return "unsupported";
 }
 
-export function createBrowserNotificationCapabilities(): NotificationCapabilities {
+export function createBrowserNotificationCapabilities(
+  options?: BrowserNotificationCapabilitiesOptions,
+): NotificationCapabilities {
+  const hostContext = options?.hostContext ?? getDefaultNotificationHostContext();
+  const isDesktop = hostContext.isDesktop === true;
+  const native = options?.native !== undefined ? options.native : getDefaultNativeNotifications();
+
+  let cachedNativePermission: NotificationPermissionState = "default";
+  let handleSeq = 0;
+  const activeNotificationSeq = new Map<string, number>();
+  const clickHandlers = new Map<string, () => void>();
+
   let audioContext: WebAudioContextLike | null = null;
   const playingUntil = new Map<NotificationSoundKind, number>();
   let originalFavicon: DomIconElementLike | null = null;
   let badgeFavicon: DomIconElementLike | null = null;
 
-  const getPermission = (): NotificationPermissionState => {
+  const isWindows = () => {
+    if (typeof hostContext.os === "string" && hostContext.os !== "") {
+      return hostContext.os === "windows";
+    }
+    const platform = getBrowserHost().navigator?.platform ?? "";
+    return /win/i.test(platform);
+  };
+
+  const mapNativePermission = (raw: unknown): NotificationPermissionState => {
+    if (raw === "granted" || raw === "denied" || raw === "default") return raw;
+    if (!isDesktop && !isHostSecureContext()) return "insecure";
+    return "unsupported";
+  };
+
+  const setClickHandler = (id: string, handler: () => void) => {
+    if (clickHandlers.has(id)) {
+      clickHandlers.delete(id);
+    } else if (clickHandlers.size >= MAX_CLICK_HANDLERS) {
+      const oldest = clickHandlers.keys().next().value;
+      if (oldest !== undefined) clickHandlers.delete(oldest);
+    }
+    clickHandlers.set(id, handler);
+  };
+
+  const getBrowserPermission = (): NotificationPermissionState => {
     const ctor = getNotificationCtor();
     if (ctor === null) return "unsupported";
     if (!isHostSecureContext()) return "insecure";
     return normalizePermissionValue(ctor.permission);
   };
 
+  const getPermission = (): NotificationPermissionState => {
+    if (native !== null) return cachedNativePermission;
+    return getBrowserPermission();
+  };
+
+  const refreshPermission = async (): Promise<NotificationPermissionState> => {
+    if (native === null) return getBrowserPermission();
+    try {
+      const resolved = await native.permission();
+      cachedNativePermission = mapNativePermission(resolved);
+    } catch {
+      cachedNativePermission = "unsupported";
+    }
+    return cachedNativePermission;
+  };
+
   const requestPermission = async (): Promise<Exclude<NotificationPermissionState, "default">> => {
+    if (native !== null) {
+      try {
+        const resolved = await native.requestPermission();
+        const mapped = mapNativePermission(resolved);
+        cachedNativePermission = mapped;
+        return mapped === "default" ? "denied" : mapped;
+      } catch {
+        cachedNativePermission = "unsupported";
+        return "unsupported";
+      }
+    }
     const ctor = getNotificationCtor();
     if (ctor === null) return "unsupported";
     if (!isHostSecureContext()) return "insecure";
@@ -505,6 +703,61 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
   const showSystemNotification = (
     request: SystemNotificationRequest,
   ): SystemNotificationHandle | null => {
+    if (native !== null) {
+      if (cachedNativePermission !== "granted") return null;
+      const id = encodeNotificationId(request.tag, request.target, isWindows()).trim();
+      const title = request.title.trim();
+      if (id === "" || title === "") return null;
+      const seq = ++handleSeq;
+      activeNotificationSeq.set(id, seq);
+      try {
+        const shownPromise = native.show({
+          id,
+          title,
+          body: request.body,
+          silent: request.silent,
+        });
+        void Promise.resolve(shownPromise).then(
+          (shown) => {
+            if (!shown && activeNotificationSeq.get(id) === seq) {
+              activeNotificationSeq.delete(id);
+              clickHandlers.delete(id);
+            }
+          },
+          () => {
+            if (activeNotificationSeq.get(id) === seq) {
+              activeNotificationSeq.delete(id);
+              clickHandlers.delete(id);
+            }
+          },
+        );
+      } catch {
+        if (activeNotificationSeq.get(id) === seq) {
+          activeNotificationSeq.delete(id);
+          clickHandlers.delete(id);
+        }
+        return null;
+      }
+      return {
+        close: () => {
+          if (activeNotificationSeq.get(id) !== seq) return;
+          activeNotificationSeq.delete(id);
+          clickHandlers.delete(id);
+          if (typeof native.close === "function") {
+            try {
+              void Promise.resolve(native.close(id)).catch(() => undefined);
+            } catch {
+              // Closing is best effort.
+            }
+          }
+        },
+        onClick: (handler: () => void) => {
+          if (activeNotificationSeq.get(id) !== seq) return;
+          setClickHandler(id, handler);
+        },
+      };
+    }
+
     const ctor = getNotificationCtor();
     if (ctor === null || normalizePermissionValue(ctor.permission) !== "granted") return null;
     try {
@@ -532,6 +785,25 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
       };
     } catch {
       return null;
+    }
+  };
+
+  const onPress = (handler: (target: NotificationTarget) => void): (() => void) => {
+    if (native === null || typeof native.on !== "function") return () => {};
+    try {
+      return native.on("press", (press) => {
+        const clickHandler = clickHandlers.get(press.id);
+        if (clickHandler !== undefined) {
+          clickHandler();
+          return;
+        }
+        const decoded = decodeNotificationId(press.id);
+        if (decoded !== null) {
+          handler(decoded);
+        }
+      });
+    } catch {
+      return () => {};
     }
   };
 
@@ -588,7 +860,7 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
     }
   };
 
-  const setBadge = (count: number) => {
+  const setFaviconBadge = (count: number) => {
     const doc = getBrowserHost().document;
     if (!doc?.createElement || !doc.head?.append) return;
     try {
@@ -633,11 +905,36 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
     }
   };
 
+  const setBadge = (count: number) => {
+    const normalized = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    if (native !== null && typeof native.setBadge === "function") {
+      try {
+        void Promise.resolve(native.setBadge(normalized)).catch(() => undefined);
+      } catch {
+        // Badge updates are best effort when permission is absent or unsupported.
+      }
+    }
+    if (!isDesktop) {
+      setFaviconBadge(normalized);
+    }
+  };
+
   // Use NSH's host focus state, including native windows. A focus change
   // alone must not replay a previously observed thread transition.
   const isWindowFocused = () => untracked(() => lifecycle() === "active");
 
   const focusWindow = () => {
+    if (isDesktop) {
+      try {
+        const win = currentWindow();
+        if (win && typeof win.focus === "function") {
+          win.focus();
+          return;
+        }
+      } catch {
+        // Fall through to host focus fallback.
+      }
+    }
     const host = getBrowserHost();
     try {
       if (typeof host.window?.focus === "function") {
@@ -650,15 +947,13 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
     }
   };
 
-  const isWindows = () => {
-    const platform = getBrowserHost().navigator?.platform ?? "";
-    return /win/i.test(platform);
-  };
-
   return {
+    hostContext,
     getPermission,
+    refreshPermission,
     requestPermission,
     showSystemNotification,
+    onPress,
     unlockAudio,
     playSound,
     setBadge,
@@ -944,6 +1239,10 @@ export function createThreadNotificationCoordinator(
   const completionAutoDismissMs =
     options.completionAutoDismissMs ?? DEFAULT_COMPLETION_AUTO_DISMISS_MS;
   const caps = options.capabilities;
+  const unsubscribePress = caps.onPress?.((target) => {
+    caps.focusWindow();
+    options.onOpen(target);
+  });
 
   const toasts = signal<InAppNotificationItem[]>([]);
   const pendingCount = signal(0);
@@ -1078,12 +1377,21 @@ export function createThreadNotificationCoordinator(
         : threadNotificationTag(environmentId, attentionKey);
 
     // Play sound only when the user explicitly enabled a sound mode.
+    let soundPlayed = false;
     if (hasNotificationSound(effectiveMode)) {
-      void Promise.resolve(
-        caps.playSound(soundKindForLevel(level), () =>
+      try {
+        const result = caps.playSound(soundKindForLevel(level), () =>
           hasNotificationSound(effectiveModeFor(currentPrefs, level)),
-        ),
-      ).catch(() => undefined);
+        );
+        if (typeof result === "boolean") {
+          soundPlayed = result;
+        } else {
+          void Promise.resolve(result).catch(() => undefined);
+          soundPlayed = true;
+        }
+      } catch {
+        soundPlayed = false;
+      }
     }
 
     const windowFocused = caps.isWindowFocused();
@@ -1138,12 +1446,14 @@ export function createThreadNotificationCoordinator(
 
     notificationSequence += 1;
     const osTag = caps.isWindows() ? `${tag}-${notificationSequence}` : tag;
+    const target: NotificationTarget = { environmentId, projectId, threadId, attentionKey };
     const handle = caps.showSystemNotification({
       title,
       body,
       tag: osTag,
-      silent: true,
+      silent: !hasNotificationSound(effectiveMode) || soundPlayed,
       requireInteraction: level === "quiet" && caps.isWindows(),
+      target,
     });
     if (handle === null) return;
 
@@ -1159,7 +1469,7 @@ export function createThreadNotificationCoordinator(
       if (attentionKey === null) closePendingForThread(environmentId, threadId);
       else closeAttention(attentionKey);
       caps.focusWindow();
-      options.onOpen({ environmentId, projectId, threadId, attentionKey });
+      options.onOpen(target);
     });
   };
 
@@ -1444,6 +1754,7 @@ export function createThreadNotificationCoordinator(
   };
 
   const dispose = () => {
+    unsubscribePress?.();
     for (const entry of pendingSystem.values()) {
       entry.handle.close();
     }
@@ -1522,11 +1833,26 @@ export function createNotificationSettings(
   const message = signal<string | null>(null);
   let version = 0;
   let request = 0;
+  let permissionSeq = 0;
   let disposed = false;
   cleanup(() => { disposed = true; });
   void loadNotificationPreferences(storage).then(value => {
     if (!disposed && !version) preferences.set(value);
   });
+
+  const refreshPermission = async (): Promise<NotificationPermissionState> => {
+    const seq = ++permissionSeq;
+    try {
+      const next = capabilities.refreshPermission
+        ? await capabilities.refreshPermission()
+        : capabilities.getPermission();
+      if (!disposed && seq === permissionSeq) permission.set(next);
+      return next;
+    } catch {
+      return permission();
+    }
+  };
+  void refreshPermission();
 
   const update = async (patch: Partial<ThreadNotificationPreferences>) => {
     const seq = ++version;
@@ -1540,18 +1866,23 @@ export function createNotificationSettings(
 
   const selectMode = async (mode: NotificationMode) => {
     const seq = ++request;
+    const permSeq = ++permissionSeq;
     message.set(null);
     const result = await applyNotificationModeChange(mode, capabilities);
     if (disposed || seq !== request) return;
     if (!result.ok) {
-      permission.set(result.permissionState === "error" ? capabilities.getPermission() : result.permissionState);
+      if (permSeq === permissionSeq) {
+        permission.set(result.permissionState === "error" ? capabilities.getPermission() : result.permissionState);
+      }
       message.set(result.message);
       return;
     }
-    permission.set(result.permissionState);
+    if (permSeq === permissionSeq) {
+      permission.set(result.permissionState);
+    }
     await update({ mode: result.mode });
   };
-  return { capabilities, preferences, permission, message, selectMode, update };
+  return { capabilities, preferences, permission, message, refreshPermission, selectMode, update };
 }
 
 export type NotificationSettings = ReturnType<typeof createNotificationSettings>;

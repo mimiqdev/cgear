@@ -24,6 +24,7 @@ import {
   NOTIFICATION_MODE_LABELS,
   NOTIFICATION_MODES,
   hasDesktopNotifications,
+  resolvePermissionDeniedMessage,
   type InAppNotificationItem,
   type NotificationMode,
   type NotificationPermissionState,
@@ -192,6 +193,7 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
   pendingCount?: number;
   toastCount?: number;
   onClearAll?: () => void;
+  showStorageNote?: boolean;
 }) {
   const busy = signal(false);
   const statusInfo = computed(() => permissionBadge(props.permissionState));
@@ -206,10 +208,9 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
     if (!hasDesktopNotifications(props.preferences.mode)) return null;
     switch (props.permissionState) {
       case "denied":
-        return "Notifications are blocked. Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.";
       case "insecure":
       case "unsupported":
-        return "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.";
+        return resolvePermissionDeniedMessage(props.permissionState);
       case "default":
         return "Permission has not been granted yet. Choose this option again to request permission.";
       case "granted":
@@ -357,9 +358,11 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
         </Field>
       </View>
 
-      <Text class="px-1 text-[10px] leading-tight text-muted-foreground">
-        This device only. Settings sync is not yet connected.
-      </Text>
+      <If when={props.showStorageNote ?? true}>
+        <Text class="px-1 text-[10px] leading-tight text-muted-foreground">
+          This device only. Settings sync is not yet connected.
+        </Text>
+      </If>
     </View>
   );
 }
