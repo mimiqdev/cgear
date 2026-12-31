@@ -1155,7 +1155,7 @@ pub(crate) async fn delete_peer_link(
 
 // --- WebSocket PeerThreadRelay ---
 
-fn send_ws_frame(out_tx: &crate::http_ws::WsOutTx, frame: &WsServerFrame) -> bool {
+fn send_ws_frame(out_tx: &crate::http_ws::WsOutTx, frame: WsServerFrame) -> bool {
     crate::http_ws::queue_frame(out_tx, frame)
 }
 
@@ -1172,7 +1172,7 @@ pub fn spawn_peer_thread_relay(
     tokio::spawn(async move {
         // Remote errors must never use the local connection's authentication codes.
         let send_relay_error = |code: &str, message: String, retryable: bool, remote_code: Option<&str>| {
-            send_ws_frame(&out_tx, &WsServerFrame::Error {
+            send_ws_frame(&out_tx, WsServerFrame::Error {
                 request_id: None,
                 error: RpcError {
                     code: code.to_owned(),
@@ -1262,7 +1262,7 @@ pub fn spawn_peer_thread_relay(
                                 remote_thread_id: remote_thread_id.clone(),
                                 message,
                             };
-                            if !send_ws_frame(&out_tx, &frame) {
+                            if !send_ws_frame(&out_tx, frame) {
                                 break None;
                             }
                         }

@@ -504,19 +504,19 @@ impl PiRpcConnection {
 
         #[cfg(unix)]
         {
-            if !signal_process_group(pid, "TERM").await {
+            if !signal_process_group(pid, libc::SIGTERM) {
                 return;
             }
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if self.exit_rx.borrow().is_some() || !process_group_alive(pid).await {
+                if self.exit_rx.borrow().is_some() || !process_group_alive(pid) {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
             // Re-check exit state before SIGKILL to avoid signaling a recycled pgid.
-            if self.exit_rx.borrow().is_none() && process_group_alive(pid).await {
-                let _ = signal_process_group(pid, "KILL").await;
+            if self.exit_rx.borrow().is_none() && process_group_alive(pid) {
+                let _ = signal_process_group(pid, libc::SIGKILL);
             }
         }
 
@@ -647,7 +647,7 @@ async fn route_batch(
     }
 
     for line in batch.lines {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
             debug!(line_len = line.len(), "dropping non-JSON pi stdout line");
             continue;
         };
@@ -660,7 +660,10 @@ async fn route_batch(
             let pending = state.lock().await.pending.remove(id);
             if let Some(pending) = pending {
                 if pi_record_bool(&record, "success") == Some(true) {
-                    let data = record.get("data").cloned().unwrap_or(Value::Null);
+                    let data = record
+                        .as_object_mut()
+                        .and_then(|m| m.remove("data"))
+                        .unwrap_or(Value::Null);
                     let _ = pending.tx.send(Ok(data));
                 } else {
                     let op = pi_record_str(&record, "command")
@@ -694,21 +697,18 @@ pub(crate) fn summarize_pi_error(error: Option<&Value>) -> String {
 }
 
 #[cfg(unix)]
-async fn signal_process_group(pid: u32, signal: &str) -> bool {
-    Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(-pgid, signal) signals the child's own process group (created via process_group(0)).
+    unsafe { libc::kill(-pgid, signal) == 0 }
 }
 
 #[cfg(unix)]
-async fn process_group_alive(pid: u32) -> bool {
-    signal_process_group(pid, "0").await
+fn process_group_alive(pid: u32) -> bool {
+    signal_process_group(pid, 0)
 }

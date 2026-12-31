@@ -1243,3 +1243,44 @@ async fn e2e_cross_origin_pairing_grants_cors_until_session_revoked() -> Result<
     assert_eq!(revoke_resp.headers().get("access-control-allow-origin"), None);
     Ok(())
 }
+
+#[tokio::test]
+async fn e2e_endpoint_skips_outer_compression_while_api_compresses() -> Result<()> {
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new("cgear-e2e-compression");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let router = cgear_server::http_ws::build_router(server.state.clone());
+
+    let e2e_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/e2e")
+        .header("content-type", "application/json")
+        .header("accept-encoding", "br, gzip")
+        .body(axum::body::Body::from(r#"{"e2e":1,"clientPubKey":"bad","nonce":"bad","ciphertext":"bad"}"#))
+        .unwrap();
+    let e2e_resp = router.clone().oneshot(e2e_req).await.unwrap();
+    assert_eq!(
+        e2e_resp.headers().get(axum::http::header::CONTENT_ENCODING),
+        None,
+        "/api/e2e must bypass outer CompressionLayer"
+    );
+
+    let api_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/environment")
+        .header("accept-encoding", "gzip")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let api_resp = router.oneshot(api_req).await.unwrap();
+    assert_eq!(api_resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        api_resp
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip"),
+        "regular /api/* JSON responses should still be compressed"
+    );
+    Ok(())
+}

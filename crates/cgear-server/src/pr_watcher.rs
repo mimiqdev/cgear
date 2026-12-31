@@ -14,6 +14,7 @@ use cgear_contracts::{
 use cgear_core::Orchestrator;
 use cgear_core::projection::ProjectionStore;
 use cgear_workspace::forge::{self, PullRequestMergeableState};
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -1292,7 +1293,7 @@ impl PrWatcher {
                 .collect()
         };
 
-        let mut triggered_count = 0usize;
+        let mut prepared = Vec::new();
         for link in due {
             let Some(watch) = link.watch.clone() else {
                 continue;
@@ -1309,13 +1310,27 @@ impl PrWatcher {
             else {
                 continue;
             };
+            prepared.push((link, watch, key, workspace_root));
+        }
 
-            let url_for_fetch = link.url.clone();
-            let live = match tokio::task::spawn_blocking(move || {
-                fetch_live_watch_snapshot(Path::new(&workspace_root), &url_for_fetch)
+        let fetches = stream::iter(prepared)
+            .map(|(link, watch, key, workspace_root)| {
+                let url_for_fetch = link.url.clone();
+                async move {
+                    let live = tokio::task::spawn_blocking(move || {
+                        fetch_live_watch_snapshot(Path::new(&workspace_root), &url_for_fetch)
+                    })
+                    .await;
+                    (link, watch, key, live)
+                }
             })
-            .await
-            {
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut triggered_count = 0usize;
+        for (link, watch, key, live) in fetches {
+            let live = match live {
                 Ok(Ok(read)) => read,
                 _ => continue,
             };
@@ -1674,7 +1689,7 @@ impl PrWatcher {
                     subscription_id: subscription_id.clone(),
                     snapshot: Box::new((*snapshot).clone()),
                 };
-                if !crate::http_ws::queue_frame(&out, &frame) {
+                if !crate::http_ws::queue_frame(&out, frame) {
                     break;
                 }
             }

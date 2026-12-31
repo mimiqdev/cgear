@@ -7,6 +7,11 @@
 //! unexpired. Every API call needs a bearer token (or a single-use pairing code), so B never
 //! allows credentials and never answers with a wildcard.
 
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use axum::extract::{Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -16,11 +21,127 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cgear_contracts::{IsoDateTime, SessionId};
-use cgear_core::Database;
+use cgear_core::{Database, Orchestrator};
 use rusqlite::params;
 
 use crate::auth::is_expired;
 use crate::http_ws::AppState;
+
+const CORS_CACHE_SOFT_TTL: Duration = Duration::from_secs(5);
+const CORS_CACHE_MAX_ORIGINS: usize = 512;
+
+static CORS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn cors_epoch() -> u64 {
+    CORS_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_cors_epoch() {
+    CORS_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+struct CachedOrigin {
+    expiries: Vec<String>,
+    checked_at: Instant,
+}
+
+struct CorsOriginCacheInner {
+    epoch: u64,
+    origins: HashMap<String, CachedOrigin>,
+}
+
+/// In-memory cache of trusted web origins invalidated immediately on origin/session mutations.
+pub struct CorsOriginCache {
+    inner: RwLock<CorsOriginCacheInner>,
+}
+
+impl Default for CorsOriginCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CorsOriginCache {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(CorsOriginCacheInner {
+                epoch: cors_epoch(),
+                origins: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.write().expect("cors cache rwlock poisoned");
+        inner.origins.clear();
+        inner.epoch = cors_epoch();
+    }
+
+    pub fn is_trusted_web_origin(
+        &self,
+        orchestrator: &Orchestrator,
+        origin: &str,
+    ) -> rusqlite::Result<bool> {
+        let current_epoch = cors_epoch();
+        let now_instant = Instant::now();
+        let now_iso = IsoDateTime::now();
+
+        {
+            let inner = self.inner.read().expect("cors cache rwlock poisoned");
+            if inner.epoch == current_epoch
+                && let Some(entry) = inner.origins.get(origin)
+                && now_instant.duration_since(entry.checked_at) < CORS_CACHE_SOFT_TTL
+            {
+                return Ok(entry
+                    .expiries
+                    .iter()
+                    .any(|exp| !is_expired(exp, now_iso.as_str())));
+            }
+        }
+
+        let expiries = orchestrator
+            .with_read_connection(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT s.expires_at FROM trusted_web_origins o
+                     JOIN auth_sessions s ON s.session_id = o.session_id
+                     WHERE o.origin = ?1 AND s.revoked_at IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map(params![origin], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+        let allowed = expiries.iter().any(|exp| !is_expired(exp, now_iso.as_str()));
+
+        let post_read_epoch = cors_epoch();
+        let mut inner = self.inner.write().expect("cors cache rwlock poisoned");
+        if inner.epoch != post_read_epoch {
+            inner.epoch = post_read_epoch;
+            inner.origins.clear();
+        }
+        if post_read_epoch == current_epoch {
+            if inner.origins.len() >= CORS_CACHE_MAX_ORIGINS {
+                inner
+                    .origins
+                    .retain(|_, entry| now_instant.duration_since(entry.checked_at) < CORS_CACHE_SOFT_TTL);
+                if inner.origins.len() >= CORS_CACHE_MAX_ORIGINS {
+                    inner.origins.clear();
+                }
+            }
+            inner.origins.insert(
+                origin.to_owned(),
+                CachedOrigin {
+                    expiries,
+                    checked_at: now_instant,
+                },
+            );
+        }
+        Ok(allowed)
+    }
+}
 
 /// The methods and request headers the C-Gear web client sends to a host's `/api/*` routes.
 const ALLOWED_METHODS: &str = "GET, POST, PUT, PATCH, DELETE";
@@ -85,6 +206,7 @@ pub fn record_trusted_web_origin(
          VALUES (?1, ?2, ?3)",
         params![session_id.as_str(), origin, IsoDateTime::now().as_str()],
     )?;
+    bump_cors_epoch();
     Ok(())
 }
 
@@ -148,10 +270,13 @@ pub async fn apply(State(state): State<AppState>, request: Request, next: Next) 
     let allow_origin = HeaderValue::from_str(&origin).expect("normalized origin is a valid header");
     let is_preflight = request.method() == Method::OPTIONS
         && request.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
-    let trusted = is_trusted_web_origin(&state.db(), &origin).unwrap_or_else(|err| {
-        tracing::warn!("could not check web origin {origin}: {err}");
-        false
-    });
+    let trusted = state
+        .cors_cache
+        .is_trusted_web_origin(&state.orchestrator, &origin)
+        .unwrap_or_else(|err| {
+            tracing::warn!("could not check web origin {origin}: {err}");
+            false
+        });
     if !trusted {
         if request.uri().path() != PAIRING_EXCHANGE_PATH {
             return next.run(request).await;
@@ -221,5 +346,69 @@ mod tests {
         ] {
             assert_eq!(normalize_web_origin(rejected), None, "{rejected}");
         }
+    }
+
+    #[test]
+    fn cors_origin_cache_invalidates_on_record_and_revoke() {
+        use super::{CorsOriginCache, record_trusted_web_origin};
+        use crate::auth::{
+            DEFAULT_INVITE_TTL_SECS, create_invite, default_scopes, exchange_invite, revoke_session,
+        };
+        use cgear_contracts::{
+            EnvironmentDescriptor, EnvironmentId, PairingExchangeRequest, RuntimeMode,
+        };
+        use cgear_core::{Database, Orchestrator, OrchestratorConfig};
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let orch = Orchestrator::new(db, OrchestratorConfig::default());
+        let cache = CorsOriginCache::new();
+        let origin = "http://client-a.local:17401";
+
+        assert!(!cache.is_trusted_web_origin(&orch, origin).expect("miss false"));
+
+        let session_id = {
+            let mut db = orch.db().lock().expect("db lock");
+            let invite = create_invite(
+                &mut db,
+                Some("web".to_owned()),
+                default_scopes(),
+                RuntimeMode::FullAccess,
+                DEFAULT_INVITE_TTL_SECS,
+            )
+            .expect("invite");
+            let env = EnvironmentDescriptor {
+                environment_id: EnvironmentId::new("env_cors"),
+                name: "Test".to_owned(),
+                version: "0.1.0".to_owned(),
+                protocol_version: 1,
+                listen_addr: "127.0.0.1:0".to_owned(),
+                requires_pairing: true,
+                server_public_key: None,
+                providers: Vec::new(),
+            };
+            let exchanged = exchange_invite(
+                &mut db,
+                &PairingExchangeRequest {
+                    code: invite.code,
+                    device_label: "web".to_owned(),
+                    device_os: Some("linux".to_owned()),
+                    device_type: Some("web".to_owned()),
+                },
+                env,
+            )
+            .expect("exchange");
+            record_trusted_web_origin(&db, &exchanged.session_id, origin).expect("record");
+            exchanged.session_id
+        };
+
+        assert!(cache.is_trusted_web_origin(&orch, origin).expect("trusted after record"));
+        // Cached hit stays trusted.
+        assert!(cache.is_trusted_web_origin(&orch, origin).expect("cached hit"));
+
+        {
+            let db = orch.db().lock().expect("db lock");
+            assert!(revoke_session(&db, &session_id).expect("revoke"));
+        }
+        assert!(!cache.is_trusted_web_origin(&orch, origin).expect("revoked immediately"));
     }
 }

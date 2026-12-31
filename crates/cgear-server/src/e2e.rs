@@ -350,8 +350,8 @@ impl SeqReplayWindow {
 }
 
 struct HttpE2eSession {
-    req_key: Zeroizing<[u8; 32]>,
-    resp_key: Zeroizing<[u8; 32]>,
+    req_cipher: Aes256Gcm,
+    resp_cipher: Aes256Gcm,
     created_at: Instant,
     expires_at: Instant,
     uses: u64,
@@ -415,8 +415,8 @@ impl HttpE2eSessionStore {
             }
         }
         let session = HttpE2eSession {
-            req_key,
-            resp_key,
+            req_cipher: Aes256Gcm::new((&*req_key).into()),
+            resp_cipher: Aes256Gcm::new((&*resp_key).into()),
             created_at: now,
             expires_at: now + self.ttl,
             uses: 0,
@@ -426,13 +426,13 @@ impl HttpE2eSessionStore {
         inner.sessions.insert(session_id, session);
     }
 
-    /// Looks up session keys and pre-checks expiry, use cap, and replay window without mutating state.
+    /// Looks up pre-expanded session ciphers and pre-checks expiry, use cap, and replay window without mutating state.
     /// Does not hold the lock during AEAD decryption or request dispatch.
-    fn snapshot_keys(
+    fn snapshot_ciphers(
         &self,
         session_id: &str,
         seq: u64,
-    ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), HttpE2eSessionError> {
+    ) -> Result<(Aes256Gcm, Aes256Gcm), HttpE2eSessionError> {
         let mut inner = self.inner.lock().expect("http e2e session store mutex poisoned");
         let now = Instant::now();
         let Some(session) = inner.sessions.get(session_id) else {
@@ -445,7 +445,7 @@ impl HttpE2eSessionStore {
         if !session.replay.can_accept(seq) {
             return Err(HttpE2eSessionError::ReplayDetected);
         }
-        Ok((session.req_key.clone(), session.resp_key.clone()))
+        Ok((session.req_cipher.clone(), session.resp_cipher.clone()))
     }
 
     /// Atomically commits `seq` and increments `uses` after AEAD decryption succeeds.
@@ -551,8 +551,8 @@ struct WsE2eDataFrame {
 
 /// Stateful per-connection encrypted WebSocket tunnel after the 1-RTT PFS handshake.
 pub struct WsE2eSession {
-    send_key: Zeroizing<[u8; 32]>,
-    recv_key: Zeroizing<[u8; 32]>,
+    send_cipher: Aes256Gcm,
+    recv_cipher: Aes256Gcm,
     send_seq: u64,
     expected_recv_seq: u64,
 }
@@ -564,8 +564,9 @@ impl WsE2eSession {
             .checked_add(1)
             .ok_or_else(|| E2eError::new("ws sequence counter exhausted"))?;
         let nonce = seq_to_nonce(seq);
-        let aad = format!("cgear-e2e-v1:ws:s2c:{seq}");
-        let ct = aead_encrypt(&self.send_key, &nonce, aad.as_bytes(), plaintext.as_bytes())?;
+        let mut aad_buf = [0u8; 40];
+        let aad = format_ws_aad(&mut aad_buf, b"cgear-e2e-v1:ws:s2c:", seq);
+        let ct = aead_encrypt_with_cipher(&self.send_cipher, &nonce, aad, plaintext.as_bytes())?;
         self.send_seq = next;
         let frame = WsE2eDataFrame {
             frame_type: "e2e".to_owned(),
@@ -590,8 +591,9 @@ impl WsE2eSession {
             .ok_or_else(|| E2eError::new("ws sequence counter exhausted"))?;
         let ct = decode_b64_url(&frame.ciphertext, "ciphertext")?;
         let nonce = seq_to_nonce(frame.seq);
-        let aad = format!("cgear-e2e-v1:ws:c2s:{}", frame.seq);
-        let pt = aead_decrypt(&self.recv_key, &nonce, aad.as_bytes(), &ct)?;
+        let mut aad_buf = [0u8; 40];
+        let aad = format_ws_aad(&mut aad_buf, b"cgear-e2e-v1:ws:c2s:", frame.seq);
+        let pt = aead_decrypt_with_cipher(&self.recv_cipher, &nonce, aad, &ct)?;
         let text = String::from_utf8(pt).map_err(|_| E2eError::new("ws plaintext is not UTF-8"))?;
         self.expected_recv_seq = next;
         Ok(text)
@@ -618,7 +620,7 @@ pub struct OpenedSessionEnvelope {
     pub plaintext: Vec<u8>,
     pub session_id: String,
     pub seq: u64,
-    pub resp_key: Zeroizing<[u8; 32]>,
+    pub resp_cipher: Aes256Gcm,
 }
 
 /// Opens a stateless encrypted request envelope (pairing or HTTP tunnel) and returns
@@ -683,19 +685,20 @@ pub fn open_session_request_envelope(
     if session_id.is_empty() || session_id.len() > 64 {
         return Err(HttpE2eSessionError::DecryptFailed("invalid sessionId".to_owned()));
     }
-    let (req_key, resp_key) = sessions.snapshot_keys(session_id, seq)?;
+    let (req_cipher, resp_cipher) = sessions.snapshot_ciphers(session_id, seq)?;
     let ciphertext = decode_b64_url(ciphertext_b64, "ciphertext")
         .map_err(|e| HttpE2eSessionError::DecryptFailed(e.0))?;
     let nonce = seq_to_nonce(seq);
-    let aad = format!("cgear-e2e-v2:http:req:{session_id}:{seq}");
-    let plaintext = aead_decrypt(&req_key, &nonce, aad.as_bytes(), &ciphertext)
+    let mut aad_buf = [0u8; 112];
+    let aad = format_http_req_aad(&mut aad_buf, session_id, seq);
+    let plaintext = aead_decrypt_with_cipher(&req_cipher, &nonce, aad, &ciphertext)
         .map_err(|e| HttpE2eSessionError::DecryptFailed(e.0))?;
     sessions.commit_seq(session_id, seq)?;
     Ok(OpenedSessionEnvelope {
         plaintext,
         session_id: session_id.to_owned(),
         seq,
-        resp_key,
+        resp_cipher,
     })
 }
 
@@ -726,7 +729,35 @@ pub fn seal_response_envelope_with_session(
     })
 }
 
+/// Seals an `e2e: 2` session fast-path response using a pre-expanded AES-256-GCM cipher.
+pub fn seal_session_response_envelope_with_cipher(
+    resp_cipher: &Aes256Gcm,
+    session_id: &str,
+    seq: u64,
+    method: &str,
+    path: &str,
+    plaintext: &[u8],
+) -> Result<E2eSessionResponseEnvelope, E2eError> {
+    let nonce = seq_to_nonce(seq);
+    let mut aad_buf = [0u8; 256];
+    let aad_vec;
+    let aad = if let Some(slice) = format_http_resp_aad(&mut aad_buf, session_id, seq, method, path) {
+        slice
+    } else {
+        aad_vec = format!("cgear-e2e-v2:http:resp:{session_id}:{seq}:{method}:{path}");
+        aad_vec.as_bytes()
+    };
+    let ciphertext = aead_encrypt_with_cipher(resp_cipher, &nonce, aad, plaintext)?;
+    Ok(E2eSessionResponseEnvelope {
+        e2e: E2E_SESSION_VERSION,
+        session_id: session_id.to_owned(),
+        seq,
+        ciphertext: B64_URL.encode(ciphertext),
+    })
+}
+
 /// Seals an `e2e: 2` session fast-path response bound to `(session_id, seq, method, path)`.
+#[allow(dead_code)]
 pub fn seal_session_response_envelope(
     resp_key: &[u8; 32],
     session_id: &str,
@@ -735,15 +766,8 @@ pub fn seal_session_response_envelope(
     path: &str,
     plaintext: &[u8],
 ) -> Result<E2eSessionResponseEnvelope, E2eError> {
-    let nonce = seq_to_nonce(seq);
-    let aad = format!("cgear-e2e-v2:http:resp:{session_id}:{seq}:{method}:{path}");
-    let ciphertext = aead_encrypt(resp_key, &nonce, aad.as_bytes(), plaintext)?;
-    Ok(E2eSessionResponseEnvelope {
-        e2e: E2E_SESSION_VERSION,
-        session_id: session_id.to_owned(),
-        seq,
-        ciphertext: B64_URL.encode(ciphertext),
-    })
+    let cipher = Aes256Gcm::new(resp_key.into());
+    seal_session_response_envelope_with_cipher(&cipher, session_id, seq, method, path, plaintext)
 }
 
 /// Decrypts the client's `e2eHello` WS frame, returning `(ticket, client_pub_key, shared_static)`.
@@ -813,8 +837,8 @@ pub fn finish_ws_handshake(
     Ok((
         ready_json,
         WsE2eSession {
-            send_key: k_s2c,
-            recv_key: k_c2s,
+            send_cipher: Aes256Gcm::new((&*k_s2c).into()),
+            recv_cipher: Aes256Gcm::new((&*k_c2s).into()),
             send_seq: 0,
             expected_recv_seq: 0,
         },
@@ -892,7 +916,7 @@ pub async fn dispatch_inner_http(
         .await
         .map_err(|e| format!("Inner response exceeded size limit: {e}"))?;
 
-    let (body, body_encoding) = match String::from_utf8(raw_body.to_vec()) {
+    let (body, body_encoding) = match String::from_utf8(raw_body.into()) {
         Ok(text) => (text, InnerBodyEncoding::Utf8),
         Err(err) => (B64_STANDARD.encode(err.into_bytes()), InnerBodyEncoding::Base64),
     };
@@ -965,13 +989,80 @@ fn hkdf_derive_bytes(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Result
     Ok(okm)
 }
 
-fn aead_encrypt(
-    key: &[u8; 32],
+fn write_u64_decimal(buf: &mut [u8], mut n: u64) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while n > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let len = tmp.len() - i;
+    buf[..len].copy_from_slice(&tmp[i..]);
+    len
+}
+
+fn format_ws_aad<'a>(buf: &'a mut [u8; 40], prefix: &[u8], seq: u64) -> &'a [u8] {
+    let mut pos = prefix.len();
+    buf[..pos].copy_from_slice(prefix);
+    pos += write_u64_decimal(&mut buf[pos..], seq);
+    &buf[..pos]
+}
+
+fn format_http_req_aad<'a>(buf: &'a mut [u8; 112], session_id: &str, seq: u64) -> &'a [u8] {
+    const PREFIX: &[u8] = b"cgear-e2e-v2:http:req:";
+    let mut pos = PREFIX.len();
+    buf[..pos].copy_from_slice(PREFIX);
+    let sid = session_id.as_bytes();
+    buf[pos..pos + sid.len()].copy_from_slice(sid);
+    pos += sid.len();
+    buf[pos] = b':';
+    pos += 1;
+    pos += write_u64_decimal(&mut buf[pos..], seq);
+    &buf[..pos]
+}
+
+fn format_http_resp_aad<'a>(
+    buf: &'a mut [u8; 256],
+    session_id: &str,
+    seq: u64,
+    method: &str,
+    path: &str,
+) -> Option<&'a [u8]> {
+    const PREFIX: &[u8] = b"cgear-e2e-v2:http:resp:";
+    let mut seq_tmp = [0u8; 20];
+    let seq_len = write_u64_decimal(&mut seq_tmp, seq);
+    let needed = PREFIX.len() + session_id.len() + 1 + seq_len + 1 + method.len() + 1 + path.len();
+    if needed > buf.len() {
+        return None;
+    }
+    let mut pos = 0;
+    for chunk in [
+        PREFIX,
+        session_id.as_bytes(),
+        b":",
+        &seq_tmp[..seq_len],
+        b":",
+        method.as_bytes(),
+        b":",
+        path.as_bytes(),
+    ] {
+        buf[pos..pos + chunk.len()].copy_from_slice(chunk);
+        pos += chunk.len();
+    }
+    Some(&buf[..pos])
+}
+
+fn aead_encrypt_with_cipher(
+    cipher: &Aes256Gcm,
     nonce: &[u8; 12],
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, E2eError> {
-    let cipher = Aes256Gcm::new(key.into());
     cipher
         .encrypt(
             &Nonce::from(*nonce),
@@ -983,13 +1074,12 @@ fn aead_encrypt(
         .map_err(|_| E2eError::new("AEAD encryption failed"))
 }
 
-fn aead_decrypt(
-    key: &[u8; 32],
+fn aead_decrypt_with_cipher(
+    cipher: &Aes256Gcm,
     nonce: &[u8; 12],
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, E2eError> {
-    let cipher = Aes256Gcm::new(key.into());
     cipher
         .decrypt(
             &Nonce::from(*nonce),
@@ -999,6 +1089,26 @@ fn aead_decrypt(
             },
         )
         .map_err(|_| E2eError::new("AEAD decryption failed"))
+}
+
+fn aead_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, E2eError> {
+    let cipher = Aes256Gcm::new(key.into());
+    aead_encrypt_with_cipher(&cipher, nonce, aad, plaintext)
+}
+
+fn aead_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, E2eError> {
+    let cipher = Aes256Gcm::new(key.into());
+    aead_decrypt_with_cipher(&cipher, nonce, aad, ciphertext)
 }
 
 fn seq_to_nonce(seq: u64) -> [u8; 12] {
@@ -1123,10 +1233,82 @@ mod tests {
         store.insert("s3".to_owned(), Zeroizing::new([5u8; 32]), Zeroizing::new([6u8; 32]));
 
         assert_eq!(
-            store.snapshot_keys("s1", 0).unwrap_err(),
+            store.snapshot_ciphers("s1", 0).unwrap_err(),
             HttpE2eSessionError::UnknownSession
         );
-        assert!(store.snapshot_keys("s2", 0).is_ok());
-        assert!(store.snapshot_keys("s3", 0).is_ok());
+        assert!(store.snapshot_ciphers("s2", 0).is_ok());
+        assert!(store.snapshot_ciphers("s3", 0).is_ok());
+    }
+
+    #[test]
+    fn stack_formatted_aads_match_wire_format_and_fallback() {
+        for seq in [0_u64, 7, 42, 1_234_567_890, u64::MAX] {
+            let mut ws_buf = [0u8; 40];
+            assert_eq!(
+                format_ws_aad(&mut ws_buf, b"cgear-e2e-v1:ws:s2c:", seq),
+                format!("cgear-e2e-v1:ws:s2c:{seq}").as_bytes()
+            );
+            assert_eq!(
+                format_ws_aad(&mut ws_buf, b"cgear-e2e-v1:ws:c2s:", seq),
+                format!("cgear-e2e-v1:ws:c2s:{seq}").as_bytes()
+            );
+            let mut req_buf = [0u8; 112];
+            let sid = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+            assert_eq!(
+                format_http_req_aad(&mut req_buf, sid, seq),
+                format!("cgear-e2e-v2:http:req:{sid}:{seq}").as_bytes()
+            );
+            let mut resp_buf = [0u8; 256];
+            assert_eq!(
+                format_http_resp_aad(&mut resp_buf, sid, seq, "GET", "/api/threads"),
+                Some(format!("cgear-e2e-v2:http:resp:{sid}:{seq}:GET:/api/threads").as_bytes())
+            );
+        }
+        let mut resp_buf = [0u8; 256];
+        let long_path = format!("/api/{}", "a".repeat(300));
+        assert_eq!(
+            format_http_resp_aad(&mut resp_buf, "sid", 1, "POST", &long_path),
+            None
+        );
+    }
+
+    #[test]
+    fn ws_and_http_session_ciphers_roundtrip_multiple_frames() {
+        let send_key = Zeroizing::new([0x11_u8; 32]);
+        let recv_key = Zeroizing::new([0x22_u8; 32]);
+        let mut server = WsE2eSession {
+            send_cipher: Aes256Gcm::new((&*send_key).into()),
+            recv_cipher: Aes256Gcm::new((&*recv_key).into()),
+            send_seq: 0,
+            expected_recv_seq: 0,
+        };
+        let mut client_recv_seq = 0_u64;
+        for msg in ["first", "second", "third payload with utf8 你好"] {
+            let wire = server.encrypt_server_text(msg).expect("encrypt s2c");
+            let parsed: WsE2eDataFrame = serde_json::from_str(&wire).expect("frame json");
+            assert_eq!(parsed.seq, client_recv_seq);
+            let ct = decode_b64_url(&parsed.ciphertext, "ct").expect("b64");
+            let aad = format!("cgear-e2e-v1:ws:s2c:{client_recv_seq}");
+            let pt = aead_decrypt(&send_key, &seq_to_nonce(client_recv_seq), aad.as_bytes(), &ct)
+                .expect("decrypt s2c");
+            assert_eq!(String::from_utf8(pt).unwrap(), msg);
+
+            let c2s_aad = format!("cgear-e2e-v1:ws:c2s:{client_recv_seq}");
+            let c2s_ct = aead_encrypt(
+                &recv_key,
+                &seq_to_nonce(client_recv_seq),
+                c2s_aad.as_bytes(),
+                msg.as_bytes(),
+            )
+            .expect("encrypt c2s");
+            let c2s_wire = serde_json::to_string(&WsE2eDataFrame {
+                frame_type: "e2e".to_owned(),
+                seq: client_recv_seq,
+                ciphertext: B64_URL.encode(c2s_ct),
+            })
+            .unwrap();
+            assert_eq!(server.decrypt_client_text(&c2s_wire).unwrap(), msg);
+            client_recv_seq += 1;
+        }
     }
 }

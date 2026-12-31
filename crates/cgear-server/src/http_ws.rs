@@ -30,8 +30,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::auth::{
-    AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, check_session_active,
-    exchange_invite, remaining_until_expiry, require_scope, runtime_mode_from_str,
+    AuthCache, AuthError, AuthenticatedSession, WsTicketStore, auth_epoch, exchange_invite,
+    remaining_until_expiry, require_scope, runtime_mode_from_str,
 };
 use crate::command_output;
 use crate::e2e::{
@@ -54,11 +54,21 @@ use crate::pr_watcher::PrWatcher;
 use crate::workspace_api::{self, WorkspaceCheckpointEngine};
 
 #[derive(Clone)]
+pub(crate) struct CachedWebAsset {
+    pub bytes: axum::body::Bytes,
+    pub mime: &'static str,
+    pub is_html: bool,
+    pub content_encoding: Option<PrecompressedEncoding>,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub orchestrator: Orchestrator,
     pub registry: ProviderRegistry,
     pub mcp_registry: Arc<McpSessionRegistry>,
     pub tickets: Arc<WsTicketStore>,
+    pub(crate) auth_cache: Arc<AuthCache>,
+    pub(crate) cors_cache: Arc<crate::cors::CorsOriginCache>,
     pub(crate) session_revocations: tokio::sync::broadcast::Sender<SessionId>,
     pub(crate) workspace_gates: crate::workspace_api::WorkspaceGates,
     pub pty_manager: Arc<PtyManager>,
@@ -80,7 +90,8 @@ pub struct AppState {
     pub(crate) review_previews: crate::workspace_api::ReviewPreviews,
     vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
-    pub(crate) web_asset_cache: Arc<std::sync::RwLock<std::collections::HashMap<PathBuf, axum::body::Bytes>>>,
+    pub(crate) web_asset_cache:
+        Arc<std::sync::RwLock<std::collections::HashMap<(String, [Option<PrecompressedEncoding>; 2]), CachedWebAsset>>>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
@@ -195,6 +206,8 @@ impl AppState {
             registry,
             mcp_registry,
             tickets: Arc::new(WsTicketStore::new()),
+            auth_cache: Arc::new(AuthCache::new()),
+            cors_cache: Arc::new(crate::cors::CorsOriginCache::new()),
             session_revocations,
             workspace_gates,
             pty_manager,
@@ -297,6 +310,8 @@ impl AppState {
 
     /// Purges unconsumed WS tickets and notifies live WS connections to close promptly.
     pub(crate) fn notify_session_revoked(&self, session_id: &SessionId) {
+        self.auth_cache.invalidate_session(session_id);
+        self.cors_cache.clear();
         self.tickets.revoke_session_tickets(session_id);
         let _ = self.session_revocations.send(session_id.clone());
     }
@@ -408,8 +423,10 @@ pub(crate) fn authenticate_request(
 ) -> Result<AuthenticatedSession, ApiError> {
     let token = extract_bearer_token(headers)
         .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
-    let db = state.db();
-    authenticate_bearer(&db, &token).map_err(ApiError::from_auth)
+    state
+        .auth_cache
+        .authenticate_bearer(&state.orchestrator, &token)
+        .map_err(ApiError::from_auth)
 }
 
 pub(crate) fn authenticate_with_scope(
@@ -437,10 +454,10 @@ pub(crate) fn authenticate_bearer_or_query_token(
             .map(ToOwned::to_owned)
     }
     .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
-    let session = {
-        let db = state.db();
-        authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?
-    };
+    let session = state
+        .auth_cache
+        .authenticate_bearer(&state.orchestrator, &token)
+        .map_err(ApiError::from_auth)?;
     require_scope(&session, scope).map_err(ApiError::from_auth)?;
     Ok(session)
 }
@@ -821,8 +838,8 @@ async fn post_e2e(
             .map_err(ApiError::bad_request)?;
         let response_bytes =
             serde_json::to_vec(&inner_resp).map_err(|err| ApiError::internal(err.to_string()))?;
-        let sealed = e2e::seal_session_response_envelope(
-            &opened.resp_key,
+        let sealed = e2e::seal_session_response_envelope_with_cipher(
+            &opened.resp_cipher,
             &opened.session_id,
             opened.seq,
             &inner_method,
@@ -1539,8 +1556,10 @@ fn resolve_ws_session(
     if headers.contains_key(header::AUTHORIZATION) {
         let token = extract_bearer_token(headers)
             .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
-        let db = state.db();
-        return authenticate_bearer(&db, &token).map_err(ApiError::from_auth);
+        return state
+            .auth_cache
+            .authenticate_bearer(&state.orchestrator, &token)
+            .map_err(ApiError::from_auth);
     }
     if let Some(ticket) = ticket.filter(|value| !value.trim().is_empty()) {
         let session = state.tickets.consume_ws_ticket(ticket).ok_or_else(|| {
@@ -1551,8 +1570,12 @@ fn resolve_ws_session(
                 false,
             )
         })?;
-        let db = state.db();
-        check_session_active(&db, &session.session_id).map_err(ApiError::from_auth)?;
+        // Check authoritative DB state on one-shot WS ticket upgrade (via ReadPool) so even
+        // out-of-band/direct SQLite revocations or expirations are rejected immediately.
+        state
+            .auth_cache
+            .check_session_active_fresh(&state.orchestrator, &session.session_id)
+            .map_err(ApiError::from_auth)?;
         return Ok(session);
     }
     Err(ApiError::unauthorized(
@@ -1661,10 +1684,11 @@ async fn ws_e2e_handshake_and_loop(mut socket: WebSocket, state: AppState) {
             return;
         }
     };
-    let session_check = {
-        let db = state.db();
-        check_session_active(&db, &session.session_id)
-    };
+    // Check authoritative DB state on one-shot E2E WS upgrade (via ReadPool) so even
+    // out-of-band/direct SQLite revocations or expirations are rejected immediately.
+    let session_check = state
+        .auth_cache
+        .check_session_active_fresh(&state.orchestrator, &session.session_id);
     if let Err(err) = session_check {
         let reason = match err {
             AuthError::SessionRevoked => "session_revoked",
@@ -1694,8 +1718,9 @@ async fn ws_e2e_handshake_and_loop(mut socket: WebSocket, state: AppState) {
 const MAX_EXPIRY_TIMER: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn session_status(state: &AppState, session_id: &SessionId) -> Result<(), AuthError> {
-    let db = state.db();
-    check_session_active(&db, session_id)
+    state
+        .auth_cache
+        .check_session_active(&state.orchestrator, session_id)
 }
 
 fn next_expiry_duration(expires_at: &str) -> Option<Duration> {
@@ -1724,16 +1749,21 @@ async fn flush_ws_items(
     socket: &mut WebSocket,
     state: &AppState,
     session_id: &SessionId,
+    checked_epoch: &mut u64,
     e2e: &mut Option<WsE2eSession>,
     items: &mut Vec<WsOutItem>,
 ) -> bool {
     if items.is_empty() {
         return true;
     }
-    if let Err(err) = session_status(state, session_id) {
-        items.clear();
-        close_inactive(socket, e2e, None, &err).await;
-        return false;
+    let current_epoch = auth_epoch();
+    if current_epoch != *checked_epoch {
+        if let Err(err) = session_status(state, session_id) {
+            items.clear();
+            close_inactive(socket, e2e, None, &err).await;
+            return false;
+        }
+        *checked_epoch = current_epoch;
     }
     for item in items.drain(..) {
         let message = match item {
@@ -1787,6 +1817,7 @@ async fn ws_loop(
     // and loop entry cannot be missed.
     let mut revoke_rx = state.session_revocations.subscribe();
     let mut revoke_open = true;
+    let mut checked_epoch = auth_epoch();
     if let Err(err) = session_status(&state, &session.session_id) {
         close_inactive(&mut socket, &mut e2e, None, &err).await;
         return;
@@ -1847,9 +1878,13 @@ async fn ws_loop(
                 }
             }
             _ = revoke_check.tick() => {
-                if let Err(err) = session_status(&state, &session.session_id) {
-                    close_inactive(&mut socket, &mut e2e, None, &err).await;
-                    break 'connection;
+                let current_epoch = auth_epoch();
+                if current_epoch != checked_epoch {
+                    if let Err(err) = session_status(&state, &session.session_id) {
+                        close_inactive(&mut socket, &mut e2e, None, &err).await;
+                        break 'connection;
+                    }
+                    checked_epoch = current_epoch;
                 }
             }
             incoming = socket.recv() => {
@@ -1858,9 +1893,13 @@ async fn ws_loop(
                     Some(Err(_)) => break 'connection,
                     Some(Ok(Message::Close(_))) => break 'connection,
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(err) = session_status(&state, &session.session_id) {
-                            close_inactive(&mut socket, &mut e2e, None, &err).await;
-                            break 'connection;
+                        let current_epoch = auth_epoch();
+                        if current_epoch != checked_epoch {
+                            if let Err(err) = session_status(&state, &session.session_id) {
+                                close_inactive(&mut socket, &mut e2e, None, &err).await;
+                                break 'connection;
+                            }
+                            checked_epoch = current_epoch;
                         }
                         let _ = out_tx.send(WsOutItem::Raw(Message::Pong(payload)));
                     }
@@ -1918,7 +1957,7 @@ async fn ws_loop(
                             let observing = matches!(&frame, WsClientFrame::TerminalObserve { .. });
                             match frame {
                                 WsClientFrame::Ping { ts } => {
-                                    queue_frame(&out_tx, &WsServerFrame::Pong { ts });
+                                    queue_frame(&out_tx, WsServerFrame::Pong { ts });
                                 }
                                 WsClientFrame::SubscribeShell { after_seq } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
@@ -1933,7 +1972,7 @@ async fn ws_loop(
                                                 let tx = out_tx.clone();
                                                 shell_task = Some(tokio::spawn(async move {
                                                     while let Some(message) = sub.recv().await {
-                                                        if !queue_frame(&tx, &WsServerFrame::ShellEvent { message }) {
+                                                        if !queue_frame(&tx, WsServerFrame::ShellEvent { message }) {
                                                             break;
                                                         }
                                                     }
@@ -1969,7 +2008,7 @@ async fn ws_loop(
                                                     if let Some(preview_state) = initial_preview {
                                                         let _ = queue_frame(
                                                             &tx,
-                                                            &WsServerFrame::ThreadEvent {
+                                                            WsServerFrame::ThreadEvent {
                                                                 thread_id: tid.clone(),
                                                                 message: cgear_contracts::ThreadStreamMessage::PreviewStateUpdated {
                                                                     seq: 0,
@@ -1983,7 +2022,7 @@ async fn ws_loop(
                                                             maybe_msg = sub.recv() => {
                                                                 match maybe_msg {
                                                                     Some(message) => {
-                                                                        if !queue_frame(&tx, &WsServerFrame::ThreadEvent { thread_id: tid.clone(), message }) {
+                                                                        if !queue_frame(&tx, WsServerFrame::ThreadEvent { thread_id: tid.clone(), message }) {
                                                                             break;
                                                                         }
                                                                     }
@@ -2000,7 +2039,7 @@ async fn ws_loop(
                                                                     Ok((ev_tid, preview_state)) if ev_tid == tid => {
                                                                         if !queue_frame(
                                                                             &tx,
-                                                                            &WsServerFrame::ThreadEvent {
+                                                                            WsServerFrame::ThreadEvent {
                                                                                 thread_id: tid.clone(),
                                                                                 message: cgear_contracts::ThreadStreamMessage::PreviewStateUpdated {
                                                                                     seq: 0,
@@ -2125,7 +2164,7 @@ async fn ws_loop(
                                             .await
                                         {
                                             Ok(receipt) => {
-                                                queue_frame(&out_tx, &WsServerFrame::CommandResult { request_id, receipt });
+                                                queue_frame(&out_tx, WsServerFrame::CommandResult { request_id, receipt });
                                             }
                                             Err(err) if err.is::<cgear_core::orchestrator::CommandIdConflict>() => {
                                                 queue_error(&out_tx, Some(request_id), "command_id_conflict", err.to_string(), false)
@@ -2234,13 +2273,13 @@ async fn ws_loop(
             // Progress is advisory. Lost phases must never replay a Git mutation.
             Ok((owner, frame)) = progress.recv() => {
                 if owner == session.session_id {
-                    queue_frame(&out_tx, &frame);
+                    queue_frame(&out_tx, frame);
                 }
             }
             _ = &mut coalesce_sleep, if coalescer.next_deadline().is_some() => {
                 let now = tokio::time::Instant::now();
                 coalescer.flush_due(now, &mut flush_batch);
-                if !flush_ws_items(&mut socket, &state, &session.session_id, &mut e2e, &mut flush_batch).await {
+                if !flush_ws_items(&mut socket, &state, &session.session_id, &mut checked_epoch, &mut e2e, &mut flush_batch).await {
                     break 'connection;
                 }
                 if let Some(deadline) = coalescer.next_deadline() {
@@ -2259,7 +2298,7 @@ async fn ws_loop(
                                 Err(_) => break,
                             }
                         }
-                        if !flush_ws_items(&mut socket, &state, &session.session_id, &mut e2e, &mut flush_batch).await {
+                        if !flush_ws_items(&mut socket, &state, &session.session_id, &mut checked_epoch, &mut e2e, &mut flush_batch).await {
                             break 'connection;
                         }
                         if let Some(deadline) = coalescer.next_deadline() {
@@ -3151,15 +3190,20 @@ fn build_inner_router(state: AppState) -> Router {
 
 pub fn build_router(state: AppState) -> Router {
     let inner_router = build_inner_router(state.clone());
+    // Apply CompressionLayer only to non-E2E routes so:
+    // 1. `/api/e2e` skips outer brotli/gzip on incompressible ciphertext.
+    // 2. `inner_router` dispatched inside `post_e2e` stays uncompressed for wire parity.
+    let compressed_inner = inner_router
+        .clone()
+        .layer(tower_http::compression::CompressionLayer::new());
     Router::new()
         .route("/healthz", get(get_healthz))
         .route("/api/e2e", post(post_e2e))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_E2E_BODY_BYTES))
-        .layer(axum::Extension(inner_router.clone()))
+        .layer(axum::Extension(inner_router))
         .with_state(state.clone())
-        .merge(inner_router)
+        .merge(compressed_inner)
         .layer(axum::middleware::from_fn_with_state(state, crate::cors::apply))
-        .layer(tower_http::compression::CompressionLayer::new())
 }
 
 fn content_type_for_path(path: &std::path::Path) -> &'static str {
@@ -3178,8 +3222,8 @@ fn content_type_for_path(path: &std::path::Path) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrecompressedEncoding {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PrecompressedEncoding {
     Br,
     Gzip,
 }
@@ -3307,76 +3351,77 @@ async fn serve_web_asset(
     if rel.split('/').any(|seg| seg == ".." || seg.is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let candidate = web_dir.join(rel);
-    let resolved = match tokio::fs::canonicalize(&candidate).await {
-        Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
-        _ => {
-            // SPA fallback for client routes without a file extension
-            if !rel.contains('.') {
-                let index = web_dir.join("index.html");
-                match tokio::fs::canonicalize(&index).await {
-                    Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
-                    _ => return StatusCode::NOT_FOUND.into_response(),
-                }
-            } else {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-        }
-    };
-    let is_html = resolved.extension().and_then(|e| e.to_str()) == Some("html");
-    let is_already_compressed = matches!(
-        resolved.extension().and_then(|e| e.to_str()),
-        Some("br" | "gz")
-    );
-    let mut served_path = resolved.clone();
-    let mut content_encoding: Option<PrecompressedEncoding> = None;
-    if !is_html && !is_already_compressed {
-        for enc in preferred_precompressed_encodings(&headers)
-            .into_iter()
-            .flatten()
-        {
-            let mut sidecar_os = resolved.as_os_str().to_os_string();
-            sidecar_os.push(".");
-            sidecar_os.push(enc.extension());
-            let sidecar = PathBuf::from(sidecar_os);
-            if let Ok(real) = tokio::fs::canonicalize(&sidecar).await
-                && real.starts_with(web_dir)
-                && real.is_file()
-            {
-                served_path = real;
-                content_encoding = Some(enc);
-                break;
-            }
-        }
-    }
-    let bytes: axum::body::Bytes = if !is_html {
-        if let Some(cached) = state
-            .web_asset_cache
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(&served_path).cloned())
-        {
-            cached
-        } else {
-            let Ok(raw) = tokio::fs::read(&served_path).await else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let shared = axum::body::Bytes::from(raw);
-            if let Ok(mut cache) = state.web_asset_cache.write()
-                && cache.len() < 256
-            {
-                cache.insert(served_path, shared.clone());
-            }
-            shared
-        }
+    let enc_prefs = preferred_precompressed_encodings(&headers);
+    let cache_key = (rel.to_owned(), enc_prefs);
+    let asset = if let Some(cached) = state
+        .web_asset_cache
+        .read()
+        .ok()
+        .and_then(|cache| cache.get(&cache_key).cloned())
+    {
+        cached
     } else {
-        let Ok(raw) = tokio::fs::read(&resolved).await else {
+        let candidate = web_dir.join(rel);
+        let resolved = match tokio::fs::canonicalize(&candidate).await {
+            Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+            _ => {
+                // SPA fallback for client routes without a file extension
+                if !rel.contains('.') {
+                    let index = web_dir.join("index.html");
+                    match tokio::fs::canonicalize(&index).await {
+                        Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+                        _ => return StatusCode::NOT_FOUND.into_response(),
+                    }
+                } else {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+            }
+        };
+        let is_html = resolved.extension().and_then(|e| e.to_str()) == Some("html");
+        let is_already_compressed = matches!(
+            resolved.extension().and_then(|e| e.to_str()),
+            Some("br" | "gz")
+        );
+        let mut served_path = resolved.clone();
+        let mut content_encoding: Option<PrecompressedEncoding> = None;
+        if !is_html && !is_already_compressed {
+            for enc in enc_prefs.into_iter().flatten() {
+                let mut sidecar_os = resolved.as_os_str().to_os_string();
+                sidecar_os.push(".");
+                sidecar_os.push(enc.extension());
+                let sidecar = PathBuf::from(sidecar_os);
+                if let Ok(real) = tokio::fs::canonicalize(&sidecar).await
+                    && real.starts_with(web_dir)
+                    && real.is_file()
+                {
+                    served_path = real;
+                    content_encoding = Some(enc);
+                    break;
+                }
+            }
+        }
+        let Ok(raw) = tokio::fs::read(&served_path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        axum::body::Bytes::from(inject_index_splash(raw))
+        let bytes = if is_html {
+            axum::body::Bytes::from(inject_index_splash(raw))
+        } else {
+            axum::body::Bytes::from(raw)
+        };
+        let asset = CachedWebAsset {
+            bytes,
+            mime: content_type_for_path(&resolved),
+            is_html,
+            content_encoding,
+        };
+        if let Ok(mut cache) = state.web_asset_cache.write()
+            && cache.len() < 256
+        {
+            cache.insert(cache_key, asset.clone());
+        }
+        asset
     };
-    let mime = content_type_for_path(&resolved);
-    let cache_control = if is_html {
+    let cache_control = if asset.is_html {
         "no-cache, no-store, must-revalidate"
     } else {
         "public, max-age=31536000, immutable"
@@ -3384,7 +3429,7 @@ async fn serve_web_asset(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static(mime),
+        axum::http::HeaderValue::from_static(asset.mime),
     );
     resp_headers.insert(
         header::CACHE_CONTROL,
@@ -3394,13 +3439,13 @@ async fn serve_web_asset(
         header::VARY,
         axum::http::HeaderValue::from_static("Accept-Encoding"),
     );
-    if let Some(enc) = content_encoding {
+    if let Some(enc) = asset.content_encoding {
         resp_headers.insert(
             header::CONTENT_ENCODING,
             axum::http::HeaderValue::from_static(enc.header_value()),
         );
     }
-    (resp_headers, bytes).into_response()
+    (resp_headers, asset.bytes).into_response()
 }
 
 /// A lost broadcast is a gap, not a reason to silently advance the cursor.
@@ -3412,12 +3457,12 @@ async fn forward_terminal(
     mut cursor: Option<(String, u64)>,
     limit: usize,
 ) {
-    let send = |generation: &str, data, sequence, replace, continuation, alternate_screen, private_modes| queue_frame(&tx, &WsServerFrame::TerminalOutput {
+    let send = |generation: &str, data, sequence, replace, continuation, alternate_screen, private_modes| queue_frame(&tx, WsServerFrame::TerminalOutput {
         terminal_id: terminal_id.clone(),
         session_generation: generation.to_owned(),
         data, sequence, replace, continuation, alternate_screen, private_modes,
     });
-    let exit = |exit_code| queue_frame(&tx, &WsServerFrame::TerminalExit {
+    let exit = |exit_code| queue_frame(&tx, WsServerFrame::TerminalExit {
         terminal_id: terminal_id.clone(), exit_code,
     });
     loop {
