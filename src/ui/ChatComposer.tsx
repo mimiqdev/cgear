@@ -850,8 +850,8 @@ export function ChatComposer(props: ChatComposerProps) {
             testID="composer-surface"
             class={
               props.embedded === true
-                ? "px-2.5 pb-2 pt-2.5"
-                : "px-3.5 pb-2.5 pt-3"
+                ? "px-3 pt-2.5 pb-2"
+                : "px-4 pt-3.5 pb-2.5"
             }
             classList={{
               "bg-accent/30": isCGear() && attachmentsCtrl.fileDragOver(),

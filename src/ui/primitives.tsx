@@ -618,7 +618,7 @@ export interface CompactSelectProps {
 const COMPACT_SELECT_POPUP_BASE =
   "relative z-50 min-w-[9.5rem] rounded-lg border border-border/80 bg-popover text-popover-foreground shadow-md";
 const COMPACT_SELECT_ITEM_CLASS =
-  "group relative flex-row w-full cursor-default items-center justify-between gap-2 rounded-sm py-1 px-2 text-xs outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-40";
+  "group relative flex-row w-full cursor-default items-center justify-between min-h-7 gap-2 rounded-sm py-1.5 px-2.5 text-xs outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-40";
 const COMPACT_SELECT_GROUP_CLASS =
   "px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground";
 
@@ -747,7 +747,7 @@ export interface UiSelectProps {
 const UI_SELECT_POPUP_BASE =
   "relative z-50 min-w-[9.5rem] rounded-md border border-border bg-popover text-popover-foreground shadow-md";
 const UI_SELECT_ITEM_CLASS =
-  "group relative flex-row w-full cursor-default items-center justify-between gap-2 rounded-sm py-1.5 px-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
+  "group relative flex-row w-full cursor-default items-center justify-between min-h-7 gap-2 rounded-sm py-1.5 px-2.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
 
 /**
  * Form-density Select matching `nsh-shadcn` `Select` (`h-9`/`h-8`, `text-sm`, bordered).
