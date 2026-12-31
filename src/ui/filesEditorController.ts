@@ -91,18 +91,6 @@ import { describeError } from "./logic";
 import { resolveEffectiveProjectId } from "./topicUiLogic";
 
 export const MAX_FILES_TABLE_ROWS = 500;
-export const CHECKER_BG_SVG =
-  "data:image/svg+xml," +
-  encodeURIComponent(
-    "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>" +
-      "<defs><pattern id='c' width='16' height='16' patternUnits='userSpaceOnUse'>" +
-      "<rect width='16' height='16' fill='#e4e4e7'/>" +
-      "<rect width='8' height='8' fill='#f4f4f5'/>" +
-      "<rect x='8' y='8' width='8' height='8' fill='#f4f4f5'/>" +
-      "</pattern></defs>" +
-      "<rect width='64' height='64' fill='url(#c)'/>" +
-      "</svg>",
-  );
 
 export interface OpenFileOptions {
   readonly targetRange?: { readonly startLine: number; readonly endLine: number } | null;
@@ -161,7 +149,6 @@ export interface FilesEditorController {
   activePreviewMode: Signal<FilePreviewMode>;
   tableSort: Signal<DataTableSort | null>;
   imageZoom: Signal<number>;
-  imageBgTone: Signal<"checker" | "dark" | "light">;
   imageFailedUrl: Signal<string | null>;
   imageNaturalSize: Signal<{ width: number; height: number } | null>;
   imageViewportSize: Signal<{ width: number; height: number }>;
@@ -375,7 +362,6 @@ export function createFilesEditorController(
   const activePreviewMode = signal<FilePreviewMode>("source");
   const tableSort = signal<DataTableSort | null>(null);
   const imageZoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
-  const imageBgTone = signal<"checker" | "dark" | "light">("checker");
   const imageFailedUrl = signal<string | null>(null);
   const imageNaturalSize = signal<{ width: number; height: number } | null>(null);
   const imageViewportSize = signal({ width: 560, height: 320 });
@@ -1741,7 +1727,6 @@ export function createFilesEditorController(
     activePreviewMode,
     tableSort,
     imageZoom,
-    imageBgTone,
     imageFailedUrl,
     imageNaturalSize,
     imageViewportSize,
