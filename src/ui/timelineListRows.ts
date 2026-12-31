@@ -12,6 +12,11 @@ export type TimelineSegmentLocator =
       readonly notifications: readonly { readonly id: TurnItemId }[];
     }
   | {
+      readonly kind: "topic_handoff";
+      readonly key: string;
+      readonly card: { readonly itemId: TurnItemId };
+    }
+  | {
       readonly kind: "item";
       readonly key: string;
       readonly item: { readonly id: TurnItemId };
@@ -35,6 +40,8 @@ export function findTimelineRowIndexForItem(
     const seg = segments[i]!;
     if (seg.kind === "item") {
       if (seg.item.id === itemId) return i;
+    } else if (seg.kind === "topic_handoff") {
+      if (seg.card.itemId === itemId) return i;
     } else if (seg.kind === "work_group") {
       if (seg.items.some((entry) => entry.id === itemId)) return i;
     } else if (seg.notifications.some((entry) => entry.id === itemId)) {
@@ -46,6 +53,7 @@ export function findTimelineRowIndexForItem(
 
 export function firstItemIdOfRow(segment: TimelineSegmentLocator): TurnItemId {
   if (segment.kind === "item") return segment.item.id;
+  if (segment.kind === "topic_handoff") return segment.card.itemId;
   return segment.kind === "work_group" ? segment.items[0]!.id : segment.notifications[0]!.id;
 }
 
@@ -83,6 +91,12 @@ export function resolveVisibleTurnItemRange(
     if (seg === undefined) continue;
     if (seg.kind === "item") {
       const idx = itemIndexById.get(seg.item.id);
+      if (idx !== undefined) {
+        if (idx < minIdx) minIdx = idx;
+        if (idx > maxIdx) maxIdx = idx;
+      }
+    } else if (seg.kind === "topic_handoff") {
+      const idx = itemIndexById.get(seg.card.itemId);
       if (idx !== undefined) {
         if (idx < minIdx) minIdx = idx;
         if (idx > maxIdx) maxIdx = idx;

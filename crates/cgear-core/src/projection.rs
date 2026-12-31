@@ -567,6 +567,7 @@ impl ProjectionStore {
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    topic_handoff: None,
                     acceptance_decision: None,
                 });
             }
@@ -618,6 +619,7 @@ impl ProjectionStore {
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    topic_handoff: None,
                     acceptance_decision: None,
                 });
             }
@@ -643,6 +645,7 @@ impl ProjectionStore {
                 interrupted_summary: None,
                 pause_reason: reason,
                 topic_ask: None,
+                topic_handoff: None,
                 acceptance_decision: None,
             });
         }
@@ -676,12 +679,15 @@ impl ProjectionStore {
                 }),
                 pause_reason: None,
                 topic_ask: None,
+                topic_handoff: None,
                 acceptance_decision: None,
             });
         }
 
         // 4b. Pending cross-Topic ask approval requests.
         items.extend(crate::topic_asks::list_pending_approval_attention(conn)?);
+        // 4b-2. Pending cross-Topic task handoff approval requests.
+        items.extend(crate::topic_handoffs::list_pending_approval_attention(conn)?);
 
         // 4c. Delegated tasks awaiting a user acceptance decision, plus halted rework chains
         // escalated for a single human decision per logical task. Group ALL acceptance-bearing
@@ -885,6 +891,7 @@ impl ProjectionStore {
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    topic_handoff: None,
                     acceptance_decision: Some(acceptance_decision),
                 };
                 items.push(item);

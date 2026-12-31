@@ -33,6 +33,7 @@ export function commandResolvesAttention(
         item.requestKind !== "summary_interrupted" &&
         item.requestKind !== "automation_paused" &&
         item.requestKind !== "topic_ask_approval" &&
+        item.requestKind !== "topic_handoff_approval" &&
         item.requestKind !== "acceptance_decision"
       );
     case "topicUpdate":

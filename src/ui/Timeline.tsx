@@ -209,6 +209,12 @@ import {
 } from "./toolCallPresentation";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { DelegationContextCard } from "./DelegationContextCard";
+import { TopicHandoffCard } from "./TopicHandoffCard";
+import {
+  deriveTopicHandoffCard,
+  resolveTopicHandoffJumpThreadId,
+  type TopicHandoffCardModel,
+} from "./topicHandoffLogic";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TopicOnboardingEmptyState } from "./TopicOnboardingEmptyState";
 import { isEmptyTopicLeadThread, type StarterPromptSendRequest } from "./topicOnboardingLogic";
@@ -306,6 +312,14 @@ type TimelineSegment =
       key: string;
       notifications: readonly TimelineDelegationNotification[];
       folded?: boolean;
+      spacingClass: string;
+    }
+  | {
+      kind: "topic_handoff";
+      key: string;
+      card: TopicHandoffCardModel;
+      hasSearchMatch: boolean;
+      hasActiveSearchMatch: boolean;
       spacingClass: string;
     };
 
@@ -1265,6 +1279,7 @@ export function Timeline(props: TimelineProps) {
     const raw: Array<
       | { kind: "work_group"; items: WorkLogItem[] }
       | { kind: "delegation_notifications"; folded?: boolean; notifications: TimelineDelegationNotification[] }
+      | { kind: "topic_handoff"; card: TopicHandoffCardModel }
       | { kind: "item"; item: NonWorkLogItem }
     > = [];
 
@@ -1279,6 +1294,11 @@ export function Timeline(props: TimelineProps) {
         continue;
       }
       if (folds.folded.has(item.id)) continue;
+      const handoffCard = deriveTopicHandoffCard(item);
+      if (handoffCard !== null) {
+        raw.push({ kind: "topic_handoff", card: handoffCard });
+        continue;
+      }
       const notification = deriveDelegationNotification(item);
       if (notification !== null) {
         const prev = raw[raw.length - 1];
@@ -1316,6 +1336,18 @@ export function Timeline(props: TimelineProps) {
           liveIcon: meta.liveIcon,
           hasSearchMatch,
           hasActiveSearchMatch,
+          spacingClass,
+        };
+      }
+
+      if (entry.kind === "topic_handoff") {
+        const spacingClass = isLast ? "pb-0" : "pb-2";
+        return {
+          kind: "topic_handoff",
+          key: `th:${entry.card.itemId}`,
+          card: entry.card,
+          hasSearchMatch: matches.has(entry.card.itemId),
+          hasActiveSearchMatch: activeMatch === entry.card.itemId,
           spacingClass,
         };
       }
@@ -3101,6 +3133,47 @@ export function Timeline(props: TimelineProps) {
                         onOpenFile={openFileFromChat}
                         onLinkPress={handleChatLinkPress}
                         onOpenHtmlPreview={(req) => htmlPreview.set(req)}
+                      />
+                    </View>
+                  );
+                }}
+              </If>
+              <If when={seg().kind === "topic_handoff"}>
+                {() => {
+                  const handoffSeg = computed(
+                    () => seg() as Extract<TimelineSegment, { kind: "topic_handoff" }>,
+                  );
+                  const jumpThreadId = computed(() =>
+                    resolveTopicHandoffJumpThreadId(
+                      handoffSeg().card,
+                      props.registry.activeStore()?.topics() ?? [],
+                    ),
+                  );
+                  let handoffNode: ViewRef | undefined;
+                  effect(() => {
+                    const id = handoffSeg().card.itemId;
+                    const node = handoffNode;
+                    if (node) registerItemRef(id, node);
+                    cleanup(() => {
+                      if (node) unregisterItemRef(id, node);
+                    });
+                  });
+                  return (
+                    <View ref={(node: ViewRef) => { handoffNode = node; }}>
+                      <TopicHandoffCard
+                        card={computed(() => handoffSeg().card)}
+                        highlighted={computed(
+                          () => highlightedItemId() === handoffSeg().card.itemId,
+                        )}
+                        searchMatch={computed(() => handoffSeg().hasSearchMatch)}
+                        activeSearchMatch={computed(() => handoffSeg().hasActiveSearchMatch)}
+                        canJump={computed(
+                          () => props.onOpenThread !== undefined && jumpThreadId() !== null,
+                        )}
+                        onJump={() => {
+                          const target = jumpThreadId();
+                          if (target !== null) props.onOpenThread?.(target as ThreadId);
+                        }}
                       />
                     </View>
                   );

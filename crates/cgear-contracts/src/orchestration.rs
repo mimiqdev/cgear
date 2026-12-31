@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
-    SessionId, ThreadId, TopicAskGrantId, TopicAskId, TopicId, TopicMemoryCandidateId,
-    TopicMemoryEntryId, TopicMemoryHistoryId, TurnItemId,
+    SessionId, ThreadId, TopicAskGrantId, TopicAskId, TopicHandoffGrantId, TopicHandoffId,
+    TopicId, TopicMemoryCandidateId, TopicMemoryEntryId, TopicMemoryHistoryId, TurnItemId,
 };
 
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
@@ -1188,6 +1188,138 @@ pub struct TopicAskApprovalSummary {
     pub target_paused: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicHandoffGrantScope {
+    Once,
+    Always,
+}
+
+impl TopicHandoffGrantScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Always => "always",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHandoffGrant {
+    pub id: TopicHandoffGrantId,
+    pub source_topic_id: TopicId,
+    pub target_topic_id: TopicId,
+    pub scope: TopicHandoffGrantScope,
+    pub created_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicHandoffStatus {
+    PendingApproval,
+    Dispatched,
+    Replied,
+    Rejected,
+    Failed,
+}
+
+impl TopicHandoffStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Dispatched => "dispatched",
+            Self::Replied => "replied",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicHandoffApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHandoffDeliverable {
+    pub label: String,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_topic_id: Option<TopicId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_topic_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHandoffRecord {
+    pub id: TopicHandoffId,
+    pub source_topic_id: TopicId,
+    pub source_topic_title: String,
+    pub source_thread_id: ThreadId,
+    pub source_run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_card_item_id: Option<TurnItemId>,
+    pub target_topic_id: TopicId,
+    pub target_topic_title: String,
+    pub target_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_run_id: Option<RunId>,
+    pub sender_agent: String,
+    pub task_brief: String,
+    pub expected_output: String,
+    pub hop_depth: u32,
+    pub root_handoff_id: TopicHandoffId,
+    #[serde(default)]
+    pub visited_topic_ids: Vec<TopicId>,
+    pub status: TopicHandoffStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_summary: Option<String>,
+    #[serde(default)]
+    pub deliverables: Vec<TopicHandoffDeliverable>,
+    #[serde(default)]
+    pub reply_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_total_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_item_id: Option<TurnItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<TopicHandoffGrantId>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHandoffApprovalSummary {
+    pub handoff_id: TopicHandoffId,
+    pub source_topic_id: TopicId,
+    pub source_topic_title: String,
+    pub target_topic_id: TopicId,
+    pub target_topic_title: String,
+    pub sender_agent: String,
+    pub task_brief_preview: String,
+    pub expected_output_preview: String,
+    pub hop_depth: u32,
+    #[serde(default)]
+    pub target_paused: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TopicStarterSuggestionsSource {
@@ -1411,6 +1543,55 @@ pub enum DelegatedNotification {
         total_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer_item_id: Option<TurnItemId>,
+    },
+    /// Outgoing cross-Topic task handoff card shown in the source Topic's timeline.
+    TopicHandoffOutgoing {
+        handoff_id: TopicHandoffId,
+        source_topic_id: TopicId,
+        source_topic_title: String,
+        target_topic_id: TopicId,
+        target_topic_title: String,
+        sender_agent: String,
+        task_brief: String,
+        expected_output: String,
+        status: TopicHandoffStatus,
+        hop_depth: u32,
+        root_handoff_id: TopicHandoffId,
+        created_at: IsoDateTime,
+    },
+    /// Incoming cross-Topic task handoff card shown in the target Topic's timeline.
+    TopicHandoffIncoming {
+        handoff_id: TopicHandoffId,
+        source_topic_id: TopicId,
+        source_topic_title: String,
+        target_topic_id: TopicId,
+        target_topic_title: String,
+        sender_agent: String,
+        task_brief: String,
+        expected_output: String,
+        hop_depth: u32,
+        root_handoff_id: TopicHandoffId,
+        created_at: IsoDateTime,
+    },
+    /// Automatic reply card delivered back to the source Topic when the target completes.
+    /// Delivery never implies human acceptance (#125).
+    TopicHandoffReply {
+        handoff_id: TopicHandoffId,
+        source_topic_id: TopicId,
+        source_topic_title: String,
+        target_topic_id: TopicId,
+        target_topic_title: String,
+        reply_summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deliverables: Vec<TopicHandoffDeliverable>,
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_item_id: Option<TurnItemId>,
+        replied_at: IsoDateTime,
+        #[serde(default)]
+        acceptance_required: bool,
     },
 }
 
@@ -2609,6 +2790,7 @@ pub enum AttentionRequestKind {
     AutomationPaused,
     SummaryInterrupted,
     TopicAskApproval,
+    TopicHandoffApproval,
     AcceptanceDecision,
 }
 
@@ -2638,6 +2820,9 @@ pub struct PendingAttentionItem {
     /// Set only for `TopicAskApproval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_ask: Option<TopicAskApprovalSummary>,
+    /// Set only for `TopicHandoffApproval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_handoff: Option<TopicHandoffApprovalSummary>,
     /// Set only for `AcceptanceDecision`; `request_id` identifies `(task_id, child_run_id, revision)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_decision: Option<AcceptanceDecisionAttention>,

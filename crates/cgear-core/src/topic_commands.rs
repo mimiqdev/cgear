@@ -97,6 +97,7 @@ fn cascade_archive_topic_threads(
         rusqlite::params![snapshot_json, topic.lead_thread_id.as_str()],
     )?;
     crate::topic_asks::cancel_queued_asks_for_target_tx(tx, &topic.id, now, &mut events)?;
+    crate::topic_handoffs::cancel_queued_handoffs_for_target_tx(tx, &topic.id, now, &mut events)?;
     Ok(events)
 }
 
@@ -547,6 +548,14 @@ pub(crate) fn build_topic_command(
                 }
                 // Dispatch any cross-Topic asks queued while this Topic was paused.
                 crate::topic_asks::enqueue_queued_asks_for_target_tx(
+                    tx,
+                    &topic,
+                    &now,
+                    &mut events,
+                    &mut effects,
+                )?;
+                // Dispatch any cross-Topic handoffs queued while this Topic was paused.
+                crate::topic_handoffs::enqueue_queued_handoffs_for_target_tx(
                     tx,
                     &topic,
                     &now,

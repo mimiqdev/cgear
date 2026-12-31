@@ -842,3 +842,64 @@ CREATE INDEX IF NOT EXISTS idx_topic_asks_target
 
 CREATE INDEX IF NOT EXISTS idx_topic_asks_target_run
     ON topic_asks(target_run_id) WHERE target_run_id IS NOT NULL;
+
+-- Per-target (or single-use) write authorization allowing one Topic Lead to hand off
+-- executable tasks to another Topic Lead within the same environment.
+-- Distinct from read-only `topic_ask_grants`.
+CREATE TABLE IF NOT EXISTS topic_handoff_grants (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    target_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK (scope IN ('once', 'always')),
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    revoked_at TEXT,
+    CHECK (source_topic_id != target_topic_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoff_grants_pair
+    ON topic_handoff_grants(source_topic_id, target_topic_id, revoked_at, consumed_at);
+
+-- Same-environment cross-Topic task handoffs with provenance, hop-depth anti-loop tracking,
+-- deliverable links, and automatic reply summaries (delivery != acceptance, #125).
+CREATE TABLE IF NOT EXISTS topic_handoffs (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    source_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    source_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    source_card_item_id TEXT,
+    target_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    target_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    target_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    sender_agent TEXT NOT NULL,
+    task_brief TEXT NOT NULL,
+    expected_output TEXT NOT NULL,
+    hop_depth INTEGER NOT NULL DEFAULT 1 CHECK (hop_depth >= 1),
+    root_handoff_id TEXT NOT NULL,
+    visited_topic_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(visited_topic_ids_json)),
+    status TEXT NOT NULL CHECK (status IN ('pending_approval', 'dispatched', 'replied', 'rejected', 'failed')),
+    reply_summary TEXT,
+    deliverables_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(deliverables_json)),
+    reply_truncated INTEGER NOT NULL DEFAULT 0 CHECK (reply_truncated IN (0, 1)),
+    reply_total_bytes INTEGER,
+    reply_item_id TEXT,
+    error TEXT,
+    grant_id TEXT REFERENCES topic_handoff_grants(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    dispatched_at TEXT,
+    replied_at TEXT,
+    CHECK (source_topic_id != target_topic_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoffs_source
+    ON topic_handoffs(source_topic_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoffs_target
+    ON topic_handoffs(target_topic_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoffs_target_run
+    ON topic_handoffs(target_run_id) WHERE target_run_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoffs_root
+    ON topic_handoffs(root_handoff_id, hop_depth ASC);

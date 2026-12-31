@@ -2424,6 +2424,13 @@ fn reconcile_interrupted_state(
                 &now,
                 &mut events,
             )?;
+            crate::topic_handoffs::settle_target_run_failed_tx(
+                tx,
+                &run.id,
+                crate::topic_handoffs::TopicHandoffFailureKind::Restart,
+                &now,
+                &mut events,
+            )?;
             summary.interrupted_runs += 1;
         }
 

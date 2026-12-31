@@ -35,6 +35,14 @@ export interface TimelineDelegationNotificationGroup {
  * `creationSource: "mcp"`, so they stay regular task messages.
  */
 export function isSubagentReturnMessage(item: TurnItem): item is SubagentReturnMessage {
+  if (
+    item.type === "user_message" &&
+    (item.notification?.kind === "topic_handoff_outgoing" ||
+      item.notification?.kind === "topic_handoff_incoming" ||
+      item.notification?.kind === "topic_handoff_reply")
+  ) {
+    return false;
+  }
   return (
     item.type === "user_message" &&
     item.createdBy === "agent" &&
@@ -82,7 +90,7 @@ export function deriveDelegationNotification(
       ? `Cross-Topic ask from ${source.sourceTopicTitle}`
       : source?.kind === "topic_ask_answer"
         ? `Cross-Topic answer from ${source.targetTopicTitle}`
-        : source
+        : source?.kind === "delegated_task" || source?.kind === "delegated_question"
           ? (source.title.replace(/\s+/g, " ").trim() || "Subagent update")
           : delegationNotificationPreview(item.text);
   return {

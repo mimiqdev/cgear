@@ -24,6 +24,7 @@ mod thread_title;
 pub mod topic_asks;
 pub mod topic_commands;
 pub mod topic_export;
+pub mod topic_handoffs;
 pub mod topic_memory_candidates;
 pub mod topic_prompt;
 pub mod wake_budget;
@@ -82,6 +83,7 @@ pub use projection::{
 };
 pub use result_reports::is_result_recovery_run;
 pub use topic_asks::is_topic_ask_run;
+pub use topic_handoffs::{is_topic_handoff_reply_run, is_topic_handoff_run};
 pub use run_output::{
     MAX_OUTPUT_SCHEMA_BYTES, output_instructions, validate_output_against_schema,
     validate_output_schema,

@@ -832,6 +832,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["topic", "ask", "cross-topic", "question", "lead", "summary"],
     },
     ToolSpec {
+        name: "cgear_topic_handoff",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "handoff", "cross-topic", "task", "delegate", "reply"],
+    },
+    ToolSpec {
         name: "cgear_task_context_get",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -981,6 +989,7 @@ const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_ask",
+    "cgear_topic_handoff",
 ];
 
 /// Read-only repository, PR, and Issue tools exposed eagerly to Topic Lead sessions.
@@ -1015,6 +1024,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
+    "cgear_topic_handoff",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1290,6 +1300,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
+    "cgear_topic_handoff",
     "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
@@ -1393,6 +1404,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
+    "cgear_topic_handoff",
     "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
@@ -1922,6 +1934,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
             "cgear_topic_ask" => Box::pin(self.cgear_topic_ask(args, access)).await,
+            "cgear_topic_handoff" => Box::pin(self.cgear_topic_handoff(args, access)).await,
             "cgear_task_context_get" => self.cgear_task_context_get(args),
             "cgear_git_status" => self.cgear_git_status(args).await,
             "cgear_git_diff" => self.cgear_git_diff(args).await,
@@ -5436,6 +5449,7 @@ fn sync_remote_attention_to_local(
                 interrupted_summary: None,
                 pause_reason: None,
                 topic_ask: None,
+                topic_handoff: None,
                 acceptance_decision: None,
             });
         }
@@ -5465,6 +5479,7 @@ fn sync_remote_attention_to_local(
                     interrupted_summary: None,
                     pause_reason: None,
                     topic_ask: None,
+                    topic_handoff: None,
                     acceptance_decision: None,
                 });
             }
