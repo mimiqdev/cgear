@@ -5,6 +5,14 @@
   "build": 1,
   "entry": "src/App.tsx",
   "icon": "assets/c-gear-icon-kit/ios/AppStore-1024.png",
+  "updater": {
+    "github": "mimiqdev/cgear",
+    "publicKey": "ZHdMC6u7Z97IwsaKaDpvIGfJ4kJXBmuFzvtQg99Czr4=",
+    "channels": {
+      "stable": "https://github.com/mimiqdev/cgear/releases/latest/download/latest.json",
+      "nightly": "https://github.com/mimiqdev/cgear/releases/download/nightly/latest.json"
+    }
+  },
   "theme": {
     "cssVars": {
       "theme": {

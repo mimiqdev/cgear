@@ -5,7 +5,7 @@ C-Gear ships v0.1 releases directly through **GitHub Releases** (`mimiqdev/cgear
 - **Server (Linux `x86_64`, Linux `aarch64`, macOS `universal`)**: Release tarballs (`cgear-<ver>-<target>.tar.gz`) bundling `cgear` + `web/`, a `SHA256SUMS` manifest, and the one-line installer `scripts/install.sh`. `cgear serve` auto-detects the bundled `web/` directory when `--web-dir` is omitted.
 - **Mac App (direct download, outside the Mac App Store)**: `C-Gear-<ver>-universal.dmg` bundling the universal `cgear` server binary as `asset:/bin/cgear`. Builds run ad-hoc signed today and automatically upgrade to Developer ID signing, notarization, and **NSH 0.12.0** `nsh/updater` manifests (`latest.json`) once signing secrets are configured.
 
-> **Note:** `nsh.json` intentionally does **not** ship a dummy or placeholder `updater.publicKey`. Until a real signing keypair is generated and configured for production releases, `shellInfo().version` is `null` and `checkForUpdate()` resolves to `null`. The desktop UI reports this cleanly as **Unavailable**.
+> **Note:** `nsh.json` ships the production `updater.publicKey` along with the `stable` and `nightly` release channels. In web or unconfigured development builds, `shellInfo().version` is `null` and `checkForUpdate()` resolves to `null` (reported cleanly as **Unavailable** in the desktop UI).
 
 ## Quick Install (v0.1 GitHub Releases)
 
@@ -41,13 +41,13 @@ This creates two files:
 
 ## 2. Configure `nsh.json` for GitHub Releases
 
-Once the real public key is generated, add an `"updater"` block to `nsh.json`:
+`nsh.json` is configured with the production `"updater"` block for GitHub Releases:
 
 ```json
 {
   "updater": {
     "github": "mimiqdev/cgear",
-    "publicKey": "<contents of cgear-release.pub>",
+    "publicKey": "ZHdMC6u7Z97IwsaKaDpvIGfJ4kJXBmuFzvtQg99Czr4=",
     "channels": {
       "stable": "https://github.com/mimiqdev/cgear/releases/latest/download/latest.json",
       "nightly": "https://github.com/mimiqdev/cgear/releases/download/nightly/latest.json"
