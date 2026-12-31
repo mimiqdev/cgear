@@ -1475,9 +1475,9 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             &self.config.env,
         );
 
-        let Ok((conn, _incoming_rx)) = AcpRpcConnection::spawn(options).await else {
-            return Ok(default_model_catalog());
-        };
+        let (conn, _incoming_rx) = AcpRpcConnection::spawn(options)
+            .await
+            .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
 
         let result = async {
             let init_resp = conn

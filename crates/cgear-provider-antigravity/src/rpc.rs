@@ -377,7 +377,14 @@ impl AcpRpcConnection {
         cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|err| {
-            AcpRpcError::Spawn(format!("failed to spawn '{}': {err}", options.command))
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AcpRpcError::Spawn(format!(
+                    "Antigravity CLI (`{}`) is not installed or not on PATH: {err}",
+                    options.command
+                ))
+            } else {
+                AcpRpcError::Spawn(format!("failed to spawn '{}': {err}", options.command))
+            }
         })?;
 
         let pid = child.id();

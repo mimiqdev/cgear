@@ -126,6 +126,9 @@ while True:
                 },
             })
             continue
+        config_options = (
+            [] if os.environ.get("FAKE_AGY_EMPTY_MODELS") == "1" else read_config_options()
+        )
         send({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -138,7 +141,7 @@ while True:
                         {"id": "auto", "name": "Auto"},
                     ],
                 },
-                "configOptions": read_config_options(),
+                "configOptions": config_options,
             },
         })
     elif method == "session/load":
@@ -647,7 +650,7 @@ fn capabilities_and_mode_mapping_match_contract() {
 }
 
 #[tokio::test]
-async fn list_models_reads_advertised_options_and_falls_back_when_missing() {
+async fn list_models_reads_advertised_options_and_errors_when_missing() {
     let (script, log) = write_fake_agy("models");
     let mut env = BTreeMap::new();
     env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
@@ -668,12 +671,37 @@ async fn list_models_reads_advertised_options_and_falls_back_when_missing() {
     assert_eq!(models[1].options[0].id, "thought_level");
     assert_eq!(models[2].id, "gemini-4-neon");
 
-    // Fallback when binary does not exist.
+    // Missing binary must surface a spawn error instead of reporting a fallback catalog.
+    let missing_bin = "/nonexistent/path/to/agy-binary-does-not-exist";
     let missing = AntigravityProviderAdapter::new(
         AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-missing"))
-            .with_binary_path("/nonexistent/path/to/agy-binary-does-not-exist"),
+            .with_binary_path(missing_bin),
     );
-    let fallback = missing.list_models().await.unwrap();
+    let err = missing
+        .list_models()
+        .await
+        .expect_err("missing agy binary should fail list_models");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(missing_bin) && msg.contains("PATH"),
+        "expected missing binary and PATH guidance, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn list_models_falls_back_to_default_when_cli_returns_empty_catalog() {
+    let (script, log) = write_fake_agy("empty-models");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_EMPTY_MODELS".to_owned(), "1".to_owned());
+
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-empty-models"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env),
+    );
+
+    let fallback = adapter.list_models().await.unwrap();
     assert_eq!(fallback.len(), 1);
     assert_eq!(fallback[0].id, ANTIGRAVITY_DEFAULT_MODEL);
     assert_eq!(fallback[0].is_default, Some(true));
