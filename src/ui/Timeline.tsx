@@ -1165,22 +1165,26 @@ export function Timeline(props: TimelineProps) {
     return map;
   });
 
-  const syncEntranceTracker = () => {
-    const ctx = untracked(timelineContext);
-    const loaded = untracked(() => detail() !== null);
-    const ids = untracked(() => items().map((entry) => entry.id));
-    entranceTracker.sync(ctx, ids, loaded);
-  };
+  const threadSynchronized = computed(() => {
+    const currentThreadId = targetThreadId();
+    if (readOnly()) return detail() !== null;
+    if (currentThreadId === null || detail() === null) return false;
+    return store()?.isThreadSynchronized(currentThreadId) === true;
+  });
+
+  // Sync once per list/context/synchronization update instead of re-scanning on every mounted row.
+  const entranceSyncedContext = computed(() => {
+    const ctx = timelineContext();
+    entranceTracker.sync(ctx, items(), threadSynchronized());
+    return ctx;
+  });
   const consumeEntranceAnimation = (itemId: TurnItemId): boolean => {
-    syncEntranceTracker();
-    return entranceTracker.consume(untracked(timelineContext), itemId);
+    const ctx = untracked(entranceSyncedContext);
+    return entranceTracker.consume(ctx, itemId);
   };
 
   effect(() => {
-    const ctx = timelineContext();
-    const loaded = detail() !== null;
-    const ids = items().map((entry) => entry.id);
-    entranceTracker.sync(ctx, ids, loaded);
+    entranceSyncedContext();
   });
 
   const latestAssistantId = computed<string | null>(() => {
@@ -3197,6 +3201,7 @@ export function Timeline(props: TimelineProps) {
                           delegationContextsByRun={delegationContextsByRun}
                           showFork={canForkItem(item())}
                           forking={item().runId !== null && forkingRunId() === item().runId}
+                          isSynchronized={threadSynchronized}
                           consumeEntranceAnimation={consumeEntranceAnimation}
                           onFork={() => {
                             const runId = item().runId;
@@ -3746,6 +3751,7 @@ function NonWorkTimelineItem(props: {
   delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
   forking: boolean;
+  isSynchronized: Accessor<boolean>;
   consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   onFork: () => void;
 }) {
@@ -3810,6 +3816,7 @@ function NonWorkTimelineItem(props: {
           defaultRepo={props.defaultRepo}
           citationJumpKey={props.citationJumpKey}
           isLatest={props.isLatestAssistant}
+          isSynchronized={props.isSynchronized}
           consumeEntranceAnimation={props.consumeEntranceAnimation}
           runsById={props.runsById}
           onLinkPress={props.onLinkPress}
@@ -4265,6 +4272,7 @@ function AssistantMessageRow(props: {
   defaultRepo: Accessor<string | null>;
   citationJumpKey: Accessor<string | null>;
   isLatest: Accessor<boolean>;
+  isSynchronized: Accessor<boolean>;
   consumeEntranceAnimation: (itemId: TurnItemId) => boolean;
   runsById: Accessor<Map<RunId, RunRecord>>;
   onLinkPress: (url: string, modifiers?: Modifiers) => void;
@@ -4299,7 +4307,7 @@ function AssistantMessageRow(props: {
     resolveRevealedStreamingText(
       targetText(),
       revealedLength(),
-      streaming(),
+      streaming() && props.isSynchronized(),
       reduceMotion(),
     ),
   );
@@ -4398,7 +4406,7 @@ function AssistantMessageRow(props: {
     revealTimerId = null;
     if (disposed) return;
     const text = untracked(targetText);
-    if (!untracked(streaming) || reduceMotion()) {
+    if (!untracked(streaming) || !untracked(props.isSynchronized) || reduceMotion()) {
       revealedLength.set(text.length);
       return;
     }
@@ -4444,7 +4452,8 @@ function AssistantMessageRow(props: {
 
     const initialText = untracked(targetText);
     const isStreaming = untracked(streaming);
-    if (shouldAnimate && isStreaming && !reduced) {
+    const synced = untracked(props.isSynchronized);
+    if (shouldAnimate && isStreaming && synced && !reduced) {
       if (untracked(revealedLength) !== 0) revealedLength.set(0);
       if (initialText.length > 0) scheduleRevealTick();
     } else if (untracked(revealedLength) !== initialText.length) {
@@ -4455,8 +4464,9 @@ function AssistantMessageRow(props: {
   effect(() => {
     const text = targetText();
     const isStreaming = streaming();
+    const synced = props.isSynchronized();
     const reduced = reduceMotion();
-    if (!isStreaming || reduced) {
+    if (!isStreaming || !synced || reduced) {
       cancelRevealTick();
       if (untracked(revealedLength) !== text.length) {
         revealedLength.set(text.length);
@@ -4575,7 +4585,11 @@ function AssistantMessageRow(props: {
                                 <TimelineMarkdown
                                   markdown={mdSeg().text}
                                   streaming={streaming() && isLast()}
-                                  streamingThrottleMs={streaming() && isLast() && !reduceMotion() ? 0 : undefined}
+                                  streamingThrottleMs={
+                                    streaming() && isLast() && props.isSynchronized() && !reduceMotion()
+                                      ? 0
+                                      : undefined
+                                  }
                                   streamingCaret={
                                     streaming() && isLast() ? (
                                       <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />

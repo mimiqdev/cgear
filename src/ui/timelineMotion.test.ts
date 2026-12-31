@@ -1,4 +1,5 @@
 import { describe, expect, test } from "nsh/test";
+import { EnvironmentStore } from "../runtime/environmentStore";
 import {
   advanceStreamingReveal,
   ASSISTANT_MESSAGE_ENTRANCE_INITIAL,
@@ -117,6 +118,18 @@ describe("resolveRevealedStreamingText", () => {
   });
 });
 
+const userMsg = (id: string, runId: string | null = null) => ({
+  id,
+  type: "user_message" as const,
+  runId,
+});
+
+const assistantMsg = (id: string, runId: string | null = null) => ({
+  id,
+  type: "assistant_message" as const,
+  runId,
+});
+
 describe("createTimelineEntranceTracker", () => {
   test("never animates items from initial load even if detail loads asynchronously", () => {
     const tracker = createTimelineEntranceTracker();
@@ -125,7 +138,7 @@ describe("createTimelineEntranceTracker", () => {
     // Before ThreadDetail finishes loading: empty & unloaded must NOT hydrate.
     tracker.sync(ctx, [], false);
     // Initial history arrives.
-    tracker.sync(ctx, ["m1", "m2", "m3"], true);
+    tracker.sync(ctx, [userMsg("m1", "r1"), assistantMsg("m2", "r1"), userMsg("m3", "r2")], true);
 
     expect(tracker.consume(ctx, "m1")).toBe(false);
     expect(tracker.consume(ctx, "m2")).toBe(false);
@@ -137,7 +150,7 @@ describe("createTimelineEntranceTracker", () => {
     const ctx = "env-1:thread-new";
 
     tracker.sync(ctx, [], true);
-    tracker.sync(ctx, ["u1"], true);
+    tracker.sync(ctx, [userMsg("u1", "r1")], true);
 
     expect(tracker.peek(ctx, "u1")).toBe(true);
     expect(tracker.consume(ctx, "u1")).toBe(true);
@@ -148,27 +161,143 @@ describe("createTimelineEntranceTracker", () => {
     const tracker = createTimelineEntranceTracker();
     const ctx = "env-1:thread-a";
 
-    tracker.sync(ctx, ["m1", "m2"], true);
-    // Two new items appended (e.g. user prompt + streaming assistant reply).
-    tracker.sync(ctx, ["m1", "m2", "u3", "a3"], true);
+    tracker.sync(ctx, [userMsg("m1", "r1"), assistantMsg("m2", "r1")], true);
+    // Two new items appended (e.g. user prompt + streaming assistant reply sharing run r2).
+    tracker.sync(
+      ctx,
+      [userMsg("m1", "r1"), assistantMsg("m2", "r1"), userMsg("u3", "r2"), assistantMsg("a3", "r2")],
+      true,
+    );
 
     expect(tracker.consume(ctx, "u3")).toBe(true);
     expect(tracker.consume(ctx, "u3")).toBe(false);
+    // Assistant message shares runId with user message — must still animate independently.
     expect(tracker.consume(ctx, "a3")).toBe(true);
     expect(tracker.consume(ctx, "a3")).toBe(false);
 
     // Subsequent syncs (e.g. streaming deltas or re-render) never re-queue seen items.
-    tracker.sync(ctx, ["m1", "m2", "u3", "a3"], true);
+    tracker.sync(
+      ctx,
+      [userMsg("m1", "r1"), assistantMsg("m2", "r1"), userMsg("u3", "r2"), assistantMsg("a3", "r2")],
+      true,
+    );
     expect(tracker.consume(ctx, "u3")).toBe(false);
     expect(tracker.consume(ctx, "a3")).toBe(false);
+  });
+
+  test("deduplicates optimistic user message replaced by server ack with matching runId", () => {
+    const tracker = createTimelineEntranceTracker();
+    const ctx = "env-1:thread-a";
+
+    tracker.sync(ctx, [userMsg("m1", "r1"), assistantMsg("m2", "r1")], true);
+    // Optimistic bubble inserted when user hits Send.
+    tracker.sync(
+      ctx,
+      [userMsg("m1", "r1"), assistantMsg("m2", "r1"), userMsg("optimistic:r2", "r2")],
+      true,
+    );
+    expect(tracker.consume(ctx, "optimistic:r2")).toBe(true);
+
+    // Server ack replaces optimistic:r2 with persisted item ID sharing runId r2.
+    tracker.sync(
+      ctx,
+      [userMsg("m1", "r1"), assistantMsg("m2", "r1"), userMsg("item_ack_2", "r2")],
+      true,
+    );
+    expect(tracker.consume(ctx, "item_ack_2")).toBe(false);
+
+    // If ack arrives BEFORE optimistic bubble was consumed, transfer the single pending slot.
+    tracker.sync(
+      ctx,
+      [
+        userMsg("m1", "r1"),
+        assistantMsg("m2", "r1"),
+        userMsg("item_ack_2", "r2"),
+        userMsg("optimistic:r3", "r3"),
+      ],
+      true,
+    );
+    tracker.sync(
+      ctx,
+      [
+        userMsg("m1", "r1"),
+        assistantMsg("m2", "r1"),
+        userMsg("item_ack_2", "r2"),
+        userMsg("item_ack_3", "r3"),
+      ],
+      true,
+    );
+    expect(tracker.consume(ctx, "optimistic:r3")).toBe(false);
+    expect(tracker.consume(ctx, "item_ack_3")).toBe(true);
+    expect(tracker.consume(ctx, "item_ack_3")).toBe(false);
+  });
+
+  test("absorbs cached-thread catch-up items silently until synchronized", () => {
+    const tracker = createTimelineEntranceTracker();
+    const ctxA = "env-1:thread-a";
+
+    // Switching back to cached thread A while subscription is still catching up.
+    tracker.sync(ctxA, [userMsg("m1", "r1"), assistantMsg("a1", "r1")], false);
+    // Catch-up delta arrives before `synchronized`.
+    tracker.sync(
+      ctxA,
+      [userMsg("m1", "r1"), assistantMsg("a1", "r1"), userMsg("m2", "r2"), assistantMsg("a2", "r2")],
+      false,
+    );
+    // Server emits `synchronized` — everything received so far is absorbed silently.
+    tracker.sync(
+      ctxA,
+      [userMsg("m1", "r1"), assistantMsg("a1", "r1"), userMsg("m2", "r2"), assistantMsg("a2", "r2")],
+      true,
+    );
+    expect(tracker.consume(ctxA, "m2")).toBe(false);
+    expect(tracker.consume(ctxA, "a2")).toBe(false);
+
+    // Reconnect on the same thread temporarily drops isLoaded -> false, then back to true.
+    tracker.sync(
+      ctxA,
+      [userMsg("m1", "r1"), assistantMsg("a1", "r1"), userMsg("m2", "r2"), assistantMsg("a2", "r2")],
+      false,
+    );
+    tracker.sync(
+      ctxA,
+      [
+        userMsg("m1", "r1"),
+        assistantMsg("a1", "r1"),
+        userMsg("m2", "r2"),
+        assistantMsg("a2", "r2"),
+        userMsg("m3", "r3"),
+      ],
+      true,
+    );
+    expect(tracker.consume(ctxA, "m3")).toBe(false);
+
+    // Once synchronized, genuinely live messages animate normally.
+    tracker.sync(
+      ctxA,
+      [
+        userMsg("m1", "r1"),
+        assistantMsg("a1", "r1"),
+        userMsg("m2", "r2"),
+        assistantMsg("a2", "r2"),
+        userMsg("m3", "r3"),
+        assistantMsg("a3", "r3"),
+      ],
+      true,
+    );
+    expect(tracker.consume(ctxA, "a3")).toBe(true);
   });
 
   test("does not animate prepended earlier history items from loadEarlier", () => {
     const tracker = createTimelineEntranceTracker();
     const ctx = "env-1:thread-a";
 
-    tracker.sync(ctx, ["m10", "m11"], true);
-    tracker.sync(ctx, ["m8", "m9", "m10", "m11"], true);
+    tracker.sync(ctx, [userMsg("m10", "r10"), assistantMsg("m11", "r10")], true);
+    tracker.sync(
+      ctx,
+      [userMsg("m8", "r8"), assistantMsg("m9", "r8"), userMsg("m10", "r10"), assistantMsg("m11", "r10")],
+      true,
+    );
 
     expect(tracker.consume(ctx, "m8")).toBe(false);
     expect(tracker.consume(ctx, "m9")).toBe(false);
@@ -176,25 +305,35 @@ describe("createTimelineEntranceTracker", () => {
     expect(tracker.consume(ctx, "m11")).toBe(false);
 
     // Appending after pagination still animates the new tail message.
-    tracker.sync(ctx, ["m8", "m9", "m10", "m11", "u12"], true);
+    tracker.sync(
+      ctx,
+      [
+        userMsg("m8", "r8"),
+        assistantMsg("m9", "r8"),
+        userMsg("m10", "r10"),
+        assistantMsg("m11", "r10"),
+        userMsg("u12", "r12"),
+      ],
+      true,
+    );
     expect(tracker.consume(ctx, "u12")).toBe(true);
   });
 
   test("resets cleanly on thread switch and ignores stale context checks", () => {
     const tracker = createTimelineEntranceTracker();
 
-    tracker.sync("env-1:thread-a", ["a1"], true);
-    tracker.sync("env-1:thread-a", ["a1", "a2"], true);
+    tracker.sync("env-1:thread-a", [userMsg("a1", "r1")], true);
+    tracker.sync("env-1:thread-a", [userMsg("a1", "r1"), assistantMsg("a2", "r1")], true);
     expect(tracker.peek("env-1:thread-a", "a2")).toBe(true);
 
     // Switch to thread B: thread A's pending animation is discarded and B's items do not animate.
-    tracker.sync("env-1:thread-b", ["b1", "b2"], true);
+    tracker.sync("env-1:thread-b", [userMsg("b1", "rb1"), assistantMsg("b2", "rb1")], true);
     expect(tracker.consume("env-1:thread-a", "a2")).toBe(false);
     expect(tracker.consume("env-1:thread-b", "b1")).toBe(false);
     expect(tracker.consume("env-1:thread-b", "b2")).toBe(false);
 
     // Switching back to thread A re-hydrates cleanly (no replay even if new items arrived while away).
-    tracker.sync("env-1:thread-a", ["a1", "a2", "a3"], true);
+    tracker.sync("env-1:thread-a", [userMsg("a1", "r1"), assistantMsg("a2", "r1"), userMsg("a3", "r2")], true);
     expect(tracker.consume("env-1:thread-a", "a2")).toBe(false);
     expect(tracker.consume("env-1:thread-a", "a3")).toBe(false);
   });
@@ -203,14 +342,40 @@ describe("createTimelineEntranceTracker", () => {
     const tracker = createTimelineEntranceTracker();
     const ctx = "env-1:thread-burst";
 
-    tracker.sync(ctx, ["base"], true);
-    const ids = ["base", ...Array.from({ length: 40 }, (_, i) => `m${i}`)];
-    tracker.sync(ctx, ids, true);
+    tracker.sync(ctx, [userMsg("base", "rbase")], true);
+    const items = [
+      userMsg("base", "rbase"),
+      ...Array.from({ length: 40 }, (_, i) => assistantMsg(`m${i}`, `r${i}`)),
+    ];
+    tracker.sync(ctx, items, true);
 
     // Oldest entries trimmed, most recent entries remain eligible.
     expect(tracker.consume(ctx, "m0")).toBe(false);
     expect(tracker.consume(ctx, "m7")).toBe(false);
     expect(tracker.consume(ctx, "m8")).toBe(true);
     expect(tracker.consume(ctx, "m39")).toBe(true);
+  });
+});
+
+describe("EnvironmentStore thread synchronization state", () => {
+  test("tracks markThreadSynchronizing and same-seq synchronized frames", () => {
+    const store = new EnvironmentStore("env-1");
+    expect(store.isThreadSynchronized("t1")).toBe(false);
+
+    // Same-seq synchronized frame (seq 0 >= currentSeq 0) marks thread synchronized.
+    store.applyThreadMessage("t1", { type: "synchronized", seq: 0 });
+    expect(store.isThreadSynchronized("t1")).toBe(true);
+
+    // Switching away / resubscribing pauses synchronized state until server replies again.
+    store.markThreadSynchronizing("t1");
+    expect(store.isThreadSynchronized("t1")).toBe(false);
+
+    // Even when no new events arrived (seq 0 === currentSeq 0), synchronized re-enables it.
+    store.applyThreadMessage("t1", { type: "synchronized", seq: 0 });
+    expect(store.isThreadSynchronized("t1")).toBe(true);
+
+    // Clearing cache clears synchronization state too.
+    store.clearThreadCache("t1");
+    expect(store.isThreadSynchronized("t1")).toBe(false);
   });
 });

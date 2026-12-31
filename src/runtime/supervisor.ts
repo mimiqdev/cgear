@@ -443,6 +443,9 @@ export class EnvironmentSupervisor {
     this.subscribedThreadId = threadId;
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
+    if (!this.sideThreadSubscriptions.has(threadId)) {
+      this.store.markThreadSynchronizing(threadId);
+    }
     const seq = afterSeq ?? this.store.getThreadSeq(threadId);
     void socket.subscribeThread(threadId, seq > 0 ? seq : undefined).catch((error) => {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
@@ -452,6 +455,7 @@ export class EnvironmentSupervisor {
   unsubscribeThread(threadId: ThreadId): void {
     if (this.subscribedThreadId === threadId) this.subscribedThreadId = null;
     if (this.sideThreadSubscriptions.has(threadId)) return;
+    this.store.markThreadSynchronizing(threadId);
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     void socket.unsubscribeThread(threadId).catch(() => undefined);
@@ -1018,6 +1022,7 @@ export class EnvironmentSupervisor {
       if (threadId !== null) {
         if (!this.isSocketCurrent(socket, socketGeneration)) return;
         this.subscribedThreadId = threadId;
+        this.store.markThreadSynchronizing(threadId);
         const threadSeq = this.store.getThreadSeq(threadId);
         await socket.subscribeThread(threadId, threadSeq > 0 ? threadSeq : undefined);
       }
@@ -1025,6 +1030,7 @@ export class EnvironmentSupervisor {
       for (const sideThreadId of this.sideThreadSubscriptions.keys()) {
         if (sideThreadId === threadId) continue;
         if (!this.isSocketCurrent(socket, socketGeneration)) return;
+        this.store.markThreadSynchronizing(sideThreadId);
         const sideSeq = this.store.getThreadSeq(sideThreadId);
         await socket.subscribeThread(sideThreadId, sideSeq > 0 ? sideSeq : undefined);
       }

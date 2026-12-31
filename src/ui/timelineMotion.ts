@@ -116,17 +116,32 @@ export function resolveRevealedStreamingText(
   return targetText.slice(0, clampSurrogateBoundary(targetText, revealedLength));
 }
 
+export interface TimelineEntranceItem {
+  readonly id: string;
+  readonly type: string;
+  readonly runId?: string | null;
+}
+
 export interface TimelineEntranceTracker {
   /**
-   * Synchronizes the tracker with the active thread context's current item IDs.
-   * - While `isLoaded` is false, the context is not yet hydrated so delayed
-   *   initial history fetches never trigger entrance animations.
-   * - The first loaded snapshot for a context marks all existing IDs as seen.
-   * - Subsequent unseen IDs inserted before the last seen ID (e.g. `loadEarlier`
-   *   prepends) are silently marked seen.
-   * - Only unseen IDs appended after the last seen ID are queued to animate once.
+   * Synchronizes the tracker with the active thread context's current items.
+   * - While `isLoaded` is false (initial fetch, cached-thread catch-up, or
+   *   reconnect), hydration is paused so delayed history and catch-up items
+   *   never trigger entrance animations.
+   * - The first loaded snapshot after entering an unhydrated state marks all
+   *   current item IDs and `(user_message, runId)` keys as seen.
+   * - Subsequent unseen IDs inserted before the last seen item (e.g.
+   *   `loadEarlier` prepends) are silently marked seen.
+   * - Optimistic user messages replaced by their server-acked counterpart with
+   *   the same `runId` do not replay the entrance animation. If the optimistic
+   *   entry was never consumed yet, eligibility transfers to the acked ID.
+   * - Only unseen tail items are queued to animate once.
    */
-  sync: (contextKey: string, itemIds: readonly string[], isLoaded: boolean) => void;
+  sync: (
+    contextKey: string,
+    items: readonly TimelineEntranceItem[],
+    isLoaded: boolean,
+  ) => void;
   /** Returns `true` at most once for a newly appended item in the active context. */
   consume: (contextKey: string, itemId: string) => boolean;
   /** Non-consuming check useful for diagnostics and unit tests. */
@@ -135,51 +150,100 @@ export interface TimelineEntranceTracker {
   reset: (contextKey?: string) => void;
 }
 
+function userMessageRunKey(item: TimelineEntranceItem): string | null {
+  if (item.type !== "user_message" || item.runId === null || item.runId === undefined) {
+    return null;
+  }
+  return `${item.type}\u0000${item.runId}`;
+}
+
 export function createTimelineEntranceTracker(): TimelineEntranceTracker {
   let activeContext: string | null = null;
   let hydrated = false;
   const seenIds = new Set<string>();
+  const seenRunKeys = new Set<string>();
   const pendingAnimateIds = new Set<string>();
+  const pendingIdByRunKey = new Map<string, string>();
 
   const resetState = (nextContext: string | null) => {
     activeContext = nextContext;
     hydrated = false;
     seenIds.clear();
+    seenRunKeys.clear();
     pendingAnimateIds.clear();
+    pendingIdByRunKey.clear();
   };
 
-  const sync = (contextKey: string, itemIds: readonly string[], isLoaded: boolean) => {
+  const sync = (
+    contextKey: string,
+    items: readonly TimelineEntranceItem[],
+    isLoaded: boolean,
+  ) => {
     if (contextKey !== activeContext) {
       resetState(contextKey);
     }
-    if (!isLoaded) return;
+    if (!isLoaded) {
+      hydrated = false;
+      pendingAnimateIds.clear();
+      pendingIdByRunKey.clear();
+      return;
+    }
 
     if (!hydrated) {
       hydrated = true;
-      for (const id of itemIds) {
-        seenIds.add(id);
+      for (const item of items) {
+        seenIds.add(item.id);
+        const key = userMessageRunKey(item);
+        if (key !== null) seenRunKeys.add(key);
       }
       pendingAnimateIds.clear();
+      pendingIdByRunKey.clear();
       return;
     }
 
     let lastSeenIndex = -1;
-    for (let i = 0; i < itemIds.length; i += 1) {
-      const id = itemIds[i];
-      if (id !== undefined && seenIds.has(id)) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item === undefined) continue;
+      const key = userMessageRunKey(item);
+      if (seenIds.has(item.id) || (key !== null && seenRunKeys.has(key))) {
         lastSeenIndex = i;
       }
     }
 
-    for (let i = 0; i < itemIds.length; i += 1) {
-      const id = itemIds[i];
-      if (id === undefined || seenIds.has(id)) continue;
-      seenIds.add(id);
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item === undefined || seenIds.has(item.id)) continue;
+      const key = userMessageRunKey(item);
+      const seenByRun = key !== null && seenRunKeys.has(key);
+      seenIds.add(item.id);
+      if (key !== null) seenRunKeys.add(key);
+
+      if (seenByRun && key !== null) {
+        // Transfer an unconsumed optimistic animation slot to the server-acked ID;
+        // if already consumed, stay silent so the replacement does not animate twice.
+        const prevPendingId = pendingIdByRunKey.get(key);
+        if (prevPendingId !== undefined && pendingAnimateIds.delete(prevPendingId)) {
+          pendingAnimateIds.add(item.id);
+          pendingIdByRunKey.set(key, item.id);
+        }
+        continue;
+      }
+
       if (i > lastSeenIndex) {
-        pendingAnimateIds.add(id);
+        pendingAnimateIds.add(item.id);
+        if (key !== null) pendingIdByRunKey.set(key, item.id);
         if (pendingAnimateIds.size > MAX_PENDING_ENTRANCE_IDS) {
           const oldest = pendingAnimateIds.values().next().value;
-          if (oldest !== undefined) pendingAnimateIds.delete(oldest);
+          if (oldest !== undefined) {
+            pendingAnimateIds.delete(oldest);
+            for (const [k, v] of pendingIdByRunKey) {
+              if (v === oldest) {
+                pendingIdByRunKey.delete(k);
+                break;
+              }
+            }
+          }
         }
       }
     }
