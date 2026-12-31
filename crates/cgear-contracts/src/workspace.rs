@@ -352,6 +352,26 @@ pub trait WorkspaceBackend: Send + Sync {
             .await
     }
 
+    /// Optional pre-lock hook to initialize slow backend state (such as LayerFS `project init`)
+    /// without holding the orchestration command lock.
+    async fn prewarm_project(&self, _repo_root: &str) -> Result<(), WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn prewarm_project_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.prewarm_project(repo_root).await
+    }
+
     async fn prepare_worktree(
         &self,
         repo_root: &str,

@@ -196,7 +196,7 @@ impl Streams {
                     _ = feed.signals.completed.notified(), if !ready => {}
                 }
                 let bound =
-                    resolve_thread_workspace_root(&state, &thread_id).is_ok_and(|p| p == root);
+                    resolve_thread_workspace_root(&state, &thread_id).await.is_ok_and(|p| p == root);
                 let snapshot = rx.borrow_and_update().as_deref().cloned().filter(|_| bound);
                 if !ready || last.as_ref() != Some(&snapshot) || !bound {
                     last = Some(snapshot.clone());
@@ -262,6 +262,7 @@ impl Streams {
                 }
                 let local = rx.borrow_and_update().clone();
                 let bound = resolve_thread_workspace_root(&state, &thread_id)
+                    .await
                     .is_ok_and(|path| path == root);
                 let snapshot = local.filter(|_| bound).and_then(|git| {
                     let checkpoints = state

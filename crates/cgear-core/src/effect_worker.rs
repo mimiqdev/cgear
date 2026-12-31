@@ -3203,6 +3203,31 @@ async fn execute_effect(
                 } else {
                     None
                 };
+                let uses_thread_workspace = !is_topic_lead
+                    || (is_full_lead
+                        && lead_topic_context
+                            .as_ref()
+                            .and_then(|(_, _, full_cwd)| full_cwd.as_ref())
+                            .is_none());
+                if uses_thread_workspace
+                    && let Some(ws) = thread.workspace.as_ref()
+                    && ws.mode == cgear_contracts::WorkspaceMode::Worktree
+                    && ws.backend == cgear_contracts::WorkspaceBackendKind::Layerfs
+                {
+                    let Some(backend) = orchestrator.workspace_backend() else {
+                        anyhow::bail!(
+                            "workspace_backend_unavailable: LayerFS workspace backend is not configured"
+                        );
+                    };
+                    let ws_clone = ws.clone();
+                    let ready = tokio::task::spawn_blocking(move || backend.ensure_ready(&ws_clone))
+                        .await
+                        .map_err(|err| anyhow::anyhow!("workspace readiness check failed: {err}"))?;
+                    if let Err(err) = ready {
+                        anyhow::bail!("{}: {err}", err.code());
+                    }
+                }
+
                 let cwd = if is_full_lead {
                     lead_topic_context
                         .as_ref()

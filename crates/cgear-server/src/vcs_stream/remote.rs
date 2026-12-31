@@ -133,7 +133,7 @@ impl Polls {
                         ));
                         if let Ok(mut s) = slot.try_lock()
                             && !s.last.is_some_and(|last| last.elapsed() < s.delay(base))
-                            && let Ok((_permit, current)) = writable_root(state, thread)
+                            && let Ok((_permit, current)) = writable_root(state, thread).await
                             && current == root
                             && interval(state, &session).is_some()
                         {

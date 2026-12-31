@@ -1677,6 +1677,7 @@ impl PrWatcher {
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 if !crate::workspace_api::resolve_thread_workspace_root(&state, &thread_id)
+                    .await
                     .is_ok_and(|path| path == root)
                 {
                     break;

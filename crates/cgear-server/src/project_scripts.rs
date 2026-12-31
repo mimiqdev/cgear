@@ -118,7 +118,7 @@ pub(crate) async fn load_project_scripts(
     state: &AppState,
     thread_id: &ThreadId,
 ) -> Result<ProjectScriptsSnapshot, ApiError> {
-    let root = resolve_thread_workspace_root(state, thread_id)?;
+    let root = resolve_thread_workspace_root(state, thread_id).await?;
     let settings = {
         let db = state.db();
         let thread = ProjectionStore::get_thread_shell(db.connection(), thread_id)
