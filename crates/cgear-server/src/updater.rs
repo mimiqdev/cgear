@@ -266,9 +266,16 @@ pub fn current_target_name() -> Result<&'static str> {
     {
         Ok("linux-aarch64")
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        Ok("macos-universal")
+        Ok("macos-aarch64")
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        bail!(
+            "unsupported macOS architecture for self-update: {} (only Apple Silicon / macos-aarch64 is supported)",
+            std::env::consts::ARCH
+        )
     }
     #[cfg(not(any(
         all(target_os = "linux", target_arch = "x86_64"),
@@ -1569,7 +1576,7 @@ mod tests {
         let sums = format!(
             "{sha}  cgear-0.2.0-linux-aarch64.tar.gz\n\
              {sha} *./cgear-0.2.0-linux-x86_64.tar.gz\n\
-             {sha}  C-Gear-0.2.0-universal.dmg\n"
+             {sha}  C-Gear-0.2.0-arm64.dmg\n"
         );
         let asset = parse_sha256sums_for_target(&sums, "linux-x86_64", None).unwrap();
         assert_eq!(asset.version, "0.2.0");
@@ -1579,7 +1586,7 @@ mod tests {
         let exact = parse_sha256sums_for_target(&sums, "linux-aarch64", Some("0.2.0")).unwrap();
         assert_eq!(exact.filename, "cgear-0.2.0-linux-aarch64.tar.gz");
 
-        assert!(parse_sha256sums_for_target(&sums, "macos-universal", None).is_err());
+        assert!(parse_sha256sums_for_target(&sums, "macos-aarch64", None).is_err());
         assert!(parse_sha256sums_for_target(&sums, "linux-x86_64", Some("0.3.0")).is_err());
 
         let bad_sha = "zzzz  cgear-0.2.0-linux-x86_64.tar.gz\n";

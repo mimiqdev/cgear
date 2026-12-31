@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# C-Gear Server installer for Linux (x86_64/aarch64) and macOS (universal).
+# C-Gear Server installer for Linux (x86_64/aarch64) and macOS (Apple Silicon / arm64).
 #
 # Usage:
 #   curl -fsSL https://github.com/mimiqdev/cgear/releases/latest/download/install.sh | sh
@@ -119,7 +119,10 @@ case "$RAW_ARCH" in
 esac
 
 if [ "$OS" = "macos" ]; then
-  TARGET="macos-universal"
+  if [ "$ARCH" != "aarch64" ]; then
+    die "unsupported macOS architecture: $RAW_ARCH (Intel macOS / x86_64 is not supported; Apple Silicon / arm64 is required)"
+  fi
+  TARGET="macos-aarch64"
 else
   TARGET="linux-${ARCH}"
 fi

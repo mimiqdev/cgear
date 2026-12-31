@@ -123,7 +123,7 @@ describe("deriveServerUpdatePresentation", () => {
         latestVersion: "0.2.0",
         updateAvailable: true,
         canSelfRestart: false,
-        target: "macos-universal",
+        target: "macos-aarch64",
       },
       maxRuntimeMode: "full-access",
       phase: "idle",

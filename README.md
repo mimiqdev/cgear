@@ -45,7 +45,7 @@ The installer verifies `SHA256SUMS`, installs `cgear` to `~/.local/bin/cgear`, a
 
 ### Download the Mac app
 
-Grab `C-Gear-<ver>-universal.dmg` from [GitHub Releases](https://github.com/mimiqdev/cgear/releases) and drag **c-gear** into **Applications**. The app bundles the universal `cgear` server sidecar for out-of-the-box local use.
+Grab `C-Gear-<ver>-arm64.dmg` (Apple Silicon) from [GitHub Releases](https://github.com/mimiqdev/cgear/releases) and drag **c-gear** into **Applications**. The app bundles the Apple Silicon `cgear` server sidecar for out-of-the-box local use.
 
 ### Start, pair & link peers
 
