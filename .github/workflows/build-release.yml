@@ -41,6 +41,8 @@ jobs:
       cancel-in-progress: ${{ inputs.channel == 'nightly' }}
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      app_build: ${{ steps.meta.outputs.app_build }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
       published_at: ${{ steps.meta.outputs.published_at }}
@@ -69,16 +71,22 @@ jobs:
               if (!ver) { console.error("Missing workspace.package.version in Cargo.toml"); process.exit(1); }
               console.log(ver[1]);
             ')"
+            APP_VERSION="${VERSION}-nightly.${GITHUB_RUN_NUMBER}"
+            APP_BUILD="${GITHUB_RUN_NUMBER}"
           else
             VERSION="${RELEASE_TAG#v}"
+            APP_VERSION="${VERSION}"
+            APP_BUILD=""
           fi
           {
             echo "version=${VERSION}"
+            echo "app_version=${APP_VERSION}"
+            echo "app_build=${APP_BUILD}"
             echo "commit_sha=${COMMIT_SHA}"
             echo "short_sha=${SHORT_SHA}"
             echo "published_at=${PUBLISHED_AT}"
           } >> "$GITHUB_OUTPUT"
-          echo "Release metadata: channel=${RELEASE_CHANNEL} tag=${RELEASE_TAG} version=${VERSION} sha=${SHORT_SHA} at=${PUBLISHED_AT}"
+          echo "Release metadata: channel=${RELEASE_CHANNEL} tag=${RELEASE_TAG} version=${VERSION} app_version=${APP_VERSION} sha=${SHORT_SHA} at=${PUBLISHED_AT}"
 
   web-bundle:
     needs: prepare
@@ -315,6 +323,8 @@ jobs:
       - name: Package universal macOS app bundle
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          APP_BUILD: ${{ needs.prepare.outputs.app_build }}
         run: |
           mkdir -p dist/macos-raw
           if [ -n "$MACOS_SIGN_IDENTITY" ]; then
@@ -324,12 +334,14 @@ jobs:
             SIGN_ARG="-"
           fi
 
+          PACKAGE_ARGS=()
           if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
             export CARGO_PROFILE_RUNNER_LTO=false
             export CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16
+            PACKAGE_ARGS+=(--app-version "$APP_VERSION" --build "$APP_BUILD")
           fi
 
-          nsh package . --target macos --arch universal --sign "$SIGN_ARG" -o dist/macos-raw
+          nsh package . --target macos --arch universal --sign "$SIGN_ARG" "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" -o dist/macos-raw
 
           shopt -s nullglob
           APPS=(dist/macos-raw/*.app)
@@ -421,6 +433,7 @@ jobs:
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
         run: |
           mkdir -p dist/macos-raw dist/macos
           tar -xf dist/macos-raw-artifact/macos-app-raw.tar -C dist/macos-raw
@@ -439,7 +452,7 @@ jobs:
           ARCHIVE_ARGS=()
           if [ -n "$MACOS_SIGN_IDENTITY" ]; then
             SIGN_ARG="$MACOS_SIGN_IDENTITY"
-            ARCHIVE_PATH="dist/macos/c-gear-${RELEASE_VERSION}-macos-universal.tar.gz"
+            ARCHIVE_PATH="dist/macos/c-gear-${APP_VERSION}-macos-universal.tar.gz"
             ARCHIVE_ARGS=(--archive "$ARCHIVE_PATH")
           else
             echo "::warning::MACOS_SIGN_IDENTITY is unset; building ad-hoc signed macOS app without update archive."
@@ -564,14 +577,25 @@ jobs:
         env:
           NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
           COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          APP_BUILD: ${{ needs.prepare.outputs.app_build }}
         run: |
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const cfg = JSON.parse(fs.readFileSync("nsh.json", "utf8"));
+              cfg.version = process.env.APP_VERSION;
+              cfg.build = Number(process.env.APP_BUILD);
+              fs.writeFileSync("nsh.json", JSON.stringify(cfg, null, 2) + "\n");
+            '
+          fi
           shopt -s nullglob
           ARCHIVES=(dist/macos/*.tar.gz)
           KEY_PATH="$RUNNER_TEMP/cgear-updater.secret"
           mkdir -p dist/manifest
           printf '%s' "$NSH_UPDATER_SECRET_KEY" > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
-          printf '# C-Gear %s\n\nRelease built from `%s`.\n' "$RELEASE_TAG" "$COMMIT_SHA" > "$RUNNER_TEMP/release-notes.md"
+          printf '# C-Gear %s (%s)\n\nRelease built from `%s`.\n' "$RELEASE_TAG" "$APP_VERSION" "$COMMIT_SHA" > "$RUNNER_TEMP/release-notes.md"
           nsh update-manifest \
             --entry . \
             --key "$KEY_PATH" \
@@ -580,6 +604,9 @@ jobs:
             --notes "$RUNNER_TEMP/release-notes.md" \
             -o dist/manifest \
             "${ARCHIVES[@]}"
+          test -f dist/manifest/latest.json
+          test -f dist/manifest/latest.json.sig
+          ls -la dist/manifest
           rm -f "$KEY_PATH"
 
       - name: Cleanup temporary signing artifacts
@@ -594,7 +621,7 @@ jobs:
           path: |
             dist/macos/*.dmg
             dist/macos/*.tar.gz
-            dist/manifest/latest.json
+            dist/manifest/*
           if-no-files-found: error
 
   publish:
@@ -751,8 +778,15 @@ jobs:
           PAYLOAD_ASSETS=()
           for asset in "${ASSETS[@]}"; do
             base="$(basename "$asset")"
-            if [ "$base" != "release-manifest.json" ] && [ "$base" != "SHA256SUMS" ]; then
-              PAYLOAD_ASSETS+=("$asset")
+            case "$base" in
+              latest.json|latest.json.sig|release-manifest.json|SHA256SUMS) ;;
+              *) PAYLOAD_ASSETS+=("$asset") ;;
+            esac
+          done
+          METADATA_ASSETS=()
+          for meta in latest.json.sig latest.json release-manifest.json SHA256SUMS; do
+            if [ -e "dist/publish/${meta}" ]; then
+              METADATA_ASSETS+=("dist/publish/${meta}")
             fi
           done
           PRERELEASE_FLAG=()
@@ -761,15 +795,14 @@ jobs:
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            # Upload payloads first and metadata last so readers never observe
-            # SHA256SUMS / release-manifest.json pointing at old binaries.
+            # Upload payloads first and manifests/metadata last so readers never observe
+            # latest.json, SHA256SUMS, or release-manifest.json pointing at old binaries.
             if [ ${#PAYLOAD_ASSETS[@]} -gt 0 ]; then
               gh release upload "$RELEASE_TAG" "${PAYLOAD_ASSETS[@]}" --clobber
             fi
-            gh release upload "$RELEASE_TAG" \
-              dist/publish/release-manifest.json \
-              dist/publish/SHA256SUMS \
-              --clobber
+            if [ ${#METADATA_ASSETS[@]} -gt 0 ]; then
+              gh release upload "$RELEASE_TAG" "${METADATA_ASSETS[@]}" --clobber
+            fi
             if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
               # Prune stale versioned tarballs/DMGs from earlier Cargo versions.
               EXISTING_ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
