@@ -107,7 +107,7 @@ Upload the archive(s), `dist/manifest/latest.json`, `dist/manifest/latest.json.s
 
 ## 5. GitHub Actions Workflow
 
-See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (on pushes to `main` ignoring `**.md` and `docs/**`, or `workflow_dispatch`):
+See [`.github/workflows/build-release.yml`](../.github/workflows/build-release.yml) for the shared release pipeline invoked by [`.github/workflows/release.yml`](../.github/workflows/release.yml) (on `v*` tags or `workflow_dispatch`) and [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml) (after `CI` succeeds on `main` pushes, or via manual `workflow_dispatch`):
 
 1. `prepare` — computes release metadata (`version`, `app_version`, `app_build`, `commit_sha`, `short_sha`, `published_at`) from a shallow checkout. For `nightly`, `app_version` is `${version}-nightly.${GITHUB_RUN_NUMBER}` and `app_build` is `${GITHUB_RUN_NUMBER}` so each nightly Mac App compares strictly newer than the previous one.
 2. `web-bundle` *(parallel)* — packages the Web UI bundle (`nsh package . --target web`) with cached NSH CLI, build artifacts, and final linked target binaries (`target/wasm32-unknown-unknown/web/nsh_app_*_web.wasm`, `target/describe/nsh-app-*-describe`), keyed per channel (`v2-<channel>`, falling back to the unchannelled v1 key on first run). Nightly builds set `CARGO_PROFILE_WEB_LTO=thin` and `CARGO_PROFILE_WEB_CODEGEN_UNITS=16`; stable releases keep `[profile.web]` defaults.

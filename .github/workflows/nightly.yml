@@ -1,16 +1,16 @@
 name: Nightly
 
-# Rolling pre-release workflow triggered on every push to `main` (job-level
-# concurrency in `build-release.yml` cancels superseded builds without
-# aborting an in-flight `publish` upload) and manual `workflow_dispatch`.
+# Rolling pre-release workflow triggered after the `CI` workflow succeeds on
+# pushes to `main` (job-level concurrency in `build-release.yml` cancels
+# superseded builds without aborting an in-flight `publish` upload) and manual
+# `workflow_dispatch`.
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches:
       - main
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
   workflow_dispatch:
 
 permissions:
@@ -18,10 +18,14 @@ permissions:
 
 jobs:
   nightly:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success')
     uses: ./.github/workflows/build-release.yml
     secrets: inherit
     with:
       channel: nightly
       release_tag: nightly
-      git_ref: ${{ github.sha }}
+      git_ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       prerelease: true
