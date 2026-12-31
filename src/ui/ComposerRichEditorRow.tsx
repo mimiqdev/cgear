@@ -1,7 +1,7 @@
 // Per-context RichEditor row with inline citation/context-chip node views,
 // keyboard capture plugin, IME tracking, selection persistence, and paste handling.
 
-import { cleanup, computed, Text, untracked, View, type Bounds, type Signal } from "nsh";
+import { batch, cleanup, computed, Text, untracked, View, type Bounds, type Signal } from "nsh";
 import {
   RichEditor,
   RichEditorPlugin,
@@ -441,29 +441,31 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
     if (value.length > 0) {
       props.onUserInputActivity?.(rowEnvId, rowThreadId);
     }
-    if (props.currentComposerKey() === rowKey) {
-      if (untracked(() => props.stashPanelOpen())) {
-        props.stashPanelOpen.set(false);
-        getComposerSnapshot(props.registry, rowKey).stashPanelOpen = false;
+    batch(() => {
+      if (props.currentComposerKey() === rowKey) {
+        if (untracked(() => props.stashPanelOpen())) {
+          props.stashPanelOpen.set(false);
+          getComposerSnapshot(props.registry, rowKey).stashPanelOpen = false;
+        }
+        props.dismissedCompletionKey.set(null);
+        if (untracked(() => props.historyIndex()) !== -1) {
+          props.resetHistoryNavigation();
+        }
+        props.cursorAfterContextChip.set(afterChip);
+        props.composerSelection.set({ start: cursorOffset, end: cursorOffset });
+        props.draft.set(value);
+        props.draftKey.set(rowKey);
       }
-      props.dismissedCompletionKey.set(null);
-      if (untracked(() => props.historyIndex()) !== -1) {
-        props.resetHistoryNavigation();
+      if (!rowIme.isComposing()) {
+        void props.registry
+          .setDraft(rowEnvId, rowThreadId, value, { debounce: true, notifySync: false })
+          .catch((persistError) => {
+            if (props.currentComposerKey() === rowKey) {
+              props.error.set(describeError(persistError));
+            }
+          });
       }
-      props.cursorAfterContextChip.set(afterChip);
-      props.composerSelection.set({ start: cursorOffset, end: cursorOffset });
-      props.draft.set(value);
-      props.draftKey.set(rowKey);
-    }
-    if (!rowIme.isComposing()) {
-      void props.registry
-        .setDraft(rowEnvId, rowThreadId, value)
-        .catch((persistError) => {
-          if (props.currentComposerKey() === rowKey) {
-            props.error.set(describeError(persistError));
-          }
-        });
-    }
+    });
   };
 
   const applyRowSelection = (range: SelectionRange | null) => {
@@ -580,8 +582,10 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           : getComposerDocEndPos(nextDoc);
       const cursorOffset = selectionPosToTextOffset(nextDoc, headPos);
       if (props.currentComposerKey() === rowKey) {
-        props.cursorAfterContextChip.set(isPosImmediatelyAfterContextChip(nextDoc, headPos));
-        props.composerSelection.set({ start: cursorOffset, end: cursorOffset });
+        batch(() => {
+          props.cursorAfterContextChip.set(isPosImmediatelyAfterContextChip(nextDoc, headPos));
+          props.composerSelection.set({ start: cursorOffset, end: cursorOffset });
+        });
         persistComposerSelection(props.registry, rowKey, {
           start: cursorOffset,
           end: cursorOffset,
@@ -629,6 +633,9 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
     keyPlugin.dispose();
     rowEditor.dispose();
     props.bindings.unregisterHandle(rowKey, rowHandle);
+    if (rowEnvId !== null && rowThreadId !== null) {
+      void props.registry.flushDrafts().catch(() => undefined);
+    }
   });
 
   return (
@@ -657,8 +664,17 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           rowSnapshot.focused = false;
         }
         if (props.currentComposerKey() === rowKey) {
-          props.composerFocusWithin.set(false);
-          props.editorFocused.set(false);
+          batch(() => {
+            props.composerFocusWithin.set(false);
+            props.editorFocused.set(false);
+          });
+        }
+        if (rowEnvId !== null && rowThreadId !== null) {
+          void props.registry.flushDrafts().catch((persistError) => {
+            if (!disposed && props.currentComposerKey() === rowKey) {
+              props.error.set(describeError(persistError));
+            }
+          });
         }
       }}
       onChange={() => {
@@ -678,11 +694,13 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
           return;
         }
         if (props.currentComposerKey() === rowKey) {
-          props.cursorAfterContextChip.set(
-            selection.from === selection.to &&
-              isPosImmediatelyAfterContextChip(doc, selection.to),
-          );
-          props.composerSelection.set({ start, end });
+          batch(() => {
+            props.cursorAfterContextChip.set(
+              selection.from === selection.to &&
+                isPosImmediatelyAfterContextChip(doc, selection.to),
+            );
+            props.composerSelection.set({ start, end });
+          });
         }
         persistComposerSelection(props.registry, rowKey, { start, end });
       }}
@@ -698,7 +716,10 @@ export function ComposerRichEditorRow(props: ComposerRichEditorRowProps) {
         if (ended && rowEnvId !== null && rowThreadId !== null) {
           syncFromEditor();
           void props.registry
-            .setDraft(rowEnvId, rowThreadId, latestRowDraft)
+            .setDraft(rowEnvId, rowThreadId, latestRowDraft, {
+              debounce: true,
+              notifySync: false,
+            })
             .catch((persistError) => {
               if (props.currentComposerKey() === rowKey) {
                 props.error.set(describeError(persistError));

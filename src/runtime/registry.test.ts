@@ -1482,3 +1482,187 @@ test("registry renameEnvironment syncs with server when connected and falls back
     globalThis.fetch = originalFetch;
   }
 });
+
+test("debounced draft writes coalesce rapid keystrokes, avoid re-parsing storage, and only bump draftRevision on presence transitions", async () => {
+  await Storage.clear();
+  const { ClientRegistry } = await import("./registry");
+  const registry = new ClientRegistry({ draftPersistDebounceMs: 40 });
+  await registry.init();
+
+  const origGetItem = Storage.getItem.bind(Storage);
+  const origSetItem = Storage.setItem.bind(Storage);
+  let draftReads = 0;
+  let draftWrites = 0;
+  Storage.getItem = (key: string) => {
+    if (key === "cgear.drafts") draftReads += 1;
+    return origGetItem(key);
+  };
+  Storage.setItem = (key: string, value: string) => {
+    if (key === "cgear.drafts") draftWrites += 1;
+    return origSetItem(key, value);
+  };
+
+  try {
+    const rev0 = registry.draftRevision();
+    const sync0 = registry.draftSyncRevision();
+    let typed = "";
+    let lastPromise: Promise<void> = Promise.resolve();
+    for (let i = 0; i < 100; i += 1) {
+      typed += "a";
+      lastPromise = registry.setDraft("env-1", "t1", typed, {
+        debounce: true,
+        notifySync: false,
+      });
+    }
+
+    // Presence changed once (empty -> non-empty); sync signal and storage stay quiet during typing.
+    expect(registry.getDraft("env-1", "t1")).toBe(typed);
+    expect(registry.draftRevision()).toBe(rev0 + 1);
+    expect(registry.draftSyncRevision()).toBe(sync0);
+    expect(draftReads).toBe(0);
+    expect(draftWrites).toBe(0);
+
+    await lastPromise;
+
+    // Coalesced into a single snapshot write with zero Storage.getItem re-reads.
+    expect(draftReads).toBe(0);
+    expect(draftWrites).toBe(1);
+    expect(registry.draftRevision()).toBe(rev0 + 1);
+    expect(registry.draftSyncRevision()).toBe(sync0 + 1);
+    const persisted = await loadDrafts();
+    expect(persisted[JSON.stringify(["env-1", "t1"])]).toBe(typed);
+
+    // Clearing transitions non-empty -> empty and bumps draftRevision once.
+    await registry.clearDraft("env-1", "t1");
+    expect(registry.draftRevision()).toBe(rev0 + 2);
+    expect(registry.getDraft("env-1", "t1")).toBe("");
+    // Redundant clear of an already-empty draft does not bump draftRevision or rewrite storage.
+    const writesAfterClear = draftWrites;
+    await registry.clearDraft("env-1", "t1");
+    expect(registry.draftRevision()).toBe(rev0 + 2);
+    expect(draftWrites).toBe(writesAfterClear);
+  } finally {
+    Storage.getItem = origGetItem;
+    Storage.setItem = origSetItem;
+    registry.dispose();
+  }
+});
+
+test("pending debounced drafts flush immediately on clear, external write, thread switch, dispose, and pagehide", async () => {
+  await Storage.clear();
+  const { ClientRegistry } = await import("./registry");
+  const registry = new ClientRegistry({ draftPersistDebounceMs: 5_000 });
+  await registry.init();
+
+  const origSetItem = Storage.setItem.bind(Storage);
+  let draftWrites = 0;
+  let failNextWrite = false;
+  Storage.setItem = (key: string, value: string) => {
+    if (key === "cgear.drafts") {
+      draftWrites += 1;
+      if (failNextWrite) {
+        failNextWrite = false;
+        return Promise.reject(new Error("disk full"));
+      }
+    }
+    return origSetItem(key, value);
+  };
+
+  try {
+    // 1. External write cancels debounce, bumps draftSyncRevision once, and resolves earlier waiter.
+    const debounced = registry.setDraft("env-1", "t1", "hello", {
+      debounce: true,
+      notifySync: false,
+    });
+    const revAfterFirst = registry.draftRevision();
+    const syncBeforeExternal = registry.draftSyncRevision();
+    await registry.setDraft("env-1", "t1", "hello\n> quote");
+    await debounced;
+    expect(registry.draftRevision()).toBe(revAfterFirst);
+    expect(registry.draftSyncRevision()).toBe(syncBeforeExternal + 1);
+    expect(draftWrites).toBe(1);
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t1"])]).toBe("hello\n> quote");
+
+    // 2. Thread switch triggers immediate flush.
+    void registry.setDraft("env-1", "t1", "switching away", {
+      debounce: true,
+      notifySync: false,
+    });
+    registry.selectEnvironmentProjectThread("env-1", "p1", "t2");
+    await registry.flushDrafts();
+    expect(draftWrites).toBe(2);
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t1"])]).toBe("switching away");
+
+    // 3. Clear cancels pending debounce and persists empty state immediately.
+    const beforeClear = registry.setDraft("env-1", "t2", "temp", {
+      debounce: true,
+      notifySync: false,
+    });
+    await registry.clearDraft("env-1", "t2");
+    await beforeClear;
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBeUndefined();
+
+    // 4. Failed flush keeps draft dirty so a subsequent flush retries cleanly.
+    failNextWrite = true;
+    void registry.setDraft("env-1", "t2", "retry me", {
+      debounce: true,
+      notifySync: false,
+    });
+    let sawFailure = false;
+    try {
+      await registry.flushDrafts();
+    } catch {
+      sawFailure = true;
+    }
+    expect(sawFailure).toBe(true);
+    await registry.flushDrafts();
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("retry me");
+
+    // 5. pagehide listener flushes pending drafts and detaches cleanly.
+    const listeners = new Map<string, Set<() => void>>();
+    const g = globalThis as {
+      addEventListener?: (type: string, fn: () => void) => void;
+      removeEventListener?: (type: string, fn: () => void) => void;
+    };
+    const origAdd = g.addEventListener;
+    const origRemove = g.removeEventListener;
+    g.addEventListener = (type, fn) => {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    };
+    g.removeEventListener = (type, fn) => {
+      listeners.get(type)?.delete(fn);
+    };
+    try {
+      void registry.setDraft("env-1", "t2", "saved on pagehide", {
+        debounce: true,
+        notifySync: false,
+      });
+      const pagehideHandlers = [...(listeners.get("pagehide") ?? [])];
+      expect(pagehideHandlers.length).toBe(1);
+      for (const fn of pagehideHandlers) fn();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("saved on pagehide");
+      expect(listeners.get("pagehide")?.size ?? 0).toBe(0);
+    } finally {
+      g.addEventListener = origAdd;
+      g.removeEventListener = origRemove;
+    }
+
+    // 6. dispose() flushes pending draft without waiting for the debounce window.
+    void registry.setDraft("env-1", "t2", "saved on dispose", {
+      debounce: true,
+      notifySync: false,
+    });
+    registry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("saved on dispose");
+  } finally {
+    Storage.setItem = origSetItem;
+    registry.dispose();
+  }
+});

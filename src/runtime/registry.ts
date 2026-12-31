@@ -396,7 +396,6 @@ import {
   migratePlaintextCredentialsToKeychain,
 } from "./keychainCredentialStore";
 import {
-  clearDraft as clearPersistedDraft,
   dedupeSavedEnvironments,
   draftKey,
   draftPrefix,
@@ -415,6 +414,7 @@ import {
   mergeRecentModelEntry,
   recordRecentModel,
   removeEnvironmentWithCredential,
+  saveDraftsSnapshot,
   saveEnvironmentWithCredential,
   saveFollowUpBehavior,
   saveLastModelForProject,
@@ -488,11 +488,23 @@ export function pendingAttentionThreadKey(
   return JSON.stringify([environmentId, threadId]);
 }
 
+export interface SetDraftOptions {
+  /** Coalesce rapid writes (e.g. typing) into a single debounced storage flush. */
+  debounce?: boolean;
+  /**
+   * Notify `draftSyncRevision` consumers of content changes even when empty/non-empty
+   * presence did not change. Defaults to `true` for external/programmatic writes.
+   */
+  notifySync?: boolean;
+}
+
 export interface ClientRegistryOptions {
   /** WebSocket path on the target server; defaults to `DEFAULT_WS_PATH`. */
   wsPath?: string;
   /** Override the default credential store. */
   credentialStore?: CredentialStore;
+  /** Debounce window for `setDraft(..., { debounce: true })` writes in ms. Defaults to 300. */
+  draftPersistDebounceMs?: number;
 }
 
 export interface PairAndConnectInput {
@@ -728,6 +740,7 @@ export class ClientRegistry {
     null,
   );
   readonly draftRevision: Signal<number> = signal<number>(0);
+  readonly draftSyncRevision: Signal<number> = signal<number>(0);
   /** Attention identities whose resolution by this client the server accepted. */
   readonly locallyResolvedAttention = signal<ReadonlySet<string>>(new Set());
   /** Computed attention snapshot indexed by `(environmentId, topicId)` and `(environmentId, threadId)`. */
@@ -762,6 +775,16 @@ export class ClientRegistry {
   private readonly inflightTurnItems = new Map<string, Promise<TurnItem>>();
   private readonly pullRequestsByThread = signal<Record<string, ThreadPullRequestSnapshot>>({});
   private readonly drafts = new Map<string, string>();
+  private readonly draftPersistDebounceMs: number;
+  private draftsHydrated = false;
+  private draftsDirty = false;
+  private draftsDirtyNeedsSync = false;
+  private draftWriteSeq = 0;
+  private draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingDraftFlushPromise: Promise<void> | null = null;
+  private resolvePendingDraftFlush: (() => void) | null = null;
+  private rejectPendingDraftFlush: ((error: unknown) => void) | null = null;
+  private cleanupDraftFlushListeners: Array<() => void> = [];
   private lastSelection: LastSelection = {
     environmentId: null,
     projectId: null,
@@ -773,6 +796,7 @@ export class ClientRegistry {
 
   constructor(options?: ClientRegistryOptions) {
     this.wsPath = options?.wsPath;
+    this.draftPersistDebounceMs = Math.max(0, options?.draftPersistDebounceMs ?? 300);
     this.credentialStore = options?.credentialStore ?? createDefaultCredentialStore();
     this.credentialStorageCapability = this.credentialStore.capability;
     this.activeStore = computed(() => {
@@ -884,6 +908,7 @@ export class ClientRegistry {
     for (const [key, text] of Object.entries(savedDrafts)) {
       if (text !== "") this.drafts.set(key, text);
     }
+    this.draftsHydrated = true;
 
     const [preferences, recentEntries, projectModels, runtimeModes] = await Promise.all([
       Promise.all(savedEnvironments.map(async ({ environmentId }) =>
@@ -1761,6 +1786,9 @@ export class ClientRegistry {
       environmentId === null ? undefined : this.connections.get(environmentId);
     const threadChanged =
       previousEnvironmentId !== environmentId || previousThreadId !== threadId;
+    if (threadChanged) {
+      void this.flushDrafts().catch(() => undefined);
+    }
 
     // Kick off WebSocket subscribe/unsubscribe before reactive UI flushes so
     // the server snapshot fetch overlaps with client-side rendering.
@@ -5430,6 +5458,119 @@ export class ClientRegistry {
 
   // --- drafts --------------------------------------------------------------
 
+  private attachDraftFlushListeners(): void {
+    if (this.cleanupDraftFlushListeners.length > 0) return;
+    const g = globalThis as {
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+      document?: {
+        visibilityState?: string;
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+    };
+    const onFlush = () => {
+      void this.flushDrafts().catch(() => undefined);
+    };
+    const onVisibilityChange = () => {
+      if (g.document?.visibilityState === "hidden") {
+        onFlush();
+      }
+    };
+    if (typeof g.addEventListener === "function") {
+      g.addEventListener("pagehide", onFlush);
+      g.addEventListener("beforeunload", onFlush);
+      this.cleanupDraftFlushListeners.push(() => {
+        g.removeEventListener?.("pagehide", onFlush);
+        g.removeEventListener?.("beforeunload", onFlush);
+      });
+    }
+    if (typeof g.document?.addEventListener === "function") {
+      g.document.addEventListener("visibilitychange", onVisibilityChange);
+      this.cleanupDraftFlushListeners.push(() => {
+        g.document?.removeEventListener?.("visibilitychange", onVisibilityChange);
+      });
+    }
+  }
+
+  private detachDraftFlushListeners(): void {
+    if (this.cleanupDraftFlushListeners.length === 0) return;
+    const cleanups = this.cleanupDraftFlushListeners;
+    this.cleanupDraftFlushListeners = [];
+    for (const cleanupFn of cleanups) {
+      cleanupFn();
+    }
+  }
+
+  private ensurePendingDraftFlushPromise(): Promise<void> {
+    if (this.pendingDraftFlushPromise === null) {
+      this.pendingDraftFlushPromise = new Promise<void>((resolve, reject) => {
+        this.resolvePendingDraftFlush = resolve;
+        this.rejectPendingDraftFlush = reject;
+      });
+    }
+    return this.pendingDraftFlushPromise;
+  }
+
+  private snapshotDrafts(): Record<string, string> {
+    const snapshot: Record<string, string> = {};
+    for (const [key, value] of this.drafts) {
+      if (value !== "") snapshot[key] = value;
+    }
+    return snapshot;
+  }
+
+  /** Flushes any pending debounced draft writes from memory immediately. */
+  async flushDrafts(): Promise<void> {
+    if (this.draftPersistTimer !== null) {
+      globalThis.clearTimeout(this.draftPersistTimer);
+      this.draftPersistTimer = null;
+    }
+    this.detachDraftFlushListeners();
+
+    const resolvePending = this.resolvePendingDraftFlush;
+    const rejectPending = this.rejectPendingDraftFlush;
+    this.pendingDraftFlushPromise = null;
+    this.resolvePendingDraftFlush = null;
+    this.rejectPendingDraftFlush = null;
+
+    if (!this.draftsDirty) {
+      resolvePending?.();
+      return;
+    }
+
+    const needsSync = this.draftsDirtyNeedsSync;
+    this.draftsDirty = false;
+    this.draftsDirtyNeedsSync = false;
+    if (needsSync) {
+      this.draftSyncRevision.update((rev) => rev + 1);
+    }
+
+    if (!this.draftsHydrated) {
+      resolvePending?.();
+      return;
+    }
+
+    const writeSeq = ++this.draftWriteSeq;
+    try {
+      await saveDraftsSnapshot(this.snapshotDrafts());
+      resolvePending?.();
+    } catch (error) {
+      if (writeSeq === this.draftWriteSeq) {
+        this.draftsDirty = true;
+        if (needsSync) this.draftsDirtyNeedsSync = true;
+      }
+      rejectPending?.(error);
+      throw error;
+    }
+  }
+
+  /** Flushes pending debounced drafts and removes any registered page lifecycle listeners. */
+  dispose(): void {
+    void this.flushDrafts().catch(() => undefined);
+    this.detachDraftFlushListeners();
+  }
+
   getDraft(environmentId: EnvironmentId, threadId: ThreadId): string {
     return this.drafts.get(draftKey(environmentId, threadId)) ?? "";
   }
@@ -5438,18 +5579,67 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     text: string,
+    options?: SetDraftOptions,
   ): Promise<void> {
     const key = draftKey(environmentId, threadId);
+    const previous = this.drafts.get(key) ?? "";
+    const changed = previous !== text;
+    const presenceChanged = (previous !== "") !== (text !== "");
+    const notifySync = options?.notifySync ?? true;
+    const debounce = options?.debounce ?? false;
+
     if (text === "") this.drafts.delete(key);
     else this.drafts.set(key, text);
-    this.draftRevision.update((rev) => rev + 1);
-    await persistDraft(environmentId, threadId, text);
+
+    batch(() => {
+      if (presenceChanged) {
+        this.draftRevision.update((rev) => rev + 1);
+      }
+      if (changed && notifySync) {
+        this.draftSyncRevision.update((rev) => rev + 1);
+      }
+    });
+
+    if (!changed) {
+      if (debounce) {
+        return this.pendingDraftFlushPromise ?? Promise.resolve();
+      }
+      if (this.draftsDirty) {
+        return this.flushDrafts();
+      }
+      return;
+    }
+
+    if (!this.draftsHydrated) {
+      await persistDraft(environmentId, threadId, text);
+      return;
+    }
+
+    this.draftsDirty = true;
+    if (notifySync) {
+      this.draftsDirtyNeedsSync = false;
+    } else {
+      this.draftsDirtyNeedsSync = true;
+    }
+
+    if (debounce) {
+      this.attachDraftFlushListeners();
+      if (this.draftPersistTimer !== null) {
+        globalThis.clearTimeout(this.draftPersistTimer);
+      }
+      const promise = this.ensurePendingDraftFlushPromise();
+      this.draftPersistTimer = globalThis.setTimeout(() => {
+        this.draftPersistTimer = null;
+        void this.flushDrafts().catch(() => undefined);
+      }, this.draftPersistDebounceMs);
+      return promise;
+    }
+
+    return this.flushDrafts();
   }
 
   async clearDraft(environmentId: EnvironmentId, threadId: ThreadId): Promise<void> {
-    this.drafts.delete(draftKey(environmentId, threadId));
-    this.draftRevision.update((rev) => rev + 1);
-    await clearPersistedDraft(environmentId, threadId);
+    return this.setDraft(environmentId, threadId, "");
   }
 }
 
