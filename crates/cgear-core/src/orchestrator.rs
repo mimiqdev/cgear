@@ -12609,10 +12609,12 @@ fn build_command(
                 )?
             {
                 let requested_policy = context_policy.unwrap_or(ThreadContextPolicy::Normal);
-                let existing_policy =
-                    ProjectionStore::get_thread_shell(tx, &existing_task.child_thread_id)?
-                        .map(|t| t.context_policy)
-                        .unwrap_or(ThreadContextPolicy::Normal);
+                let existing_child =
+                    ProjectionStore::get_thread_shell(tx, &existing_task.child_thread_id)?;
+                let existing_policy = existing_child
+                    .as_ref()
+                    .map(|t| t.context_policy)
+                    .unwrap_or(ThreadContextPolicy::Normal);
                 if existing_policy != requested_policy {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -12622,6 +12624,22 @@ fn build_command(
                             "clientRequestId `{req_id}` already exists with contextPolicy `{existing_policy:?}`, conflicting with requested `{requested_policy:?}`"
                         ),
                     });
+                }
+                if let Some(requested_backend) = workspace_backend {
+                    let existing_backend = existing_child
+                        .as_ref()
+                        .and_then(|t| t.workspace.as_ref())
+                        .map(|w| w.backend);
+                    if existing_backend != Some(requested_backend) {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: parent_thread_id.to_string(),
+                            command_type,
+                            error: format!(
+                                "clientRequestId `{req_id}` already exists with workspaceBackend `{existing_backend:?}`, conflicting with requested `{requested_backend:?}`"
+                            ),
+                        });
+                    }
                 }
                 // Already created for this parent_run_id + client_request_id.
                 let seq = ProjectionStore::latest_seq(tx)?;

@@ -1696,3 +1696,151 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
         "GitWorktree backend must never be called for explicit LayerFS requests"
     );
 }
+
+#[tokio::test]
+async fn delegated_task_client_request_id_rejects_workspace_backend_mismatch() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "dedup_ws_proj", "/repo/dedup").await;
+
+    let parent_thread_id = ThreadId::generate();
+    let create_parent = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_thread_id.clone(),
+            project_id: Some(project_id),
+            title: "Parent thread".into(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_parent.status, CommandReceiptStatus::Accepted);
+
+    let parent_run_id = RunId::generate();
+    let send_parent = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: parent_thread_id.clone(),
+            run_id: parent_run_id.clone(),
+            text: "seed".into(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(send_parent.status, CommandReceiptStatus::Accepted);
+
+    let first_child_id = ThreadId::generate();
+    let first_receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_thread_id: first_child_id.clone(),
+            child_run_id: RunId::generate(),
+            title: "Initial child".into(),
+            task: "seed".into(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("idem-backend-check".to_owned()),
+            isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_receipt.status, CommandReceiptStatus::Accepted);
+
+    // Retry with the same clientRequestId and matching backend (GitWorktree) succeeds idempotently.
+    let same_backend = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "Retry same backend".into(),
+            task: "seed".into(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("idem-backend-check".to_owned()),
+            isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: Some(WorkspaceBackendKind::GitWorktree),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(same_backend.status, CommandReceiptStatus::Accepted);
+
+    // Retry with the same clientRequestId but conflicting explicit backend (Layerfs) rejects.
+    let mismatch = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "Retry mismatched backend".into(),
+            task: "seed".into(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("idem-backend-check".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status, CommandReceiptStatus::Rejected);
+    let err = mismatch.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("workspaceBackend") && err.contains("Layerfs"),
+        "expected workspaceBackend mismatch error, got: {err}"
+    );
+}

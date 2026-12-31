@@ -18,13 +18,17 @@ use cgear_contracts::{
     ForkThreadResponse, LinkOrigin,
     OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
     ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
-    ThreadId, ThreadItemsPage, TurnItemId, WsClientFrame, WsServerFrame, WsTicketResponse,
-    narrow_runtime_mode,
+    ThreadId, ThreadItemsPage, TurnItemId, WorkspaceBackendKind, WsClientFrame, WsServerFrame,
+    WsTicketResponse, narrow_runtime_mode,
 };
 use cgear_core::{
-    AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
+    AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, SettingsStore,
+    is_valid_attachment_id,
 };
-use cgear_workspace::{GitWorktreeBackend, PtyEvent, PtyManager, WorkspaceBackendRouter};
+use cgear_workspace::{
+    GitWorktreeBackend, LayerfsBackend, LayerfsBackendConfig, PtyEvent, PtyManager,
+    WorkspaceBackendRouter, probe_layerfs_capability,
+};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -128,8 +132,71 @@ impl AppState {
         listen_addr: SocketAddr,
         worktrees_root: PathBuf,
     ) -> Self {
+        let (db_path, identity, server_settings) = {
+            let db = orchestrator.db().lock().expect("database mutex poisoned");
+            let db_path = db
+                .connection()
+                .path()
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            let identity = Arc::new(
+                e2e::load_or_init_server_identity(&db)
+                    .expect("failed to load or initialize server X25519 identity key"),
+            );
+            let settings = SettingsStore::get_server_settings(db.connection()).ok();
+            (db_path, identity, settings)
+        };
+        let state_dir = db_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from);
+        let data_dir_for_ws = state_dir
+            .clone()
+            .unwrap_or_else(|| worktrees_root.parent().unwrap_or(&worktrees_root).to_path_buf());
+
         let worktree_backend = Arc::new(GitWorktreeBackend::new(&worktrees_root));
-        let workspace_router = Arc::new(WorkspaceBackendRouter::new(worktree_backend));
+        let configured_layerfs_bin = server_settings
+            .as_ref()
+            .and_then(|s| s.layerfs_bin.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let configured_layerfs_root = server_settings
+            .as_ref()
+            .and_then(|s| s.layerfs_root.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let default_backend = server_settings
+            .as_ref()
+            .map(|s| s.default_workspace_backend)
+            .unwrap_or(WorkspaceBackendKind::GitWorktree);
+        let layerfs_cap = probe_layerfs_capability(configured_layerfs_bin);
+        let layerfs_backend: Option<Arc<dyn cgear_contracts::WorkspaceBackend>> =
+            if layerfs_cap.available
+                && let Some(binary_path) = layerfs_cap.binary_path
+            {
+                let layerfs_root = configured_layerfs_root
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| data_dir_for_ws.join("layerfs"));
+                let mounts_root = data_dir_for_ws.join("layerfs-mounts");
+                tracing::info!(
+                    binary = %binary_path,
+                    version = %layerfs_cap.version.as_deref().unwrap_or("unknown"),
+                    mount_route = %layerfs_cap.mount_route.as_deref().unwrap_or("unknown"),
+                    layerfs_root = %layerfs_root.display(),
+                    "LayerFS workspace backend registered"
+                );
+                Some(Arc::new(LayerfsBackend::new(LayerfsBackendConfig::new(
+                    binary_path,
+                    layerfs_root,
+                    mounts_root,
+                ))))
+            } else {
+                None
+            };
+        let workspace_router = Arc::new(
+            WorkspaceBackendRouter::new(worktree_backend)
+                .with_layerfs(layerfs_backend)
+                .with_default_backend(default_backend),
+        );
         orchestrator.set_workspace_backend(workspace_router.clone());
         registry.set_workspace_backend(workspace_router.clone());
 
@@ -186,25 +253,6 @@ impl AppState {
                 }
             });
         });
-
-        let (db_path, identity) = {
-            let db = orchestrator.db().lock().expect("database mutex poisoned");
-            let db_path = db
-                .connection()
-                .path()
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from);
-            let identity = Arc::new(
-                e2e::load_or_init_server_identity(&db)
-                    .expect("failed to load or initialize server X25519 identity key"),
-            );
-            (db_path, identity)
-        };
-        let state_dir = db_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(PathBuf::from);
 
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         let secret_requests = crate::secret_requests::SecretRequestManager::new(state_dir.as_deref());

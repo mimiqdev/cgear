@@ -224,52 +224,58 @@ fn check_platform_mount_prerequisites() -> Result<(), String> {
 }
 
 #[cfg(unix)]
-struct NonBlockingPipe {
+pub(crate) struct NonBlockingPipe {
     file: Option<std::fs::File>,
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
+    max_bytes: usize,
     done: bool,
 }
 
 #[cfg(unix)]
 impl NonBlockingPipe {
-    fn from_raw<R>(pipe: Option<R>) -> Self
+    pub(crate) fn from_raw<R>(pipe: Option<R>, max_bytes: usize) -> Result<Self, String>
     where
         R: Into<std::os::unix::io::OwnedFd>,
     {
         use std::os::unix::io::AsRawFd as _;
         let Some(pipe) = pipe else {
-            return Self {
+            return Ok(Self {
                 file: None,
                 buf: Vec::new(),
+                max_bytes,
                 done: true,
-            };
+            });
         };
         let file = std::fs::File::from(pipe.into());
         let fd = file.as_raw_fd();
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("fcntl(F_GETFL) failed on pipe: {err}"));
         }
-        Self {
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("fcntl(F_SETFL, O_NONBLOCK) failed on pipe: {err}"));
+        }
+        Ok(Self {
             file: Some(file),
             buf: Vec::new(),
+            max_bytes,
             done: false,
-        }
+        })
     }
 
-    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+    pub(crate) fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         use std::os::unix::io::AsRawFd as _;
         self.file.as_ref().map(|f| f.as_raw_fd())
     }
 
-    fn drain_ready(&mut self) {
+    pub(crate) fn drain_ready(&mut self) {
         let Some(file) = self.file.as_mut() else {
             self.done = true;
             return;
         };
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 4096];
         loop {
             match file.read(&mut tmp) {
                 Ok(0) => {
@@ -278,11 +284,11 @@ impl NonBlockingPipe {
                     return;
                 }
                 Ok(n) => {
-                    let remaining = 4096usize.saturating_sub(self.buf.len());
+                    let remaining = self.max_bytes.saturating_sub(self.buf.len());
                     if remaining > 0 {
                         self.buf.extend_from_slice(&tmp[..n.min(remaining)]);
                     }
-                    if self.buf.len() >= 4096 {
+                    if self.buf.len() >= self.max_bytes {
                         self.done = true;
                         self.file = None;
                         return;
@@ -301,17 +307,42 @@ impl NonBlockingPipe {
 }
 
 #[cfg(unix)]
-fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(binary)
-        .arg("--version")
+pub(crate) struct CommandOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+#[cfg(unix)]
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to execute {}: {err}", binary.display()))?;
+        .map_err(|err| format!("failed to execute {label}: {err}"))?;
 
-    let mut stdout = NonBlockingPipe::from_raw(child.stdout.take());
-    let mut stderr = NonBlockingPipe::from_raw(child.stderr.take());
+    let mut stdout = match NonBlockingPipe::from_raw(child.stdout.take(), max_bytes) {
+        Ok(pipe) => pipe,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to configure stdout pipe for {label}: {err}"));
+        }
+    };
+    let mut stderr = match NonBlockingPipe::from_raw(child.stderr.take(), max_bytes) {
+        Ok(pipe) => pipe,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to configure stderr pipe for {label}: {err}"));
+        }
+    };
     let mut exit_status = None;
     let deadline = Instant::now() + timeout;
 
@@ -323,7 +354,7 @@ fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, 
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("failed while waiting for `layerfs --version`: {err}"));
+                    return Err(format!("failed while waiting for {label}: {err}"));
                 }
             }
         }
@@ -341,10 +372,7 @@ fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, 
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            return Err(format!(
-                "`layerfs --version` timed out after {}ms",
-                timeout.as_millis()
-            ));
+            return Err(format!("{label} timed out after {}ms", timeout.as_millis()));
         }
 
         let remaining = deadline.duration_since(now);
@@ -387,39 +415,62 @@ fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, 
                         let _ = child.kill();
                         let _ = child.wait();
                     }
-                    return Err(format!("failed while polling `layerfs --version`: {err}"));
+                    return Err(format!("failed while polling {label}: {err}"));
                 }
             }
         }
     }
 
     let status = exit_status.expect("loop exits only after child exits");
-    if !status.success() {
-        let detail = String::from_utf8_lossy(&stderr.buf).trim().to_owned();
+    Ok(CommandOutput {
+        status,
+        stdout: stdout.buf,
+        stderr: stderr.buf,
+    })
+}
+
+#[cfg(unix)]
+fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version");
+    let output = run_command_with_timeout(&mut cmd, timeout, 4096, "`layerfs --version`")?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let detail = if detail.is_empty() {
-            format!("exit status {status}")
+            format!("exit status {}", output.status)
         } else {
             detail
         };
         return Err(format!("`layerfs --version` failed: {detail}"));
     }
-    let combined = if !stdout.buf.is_empty() {
-        String::from_utf8_lossy(&stdout.buf).into_owned()
+    let combined = if !output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
-        String::from_utf8_lossy(&stderr.buf).into_owned()
+        String::from_utf8_lossy(&output.stderr).into_owned()
     };
     Ok(combined)
 }
 
 #[cfg(not(unix))]
-fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(binary)
-        .arg("--version")
+pub(crate) struct CommandOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to execute {}: {err}", binary.display()))?;
+        .map_err(|err| format!("failed to execute {label}: {err}"))?;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -428,45 +479,54 @@ fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, 
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 if let Some(mut out) = child.stdout.take() {
-                    let _ = out.by_ref().take(4096).read_to_end(&mut stdout);
+                    let _ = out.by_ref().take(max_bytes as u64).read_to_end(&mut stdout);
                 }
                 if let Some(mut err) = child.stderr.take() {
-                    let _ = err.by_ref().take(4096).read_to_end(&mut stderr);
+                    let _ = err.by_ref().take(max_bytes as u64).read_to_end(&mut stderr);
                 }
-                if !status.success() {
-                    let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
-                    let detail = if detail.is_empty() {
-                        format!("exit status {status}")
-                    } else {
-                        detail
-                    };
-                    return Err(format!("`layerfs --version` failed: {detail}"));
-                }
-                let combined = if !stdout.is_empty() {
-                    String::from_utf8_lossy(&stdout).into_owned()
-                } else {
-                    String::from_utf8_lossy(&stderr).into_owned()
-                };
-                return Ok(combined);
+                return Ok(CommandOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "`layerfs --version` timed out after {}ms",
-                        timeout.as_millis()
-                    ));
+                    return Err(format!("{label} timed out after {}ms", timeout.as_millis()));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("failed while waiting for `layerfs --version`: {err}"));
+                return Err(format!("failed while waiting for {label}: {err}"));
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn run_version_with_timeout(binary: &Path, timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version");
+    let output = run_command_with_timeout(&mut cmd, timeout, 4096, "`layerfs --version`")?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if detail.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            detail
+        };
+        return Err(format!("`layerfs --version` failed: {detail}"));
+    }
+    let combined = if !output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    Ok(combined)
 }
 
 fn truncate_for_reason(raw: &str) -> String {

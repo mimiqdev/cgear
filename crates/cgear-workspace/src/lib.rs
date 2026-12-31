@@ -27,6 +27,7 @@ pub mod filesystem;
 pub mod folders;
 pub mod forge;
 pub mod forge_issues;
+pub mod layerfs;
 pub mod layerfs_probe;
 pub mod pr_head;
 mod git_progress;
@@ -54,6 +55,13 @@ pub use forge::{
     create_pull_request, current_branch, detect_forge_remote, fetch_ci_logs,
     get_branch_pull_request, list_pull_requests_with_details, parse_forge_remote,
     parse_github_pr_json, rerun_ci,
+};
+pub use layerfs::{
+    DEFAULT_LAYERFS_COMMAND_TIMEOUT, DEFAULT_LAYERFS_INIT_TIMEOUT, DEFAULT_LAYERFS_STORE_NAME,
+    IGNORED_ONLY_LWW_RULES, LayerfsBackend, LayerfsBackendConfig, LayerfsCaller,
+    LayerfsCommitResult, LayerfsFileHistoryEntry, LayerfsWorkspaceHealth,
+    build_ignored_only_lww_rules, classify_workspace_status, derive_project_slug,
+    validate_ignored_only_lww_policy,
 };
 pub use layerfs_probe::{
     MIN_LAYERFS_VERSION, parse_layerfs_version, platform_mount_route, probe_layerfs_capability,

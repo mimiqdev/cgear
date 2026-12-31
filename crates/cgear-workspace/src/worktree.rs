@@ -291,7 +291,7 @@ fn run_existing_branch_git(cwd: &Path, args: &[&str]) -> anyhow::Result<Output> 
         .map_err(|error| anyhow::anyhow!("failed to run git {}: {error}", args.join(" ")))
 }
 
-fn normalize_pinned_sha(expected_sha: &str) -> anyhow::Result<String> {
+pub(crate) fn normalize_pinned_sha(expected_sha: &str) -> anyhow::Result<String> {
     if expected_sha.len() != 40 && expected_sha.len() != 64 {
         anyhow::bail!("expected commit SHA must be a full 40- or 64-character hexadecimal SHA");
     }
@@ -301,7 +301,7 @@ fn normalize_pinned_sha(expected_sha: &str) -> anyhow::Result<String> {
     Ok(expected_sha.to_ascii_lowercase())
 }
 
-fn verify_pinned_commit(repo: &Path, expected: &str) -> anyhow::Result<()> {
+pub(crate) fn verify_pinned_commit(repo: &Path, expected: &str) -> anyhow::Result<()> {
     let spec = format!("{expected}^{{commit}}");
     let output = run_existing_branch_git(repo, &["rev-parse", "--verify", "--quiet", &spec])?;
     if !output.status.success() {
@@ -514,7 +514,7 @@ fn qualify_base_revision(repo: &Path, revision: &str) -> String {
     revision.to_owned()
 }
 
-fn resolve_base_commit(
+pub(crate) fn resolve_base_commit(
     repo: &Path,
     base_ref: Option<&str>,
 ) -> Result<String, WorkspaceBackendError> {
@@ -542,7 +542,7 @@ fn resolve_base_commit(
     })
 }
 
-fn requested_branch(
+pub(crate) fn requested_branch(
     repo: &Path,
     thread_id: &ThreadId,
     requested: Option<&str>,
