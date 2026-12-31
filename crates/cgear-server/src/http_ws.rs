@@ -2189,7 +2189,7 @@ async fn ws_loop(
                                         if let Some((_, old)) = vcs_tasks.remove(&key) {
                                             old.abort();
                                         }
-                                        match workspace_api::resolve_thread_workspace_root(&state, &thread_id) {
+                                        match workspace_api::resolve_thread_workspace_root(&state, &thread_id).await {
                                             Ok(root) => {
                                                 let handle = if channel == VcsChannel::Branch {
                                                     state.vcs_streams.start_branch(&state, root, thread_id, subscription_id.clone(), out_tx.clone())

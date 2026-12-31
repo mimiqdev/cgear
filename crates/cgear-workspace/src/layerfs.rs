@@ -806,7 +806,18 @@ impl LayerfsBackend {
             &sys_caller,
             self.config.init_timeout,
         ) {
-            Ok(_) => Ok((canonical, project_ref)),
+            Ok(_) => {
+                // Re-check cleanliness after import so concurrent edits cannot pollute the shared base.
+                if let Err(err) = preflight_clean_working_tree(&canonical) {
+                    let _ = self.run_raw_cli(
+                        &["project", "delete", &project_ref],
+                        &sys_caller,
+                        self.config.command_timeout,
+                    );
+                    return Err(err);
+                }
+                Ok((canonical, project_ref))
+            }
             Err(err) if err.is_already_exists() => Ok((canonical, project_ref)),
             Err(err) => Err(err.into_workspace_error(None)),
         }
@@ -1094,7 +1105,7 @@ impl LayerfsBackend {
         git_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         self.ensure_supported_store_kind()?;
-        let (mount_dir, meta) = self.fork_and_mount(
+        let (mount_dir, mut meta) = self.fork_and_mount(
             &parent_meta.project,
             &parent_meta.branch,
             at_commit,
@@ -1103,13 +1114,13 @@ impl LayerfsBackend {
             caller,
         )?;
 
-        let git_result = (|| -> Result<(Option<String>, Option<String>), WorkspaceBackendError> {
+        let git_result = (|| -> Result<(Option<String>, Option<String>, Option<String>), WorkspaceBackendError> {
             let inside = run_git_output(&mount_dir, &["rev-parse", "--is-inside-work-tree"])
                 .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
             if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-                return Ok((None, None));
+                return Ok((None, None, None));
             }
-            let branch = if let Some(requested) = git_branch {
+            let (branch, init_commit) = if let Some(requested) = git_branch {
                 let branch = requested_branch(&mount_dir, child_thread_id, Some(requested))?;
                 let out = run_git_output(&mount_dir, &["checkout", "--no-track", "-b", &branch])
                     .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
@@ -1119,24 +1130,38 @@ impl LayerfsBackend {
                         "git checkout -b {branch} failed in child LayerFS mount: {detail}"
                     )));
                 }
-                Some(branch)
+                let commit_id = self.persist_prepared_checkout(
+                    &meta.workspace_handle,
+                    &mount_dir,
+                    caller,
+                )?;
+                (Some(branch), Some(commit_id))
             } else {
-                run_git_stdout(&mount_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()
+                (
+                    run_git_stdout(&mount_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok(),
+                    None,
+                )
             };
             let head_commit = run_git_stdout(&mount_dir, &["rev-parse", "--verify", "HEAD^{commit}"]).ok();
-            Ok((branch, head_commit))
+            Ok((branch, head_commit, init_commit))
         })();
 
         match git_result {
-            Ok((branch, base_commit)) => Ok(WorkspaceBinding {
-                mode: WorkspaceMode::Worktree,
-                backend: WorkspaceBackendKind::Layerfs,
-                root_path: mount_dir.to_string_lossy().into_owned(),
-                branch,
-                base_commit,
-                repositories: Vec::new(),
-                layerfs: Some(meta),
-            }),
+            Ok((branch, base_commit, init_commit)) => {
+                if let Some(commit_id) = init_commit {
+                    meta.last_commit_id = Some(commit_id.clone());
+                    meta.base_layerfs_commit = Some(commit_id);
+                }
+                Ok(WorkspaceBinding {
+                    mode: WorkspaceMode::Worktree,
+                    backend: WorkspaceBackendKind::Layerfs,
+                    root_path: mount_dir.to_string_lossy().into_owned(),
+                    branch,
+                    base_commit,
+                    repositories: Vec::new(),
+                    layerfs: Some(meta),
+                })
+            }
             Err(err) => {
                 self.cleanup_failed_prepare(
                     &parent_meta.project,
@@ -2504,6 +2529,59 @@ esac
         let calls = fs::read_to_string(&log).unwrap_or_default();
         assert!(!calls.contains("project init"), "must not call project init on dirty repo");
 
+        // 3. Repo dirtied during `project init` triggers best-effort `project delete` and fails closed.
+        let clean_repo = base.join("clean-race-repo");
+        init_git_repo(&clean_repo, false);
+        let race_log = base.join("race-calls.log");
+        let race_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open({race_log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args[:2] == ["home", "init"]:
+    print(json.dumps({{"home": "/h", "unchanged": False}}))
+elif args[:2] == ["store", "get"]:
+    print(json.dumps({{"engine": "sqlite", "state": "ready"}}))
+elif args[:2] == ["project", "get"]:
+    print(json.dumps({{"error": "NotFound", "message": "missing"}}))
+    sys.exit(125)
+elif args[:2] == ["project", "init"]:
+    with open(os.path.join(args[3], "race-dirty.txt"), "w") as f:
+        f.write("edited mid-import\n")
+    print(json.dumps({{"commit": "c0", "unchanged": False, "outcome": "created"}}))
+elif args[:2] == ["project", "delete"]:
+    print(json.dumps({{"ok": True, "outcome": "deleted"}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": "unexpected"}}))
+    sys.exit(125)
+"#,
+            race_log = race_log.display().to_string(),
+        );
+        let race_bin = write_script(&base, "layerfs-init-race", &race_script);
+        let race_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &race_bin,
+            base.join("lfs"),
+            base.join("mnt"),
+        ));
+        let err = rt
+            .block_on(race_backend.prepare_worktree(
+                clean_repo.to_str().unwrap(),
+                &ThreadId::new("t_init_race"),
+                None,
+                None,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("uncommitted or untracked"),
+            "expected post-init dirty rejection, got: {err}"
+        );
+        let race_calls = fs::read_to_string(&race_log).unwrap_or_default();
+        assert!(
+            race_calls.contains("project delete"),
+            "expected best-effort project delete after mid-import dirty detection:\n{race_calls}"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2645,6 +2723,14 @@ else:
         assert_eq!(
             worker_binding.layerfs.as_ref().unwrap().parent_branch.as_deref(),
             Some(lead_binding.layerfs.as_ref().unwrap().branch.as_str())
+        );
+        assert!(
+            worker_binding
+                .layerfs
+                .as_ref()
+                .and_then(|m| m.last_commit_id.as_ref())
+                .is_some(),
+            "child workspace with requested git_branch must persist checkout commit"
         );
 
         let history_page = rt

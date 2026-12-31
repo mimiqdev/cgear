@@ -91,9 +91,9 @@ impl WorkspaceWrite {
     }
 }
 
-pub(crate) fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+pub(crate) async fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
     let (write, _) = writable_thread(state, id)?;
-    Ok((write, resolve_thread_workspace_root(state, id)?))
+    Ok((write, resolve_thread_workspace_root(state, id).await?))
 }
 
 fn writable_thread(
@@ -254,7 +254,7 @@ pub(crate) enum RawFileAccess {
     UnboundLeadRasterOnly,
 }
 
-fn resolve_thread_raw_file_access(
+async fn resolve_thread_raw_file_access(
     state: &AppState,
     thread_id: &ThreadId,
     allow_unbound_lead_raster: bool,
@@ -290,11 +290,14 @@ fn resolve_thread_raw_file_access(
             if ws.mode != cgear_contracts::WorkspaceMode::Shared
                 || ws.backend != cgear_contracts::WorkspaceBackendKind::GitWorktree
             {
-                use cgear_contracts::WorkspaceBackend as _;
-                state
-                    .workspace_router
-                    .ensure_ready(ws)
-                    .map_err(map_workspace_backend_err)?;
+                let router = state.workspace_router.clone();
+                let ws_clone = ws.clone();
+                tokio::task::spawn_blocking(move || {
+                    cgear_contracts::WorkspaceBackend::ensure_ready(router.as_ref(), &ws_clone)
+                })
+                .await
+                .map_err(|err| ApiError::internal(err.to_string()))?
+                .map_err(map_workspace_backend_err)?;
             }
             return Ok(RawFileAccess::Workspace {
                 root: root.to_owned(),
@@ -371,11 +374,11 @@ pub(crate) async fn get_workspace_backends(
 /// threads resolve to their bound primary project, or first bound project when
 /// no primary is set). Never falls back to a client or server cwd.
 /// Rejects unbound Topic Lead threads with `409 topic_no_bound_project`.
-pub(crate) fn resolve_thread_workspace_root(
+pub(crate) async fn resolve_thread_workspace_root(
     state: &AppState,
     thread_id: &ThreadId,
 ) -> Result<String, ApiError> {
-    match resolve_thread_raw_file_access(state, thread_id, false)? {
+    match resolve_thread_raw_file_access(state, thread_id, false).await? {
         RawFileAccess::Workspace { root } => Ok(root),
         RawFileAccess::UnboundLeadRasterOnly => unreachable!("disabled above"),
     }
@@ -618,7 +621,7 @@ pub(crate) async fn get_vcs_status(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let snapshot = tokio::task::spawn_blocking(move || vcs::git_status(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -637,7 +640,7 @@ pub(crate) async fn get_vcs_diff(
     Query(query): Query<DiffQuery>,
 ) -> ApiResult<VcsDiffSnapshot> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone())).await?;
     let scope = if let Some(explicit) = query.scope {
         explicit
     } else if query.staged == Some(true) {
@@ -695,7 +698,7 @@ pub(crate) async fn post_review_file_contents(
 ) -> ApiResult<cgear_contracts::ReviewDiffFileContentsResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let result = tokio::task::spawn_blocking(move || vcs::git_review_file_contents(root.as_ref(), &request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -711,7 +714,7 @@ pub(crate) async fn post_vcs_diff_group(
 ) -> ApiResult<cgear_contracts::ReviewDiffGroup> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let result = tokio::task::spawn_blocking(move || vcs::git_diff_group(root.as_ref(), &request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -725,7 +728,7 @@ pub(crate) async fn post_vcs_init(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let result = write.spawn(move || vcs::git_init(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -739,7 +742,7 @@ pub(crate) async fn post_vcs_pull(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let result = write.spawn(move || vcs::git_pull(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -755,7 +758,7 @@ pub(crate) async fn post_vcs_push(
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: VcsPushBody = parse_optional_json(&body)?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let result = write.spawn(move || {
         if let Some(expected) = parsed.expected_branch {
             if forge::current_branch(&root).as_deref() != Some(expected.as_str()) {
@@ -776,7 +779,7 @@ pub(crate) async fn get_vcs_commits(
     Query(query): Query<CommitsQuery>,
 ) -> ApiResult<GitCommitsSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let limit = query.limit;
     let snapshot = tokio::task::spawn_blocking(move || vcs::git_list_branch_commits(root, limit))
         .await
@@ -794,7 +797,7 @@ pub(crate) async fn post_vcs_stacked_action(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid).await?;
     let root_for_invalidate = root.clone();
     let action_id = req.action_id.clone();
     if action_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) {
@@ -828,7 +831,7 @@ pub(crate) async fn post_vcs_stage(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let snapshot = write.spawn(move || {
         vcs::git_stage_file(&root, &body.path)?;
         vcs::git_status(&root)
@@ -847,7 +850,7 @@ pub(crate) async fn post_vcs_unstage(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let snapshot = write.spawn(move || {
         vcs::git_unstage_file(&root, &body.path)?;
         vcs::git_status(&root)
@@ -869,7 +872,7 @@ pub(crate) async fn post_vcs_commit(
     if body.message.trim().is_empty() {
         return Err(ApiError::bad_request("Commit message must not be empty."));
     }
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let result = write.spawn(move || vcs::git_commit(root, &body.message))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -885,7 +888,7 @@ pub(crate) async fn post_vcs_discard(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let snapshot = write.spawn(move || {
         let root = PathBuf::from(root);
         vcs::git_discard_file(&root, &body.path)
@@ -903,7 +906,7 @@ pub(crate) async fn get_vcs_branches(
     Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     list_branches_for_root(root, query).await
 }
 
@@ -1020,7 +1023,7 @@ pub(crate) async fn post_vcs_checkout(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let create = body.create.unwrap_or(false);
     let snapshot = write.spawn(move || {
         let root = PathBuf::from(root);
@@ -1118,7 +1121,7 @@ pub(crate) async fn get_checkpoint_turn_diff(
 ) -> ApiResult<ThreadTurnDiff> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid).await?;
     let (checkpoints, runs) = {
         let db = state
             .orchestrator
@@ -1310,7 +1313,7 @@ pub(crate) async fn get_files(
     Query(query): Query<FilesListQuery>,
 ) -> ApiResult<Vec<FileEntry>> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let dir = query.dir;
     let entries = tokio::task::spawn_blocking(move || filesystem::list_entries(root, &dir))
         .await
@@ -1326,7 +1329,7 @@ pub(crate) async fn get_file_read(
     Query(query): Query<FileReadQuery>,
 ) -> ApiResult<FileContent> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     read_file_for_root(&state, root, query).await
 }
 
@@ -1902,7 +1905,7 @@ pub(crate) async fn get_file_raw(
         query.token.as_deref(),
         AuthScope::OrchestrationRead,
     )?;
-    let access = resolve_thread_raw_file_access(&state, &ThreadId::new(thread_id), true)?;
+    let access = resolve_thread_raw_file_access(&state, &ThreadId::new(thread_id), true).await?;
     let raw_path = query.path;
     let head = method == axum::http::Method::HEAD;
     let has_range = headers.contains_key(axum::http::header::RANGE);
@@ -2011,7 +2014,7 @@ pub(crate) async fn post_file_write(
 ) -> ApiResult<FileWriteResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id)).await?;
     let result = write.spawn(move || filesystem::write_file(root, request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
@@ -2026,7 +2029,7 @@ pub(crate) async fn get_file_search(
     Query(query): Query<FileSearchQuery>,
 ) -> ApiResult<FileContentSearchResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let q = query.q;
     let case_sensitive = query.case_sensitive;
     let whole_word = query.whole_word;
@@ -2057,7 +2060,7 @@ pub(crate) async fn get_ignored_files(
     Query(query): Query<IgnoredFilesQuery>,
 ) -> ApiResult<IgnoredFilesResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let q = query.q;
     let limit = query.limit.unwrap_or(200);
     let result = tokio::task::spawn_blocking(move || {
@@ -2368,7 +2371,7 @@ pub(crate) async fn post_create_project_from_thread(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let raw_root = resolve_thread_workspace_root(&state, &tid)?;
+    let raw_root = resolve_thread_workspace_root(&state, &tid).await?;
     let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
     let workspace_root = canonical_dir.to_string_lossy().into_owned();
 
@@ -2458,7 +2461,7 @@ pub(crate) async fn get_file_entries(
     Query(query): Query<FileEntriesQuery>,
 ) -> ApiResult<FileEntrySearchResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     let q = query.query;
     let limit = query.limit.unwrap_or(80).clamp(1, 500);
     let filter = cgear_contracts::FileEntryFilter { kind: query.kind, image_only: query.image_only };
@@ -2805,7 +2808,7 @@ pub(crate) async fn get_thread_pull_request(
 ) -> ApiResult<ThreadPullRequestSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid).await?;
     let snapshot = state
         .pr_watcher
         .get_snapshot_cached(root, None, query.refresh)
@@ -2813,7 +2816,7 @@ pub(crate) async fn get_thread_pull_request(
     Ok(Json(snapshot))
 }
 
-fn writable_pr_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+async fn writable_pr_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
     let (write, thread) = writable_thread(state, id)?;
     if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
         return Err(ApiError::new(
@@ -2823,7 +2826,7 @@ fn writable_pr_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, 
             false,
         ));
     }
-    Ok((write, resolve_thread_workspace_root(state, id)?))
+    Ok((write, resolve_thread_workspace_root(state, id).await?))
 }
 
 async fn resolve_pr_target_for_http(
@@ -2942,7 +2945,7 @@ pub(crate) async fn post_thread_pr_watch(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: PullRequestWatchBody = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let (_write, root) = writable_pr_root(&state, &tid)?;
+    let (_write, root) = writable_pr_root(&state, &tid).await?;
     let target = resolve_pr_target_for_http(
         &state,
         &tid,
@@ -3010,7 +3013,7 @@ pub(crate) async fn delete_thread_pr_watch(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: PullRequestUnwatchBody = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let (_write, root) = writable_pr_root(&state, &tid)?;
+    let (_write, root) = writable_pr_root(&state, &tid).await?;
     let target = resolve_pr_target_for_http(
         &state,
         &tid,
@@ -3070,7 +3073,7 @@ pub(crate) async fn post_thread_pr_respond(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_pr_root(&state, &tid)?;
+    let (write, root) = writable_pr_root(&state, &tid).await?;
     let has_body = parsed.body.as_deref().is_some_and(|s| !s.trim().is_empty());
     let has_thread = parsed
         .review_thread_id
@@ -3156,7 +3159,7 @@ pub(crate) async fn post_thread_pr_review(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_pr_root(&state, &tid)?;
+    let (write, root) = writable_pr_root(&state, &tid).await?;
     let verdict = forge::PullRequestReviewVerdict::parse(&parsed.verdict)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     if verdict == forge::PullRequestReviewVerdict::Approve
@@ -3261,7 +3264,7 @@ pub(crate) async fn post_thread_pr_merge(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_pr_root(&state, &tid)?;
+    let (write, root) = writable_pr_root(&state, &tid).await?;
     let method = match parsed.method.as_deref() {
         Some(raw) => forge::PullRequestMergeMethod::parse(raw)
             .map_err(|err| ApiError::bad_request(err.to_string()))?,
@@ -3360,17 +3363,6 @@ pub(crate) async fn post_review_fast_forward(
             .ok_or_else(|| ApiError::not_found("Project not found."))?
     };
     let binding = thread.workspace.ok_or_else(|| ApiError::bad_request("Missing review checkout."))?;
-    {
-        use cgear_contracts::WorkspaceBackend as _;
-        state
-            .workspace_router
-            .validate_managed_workspace(
-                std::path::Path::new(&project.workspace_root),
-                &tid,
-                &binding,
-            )
-            .map_err(map_workspace_backend_err)?;
-    }
     if binding.backend != cgear_contracts::WorkspaceBackendKind::GitWorktree {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -3381,6 +3373,12 @@ pub(crate) async fn post_review_fast_forward(
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        cgear_contracts::WorkspaceBackend::validate_managed_workspace(
+            state.workspace_router.as_ref(),
+            std::path::Path::new(&project.workspace_root),
+            &tid,
+            &binding,
+        )?;
         cgear_workspace::worktree::fast_forward_review(
             &state.worktrees_root,
             std::path::Path::new(&project.workspace_root),
@@ -3409,7 +3407,7 @@ pub(crate) async fn post_thread_pull_request(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid).await?;
     let root_for_call = root.clone();
     let pr = write.spawn(move || forge::create_pull_request(root_for_call, &req))
         .await
@@ -3462,7 +3460,7 @@ pub(crate) async fn get_thread_pr_ci_logs(
 ) -> ApiResult<CiLogsResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid).await?;
     let max_bytes = query
         .max_bytes
         .unwrap_or(forge::DEFAULT_MAX_CI_LOG_BYTES);
@@ -3512,7 +3510,7 @@ pub(crate) async fn post_thread_pr_ci_rerun(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CiRerunBody = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid).await?;
     let root_for_call = root.clone();
     let failed_only = parsed.failed_only.unwrap_or(true);
     let res = write.spawn(move || {
@@ -3548,7 +3546,7 @@ pub(crate) async fn get_thread_pr_activity(
     Query(query): Query<ActivityQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     pull_request_activity_for_root(root, query).await
 }
 
@@ -3611,7 +3609,7 @@ pub(crate) async fn get_thread_pr_diff(
     Query(query): Query<PullRequestDiffQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     pull_request_diff_for_root(root, query).await
 }
 
@@ -3667,7 +3665,7 @@ pub(crate) async fn get_thread_pr_discussions(
     Query(query): Query<DiscussionQuery>,
 ) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id)).await?;
     pull_request_discussions_for_root(root, query).await
 }
 
@@ -3846,7 +3844,7 @@ fn map_issue_err(err: anyhow::Error) -> ApiError {
     ApiError::new(status, "issue_error", msg, false)
 }
 
-fn writable_issue_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+async fn writable_issue_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
     let (write, thread) = writable_thread(state, id)?;
     if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
         return Err(ApiError::new(
@@ -3856,7 +3854,7 @@ fn writable_issue_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrit
             false,
         ));
     }
-    Ok((write, resolve_thread_workspace_root(state, id)?))
+    Ok((write, resolve_thread_workspace_root(state, id).await?))
 }
 
 pub(crate) async fn get_thread_issues(
@@ -3888,7 +3886,7 @@ pub(crate) async fn post_thread_issue(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let req: cgear_contracts::LinkIssueRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let (_write, root) = writable_issue_root(&state, &tid).await?;
     let target = cgear_workspace::forge_issues::resolve_issue_target(
         Some(std::path::Path::new(&root)),
         req.url.as_deref(),
@@ -3948,7 +3946,7 @@ pub(crate) async fn delete_thread_issue(
     let reference = query.reference.or(body_parsed.reference);
 
     let tid = ThreadId::new(thread_id);
-    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let (_write, root) = writable_issue_root(&state, &tid).await?;
     let target = if let (Some(h), Some(r), Some(n)) = (
         host.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         repository.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -3992,7 +3990,7 @@ pub(crate) async fn get_thread_issue_detail(
     }
     let tid = ThreadId::new(thread_id);
     ensure_thread_exists(&state, &tid)?;
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid).await?;
     let linked = if query.host.is_none() && query.repository.is_none() {
         state.orchestrator.db().lock().ok().and_then(|db| {
             ProjectionStore::list_thread_issues(db.connection(), &tid)
@@ -4084,7 +4082,7 @@ pub(crate) async fn post_thread_issue_comment(
     let req: cgear_contracts::IssueCommentCreateRequest =
         serde_json::from_slice(&body).map_err(|err| ApiError::bad_request(err.to_string()))?;
     let tid = ThreadId::new(thread_id);
-    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let (_write, root) = writable_issue_root(&state, &tid).await?;
     let target = cgear_workspace::forge_issues::resolve_issue_target(
         Some(std::path::Path::new(&root)),
         None,

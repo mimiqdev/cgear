@@ -63,7 +63,7 @@ pub(crate) async fn post_handoff_preview(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid).await?;
     let (link, peer_token) = {
         let db = state
             .orchestrator
