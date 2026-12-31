@@ -244,7 +244,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               highlighted={props.highlightedTargetId === "path-pi"}
               onTargetRef={props.onTargetRef}
               title="Pi binary path"
-              description="Leave blank to auto-detect."
+              description="Leave blank to auto-detect (including mise shims). Refresh models to validate."
               control={
                 <SettingsShortInput
                   onInputRef={(el) => props.onControlRef("path-pi", el)}

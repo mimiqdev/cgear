@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use cgear_contracts::provider::ProviderStatus;
 use tokio::process::Command;
+
+use crate::binary::{has_path_separator, resolve_pi_binary_async};
 
 pub const DEFAULT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -19,7 +22,20 @@ pub async fn probe_status_with_timeout(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> ProviderStatus {
-    let mut cmd = Command::new(binary_path);
+    let resolved_path = if has_path_separator(binary_path) {
+        PathBuf::from(binary_path)
+    } else {
+        match resolve_pi_binary_async(binary_path, env).await {
+            Ok(resolved) => resolved.path,
+            Err(err) => {
+                return ProviderStatus::Unavailable {
+                    reason: err.to_string(),
+                };
+            }
+        }
+    };
+
+    let mut cmd = Command::new(&resolved_path);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -33,18 +49,29 @@ pub async fn probe_status_with_timeout(
         Ok(Ok(output)) => output,
         Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
             return ProviderStatus::Unavailable {
-                reason: format!("Pi CLI (`{binary_path}`) is not installed or not on PATH."),
+                reason: if has_path_separator(binary_path) {
+                    format!("could not locate Pi ('{binary_path}'): {err}. Checked: {binary_path}")
+                } else {
+                    format!(
+                        "could not locate Pi ('{binary_path}'): {err}. Resolved path: {}",
+                        resolved_path.display()
+                    )
+                },
             };
         }
         Ok(Err(err)) => {
             return ProviderStatus::Error {
-                message: format!("Failed to execute Pi CLI (`{binary_path}`): {err}"),
+                message: format!(
+                    "Failed to execute Pi CLI (`{}`): {err}",
+                    resolved_path.display()
+                ),
             };
         }
         Err(_) => {
             return ProviderStatus::Error {
                 message: format!(
-                    "Pi CLI (`{binary_path}`) timed out after {}ms while running `--version`.",
+                    "Pi CLI (`{}`) timed out after {}ms while running `--version`.",
+                    resolved_path.display(),
                     timeout.as_millis()
                 ),
             };
@@ -54,7 +81,8 @@ pub async fn probe_status_with_timeout(
     if !output.status.success() {
         return ProviderStatus::Error {
             message: format!(
-                "Pi CLI (`{binary_path} --version`) exited with status {}.",
+                "Pi CLI (`{} --version`) exited with status {}.",
+                resolved_path.display(),
                 output.status
             ),
         };

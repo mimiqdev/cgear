@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,6 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::debug;
+
+use crate::binary::{has_path_separator, resolve_pi_binary_async};
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Caps a single LF-delimited JSONL frame so malformed stdout cannot exhaust memory.
@@ -238,7 +241,16 @@ impl PiRpcConnection {
     pub async fn spawn(
         options: PiRpcSpawnOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), PiRpcError> {
-        let mut cmd = Command::new(&options.command);
+        let spawn_command = if has_path_separator(&options.command) {
+            PathBuf::from(&options.command)
+        } else {
+            resolve_pi_binary_async(&options.command, &options.env)
+                .await
+                .map(|resolved| resolved.path)
+                .map_err(|err| PiRpcError::Spawn(err.to_string()))?
+        };
+
+        let mut cmd = Command::new(&spawn_command);
         cmd.args(&options.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -262,9 +274,16 @@ impl PiRpcConnection {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| PiRpcError::Spawn(format!("failed to spawn '{}': {err}", options.command)))?;
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == ErrorKind::NotFound && has_path_separator(&options.command) {
+                PiRpcError::Spawn(format!(
+                    "could not locate Pi ('{}'): {err}. Checked: {}",
+                    options.command, options.command
+                ))
+            } else {
+                PiRpcError::Spawn(format!("failed to spawn '{}': {err}", spawn_command.display()))
+            }
+        })?;
 
         let pid = child.id();
         let stdin = child

@@ -906,7 +906,16 @@ fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
 
     for (name, configured, default_bin) in candidates {
         let bin = configured.unwrap_or(default_bin);
-        let resolved = resolve_executable(bin);
+        let resolved = if name == "pi" {
+            cgear_provider_pi::resolve_pi_binary_from_path_and_shims(
+                bin,
+                &std::collections::BTreeMap::new(),
+            )
+            .ok()
+            .map(|r| r.path)
+        } else {
+            resolve_executable(bin)
+        };
         if let Some(ref path) = resolved {
             found_count += 1;
             providers.push(serde_json::json!({
