@@ -23,7 +23,7 @@ import {
   resummarizeAction,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
-import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, SOFT_WARNING_BADGE_CLASS, UiButton } from "./primitives";
 
 export interface NeedsYouPageProps {
   registry: ClientRegistry;
@@ -306,6 +306,37 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     <Text class="text-xs text-muted-foreground">
                       {entry().item.summary ?? ""}
                     </Text>
+                  </If>
+
+                  <If
+                    when={
+                      entry().item.requestKind === "topic_handoff_approval" &&
+                      entry().item.topicHandoff !== undefined
+                    }
+                  >
+                    <View
+                      testID={`needs-you-handoff-details-${entry().item.requestId}`}
+                      class="flex-col gap-1 border-t border-border/50 pt-1.5"
+                    >
+                      <View class="flex-row flex-wrap items-center gap-1.5">
+                        <Badge
+                          variant="secondary"
+                          label={`From: ${entry().item.topicHandoff!.senderAgent}`}
+                        />
+                        <If when={entry().item.topicHandoff!.targetPaused === true}>
+                          <Badge
+                            variant="outline"
+                            class={SOFT_WARNING_BADGE_CLASS}
+                            label="Target paused — queues until resumed"
+                          />
+                        </If>
+                      </View>
+                      <If when={entry().item.topicHandoff!.expectedOutputPreview.trim() !== ""}>
+                        <Text class="text-[11px] text-muted-foreground">
+                          {`Expected output: ${entry().item.topicHandoff!.expectedOutputPreview}`}
+                        </Text>
+                      </If>
+                    </View>
                   </If>
 
                   <View class="flex-row items-center justify-between gap-2">

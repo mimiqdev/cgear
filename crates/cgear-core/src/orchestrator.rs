@@ -139,7 +139,7 @@ struct ThreadLifecycleCleanup {
 
 type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
-type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
+pub(crate) type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 
 struct PendingSecretAnswer {
     value: zeroize::Zeroizing<String>,
@@ -1287,10 +1287,13 @@ impl Orchestrator {
             handoff.grant_id = Some(grant.id);
             handoff.status = cgear_contracts::TopicHandoffStatus::Dispatched;
             topic_handoffs::insert_handoff(tx, &handoff)?;
+            let session_active = self.session_active_check();
             topic_handoffs::dispatch_handoff_to_target_tx(
                 tx,
                 &mut handoff,
                 &target_topic,
+                self.config.host_max_runtime_mode,
+                session_active.as_deref(),
                 &now,
                 &mut events,
                 &mut effects,
@@ -1434,10 +1437,13 @@ impl Orchestrator {
                     )?;
                     topic_handoffs::consume_grant_if_once(tx, &grant, &now)?;
                     handoff.grant_id = Some(grant.id);
+                    let session_active = self.session_active_check();
                     topic_handoffs::dispatch_handoff_to_target_tx(
                         tx,
                         &mut handoff,
                         &target_topic,
+                        self.config.host_max_runtime_mode,
+                        session_active.as_deref(),
                         &now,
                         &mut events,
                         &mut effects,
@@ -13642,6 +13648,8 @@ fn build_command(
                 tx,
                 cmd,
                 fencing_origin,
+                max_mode,
+                session_active_check,
                 now.clone(),
             )?;
             if let (Some((_tid, lead_thread_id)), CommandDecision::Commit(commit)) =
@@ -14268,6 +14276,58 @@ fn renarrow_grant_ceiling_in_tx(
         ceiling = narrow_runtime_mode(ceiling, thread_mode);
     }
     Ok(ceiling)
+}
+
+/// Mints a bounded `DelegationGrant` for a target Topic Lead executing an incoming
+/// cross-Topic handoff run. Never escalates past host, session, peer, source Topic,
+/// or target Topic ceilings; fails closed (`Ok(None)`) if the source grant's session
+/// is revoked or if an ungranted agent run attempts to hand off.
+pub(crate) fn mint_handoff_delegation_grant_tx(
+    tx: &Transaction<'_>,
+    handoff: &cgear_contracts::TopicHandoffRecord,
+    target_topic: &cgear_contracts::TopicShell,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
+) -> Result<Option<cgear_contracts::DelegationGrant>> {
+    let Some(source_run) = ProjectionStore::get_run(tx, &handoff.source_run_id)? else {
+        return Ok(None);
+    };
+    let source_topic_ceiling = ProjectionStore::get_topic_shell(tx, &handoff.source_topic_id)?
+        .map(|t| t.worker_runtime_ceiling);
+    if let Some(ref source_grant) = source_run.delegation_grant {
+        if let Some(ref sid) = source_grant.granted_by_session_id
+            && is_session_revoked_in_tx(tx, session_active_check, sid)?
+        {
+            return Ok(None);
+        }
+        let ceiling = renarrow_grant_ceiling_in_tx(
+            tx,
+            source_grant,
+            max_mode,
+            target_topic.worker_runtime_ceiling,
+            source_topic_ceiling,
+        )?;
+        return Ok(Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: source_grant.granted_by_session_id.clone(),
+            peer_ceiling: source_grant.peer_ceiling,
+            topic_revision: Some(target_topic.revision),
+        }));
+    }
+    // Only mint a baseline grant when the source run is a direct human run.
+    if source_run.created_by != Actor::User {
+        return Ok(None);
+    }
+    let mut ceiling = narrow_runtime_mode(max_mode, target_topic.worker_runtime_ceiling);
+    if let Some(src_ceiling) = source_topic_ceiling {
+        ceiling = narrow_runtime_mode(ceiling, src_ceiling);
+    }
+    Ok(Some(cgear_contracts::DelegationGrant {
+        runtime_ceiling: ceiling,
+        granted_by_session_id: None,
+        peer_ceiling: None,
+        topic_revision: Some(target_topic.revision),
+    }))
 }
 
 fn session_max_runtime_mode_in_tx(

@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, AttentionRequestKind, CreationSource, DelegatedNotification,
     IsoDateTime, OrchestrationEvent, OutboxEffect, PendingAttentionItem, RunId, RunRecord,
-    RunStatus, SystemNoteLevel, ThreadId, ThreadStatus, TopicHandoffApprovalSummary,
+    RunStatus, RuntimeMode, SystemNoteLevel, ThreadId, ThreadStatus, TopicHandoffApprovalSummary,
     TopicHandoffDeliverable, TopicHandoffGrant, TopicHandoffGrantId, TopicHandoffGrantScope,
     TopicHandoffId, TopicHandoffRecord, TopicHandoffStatus, TopicId, TopicShell, TopicStatus,
     TurnItem, TurnItemId,
@@ -163,9 +163,9 @@ pub fn is_topic_handoff_reply_run(
     ))
 }
 
-/// Whether `run_id` is exempt from generic auto-turn promotion budget charges because the
-/// source Topic's budget was already charged once at handoff submission time.
-pub fn is_budget_exempt_topic_handoff_run(
+/// Whether `run_id` is either an incoming cross-Topic handoff run or an automatic handoff
+/// reply wake run (excluded from generic restart auto-resume and rate-limit auto-retry).
+pub fn is_topic_handoff_or_reply_run(
     conn: &Connection,
     thread_id: &ThreadId,
     run_id: &RunId,
@@ -177,6 +177,16 @@ pub fn is_budget_exempt_topic_handoff_run(
                 | DelegatedNotification::TopicHandoffReply { .. }
         )
     ))
+}
+
+/// Whether `run_id` is exempt from generic auto-turn promotion budget charges because the
+/// source Topic's budget was already charged once at handoff submission time.
+pub fn is_budget_exempt_topic_handoff_run(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+) -> Result<bool> {
+    is_topic_handoff_or_reply_run(conn, thread_id, run_id)
 }
 
 /// Returns the incoming `TopicHandoffRecord` if `run_id` is executing one.
@@ -734,6 +744,8 @@ pub(crate) fn dispatch_handoff_to_target_tx(
     tx: &Transaction<'_>,
     handoff: &mut TopicHandoffRecord,
     target_topic: &TopicShell,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&crate::orchestrator::SessionActiveCheck>,
     now: &IsoDateTime,
     events: &mut Vec<PendingEvent>,
     effects: &mut Vec<PendingEffect>,
@@ -814,6 +826,13 @@ pub(crate) fn dispatch_handoff_to_target_tx(
     let start_now = target_lead.active_run_id.is_none()
         && !target_lead.queue_held
         && !has_running_run;
+    let delegation_grant = crate::orchestrator::mint_handoff_delegation_grant_tx(
+        tx,
+        handoff,
+        target_topic,
+        max_mode,
+        session_active_check,
+    )?;
     let run = RunRecord {
         id: run_id.clone(),
         thread_id: target_lead.id.clone(),
@@ -842,7 +861,7 @@ pub(crate) fn dispatch_handoff_to_target_tx(
         fresh_context: false,
         output_schema: None,
         structured_output: None,
-        delegation_grant: None,
+        delegation_grant,
     };
     let item = TurnItem::UserMessage {
         id: TurnItemId::generate(),
@@ -926,13 +945,24 @@ pub(crate) fn dispatch_handoff_to_target_tx(
 pub(crate) fn enqueue_queued_handoffs_for_target_tx(
     tx: &Transaction<'_>,
     target_topic: &TopicShell,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&crate::orchestrator::SessionActiveCheck>,
     now: &IsoDateTime,
     events: &mut Vec<PendingEvent>,
     effects: &mut Vec<PendingEffect>,
 ) -> Result<()> {
     let mut queued = list_queued_handoffs_for_target(tx, &target_topic.id)?;
     for handoff in &mut queued {
-        dispatch_handoff_to_target_tx(tx, handoff, target_topic, now, events, effects)?;
+        dispatch_handoff_to_target_tx(
+            tx,
+            handoff,
+            target_topic,
+            max_mode,
+            session_active_check,
+            now,
+            events,
+            effects,
+        )?;
     }
     Ok(())
 }

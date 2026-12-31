@@ -2576,7 +2576,12 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             }
             if let Some(ref run_id) = state.interrupted_run_id
                 && (crate::result_reports::is_result_recovery_run(conn, &state.thread_id, run_id)?
-                    || crate::topic_asks::is_topic_ask_run(conn, &state.thread_id, run_id)?)
+                    || crate::topic_asks::is_topic_ask_run(conn, &state.thread_id, run_id)?
+                    || crate::topic_handoffs::is_topic_handoff_or_reply_run(
+                        conn,
+                        &state.thread_id,
+                        run_id,
+                    )?)
             {
                 continue;
             }
@@ -4574,6 +4579,7 @@ pub(crate) fn is_usage_limit_retry_eligible(
         || thread.provider_instance_id != failed_run.provider_instance_id
         || crate::result_reports::is_result_recovery_run(conn, thread_id, failed_run_id)?
         || crate::topic_asks::is_topic_ask_run(conn, thread_id, failed_run_id)?
+        || crate::topic_handoffs::is_topic_handoff_or_reply_run(conn, thread_id, failed_run_id)?
     {
         return Ok(false);
     }
@@ -4904,5 +4910,154 @@ mod tests {
         assert_eq!(last_rev, Some(4));
         assert_eq!(last_injected_gen, 2);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn topic_handoff_and_reply_runs_are_ineligible_for_usage_limit_retry() {
+        let mut db = crate::Database::open_in_memory().unwrap();
+        let now = IsoDateTime::now();
+        let model = cgear_contracts::ModelSelection {
+            instance_id: cgear_contracts::ProviderInstanceId::new("pi"),
+            model: "test-model".to_owned(),
+            options: Vec::new(),
+        };
+        db.transaction(|tx| {
+            let make_case = |tx: &rusqlite::Transaction<'_>,
+                             notification: cgear_contracts::DelegatedNotification|
+             -> Result<(ThreadId, RunId)> {
+                let tid = ThreadId::generate();
+                let rid = RunId::generate();
+                let thread = cgear_contracts::ThreadShell {
+                    id: tid.clone(),
+                    project_id: None,
+                    title: "Handoff Thread".to_owned(),
+                    created_by: Actor::Agent,
+                    creation_source: CreationSource::Server,
+                    provider_instance_id: model.instance_id.clone(),
+                    model_selection: model.clone(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: cgear_contracts::InteractionMode::Default,
+                    lineage: cgear_contracts::ThreadLineage::root(tid.clone()),
+                    forked_from_thread_id: None,
+                    forked_from_run_id: None,
+                    status: ThreadStatus::Error,
+                    active_activity: None,
+                    active_run_id: None,
+                    latest_run_id: Some(rid.clone()),
+                    active_provider_thread_id: None,
+                    pending_request_count: 0,
+                    item_count: 1,
+                    last_error: Some("429 rate limit exceeded".to_owned()),
+                    latest_message_preview: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    archived_at: None,
+                    pinned_at: None,
+                    settled_override: None,
+                    settled_at: None,
+                    unsettled_at: None,
+                    snoozed_until: None,
+                    last_visited_at: None,
+                    last_activity_at: Some(now.clone()),
+                    unread_override: false,
+                    tags: Vec::new(),
+                    group: None,
+                    workspace: None,
+                    link_origin: None,
+                    handoff: None,
+                    goal: None,
+                    side_chat: false,
+                    queue_held: false,
+                    limit_recovery: None,
+                    issues: Vec::new(),
+                    pull_requests: Vec::new(),
+                    session_epoch: 1,
+                    attached_topic_id: None,
+                    context_policy: cgear_contracts::ThreadContextPolicy::default(),
+                };
+                ProjectionStore::upsert_thread(tx, &thread)?;
+                let run = cgear_contracts::RunRecord {
+                    id: rid.clone(),
+                    thread_id: tid.clone(),
+                    ordinal: 1,
+                    status: RunStatus::Failed,
+                    provider_instance_id: model.instance_id.clone(),
+                    model_selection: model.clone(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: cgear_contracts::InteractionMode::Default,
+                    created_by: Actor::Agent,
+                    creation_source: CreationSource::Server,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: Some(now.clone()),
+                    completed_at: Some(now.clone()),
+                    error: Some("429 rate limit exceeded".to_owned()),
+                    attachments: Vec::new(),
+                    usage: None,
+                    queue_order: None,
+                    follows_thread_selection: true,
+                    fresh_context: false,
+                    output_schema: None,
+                    structured_output: None,
+                    delegation_grant: None,
+                };
+                ProjectionStore::upsert_run(tx, &run)?;
+                let item = TurnItem::UserMessage {
+                    id: TurnItemId::generate(),
+                    thread_id: tid.clone(),
+                    run_id: Some(rid.clone()),
+                    created_by: Actor::Agent,
+                    creation_source: CreationSource::Server,
+                    sender_thread_id: None,
+                    notification: Some(notification),
+                    text: "handoff".to_owned(),
+                    attachments: Vec::new(),
+                    created_at: now.clone(),
+                };
+                ProjectionStore::upsert_turn_item(tx, &item)?;
+                Ok((tid, rid))
+            };
+
+            let hid = cgear_contracts::TopicHandoffId::new("tqh_limit_test");
+            let (in_tid, in_rid) = make_case(
+                tx,
+                cgear_contracts::DelegatedNotification::TopicHandoffIncoming {
+                    handoff_id: hid.clone(),
+                    source_topic_id: cgear_contracts::TopicId::new("topic_a"),
+                    source_topic_title: "A".to_owned(),
+                    target_topic_id: cgear_contracts::TopicId::new("topic_b"),
+                    target_topic_title: "B".to_owned(),
+                    sender_agent: "Lead".to_owned(),
+                    task_brief: "Do work".to_owned(),
+                    expected_output: "Result".to_owned(),
+                    hop_depth: 1,
+                    root_handoff_id: hid.clone(),
+                    created_at: now.clone(),
+                },
+            )?;
+            let (rep_tid, rep_rid) = make_case(
+                tx,
+                cgear_contracts::DelegatedNotification::TopicHandoffReply {
+                    handoff_id: hid,
+                    source_topic_id: cgear_contracts::TopicId::new("topic_a"),
+                    source_topic_title: "A".to_owned(),
+                    target_topic_id: cgear_contracts::TopicId::new("topic_b"),
+                    target_topic_title: "B".to_owned(),
+                    reply_summary: "Done".to_owned(),
+                    deliverables: Vec::new(),
+                    truncated: false,
+                    total_bytes: Some(4),
+                    reply_item_id: None,
+                    replied_at: now.clone(),
+                    acceptance_required: true,
+                },
+            )?;
+
+            assert!(!is_usage_limit_retry_eligible(tx, &in_tid, &in_rid)?);
+            assert!(!is_usage_limit_retry_eligible(tx, &rep_tid, &rep_rid)?);
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
     }
 }
