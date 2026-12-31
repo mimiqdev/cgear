@@ -18,6 +18,8 @@ import {
 import type {
   ProjectId,
   ThreadId,
+  TopicMemoryCandidate,
+  TopicMemoryCandidateId,
   TopicMemoryEntry,
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
@@ -28,6 +30,8 @@ import type {
 import { UiIcon, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
+import { TopicMemoryCandidatesPanel } from "./TopicMemoryCandidatesPanel";
+import type { TopicMemoryCandidateDraft } from "./topicMemoryCandidateLogic";
 import {
   filterTopicMemories,
   formatShortDate,
@@ -105,6 +109,15 @@ export interface TopicOverviewMemoryTabProps {
   onSupersedeOrRestore: (entry: TopicMemoryEntry) => void;
   onOpenWorkerThread?: (threadId: ThreadId) => void;
   onOpenLeadMessage?: (itemId: TurnItemId) => void;
+
+  // Pending candidates (Issue #181)
+  pendingCandidates?: Accessor<readonly TopicMemoryCandidate[]>;
+  threadTitleById?: Accessor<ReadonlyMap<ThreadId, string>>;
+  candidateBusyId?: Accessor<TopicMemoryCandidateId | null>;
+  candidateErrors?: Accessor<Record<string, string>>;
+  onConfirmCandidate?: (candidate: TopicMemoryCandidate, draft: TopicMemoryCandidateDraft) => void;
+  onDiscardCandidate?: (candidate: TopicMemoryCandidate) => void;
+  onDismissCandidateError?: (candidateId: TopicMemoryCandidateId) => void;
 }
 
 export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
@@ -647,6 +660,21 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
       testID="topic-memory-section"
       class="flex-1 min-h-0 flex flex-col bg-background"
     >
+      <If when={props.pendingCandidates !== undefined && props.onConfirmCandidate !== undefined && props.onDiscardCandidate !== undefined}>
+        <TopicMemoryCandidatesPanel
+          candidates={props.pendingCandidates!}
+          leadThreadId={props.leadThreadId}
+          threadTitleById={props.threadTitleById ?? (() => new Map())}
+          memoryScopeItems={props.memoryScopeItems}
+          busyCandidateId={props.candidateBusyId ?? (() => null)}
+          errorByCandidateId={props.candidateErrors ?? (() => ({}))}
+          onConfirm={props.onConfirmCandidate!}
+          onDiscard={props.onDiscardCandidate!}
+          onDismissError={props.onDismissCandidateError ?? (() => {})}
+          onOpenWorkerThread={props.onOpenWorkerThread}
+          onOpenLeadMessage={props.onOpenLeadMessage}
+        />
+      </If>
       <If
         when={props.wideLayout()}
         else={

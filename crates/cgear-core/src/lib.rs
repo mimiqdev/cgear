@@ -24,6 +24,7 @@ mod thread_title;
 pub mod topic_asks;
 pub mod topic_commands;
 pub mod topic_export;
+pub mod topic_memory_candidates;
 pub mod topic_prompt;
 pub mod wake_budget;
 pub mod workspace_hooks;

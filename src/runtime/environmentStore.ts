@@ -497,6 +497,29 @@ export class EnvironmentStore {
         return;
       }
 
+      case "topicMemoryCandidateUpdated": {
+        batch(() => {
+          const cached = this.topicDetails.get(msg.candidate.topicId);
+          if (cached !== undefined) {
+            const current = cached.memoryCandidates ?? [];
+            const next =
+              msg.candidate.status === "pending"
+                ? [
+                    msg.candidate,
+                    ...current.filter((c) => c.candidateId !== msg.candidate.candidateId),
+                  ]
+                : current.filter((c) => c.candidateId !== msg.candidate.candidateId);
+            this.topicDetails.set(msg.candidate.topicId, {
+              ...cached,
+              memoryCandidates: next,
+            });
+            this.topicDetailsRevision.update((rev) => rev + 1);
+          }
+          this.shellSeq.set(msg.seq);
+        });
+        return;
+      }
+
       case "projectRemoved": {
         const removedThreadIds: ThreadId[] = [];
         batch(() => {

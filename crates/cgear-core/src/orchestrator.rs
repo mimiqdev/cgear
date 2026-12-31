@@ -6873,6 +6873,9 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::TopicMemoryUpsert { topic_id, .. }
             | OrchestrationCommand::TopicMemorySupersede { topic_id, .. }
             | OrchestrationCommand::TopicMemoryRestore { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryCandidatePropose { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryCandidateConfirm { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryCandidateDiscard { topic_id, .. }
             | OrchestrationCommand::TopicAttachThread { topic_id, .. }
             | OrchestrationCommand::TopicDetachThread { topic_id, .. }
             | OrchestrationCommand::TopicLeadRolloverSession { topic_id, .. }
@@ -13079,6 +13082,9 @@ fn build_command(
         | OrchestrationCommand::TopicMemoryUpsert { .. }
         | OrchestrationCommand::TopicMemorySupersede { .. }
         | OrchestrationCommand::TopicMemoryRestore { .. }
+        | OrchestrationCommand::TopicMemoryCandidatePropose { .. }
+        | OrchestrationCommand::TopicMemoryCandidateConfirm { .. }
+        | OrchestrationCommand::TopicMemoryCandidateDiscard { .. }
         | OrchestrationCommand::TopicAttachThread { .. }
         | OrchestrationCommand::TopicDetachThread { .. }
         | OrchestrationCommand::TopicLeadRolloverSession { .. }) => {

@@ -394,4 +394,39 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       app.dispose();
     }
   });
+
+  test("bounds TopicMemoryCandidatesPanel and diff preview so existing Memory panes stay visible", async () => {
+    const app = await open("./topicOverviewPage.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 920,
+    });
+    try {
+      await app.waitFor("id:topic-overview-header");
+      await app.press("id:fixture-toggle-long-candidates");
+      await app.press("id:topic-tab-memory");
+      await app.waitFor("id:topic-memory-candidates-panel");
+      await app.waitFor("id:topic-memory-candidates-scroll");
+      await app.waitFor("id:topic-memory-candidate-diff-scroll-tmemc-long");
+      await app.waitFor("id:topic-memory-master-pane");
+      await app.waitFor("id:topic-memory-detail-pane");
+
+      const pageBox = app.layout("id:topic-overview-page");
+      const scrollBox = app.layout("id:topic-memory-candidates-scroll");
+      const diffScrollBox = app.layout("id:topic-memory-candidate-diff-scroll-tmemc-long");
+      const masterBox = app.layout("id:topic-memory-master-pane");
+      const detailBox = app.layout("id:topic-memory-detail-pane");
+
+      expect(pageBox && scrollBox && diffScrollBox && masterBox && detailBox).toBeTruthy();
+      if (pageBox && scrollBox && diffScrollBox && masterBox && detailBox) {
+        expect(scrollBox.height).toBeLessThanOrEqual(321);
+        expect(diffScrollBox.height).toBeLessThanOrEqual(161);
+        expect(masterBox.height).toBeGreaterThan(200);
+        expect(detailBox.height).toBeGreaterThan(200);
+        expect(masterBox.y).toBeLessThan(pageBox.y + pageBox.height);
+      }
+    } finally {
+      app.dispose();
+    }
+  });
 });

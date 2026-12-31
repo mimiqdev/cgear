@@ -15,6 +15,8 @@ import type {
   TopicDetail,
   TopicId,
   TopicLeadMode,
+  TopicMemoryCandidate,
+  TopicMemoryCandidateId,
   TopicMemoryEntry,
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
@@ -43,6 +45,11 @@ import {
 } from "./TopicOverviewMemorySection";
 import { TopicOverviewScopeSection } from "./TopicOverviewScopeSection";
 import { TopicOverviewSummaryTab } from "./TopicOverviewSummaryTab";
+import {
+  buildCandidateConfirmPayload,
+  isCandidateConflictError,
+  type TopicMemoryCandidateDraft,
+} from "./topicMemoryCandidateLogic";
 import { TopicOverviewUsageSection } from "./TopicOverviewUsageSection";
 import { TopicOverviewWorkersSection } from "./TopicOverviewWorkersSection";
 import {
@@ -105,6 +112,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const historyRecords = signal<TopicMemoryHistoryRecord[]>([]);
   const historyLoading = signal(false);
   const historyError = signal<string | null>(null);
+
+  const candidateBusyId = signal<TopicMemoryCandidateId | null>(null);
+  const candidateErrors = signal<Record<string, string>>({});
 
   const linkProjectId = signal("");
   const projectNoteDrafts = signal<Record<string, string>>({});
@@ -256,6 +266,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
 
   const activeMemories = computed(() =>
     allSortedMemories().filter((e) => e.status === "active"),
+  );
+
+  const pendingCandidates = computed<readonly TopicMemoryCandidate[]>(
+    () =>
+      store()?.getTopicDetail(liveTopic().id)?.memoryCandidates ??
+      detail()?.memoryCandidates ??
+      [],
+  );
+
+  const threadTitleById = computed<ReadonlyMap<ThreadId, string>>(
+    () => new Map((store()?.threads() ?? []).map((t) => [t.id, t.title] as const)),
   );
 
   const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
@@ -459,6 +480,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       historyRecords.set([]);
       historyLoading.set(false);
       historyError.set(null);
+      candidateBusyId.set(null);
+      candidateErrors.set({});
       linkProjectId.set("");
       projectNoteDrafts.set({});
       scopeError.set(null);
@@ -789,6 +812,59 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const confirmMemoryCandidate = async (
+    candidate: TopicMemoryCandidate,
+    draft: TopicMemoryCandidateDraft,
+  ) => {
+    const cid = candidate.candidateId;
+    candidateBusyId.set(cid);
+    candidateErrors.update((prev) => {
+      const next = { ...prev };
+      delete next[cid];
+      return next;
+    });
+    try {
+      const payload = buildCandidateConfirmPayload(candidate, draft);
+      await dispatchChecked(props.registry, props.environmentId, payload);
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success(`Saved "${payload.slug}" to Topic Memory`);
+    } catch (err) {
+      const msg = describeError(err);
+      candidateErrors.update((prev) => ({ ...prev, [cid]: msg }));
+      if (isCandidateConflictError(msg)) {
+        lastFetchedKey = "";
+        void refreshDetail();
+      }
+    } finally {
+      candidateBusyId.set(null);
+    }
+  };
+
+  const discardMemoryCandidate = async (candidate: TopicMemoryCandidate) => {
+    const cid = candidate.candidateId;
+    candidateBusyId.set(cid);
+    candidateErrors.update((prev) => {
+      const next = { ...prev };
+      delete next[cid];
+      return next;
+    });
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicMemoryCandidateDiscard",
+        topicId: liveTopic().id,
+        candidateId: cid,
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success("Memory candidate discarded");
+    } catch (err) {
+      candidateErrors.update((prev) => ({ ...prev, [cid]: describeError(err) }));
+    } finally {
+      candidateBusyId.set(null);
+    }
+  };
+
   const updateTopicSetting = async (patch: {
     leadMode?: TopicLeadMode;
     strictEnforcement?: boolean;
@@ -1102,12 +1178,21 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     buildTopicWorkerWaveGroups(workerDag(), containerWidth()),
   );
 
-  const tabs = computed<{ key: TopicOverviewTab; label: string }[]>(() => [
-    { key: "overview", label: "Overview" },
-    { key: "memory", label: `Memory (${activeMemories().length})` },
-    { key: "workers", label: `Workers & Usage (${workers().length})` },
-    { key: "settings", label: "Settings" },
-  ]);
+  const tabs = computed<{ key: TopicOverviewTab; label: string }[]>(() => {
+    const pendingCount = pendingCandidates().length;
+    return [
+      { key: "overview", label: "Overview" },
+      {
+        key: "memory",
+        label:
+          pendingCount > 0
+            ? `Memory (${activeMemories().length} · ${pendingCount} pending)`
+            : `Memory (${activeMemories().length})`,
+      },
+      { key: "workers", label: `Workers & Usage (${workers().length})` },
+      { key: "settings", label: "Settings" },
+    ];
+  });
 
   const jumpToMemoryEntry = (entryId: TopicMemoryEntryId) => {
     memorySearchQuery.set("");
@@ -1390,6 +1475,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           onSupersedeOrRestore={(entry) => void supersedeOrRestoreMemory(entry)}
           onOpenWorkerThread={props.onOpenWorkerThread}
           onOpenLeadMessage={props.onOpenLeadMessage}
+          pendingCandidates={pendingCandidates}
+          threadTitleById={threadTitleById}
+          candidateBusyId={candidateBusyId}
+          candidateErrors={candidateErrors}
+          onConfirmCandidate={(cand, draft) => void confirmMemoryCandidate(cand, draft)}
+          onDiscardCandidate={(cand) => void discardMemoryCandidate(cand)}
+          onDismissCandidateError={(cid) =>
+            candidateErrors.update((prev) => {
+              const next = { ...prev };
+              delete next[cid];
+              return next;
+            })
+          }
         />
       </If>
 

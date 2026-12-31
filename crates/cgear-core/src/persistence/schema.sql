@@ -480,6 +480,29 @@ CREATE TABLE IF NOT EXISTS topic_memory_history (
 CREATE INDEX IF NOT EXISTS idx_topic_memory_history_topic_rev
     ON topic_memory_history(topic_revision);
 
+CREATE TABLE IF NOT EXISTS topic_memory_candidates (
+    candidate_id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    source_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    source_message_id TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('decision', 'constraint', 'fact', 'open_question')),
+    content TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    source_anchors_json TEXT NOT NULL DEFAULT '[]',
+    existing_entry_id TEXT REFERENCES topic_memory_entries(id) ON DELETE SET NULL,
+    expected_revision INTEGER,
+    existing_content TEXT,
+    existing_kind TEXT CHECK (existing_kind IS NULL OR existing_kind IN ('decision', 'constraint', 'fact', 'open_question')),
+    existing_locked INTEGER NOT NULL DEFAULT 0 CHECK (existing_locked IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'discarded')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_memory_candidates_topic_status
+    ON topic_memory_candidates(topic_id, status, created_at DESC);
+
 CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
 BEFORE UPDATE OF attached_topic_id ON threads
 WHEN NEW.attached_topic_id IS NOT NULL
