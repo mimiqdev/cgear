@@ -888,13 +888,22 @@ export async function getDraft(
   return drafts[draftKey(environmentId, threadId)] ?? "";
 }
 
-/** Replaces persisted drafts from an in-memory snapshot without re-reading or re-parsing storage. */
-export async function saveDraftsSnapshot(
-  drafts: Readonly<Record<string, string>>,
+/** Merges a patch of modified draft entries into the latest persisted drafts snapshot. */
+export async function mergeDraftsSnapshot(
+  patch: Readonly<Record<string, string>>,
 ): Promise<void> {
-  const payload = JSON.stringify(drafts);
+  const entries = Object.entries(patch);
+  if (entries.length === 0) return;
   return enqueueMutation(async () => {
-    await Storage.setItem(DRAFTS_KEY, payload);
+    const drafts = await readDrafts();
+    for (const [key, text] of entries) {
+      if (text === "") {
+        delete drafts[key];
+      } else {
+        drafts[key] = text;
+      }
+    }
+    await writeDrafts(drafts);
   });
 }
 

@@ -1524,8 +1524,8 @@ test("debounced draft writes coalesce rapid keystrokes, avoid re-parsing storage
 
     await lastPromise;
 
-    // Coalesced into a single snapshot write with zero Storage.getItem re-reads.
-    expect(draftReads).toBe(0);
+    // Coalesced into a single merge read+write (zero reads/writes during keystrokes).
+    expect(draftReads).toBe(1);
     expect(draftWrites).toBe(1);
     expect(registry.draftRevision()).toBe(rev0 + 1);
     expect(registry.draftSyncRevision()).toBe(sync0 + 1);
@@ -1550,25 +1550,78 @@ test("debounced draft writes coalesce rapid keystrokes, avoid re-parsing storage
 
 test("pending debounced drafts flush immediately on clear, external write, thread switch, dispose, and pagehide", async () => {
   await Storage.clear();
+  const originalFetch = globalThis.fetch;
+  const descriptor: EnvironmentDescriptor = {
+    environmentId: "env-1",
+    name: "Draft Box",
+    version: "0.1.0",
+    protocolVersion: 1,
+    listenAddr: "127.0.0.1:7319",
+    requiresPairing: true,
+    providers: [],
+  };
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  globalThis.fetch = async (input: string | URL | Request) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+        environment: descriptor,
+      });
+    }
+    if (url.endsWith("/api/environment")) {
+      return json(descriptor);
+    }
+    if (url.endsWith("/api/providers")) {
+      return json([]);
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return json({ code: "unauthorized", message: "nope", retryable: false }, 401);
+    }
+    return json({});
+  };
+
   const { ClientRegistry } = await import("./registry");
   const registry = new ClientRegistry({ draftPersistDebounceMs: 5_000 });
-  await registry.init();
-
   const origSetItem = Storage.setItem.bind(Storage);
   let draftWrites = 0;
   let failNextWrite = false;
-  Storage.setItem = (key: string, value: string) => {
-    if (key === "cgear.drafts") {
-      draftWrites += 1;
-      if (failNextWrite) {
-        failNextWrite = false;
-        return Promise.reject(new Error("disk full"));
-      }
-    }
-    return origSetItem(key, value);
-  };
 
   try {
+    await registry.init();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7319,
+      useTls: false,
+      code: "PAIR-DRAFTS",
+      deviceLabel: "Test",
+    });
+    await registry.getConnection("env-1")!.supervisor.stop({ preserveStoreState: true });
+    registry.selectEnvironmentProjectThread("env-1", "p1", "t1");
+
+    Storage.setItem = (key: string, value: string) => {
+      if (key === "cgear.drafts") {
+        draftWrites += 1;
+        if (failNextWrite) {
+          failNextWrite = false;
+          return Promise.reject(new Error("disk full"));
+        }
+      }
+      return origSetItem(key, value);
+    };
     // 1. External write cancels debounce, bumps draftSyncRevision once, and resolves earlier waiter.
     const debounced = registry.setDraft("env-1", "t1", "hello", {
       debounce: true,
@@ -1583,13 +1636,14 @@ test("pending debounced drafts flush immediately on clear, external write, threa
     expect(draftWrites).toBe(1);
     expect((await loadDrafts())[JSON.stringify(["env-1", "t1"])]).toBe("hello\n> quote");
 
-    // 2. Thread switch triggers immediate flush.
-    void registry.setDraft("env-1", "t1", "switching away", {
+    // 2. Thread switch triggers immediate flush without waiting for the debounce window.
+    const switchFlush = registry.setDraft("env-1", "t1", "switching away", {
       debounce: true,
       notifySync: false,
     });
     registry.selectEnvironmentProjectThread("env-1", "p1", "t2");
-    await registry.flushDrafts();
+    await switchFlush;
+    expect(registry.activeThreadId()).toBe("t2");
     expect(draftWrites).toBe(2);
     expect((await loadDrafts())[JSON.stringify(["env-1", "t1"])]).toBe("switching away");
 
@@ -1602,19 +1656,25 @@ test("pending debounced drafts flush immediately on clear, external write, threa
     await beforeClear;
     expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBeUndefined();
 
-    // 4. Failed flush keeps draft dirty so a subsequent flush retries cleanly.
+    // 4. Failed flush rejects both waiters and keeps dirty keys so a subsequent flush retries cleanly.
     failNextWrite = true;
-    void registry.setDraft("env-1", "t2", "retry me", {
+    const failedPending = registry.setDraft("env-1", "t2", "retry me", {
       debounce: true,
       notifySync: false,
     });
-    let sawFailure = false;
+    const pendingRejection = failedPending.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    let flushError: unknown = null;
     try {
       await registry.flushDrafts();
-    } catch {
-      sawFailure = true;
+    } catch (error) {
+      flushError = error;
     }
-    expect(sawFailure).toBe(true);
+    expect(flushError instanceof Error && flushError.message === "disk full").toBe(true);
+    const pendingError = await pendingRejection;
+    expect(pendingError instanceof Error && pendingError.message === "disk full").toBe(true);
     await registry.flushDrafts();
     expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("retry me");
 
@@ -1663,6 +1723,52 @@ test("pending debounced drafts flush immediately on clear, external write, threa
     expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("saved on dispose");
   } finally {
     Storage.setItem = origSetItem;
+    await registry.forgetEnvironment("env-1");
     registry.dispose();
+    globalThis.fetch = originalFetch;
   }
+});
+
+test("debounced draft flush merges only dirty keys across registries sharing storage", async () => {
+  await Storage.clear();
+  const { ClientRegistry } = await import("./registry");
+  const registry1 = new ClientRegistry({ draftPersistDebounceMs: 5_000 });
+  const registry2 = new ClientRegistry({ draftPersistDebounceMs: 5_000 });
+  await Promise.all([registry1.init(), registry2.init()]);
+
+  try {
+    void registry1.setDraft("env-1", "t-a", "tab one draft", {
+      debounce: true,
+      notifySync: false,
+    });
+    await registry1.flushDrafts();
+
+    // registry2 hydrated before registry1 flushed t-a, so its in-memory map lacks t-a.
+    expect(registry2.getDraft("env-1", "t-a")).toBe("");
+    void registry2.setDraft("env-1", "t-b", "tab two draft", {
+      debounce: true,
+      notifySync: false,
+    });
+    await registry2.flushDrafts();
+
+    const drafts = await loadDrafts();
+    expect(drafts[JSON.stringify(["env-1", "t-a"])]).toBe("tab one draft");
+    expect(drafts[JSON.stringify(["env-1", "t-b"])]).toBe("tab two draft");
+  } finally {
+    registry1.dispose();
+    registry2.dispose();
+  }
+});
+
+test("clearDraft before registry init removes an existing persisted draft", async () => {
+  await Storage.clear();
+  const { setDraft: persistDraft } = await import("./storage");
+  await persistDraft("env-1", "t-pre", "persisted before init");
+
+  const { ClientRegistry } = await import("./registry");
+  const registry = new ClientRegistry();
+  await registry.clearDraft("env-1", "t-pre");
+
+  expect((await loadDrafts())[JSON.stringify(["env-1", "t-pre"])]).toBeUndefined();
+  registry.dispose();
 });

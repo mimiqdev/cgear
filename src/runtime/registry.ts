@@ -414,7 +414,7 @@ import {
   mergeRecentModelEntry,
   recordRecentModel,
   removeEnvironmentWithCredential,
-  saveDraftsSnapshot,
+  mergeDraftsSnapshot,
   saveEnvironmentWithCredential,
   saveFollowUpBehavior,
   saveLastModelForProject,
@@ -775,9 +775,10 @@ export class ClientRegistry {
   private readonly inflightTurnItems = new Map<string, Promise<TurnItem>>();
   private readonly pullRequestsByThread = signal<Record<string, ThreadPullRequestSnapshot>>({});
   private readonly drafts = new Map<string, string>();
+  private readonly dirtyDraftKeys = new Set<string>();
+  private readonly draftKeyWriteSeq = new Map<string, number>();
   private readonly draftPersistDebounceMs: number;
   private draftsHydrated = false;
-  private draftsDirty = false;
   private draftsDirtyNeedsSync = false;
   private draftWriteSeq = 0;
   private draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1409,6 +1410,12 @@ export class ClientRegistry {
       const prefix = draftPrefix(environmentId);
       for (const key of [...this.drafts.keys()]) {
         if (key.startsWith(prefix)) this.drafts.delete(key);
+      }
+      for (const key of [...this.dirtyDraftKeys]) {
+        if (key.startsWith(prefix)) this.dirtyDraftKeys.delete(key);
+      }
+      for (const key of [...this.draftKeyWriteSeq.keys()]) {
+        if (key.startsWith(prefix)) this.draftKeyWriteSeq.delete(key);
       }
       this.recentModelsByEnv.update((current) => {
         if (!(environmentId in current)) return current;
@@ -5512,14 +5519,6 @@ export class ClientRegistry {
     return this.pendingDraftFlushPromise;
   }
 
-  private snapshotDrafts(): Record<string, string> {
-    const snapshot: Record<string, string> = {};
-    for (const [key, value] of this.drafts) {
-      if (value !== "") snapshot[key] = value;
-    }
-    return snapshot;
-  }
-
   /** Flushes any pending debounced draft writes from memory immediately. */
   async flushDrafts(): Promise<void> {
     if (this.draftPersistTimer !== null) {
@@ -5534,13 +5533,14 @@ export class ClientRegistry {
     this.resolvePendingDraftFlush = null;
     this.rejectPendingDraftFlush = null;
 
-    if (!this.draftsDirty) {
+    if (this.dirtyDraftKeys.size === 0) {
       resolvePending?.();
       return;
     }
 
     const needsSync = this.draftsDirtyNeedsSync;
-    this.draftsDirty = false;
+    const dirtyKeys = [...this.dirtyDraftKeys];
+    this.dirtyDraftKeys.clear();
     this.draftsDirtyNeedsSync = false;
     if (needsSync) {
       this.draftSyncRevision.update((rev) => rev + 1);
@@ -5551,14 +5551,32 @@ export class ClientRegistry {
       return;
     }
 
+    const patch: Record<string, string> = {};
     const writeSeq = ++this.draftWriteSeq;
+    for (const key of dirtyKeys) {
+      patch[key] = this.drafts.get(key) ?? "";
+      this.draftKeyWriteSeq.set(key, writeSeq);
+    }
+
     try {
-      await saveDraftsSnapshot(this.snapshotDrafts());
+      await mergeDraftsSnapshot(patch);
+      for (const key of dirtyKeys) {
+        if (this.draftKeyWriteSeq.get(key) === writeSeq) {
+          this.draftKeyWriteSeq.delete(key);
+        }
+      }
       resolvePending?.();
     } catch (error) {
-      if (writeSeq === this.draftWriteSeq) {
-        this.draftsDirty = true;
-        if (needsSync) this.draftsDirtyNeedsSync = true;
+      let restoredAny = false;
+      for (const key of dirtyKeys) {
+        if (this.draftKeyWriteSeq.get(key) === writeSeq) {
+          this.dirtyDraftKeys.add(key);
+          this.draftKeyWriteSeq.delete(key);
+          restoredAny = true;
+        }
+      }
+      if (restoredAny && needsSync) {
+        this.draftsDirtyNeedsSync = true;
       }
       rejectPending?.(error);
       throw error;
@@ -5600,22 +5618,22 @@ export class ClientRegistry {
       }
     });
 
-    if (!changed) {
-      if (debounce) {
-        return this.pendingDraftFlushPromise ?? Promise.resolve();
-      }
-      if (this.draftsDirty) {
-        return this.flushDrafts();
-      }
-      return;
-    }
-
     if (!this.draftsHydrated) {
       await persistDraft(environmentId, threadId, text);
       return;
     }
 
-    this.draftsDirty = true;
+    if (!changed) {
+      if (debounce) {
+        return this.pendingDraftFlushPromise ?? Promise.resolve();
+      }
+      if (this.dirtyDraftKeys.size > 0) {
+        return this.flushDrafts();
+      }
+      return;
+    }
+
+    this.dirtyDraftKeys.add(key);
     if (notifySync) {
       this.draftsDirtyNeedsSync = false;
     } else {
