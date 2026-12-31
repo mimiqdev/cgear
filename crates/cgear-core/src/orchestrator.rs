@@ -3960,7 +3960,13 @@ impl Orchestrator {
                     g.topic_revision = Some(topic.revision);
                 }
                 run.delegation_grant = grant;
-                effective_queued_runtime_mode(tx, &thread, &run, max_mode)?
+                effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut run,
+                    max_mode,
+                    session_active.as_deref(),
+                )?
             } else {
                 if let Some(ref topic) = topic {
                     let mut grant = match interrupted_run_id.as_ref() {
@@ -5851,8 +5857,9 @@ impl Orchestrator {
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
                             &thread,
-                            &next_run,
+                            &mut next_run,
                             self.config.host_max_runtime_mode,
+                            session_active.as_deref(),
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -5871,7 +5878,11 @@ impl Orchestrator {
                         thread.provider_instance_id = effective_selection.instance_id.clone();
                         thread.model_selection = effective_selection;
                         if effective_mode == thread.runtime_mode
-                            || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &next_run.id)?
+                            || !topic_handoffs::is_topic_handoff_or_reply_run(
+                                tx,
+                                &thread_id,
+                                &next_run.id,
+                            )?
                         {
                             thread.runtime_mode = effective_mode;
                         }
@@ -6073,6 +6084,8 @@ impl Orchestrator {
                         &thread_id,
                         &run_id,
                         latest_assistant_text.as_deref().or(summary.as_deref()),
+                        self.config.host_max_runtime_mode,
+                        session_active.as_deref(),
                         &completed_at,
                         &mut events,
                         &mut effects,
@@ -10916,8 +10929,13 @@ fn build_command(
                         error: err,
                     });
                 }
-                let effective_mode =
-                    effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                let effective_mode = effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut next_run,
+                    max_mode,
+                    session_active_check,
+                )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &next_run, &now)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
                 next_run.model_selection = effective_selection.clone();
@@ -10935,7 +10953,11 @@ fn build_command(
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
                 if effective_mode == thread.runtime_mode
-                    || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &next_run.id)?
+                    || !topic_handoffs::is_topic_handoff_or_reply_run(
+                        tx,
+                        &thread_id,
+                        &next_run.id,
+                    )?
                 {
                     thread.runtime_mode = effective_mode;
                 }
@@ -11076,8 +11098,13 @@ fn build_command(
                     error: err,
                 });
             }
-            let effective_mode =
-                effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            let effective_mode = effective_queued_runtime_mode(
+                tx,
+                &thread,
+                &mut queued_run,
+                max_mode,
+                session_active_check,
+            )?;
             promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
             queued_run.provider_instance_id = effective_selection.instance_id.clone();
             queued_run.model_selection = effective_selection.clone();
@@ -11089,7 +11116,7 @@ fn build_command(
             thread.provider_instance_id = effective_selection.instance_id.clone();
             thread.model_selection = effective_selection;
             if effective_mode == thread.runtime_mode
-                || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &run_id)?
+                || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread_id, &run_id)?
             {
                 thread.runtime_mode = effective_mode;
             }
@@ -11458,8 +11485,13 @@ fn build_command(
                         error: err,
                     });
                 }
-                let effective_mode =
-                    effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+                let effective_mode = effective_queued_runtime_mode(
+                    tx,
+                    &thread,
+                    &mut queued_run,
+                    max_mode,
+                    session_active_check,
+                )?;
                 promote_queued_run_topic_budget(tx, &thread_id, &queued_run, &now)?;
                 queued_run.queue_order = None;
                 queued_run.runtime_mode = effective_mode;
@@ -11469,7 +11501,7 @@ fn build_command(
                 thread.provider_instance_id = effective_selection.instance_id.clone();
                 thread.model_selection = effective_selection;
                 if effective_mode == thread.runtime_mode
-                    || !topic_handoffs::is_topic_handoff_run(tx, &thread_id, &run_id)?
+                    || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread_id, &run_id)?
                 {
                     thread.runtime_mode = effective_mode;
                 }
@@ -13793,8 +13825,9 @@ fn build_command(
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
                             &cand_thread,
-                            &next_run,
+                            &mut next_run,
                             max_mode,
+                            session_active_check,
                         )?;
                         next_run.provider_instance_id = effective_selection.instance_id.clone();
                         next_run.model_selection = effective_selection.clone();
@@ -13806,7 +13839,7 @@ fn build_command(
                             effective_selection.instance_id.clone();
                         cand_thread.model_selection = effective_selection;
                         if effective_mode == cand_thread.runtime_mode
-                            || !topic_handoffs::is_topic_handoff_run(
+                            || !topic_handoffs::is_topic_handoff_or_reply_run(
                                 tx,
                                 &cand_tid,
                                 &next_run.id,
@@ -14124,13 +14157,14 @@ fn queued_run_model_selection(thread: &ThreadShell, run: &RunRecord) -> ModelSel
 fn effective_queued_runtime_mode(
     tx: &Transaction<'_>,
     thread: &ThreadShell,
-    queued_run: &RunRecord,
+    queued_run: &mut RunRecord,
     max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
 ) -> Result<RuntimeMode> {
     let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
-    if let Some(ref grant) = queued_run.delegation_grant {
-        ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
-    }
+    let is_handoff = topic_handoffs::is_topic_handoff_run(tx, &thread.id, &queued_run.id)?;
+    let is_reply = !is_handoff
+        && topic_handoffs::is_topic_handoff_reply_run(tx, &thread.id, &queued_run.id)?;
     if let Some(ref parent_id) = thread.lineage.parent_thread_id {
         if !thread.side_chat
             && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, parent_id)?
@@ -14140,10 +14174,65 @@ fn effective_queued_runtime_mode(
             ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
         }
     }
-    if queued_run.delegation_grant.is_none()
-        && topic_handoffs::is_topic_handoff_run(tx, &thread.id, &queued_run.id)?
-    {
-        ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
+    if is_handoff || is_reply {
+        if let Some(topic) = topic_for_thread(tx, thread)? {
+            ceiling = narrow_runtime_mode(ceiling, topic.worker_runtime_ceiling);
+            if is_reply {
+                let (reply_mode, reply_grant) = resolve_handoff_reply_authority_tx(
+                    tx,
+                    queued_run.parent_run_id.as_ref(),
+                    &topic,
+                    thread.runtime_mode,
+                    max_mode,
+                    session_active_check,
+                )?;
+                ceiling = narrow_runtime_mode(ceiling, reply_mode);
+                queued_run.delegation_grant =
+                    match (queued_run.delegation_grant.take(), reply_grant) {
+                        (Some(mut existing), Some(origin)) => {
+                            existing.runtime_ceiling = narrow_runtime_mode(
+                                existing.runtime_ceiling,
+                                origin.runtime_ceiling,
+                            );
+                            existing.runtime_ceiling = narrow_runtime_mode(
+                                existing.runtime_ceiling,
+                                topic.worker_runtime_ceiling,
+                            );
+                            existing.topic_revision = Some(topic.revision);
+                            if let Some(p) = origin.peer_ceiling {
+                                existing.peer_ceiling = Some(match existing.peer_ceiling {
+                                    Some(ep) => narrow_runtime_mode(ep, p),
+                                    None => p,
+                                });
+                            }
+                            Some(existing)
+                        }
+                        _ => None,
+                    };
+            } else if let Some(ref mut grant) = queued_run.delegation_grant {
+                if let Some(ref sid) = grant.granted_by_session_id
+                    && is_session_revoked_in_tx(tx, session_active_check, sid)?
+                {
+                    queued_run.delegation_grant = None;
+                    ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
+                } else {
+                    grant.runtime_ceiling = renarrow_grant_ceiling_in_tx(
+                        tx,
+                        grant,
+                        max_mode,
+                        topic.worker_runtime_ceiling,
+                        None,
+                    )?;
+                    grant.topic_revision = Some(topic.revision);
+                }
+            }
+        }
+        if queued_run.delegation_grant.is_none() {
+            ceiling = narrow_runtime_mode(ceiling, RuntimeMode::ApprovalRequired);
+        }
+    }
+    if let Some(ref grant) = queued_run.delegation_grant {
+        ceiling = narrow_runtime_mode(ceiling, grant.runtime_ceiling);
     }
     Ok(narrow_runtime_mode(ceiling, queued_run.runtime_mode))
 }
@@ -14375,6 +14464,65 @@ pub(crate) fn mint_handoff_delegation_grant_tx(
         peer_ceiling: None,
         topic_revision: Some(target_topic.revision),
     }))
+}
+
+/// Resolves the effective `(runtime_mode, delegation_grant)` for an automatic
+/// `TopicHandoffReply` wake run on `source_topic`. Preserves the originating run's
+/// authorization ceiling across chained handoffs (`A -> B -> C`) and fails closed to
+/// `(ApprovalRequired, None)` when the originating run is missing, an ungranted agent
+/// run, or backed by a revoked/expired session.
+pub(crate) fn resolve_handoff_reply_authority_tx(
+    tx: &Transaction<'_>,
+    source_run_id: Option<&RunId>,
+    source_topic: &cgear_contracts::TopicShell,
+    source_lead_mode: RuntimeMode,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&SessionActiveCheck>,
+) -> Result<(RuntimeMode, Option<cgear_contracts::DelegationGrant>)> {
+    let Some(source_run_id) = source_run_id else {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    };
+    let Some(source_run) = ProjectionStore::get_run(tx, source_run_id)? else {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    };
+    let mode_cap = narrow_runtime_mode(source_lead_mode, source_run.runtime_mode);
+    if let Some(ref source_grant) = source_run.delegation_grant {
+        if let Some(ref sid) = source_grant.granted_by_session_id
+            && is_session_revoked_in_tx(tx, session_active_check, sid)?
+        {
+            return Ok((RuntimeMode::ApprovalRequired, None));
+        }
+        let ceiling = renarrow_grant_ceiling_in_tx(
+            tx,
+            source_grant,
+            max_mode,
+            source_topic.worker_runtime_ceiling,
+            Some(mode_cap),
+        )?;
+        let grant = cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: source_grant.granted_by_session_id.clone(),
+            peer_ceiling: source_grant.peer_ceiling,
+            topic_revision: Some(source_topic.revision),
+        };
+        return Ok((ceiling, Some(grant)));
+    }
+    if source_run.created_by != Actor::User {
+        return Ok((RuntimeMode::ApprovalRequired, None));
+    }
+    let ceiling = narrow_runtime_mode(
+        narrow_runtime_mode(max_mode, source_topic.worker_runtime_ceiling),
+        mode_cap,
+    );
+    Ok((
+        ceiling,
+        Some(cgear_contracts::DelegationGrant {
+            runtime_ceiling: ceiling,
+            granted_by_session_id: None,
+            peer_ceiling: None,
+            topic_revision: Some(source_topic.revision),
+        }),
+    ))
 }
 
 fn session_max_runtime_mode_in_tx(
@@ -15889,7 +16037,8 @@ fn promote_pending_human_run(
     };
     promote_queued_run_topic_budget(tx, &thread.id, &run, now)?;
     let selection = queued_run_model_selection(thread, &run);
-    let mode = effective_queued_runtime_mode(tx, thread, &run, max_mode)?;
+    let mode =
+        effective_queued_runtime_mode(tx, thread, &mut run, max_mode, session_active)?;
     run.provider_instance_id = selection.instance_id.clone();
     run.model_selection = selection.clone();
     run.runtime_mode = mode;
@@ -15899,7 +16048,11 @@ fn promote_pending_human_run(
     thread.latest_run_id = Some(run.id.clone());
     thread.provider_instance_id = selection.instance_id.clone();
     thread.model_selection = selection;
-    thread.runtime_mode = mode;
+    if mode == thread.runtime_mode
+        || !topic_handoffs::is_topic_handoff_or_reply_run(tx, &thread.id, &run.id)?
+    {
+        thread.runtime_mode = mode;
+    }
     thread.last_error = None;
     effects.push(PendingEffect::new(
         thread.id.clone(),

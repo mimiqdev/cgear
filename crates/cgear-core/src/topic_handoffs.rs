@@ -1088,6 +1088,8 @@ pub(crate) fn settle_target_run_completed_tx(
     target_thread_id: &ThreadId,
     target_run_id: &RunId,
     fallback_summary: Option<&str>,
+    max_mode: RuntimeMode,
+    session_active_check: Option<&crate::orchestrator::SessionActiveCheck>,
     now: &IsoDateTime,
     events: &mut Vec<PendingEvent>,
     effects: &mut Vec<PendingEffect>,
@@ -1178,6 +1180,16 @@ pub(crate) fn settle_target_run_completed_tx(
     };
 
     if can_wake {
+        let source_topic = source_topic.as_ref().expect("can_wake checked source_topic");
+        let (reply_runtime_mode, reply_delegation_grant) =
+            crate::orchestrator::resolve_handoff_reply_authority_tx(
+                tx,
+                Some(&handoff.source_run_id),
+                source_topic,
+                source_lead.runtime_mode,
+                max_mode,
+                session_active_check,
+            )?;
         let reply_run_id = RunId::generate();
         let ordinal = ProjectionStore::next_run_ordinal(tx, &source_lead.id)?;
         let start_now = source_lead.active_run_id.is_none() && !source_lead.queue_held;
@@ -1192,7 +1204,7 @@ pub(crate) fn settle_target_run_completed_tx(
             },
             provider_instance_id: source_lead.provider_instance_id.clone(),
             model_selection: source_lead.model_selection.clone(),
-            runtime_mode: source_lead.runtime_mode,
+            runtime_mode: reply_runtime_mode,
             interaction_mode: source_lead.interaction_mode,
             created_by: Actor::Agent,
             creation_source: CreationSource::Server,
@@ -1209,7 +1221,7 @@ pub(crate) fn settle_target_run_completed_tx(
             fresh_context: false,
             output_schema: None,
             structured_output: None,
-            delegation_grant: None,
+            delegation_grant: reply_delegation_grant,
         };
         let item = TurnItem::UserMessage {
             id: TurnItemId::generate(),
