@@ -827,7 +827,7 @@ export function Workspace(props: WorkspaceProps) {
   const openServersSettings = () => {
     closeOverlaysForDialog();
     settingsInitialTarget.set(undefined);
-    settingsInitialSection.set("environments");
+    settingsInitialSection.set("paired-servers");
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
   };
@@ -885,7 +885,7 @@ export function Workspace(props: WorkspaceProps) {
   const openUpdatesSettings = () => {
     closeOverlaysForDialog();
     settingsInitialTarget.set("desktop-updates");
-    settingsInitialSection.set("environments");
+    settingsInitialSection.set("app");
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
   };

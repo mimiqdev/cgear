@@ -10,6 +10,8 @@ import type {
 export type SettingsSection =
   | "appearance"
   | "keybindings"
+  | "app"
+  | "paired-servers"
   | "general"
   | "providers"
   | "workers"
@@ -17,7 +19,7 @@ export type SettingsSection =
   | "secrets"
   | "scheduler"
   | "projects"
-  | "environments"
+  | "access"
   | "diagnostics"
   | "storage"
   | "usage";
@@ -25,6 +27,8 @@ export type SettingsSection =
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   "appearance",
   "keybindings",
+  "app",
+  "paired-servers",
   "general",
   "providers",
   "workers",
@@ -32,18 +36,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   "secrets",
   "scheduler",
   "projects",
-  "environments",
+  "access",
   "diagnostics",
   "storage",
   "usage",
 ];
 
-export type SettingsNavGroupId =
-  | "preferences"
-  | "agents"
-  | "code"
-  | "connections"
-  | "maintenance";
+export type SettingsNavGroupId = "client" | "server";
 
 export interface SettingsNavGroupDef {
   readonly id: SettingsNavGroupId;
@@ -53,47 +52,51 @@ export interface SettingsNavGroupDef {
 
 export const SETTINGS_SECTION_GROUPS: readonly SettingsNavGroupDef[] = [
   {
-    id: "preferences",
-    heading: "PREFERENCES",
-    items: ["appearance", "keybindings", "general"],
+    id: "client",
+    heading: "CLIENT",
+    items: ["appearance", "keybindings", "app", "paired-servers"],
   },
   {
-    id: "agents",
-    heading: "AGENTS",
-    items: ["providers", "workers", "mcp", "secrets", "scheduler"],
-  },
-  {
-    id: "code",
-    heading: "CODE",
-    items: ["projects"],
-  },
-  {
-    id: "connections",
-    heading: "CONNECTIONS",
-    items: ["environments", "diagnostics"],
-  },
-  {
-    id: "maintenance",
-    heading: "MAINTENANCE",
-    items: ["storage", "usage"],
+    id: "server",
+    heading: "SERVER",
+    items: [
+      "general",
+      "providers",
+      "workers",
+      "mcp",
+      "secrets",
+      "scheduler",
+      "projects",
+      "access",
+      "diagnostics",
+      "storage",
+      "usage",
+    ],
   },
 ];
 
 export function isDeviceLocalSection(section: SettingsSection): boolean {
-  return section === "appearance" || section === "keybindings";
+  return (
+    section === "appearance" ||
+    section === "keybindings" ||
+    section === "app" ||
+    section === "paired-servers"
+  );
 }
 
 const LEGACY_SECTION_ALIASES: Readonly<Record<string, SettingsSection>> = {
   theme: "appearance",
   notifications: "appearance",
   shortcuts: "keybindings",
+  behavior: "keybindings",
   vim: "keybindings",
-  servers: "environments",
-  sessions: "environments",
-  invites: "environments",
-  updates: "environments",
-  "desktop-updates": "environments",
-  "local-server": "environments",
+  updates: "app",
+  "desktop-updates": "app",
+  "local-server": "app",
+  servers: "paired-servers",
+  environments: "access",
+  sessions: "access",
+  invites: "access",
   "host-resources": "storage",
   resources: "storage",
   "scheduled-tasks": "scheduler",
@@ -129,6 +132,7 @@ export type SettingsTargetId =
   | "theme-style"
   | "local-server"
   | "desktop-updates"
+  | "paired-servers"
   | "follow-up-behavior"
   | "default-runtime-mode"
   | "default-workspace-mode"
@@ -171,17 +175,19 @@ export type SettingsTargetId =
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> = {
   appearance: "Appearance",
-  keybindings: "Keybindings",
+  keybindings: "Behavior & Shortcuts",
+  app: "App & Updates",
+  "paired-servers": "Paired Servers",
   general: "General",
   providers: "Providers",
-  workers: "Worker Presets",
-  mcp: "MCP Servers",
+  workers: "Workers",
+  mcp: "MCP",
   secrets: "Secrets",
   scheduler: "Scheduler",
   projects: "Projects",
-  environments: "Servers & Access",
+  access: "Access & Sessions",
   diagnostics: "Diagnostics",
-  storage: "Storage & Resources",
+  storage: "Storage",
   usage: "Usage",
 };
 
@@ -227,33 +233,44 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     scope: "device",
     terms: ["appearance", "c-gear", "cgear", "pokemon", "hexagon", "clean", "decoration", "frame"],
   },
-  // Servers & Access (Device/Server updates & local backend)
+  // App & Updates (Client-local)
   {
     id: "desktop-updates",
     title: "Updates",
     description: "Check for c-gear desktop updates and choose update channel",
-    section: "environments",
+    section: "app",
     targetId: "desktop-updates",
     scope: "device",
-    terms: ["update", "updates", "upgrade", "version", "channel", "stable", "nightly", "release"],
+    terms: ["update", "updates", "upgrade", "version", "channel", "stable", "nightly", "release", "desktop"],
   },
   {
     id: "local-server",
     title: "Local server",
     description: "Manage the bundled local cgear-server process on this desktop",
-    section: "environments",
+    section: "app",
     targetId: "local-server",
     scope: "device",
     terms: ["local", "backend", "sidecar", "daemon", "start", "stop", "restart", "logs"],
   },
+  // Paired Servers (Client-local)
+  {
+    id: "paired-servers",
+    title: "Paired servers",
+    description: "Add, reconnect, rename, invite, or remove paired servers on this client",
+    section: "paired-servers",
+    targetId: "paired-servers",
+    scope: "device",
+    terms: ["pair", "paired", "server", "servers", "connect", "reconnect", "forget", "remove", "add server", "rename", "host", "machine"],
+  },
+  // Behavior & Shortcuts (Client-local)
   {
     id: "follow-up-behavior",
     title: "Follow-up behavior",
     description: "Choose whether messages sent while a run is active steer the current run or queue for next.",
-    section: "general",
+    section: "keybindings",
     targetId: "follow-up-behavior",
     scope: "device",
-    terms: ["follow-up", "follow up", "steer", "queue", "running", "active", "send mode"],
+    terms: ["follow-up", "follow up", "steer", "queue", "running", "active", "send mode", "behavior"],
   },
   {
     id: "default-runtime-mode",
@@ -478,12 +495,12 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     terms: ["secret", "secrets", "vault", "api key", "token", "password", "env", "encrypted", "credential"],
   },
 
-  // Environments & Sessions
+  // Access & Sessions (Server)
   {
     id: "invite-generate",
     title: "Generate pairing invite",
     description: "Create a one-time pairing code for another device or peer",
-    section: "environments",
+    section: "access",
     targetId: "invite-generate",
     scope: "environment",
     requiresEnvironment: true,
@@ -493,7 +510,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "invite-label",
     title: "Invite label",
     description: "Optional label assigned to a newly paired device",
-    section: "environments",
+    section: "access",
     targetId: "invite-label",
     scope: "environment",
     requiresEnvironment: true,
@@ -504,7 +521,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "invite-ttl",
     title: "Invite TTL (seconds)",
     description: "Validity duration for newly generated pairing codes",
-    section: "environments",
+    section: "access",
     targetId: "invite-ttl",
     scope: "environment",
     requiresEnvironment: true,
@@ -515,7 +532,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "invite-max-mode",
     title: "Invite max runtime mode",
     description: "Permission ceiling granted to a newly paired client",
-    section: "environments",
+    section: "access",
     targetId: "invite-max-mode",
     scope: "environment",
     requiresEnvironment: true,
@@ -526,7 +543,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "advertised-endpoints",
     title: "Advertised endpoints",
     description: "Discovered direct-IP, LAN, and Tailscale URLs for this server",
-    section: "environments",
+    section: "access",
     targetId: "advertised-endpoints",
     scope: "environment",
     requiresEnvironment: true,
@@ -536,18 +553,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     id: "peer-client-pairing",
     title: "Let Full-access links help clients connect",
     description: "Allow a Full-access linked host to get a one-time pairing code for a person viewing this server's threads",
-    section: "environments",
+    section: "access",
     targetId: "peer-client-pairing",
     scope: "environment",
     serverField: "allowPeerClientPairing",
     requiresEnvironment: true,
-    terms: ["peer", "link", "linked", "pairing", "connect", "one-time", "code", "access", "remote"],
+    terms: ["peer", "link", "linked", "linked hosts", "hosts", "pairing", "connect", "one-time", "code", "access", "remote"],
   },
   {
     id: "authorized-sessions",
     title: "Authorized sessions",
     description: "Inspect and revoke active device sessions on this environment",
-    section: "environments",
+    section: "access",
     targetId: "authorized-sessions",
     scope: "environment",
     requiresEnvironment: true,

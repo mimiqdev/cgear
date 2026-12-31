@@ -1,31 +1,20 @@
 import type { ViewRef } from "nsh";
 import { View } from "nsh";
-import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 
 import type {
   AdvertisedEndpoint,
   AuthorizedSessionInfo,
   EnvironmentId,
 } from "../../contracts";
-import {
-  desktopUpdater as defaultDesktopUpdater,
-  type ClientRegistry,
-  type DesktopUpdater,
-  type LocalBackendManager,
-} from "../../runtime";
+import type { ClientRegistry } from "../../runtime";
 import type { LinkedPairingPrefill } from "../../runtime/linkedEnvironmentConnect";
-import { DesktopUpdatesCard } from "../DesktopUpdatesCard";
 import { EnvironmentsSessionsSection } from "../EnvironmentsSessionsSection";
-import { LocalServerSettingsCard } from "../LocalServerSettingsCard";
-import { SettingsGroup, TargetAnchor } from "../SettingsPrimitives";
 import type { SettingsTargetId } from "../settingsSearch";
 
 export interface ServersAccessSectionProps {
   registry: ClientRegistry;
   activeEnvironmentId: EnvironmentId | null;
   currentSessionId: string | null;
-  localBackendManager?: LocalBackendManager;
-  updater?: DesktopUpdater;
   open: boolean;
   endpoints: readonly AdvertisedEndpoint[];
   endpointsLoading: boolean;
@@ -48,7 +37,7 @@ export interface ServersAccessSectionProps {
 
 export function ServersAccessSection(props: ServersAccessSectionProps) {
   return (
-    <View class="gap-5" testID="settings-section-environments">
+    <View class="gap-5" testID="settings-section-access">
       <EnvironmentsSessionsSection
         registry={props.registry}
         activeEnvironmentId={props.activeEnvironmentId}
@@ -72,31 +61,6 @@ export function ServersAccessSection(props: ServersAccessSectionProps) {
         onControlRef={props.onControlRef}
         onOpenPairing={props.onOpenPairing}
       />
-
-      <If when={props.localBackendManager?.isSupported === true}>
-        <TargetAnchor
-          id="local-server"
-          highlighted={props.highlightedTargetId === "local-server"}
-          onTargetRef={props.onTargetRef}
-        >
-          <LocalServerSettingsCard manager={props.localBackendManager!} />
-        </TargetAnchor>
-      </If>
-
-      <If when={isDesktopAvailable || props.updater?.isSupported() === true}>
-        <TargetAnchor
-          id="desktop-updates"
-          highlighted={props.highlightedTargetId === "desktop-updates"}
-          onTargetRef={props.onTargetRef}
-        >
-          <SettingsGroup
-            label="Desktop Updates"
-            description="Check for new versions of the c-gear desktop app and manage update preferences."
-          >
-            <DesktopUpdatesCard updater={props.updater ?? defaultDesktopUpdater} />
-          </SettingsGroup>
-        </TargetAnchor>
-      </If>
     </View>
   );
 }

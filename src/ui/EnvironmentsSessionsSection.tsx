@@ -33,7 +33,7 @@ import {
   UiIcon,
 } from "./icons";
 import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
-import { PairedServersCard, formatServerInviteJson } from "./PairedServersCard";
+import { formatServerInviteJson } from "./PairedServersCard";
 import { PeerLinksPanel } from "./PeerLinksPanel";
 import { UiButton, UiSelect, UiTooltip } from "./primitives";
 import {
@@ -943,13 +943,8 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
   return (
     <View class="gap-5">
       <SettingsSectionHeading
-        title="Servers & Access"
-        description="Manage paired servers, peer links, pairing invites, authorized sessions, and updates."
-      />
-
-      <PairedServersCard
-        registry={props.registry}
-        onOpenPairing={props.onOpenPairing}
+        title="Access & Sessions"
+        description="Manage this server's identity, updates, advertised endpoints, pairing invites, linked hosts, and authorized sessions."
       />
 
       <If

@@ -3,6 +3,7 @@ import { mount, Scroll, signal, Text, View } from "nsh";
 import type { AuthorizedSessionInfo, CreateInviteResponse } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { EnvironmentsSessionsSection } from "./EnvironmentsSessionsSection";
+import { PairedServersCard } from "./PairedServersCard";
 
 const ACTIVE_SESSIONS: AuthorizedSessionInfo[] = [
   {
@@ -292,6 +293,10 @@ function EnvironmentsSessionsFixture() {
         >
           Resolve env-3
         </Text>
+        <PairedServersCard
+          registry={mockRegistry}
+          onOpenPairing={(prefill) => lastPrefill.set(JSON.stringify(prefill ?? null))}
+        />
         <EnvironmentsSessionsSection
           registry={mockRegistry}
           activeEnvironmentId={viewEnvId()}

@@ -13,36 +13,60 @@ import {
 } from "./settingsSearch";
 
 describe("settingsSearch", () => {
-  test("defines the 5 T3-aligned groups covering all 13 sections exactly once", () => {
+  test("defines CLIENT and SERVER groups covering all 15 sections exactly once", () => {
     expect(SETTINGS_SECTION_GROUPS.map((g) => g.heading)).toEqual([
-      "PREFERENCES",
-      "AGENTS",
-      "CODE",
-      "CONNECTIONS",
-      "MAINTENANCE",
+      "CLIENT",
+      "SERVER",
+    ]);
+    expect(SETTINGS_SECTION_GROUPS[0]?.items).toEqual([
+      "appearance",
+      "keybindings",
+      "app",
+      "paired-servers",
+    ]);
+    expect(SETTINGS_SECTION_GROUPS[1]?.items).toEqual([
+      "general",
+      "providers",
+      "workers",
+      "mcp",
+      "secrets",
+      "scheduler",
+      "projects",
+      "access",
+      "diagnostics",
+      "storage",
+      "usage",
     ]);
     const flattened = SETTINGS_SECTION_GROUPS.flatMap((g) => g.items);
-    expect(flattened).toHaveLength(13);
-    expect(new Set(flattened).size).toBe(13);
+    expect(flattened).toHaveLength(15);
+    expect(new Set(flattened).size).toBe(15);
     expect(new Set(flattened)).toEqual(new Set(SETTINGS_SECTIONS));
     for (const id of SETTINGS_SECTIONS) {
       expect(SETTINGS_SECTION_LABELS[id].length).toBeGreaterThan(0);
     }
   });
 
-  test("marks only appearance and keybindings as device-local sections", () => {
+  test("marks every CLIENT section (and no SERVER section) as device-local", () => {
     const local = SETTINGS_SECTIONS.filter(isDeviceLocalSection);
-    expect(local).toEqual(["appearance", "keybindings"]);
+    expect(local).toEqual(["appearance", "keybindings", "app", "paired-servers"]);
+    expect(local).toEqual([...SETTINGS_SECTION_GROUPS[0]!.items]);
   });
 
   test("resolves canonical IDs and legacy section aliases", () => {
-    expect(resolveSettingsSection("environments")).toBe("environments");
-    expect(resolveSettingsSection("servers")).toBe("environments");
-    expect(resolveSettingsSection("desktop-updates")).toBe("environments");
-    expect(resolveSettingsSection("local-server")).toBe("environments");
+    expect(resolveSettingsSection("paired-servers")).toBe("paired-servers");
+    expect(resolveSettingsSection("servers")).toBe("paired-servers");
+    expect(resolveSettingsSection("access")).toBe("access");
+    expect(resolveSettingsSection("environments")).toBe("access");
+    expect(resolveSettingsSection("sessions")).toBe("access");
+    expect(resolveSettingsSection("invites")).toBe("access");
+    expect(resolveSettingsSection("app")).toBe("app");
+    expect(resolveSettingsSection("updates")).toBe("app");
+    expect(resolveSettingsSection("desktop-updates")).toBe("app");
+    expect(resolveSettingsSection("local-server")).toBe("app");
     expect(resolveSettingsSection("theme")).toBe("appearance");
     expect(resolveSettingsSection("notifications")).toBe("appearance");
     expect(resolveSettingsSection("shortcuts")).toBe("keybindings");
+    expect(resolveSettingsSection("behavior")).toBe("keybindings");
     expect(resolveSettingsSection("vim")).toBe("keybindings");
     expect(resolveSettingsSection("host-resources")).toBe("storage");
     expect(resolveSettingsSection("scheduled-tasks")).toBe("scheduler");
@@ -51,12 +75,15 @@ describe("settingsSearch", () => {
     expect(resolveSettingsSection(undefined)).toBeNull();
   });
 
-  test("maps key settings targets to their refactored sections", () => {
+  test("maps key settings targets to their CLIENT and SERVER sections", () => {
     expect(resolveSectionForTarget("theme")).toBe("appearance");
     expect(resolveSectionForTarget("theme-style")).toBe("appearance");
     expect(resolveSectionForTarget("notifications")).toBe("appearance");
     expect(resolveSectionForTarget("keybindings-reference")).toBe("keybindings");
-    expect(resolveSectionForTarget("follow-up-behavior")).toBe("general");
+    expect(resolveSectionForTarget("follow-up-behavior")).toBe("keybindings");
+    expect(resolveSectionForTarget("desktop-updates")).toBe("app");
+    expect(resolveSectionForTarget("local-server")).toBe("app");
+    expect(resolveSectionForTarget("paired-servers")).toBe("paired-servers");
     expect(resolveSectionForTarget("default-runtime-mode")).toBe("general");
     expect(resolveSectionForTarget("path-pi")).toBe("providers");
     expect(resolveSectionForTarget("worker-presets")).toBe("workers");
@@ -64,9 +91,10 @@ describe("settingsSearch", () => {
     expect(resolveSectionForTarget("saved-secrets")).toBe("secrets");
     expect(resolveSectionForTarget("scheduled-tasks")).toBe("scheduler");
     expect(resolveSectionForTarget("projects-list")).toBe("projects");
-    expect(resolveSectionForTarget("desktop-updates")).toBe("environments");
-    expect(resolveSectionForTarget("local-server")).toBe("environments");
-    expect(resolveSectionForTarget("authorized-sessions")).toBe("environments");
+    expect(resolveSectionForTarget("invite-generate")).toBe("access");
+    expect(resolveSectionForTarget("advertised-endpoints")).toBe("access");
+    expect(resolveSectionForTarget("peer-client-pairing")).toBe("access");
+    expect(resolveSectionForTarget("authorized-sessions")).toBe("access");
     expect(resolveSectionForTarget("server-diagnostics")).toBe("diagnostics");
     expect(resolveSectionForTarget("storage-overview")).toBe("storage");
     expect(resolveSectionForTarget("host-resources")).toBe("storage");
@@ -74,21 +102,18 @@ describe("settingsSearch", () => {
   });
 
   test("finds moved targets through instant search", () => {
-    const themeHits = searchSettingsItems("theme");
-    expect(themeHits[0]?.item.section).toBe("appearance");
-
-    const vimHits = searchSettingsItems("vim mode");
-    expect(vimHits.some((h) => h.item.section === "keybindings")).toBe(true);
-
-    const localServerHits = searchSettingsItems("local server");
-    expect(localServerHits[0]?.item.section).toBe("environments");
-
-    const resourceHits = searchSettingsItems("host resources");
-    expect(resourceHits.some((h) => h.item.section === "storage")).toBe(true);
+    expect(searchSettingsItems("theme")[0]?.item.section).toBe("appearance");
+    expect(searchSettingsItems("vim mode").some((h) => h.item.section === "keybindings")).toBe(true);
+    expect(searchSettingsItems("updates")[0]?.item.section).toBe("app");
+    expect(searchSettingsItems("local server")[0]?.item.section).toBe("app");
+    expect(searchSettingsItems("pair").some((h) => h.item.id === "paired-servers" && h.item.section === "paired-servers")).toBe(true);
+    expect(searchSettingsItems("linked hosts").some((h) => h.item.id === "peer-client-pairing" && h.item.section === "access")).toBe(true);
+    expect(searchSettingsItems("sessions").some((h) => h.item.id === "authorized-sessions" && h.item.section === "access")).toBe(true);
+    expect(searchSettingsItems("host resources").some((h) => h.item.section === "storage")).toBe(true);
 
     for (const query of ["follow-up", "steer", "queue"]) {
       const hits = searchSettingsItems(query);
-      expect(hits.some((h) => h.item.id === "follow-up-behavior" && h.item.section === "general")).toBe(true);
+      expect(hits.some((h) => h.item.id === "follow-up-behavior" && h.item.section === "keybindings")).toBe(true);
     }
 
     // Every item references a valid section.

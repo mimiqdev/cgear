@@ -44,7 +44,7 @@ export function StorageResourcesSection(props: StorageResourcesSectionProps) {
       >
         <HostResourcesCard
           registry={props.registry}
-          environmentId={props.hostEnvironmentId}
+          environmentId={props.environmentId ?? props.hostEnvironmentId}
           open={props.open}
         />
       </TargetAnchor>
