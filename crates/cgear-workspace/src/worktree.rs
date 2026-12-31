@@ -393,11 +393,62 @@ fn inspect_linked_worktree(root: &Path) -> Option<LinkedWorktree> {
     if !dot_git.file_type().is_file() {
         return None;
     }
+    let root_real = fs::canonicalize(root).ok()?;
+
+    if let crate::vcs::fast_refs::FastLookup::Value(Some(layout)) =
+        crate::vcs::fast_refs::discover_layout(&root_real)
+    {
+        if !layout.is_at_repository_root {
+            return None;
+        }
+        let git_dir_real = layout.git_dir.clone();
+        let common_dir_real = layout.common_dir.clone();
+        if git_dir_real == common_dir_real {
+            return None;
+        }
+        if !paths_equal(git_dir_real.parent()?, &common_dir_real.join("worktrees")) {
+            return None;
+        }
+        let backlink_text = fs::read_to_string(git_dir_real.join("gitdir")).ok()?;
+        let raw_backlink = PathBuf::from(backlink_text.trim());
+        let backlink = if raw_backlink.is_absolute() {
+            raw_backlink
+        } else {
+            git_dir_real.join(raw_backlink)
+        };
+        if backlink.file_name().and_then(|name| name.to_str()) != Some(".git") {
+            return None;
+        }
+        if !paths_equal(backlink.parent()?, &root_real) {
+            return None;
+        }
+        if let crate::vcs::fast_refs::FastLookup::Value(snap) =
+            crate::vcs::fast_refs::read_repo_snapshot_for_layout(layout)
+            && let crate::vcs::fast_refs::FastLookup::Value(head) = snap.read_head()
+        {
+            let (branch, head_commit) = match head {
+                crate::vcs::fast_refs::HeadTarget::Branch { name, oid } => (Some(name), oid),
+                crate::vcs::fast_refs::HeadTarget::Detached => {
+                    let oid = run_git_stdout(&root_real, &["rev-parse", "--verify", "HEAD^{commit}"])
+                        .ok()
+                        .filter(|sha| !sha.is_empty());
+                    (None, oid)
+                }
+            };
+            return Some(LinkedWorktree {
+                admin_dir: git_dir_real,
+                root: root_real,
+                common_dir: common_dir_real,
+                branch,
+                head_commit,
+            });
+        }
+    }
+
     let inside = run_git_stdout(root, &["rev-parse", "--is-inside-work-tree"]).ok()?;
     if inside != "true" {
         return None;
     }
-    let root_real = fs::canonicalize(root).ok()?;
     let toplevel = PathBuf::from(run_git_stdout(root, &["rev-parse", "--show-toplevel"]).ok()?);
     if !paths_equal(&root_real, &toplevel) {
         return None;
@@ -683,6 +734,62 @@ impl WorkspaceBackend for GitWorktreeBackend {
         base_ref: Option<&str>,
         new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let backend = self.clone();
+        let repo_root = repo_root.to_owned();
+        let thread_id = thread_id.clone();
+        let base_ref = base_ref.map(str::to_owned);
+        let new_branch = new_branch.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            backend.prepare_worktree_blocking(
+                &repo_root,
+                &thread_id,
+                base_ref.as_deref(),
+                new_branch.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    async fn remove_worktree(
+        &self,
+        binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        let backend = self.clone();
+        let binding = binding.clone();
+        tokio::task::spawn_blocking(move || backend.remove_worktree_blocking(&binding))
+            .await
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    fn worktree_path_exists(&self, thread_id: &ThreadId) -> Option<bool> {
+        if !self.worktrees_root.exists() {
+            return Some(false);
+        }
+        let canonical = fs::canonicalize(&self.worktrees_root).ok()?;
+        let target = worktree_path_for_thread(&canonical, thread_id);
+        Some(fs::symlink_metadata(&target).is_ok())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || inspect_workspace_blocking(&path))
+            .await
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+}
+
+impl GitWorktreeBackend {
+    fn prepare_worktree_blocking(
+        &self,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        base_ref: Option<&str>,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         let repo = validate_repository(Path::new(repo_root))?;
         let branch = requested_branch(&repo, thread_id, new_branch)?;
         let base_commit = resolve_base_commit(&repo, base_ref)?;
@@ -787,7 +894,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
         })
     }
 
-    async fn remove_worktree(
+    fn remove_worktree_blocking(
         &self,
         binding: &WorkspaceBinding,
     ) -> Result<(), WorkspaceBackendError> {
@@ -848,61 +955,49 @@ impl WorkspaceBackend for GitWorktreeBackend {
             "git worktree remove failed: {detail}"
         )))
     }
+}
 
-    fn worktree_path_exists(&self, thread_id: &ThreadId) -> Option<bool> {
-        if !self.worktrees_root.exists() {
-            return Some(false);
-        }
-        let canonical = fs::canonicalize(&self.worktrees_root).ok()?;
-        let target = worktree_path_for_thread(&canonical, thread_id);
-        Some(fs::symlink_metadata(&target).is_ok())
+fn inspect_workspace_blocking(path: &str) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+    let root = Path::new(path);
+    if !root.exists() {
+        return Err(WorkspaceBackendError::NotARepository(path.to_owned()));
+    }
+    let inside = run_git_output(root, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Err(WorkspaceBackendError::NotARepository(path.to_owned()));
     }
 
-    async fn inspect_workspace(
-        &self,
-        path: &str,
-    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        let root = Path::new(path);
-        if !root.exists() {
-            return Err(WorkspaceBackendError::NotARepository(path.to_owned()));
-        }
-        let inside = run_git_output(root, &["rev-parse", "--is-inside-work-tree"])
-            .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-        if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-            return Err(WorkspaceBackendError::NotARepository(path.to_owned()));
-        }
+    let toplevel = run_git_stdout(root, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
 
-        let toplevel = run_git_stdout(root, &["rev-parse", "--show-toplevel"])
-            .map(|value| PathBuf::from(value))
-            .unwrap_or_else(|_| fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let branch_output = run_git_output(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    let branch = if branch_output.status.success() {
+        local_branch_name(&branch_output.stdout)
+    } else {
+        None
+    };
 
-        let branch_output = run_git_output(root, &["symbolic-ref", "--quiet", "HEAD"])
-            .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-        let branch = if branch_output.status.success() {
-            local_branch_name(&branch_output.stdout)
-        } else {
-            None
-        };
+    let head_commit = run_git_stdout(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()
+        .filter(|value| !value.is_empty());
 
-        let head_commit = run_git_stdout(root, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .ok()
-            .filter(|value| !value.is_empty());
+    let mode = if is_linked_worktree(root, &toplevel) {
+        WorkspaceMode::Worktree
+    } else {
+        WorkspaceMode::Shared
+    };
 
-        let mode = if is_linked_worktree(root, &toplevel) {
-            WorkspaceMode::Worktree
-        } else {
-            WorkspaceMode::Shared
-        };
-
-        Ok(WorkspaceBinding {
-            mode,
-            backend: WorkspaceBackendKind::GitWorktree,
-            root_path: toplevel.to_string_lossy().into_owned(),
-            branch,
-            base_commit: head_commit,
-            repositories: Vec::new(),
-        })
-    }
+    Ok(WorkspaceBinding {
+        mode,
+        backend: WorkspaceBackendKind::GitWorktree,
+        root_path: toplevel.to_string_lossy().into_owned(),
+        branch,
+        base_commit: head_commit,
+        repositories: Vec::new(),
+    })
 }
 
 fn is_linked_worktree(root: &Path, toplevel: &Path) -> bool {

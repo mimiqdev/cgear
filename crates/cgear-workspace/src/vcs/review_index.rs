@@ -62,10 +62,13 @@ impl ReviewIndex {
         builder.create(&temp)?;
         let dir = TempDir(temp);
         let path = dir.0.join("index");
-        let index = super::run_git_stdout(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        )?;
+        let index = match super::fast_refs::discover_layout(root) {
+            super::fast_refs::FastLookup::Value(Some(layout)) => layout.git_dir.join("index"),
+            _ => PathBuf::from(super::run_git_stdout(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            )?),
+        };
         match fs::copy(index, &path) {
             Ok(_) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

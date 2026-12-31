@@ -45,13 +45,42 @@ impl GitWorktreeBackend {
                     }),
                 "Invalid repository layout"
             );
+        }
+        if paths.len() == 1 {
+            let raw = &paths[0];
             report.checkouts.push(inspect_one(
                 raw,
-                &project.join(path),
-                &root.join(path),
+                &project.join(raw),
+                &root.join(raw),
                 branch,
                 &[],
             ));
+        } else {
+            let checkouts: Vec<TaskCheckoutInspection> = std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|raw| {
+                        let source = project.join(raw);
+                        let target = root.join(raw);
+                        scope.spawn(move || inspect_one(raw, &source, &target, branch, &[]))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| TaskCheckoutInspection {
+                            path: String::new(),
+                            blockers: vec!["Could not verify checkout".into()],
+                        })
+                    })
+                    .collect()
+            });
+            for (raw, mut checkout) in paths.iter().zip(checkouts) {
+                if checkout.path.is_empty() {
+                    checkout.path = raw.clone();
+                }
+                report.checkouts.push(checkout);
+            }
         }
         if binding.base_commit.is_some() {
             report

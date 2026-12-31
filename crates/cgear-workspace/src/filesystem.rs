@@ -38,9 +38,17 @@ const DEFAULT_ENTRY_SEARCH_LIMIT: usize = 80;
 const ENTRY_SEARCH_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".nsh"];
 const MAX_CACHED_ENTRY_ROOTS: usize = 8;
 const ENTRY_INDEX_MAX_AGE: Duration = Duration::from_secs(30);
+#[cfg(any(not(target_os = "linux"), test))]
+#[allow(dead_code)]
+const ENTRY_STAT_MAX_AGE: Duration = Duration::from_secs(2);
+#[cfg(any(not(target_os = "linux"), test))]
+const MAX_ENTRY_STAT_PATHS: usize = 2_048;
+#[cfg(any(target_os = "linux", test))]
+const ENTRY_WATCH_OVERFLOW_COOLDOWN: Duration = Duration::from_secs(60);
 const PARALLEL_SEARCH_MIN_FILES: usize = 128;
 const PARALLEL_SEARCH_CHUNK_FILES: usize = 64;
 const PARALLEL_SEARCH_MAX_WORKERS: usize = 6;
+const PARALLEL_WALK_BATCH_FILES: usize = 512;
 #[cfg(target_os = "linux")]
 const MAX_INOTIFY_WATCHES_PER_ROOT: usize = 2_048;
 
@@ -658,21 +666,12 @@ pub fn search_files_content(
             }
         }
     } else {
-        let mut buf = Vec::new();
-        let mut regex_scratch = RegexScratch::default();
-        let mut rel_buf = String::new();
-        let mut ignore_layers = Vec::new();
-        walk_search(
+        search_walked_files_parallel(
             &root,
-            &mut rel_buf,
-            0,
             &matcher,
             case_sensitive,
             whole_word,
-            &mut buf,
-            &mut regex_scratch,
             &mut state,
-            &mut ignore_layers,
         )?;
     }
     let truncated = state.file_capped || state.matches.len() > max_results;
@@ -1588,6 +1587,7 @@ impl RegexParser {
 
 #[derive(Default)]
 struct RegexScratch {
+    chars: Vec<char>,
     visited: Vec<u32>,
     current: Vec<usize>,
     next: Vec<usize>,
@@ -1595,16 +1595,187 @@ struct RegexScratch {
     stack: Vec<usize>,
 }
 
-/// Zero-dependency Thompson NFA regex matcher (linear time per starting position, no backtracking).
+struct RegexPrefilter {
+    /// Longest guaranteed literal substring (case-sensitive UTF-8 or case-insensitive ASCII).
+    literal: Vec<u8>,
+    finder: Option<memmem::Finder<'static>>,
+    /// ASCII CI anchor byte info (only populated when `!case_sensitive && literal.is_ascii()`).
+    anchor_idx: usize,
+    anchor_lo: u8,
+    anchor_hi: u8,
+}
+
+impl RegexPrefilter {
+    fn from_literal(lit: &str, case_sensitive: bool) -> Option<Self> {
+        if lit.is_empty() {
+            return None;
+        }
+        if case_sensitive {
+            let owned = lit.as_bytes().to_vec();
+            let finder = memmem::Finder::new(&owned).into_owned();
+            Some(Self {
+                literal: owned,
+                finder: Some(finder),
+                anchor_idx: 0,
+                anchor_lo: 0,
+                anchor_hi: 0,
+            })
+        } else if lit.is_ascii() {
+            let lower: Vec<u8> = lit.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let (anchor_idx, &anchor_lo) = lower
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &b)| ascii_ci_anchor_rank(b))
+                .expect("non-empty literal");
+            let anchor_hi = anchor_lo.to_ascii_uppercase();
+            Some(Self {
+                literal: lower,
+                finder: None,
+                anchor_idx,
+                anchor_lo,
+                anchor_hi,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        if let Some(ref finder) = self.finder {
+            finder.find(bytes).is_some()
+        } else if bytes.is_ascii() {
+            find_next_ascii_ci_byte(
+                bytes,
+                &self.literal,
+                self.anchor_idx,
+                self.anchor_lo,
+                self.anchor_hi,
+                0,
+            )
+            .is_some()
+        } else {
+            // Skip ASCII CI prefilter on non-ASCII inputs to preserve Unicode case folding.
+            true
+        }
+    }
+
+    fn find_from(&self, bytes: &[u8], start: usize) -> Option<usize> {
+        if start >= bytes.len() {
+            return None;
+        }
+        if let Some(ref finder) = self.finder {
+            finder.find(&bytes[start..]).map(|off| start + off)
+        } else if bytes.is_ascii() {
+            find_next_ascii_ci_byte(
+                bytes,
+                &self.literal,
+                self.anchor_idx,
+                self.anchor_lo,
+                self.anchor_hi,
+                start,
+            )
+        } else {
+            Some(start)
+        }
+    }
+}
+
+fn extract_node_literals(node: &RegexNode, out: &mut String, best: &mut String) {
+    match node {
+        RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(ch))) => {
+            out.push(*ch);
+            if out.len() > best.len() {
+                best.clear();
+                best.push_str(out);
+            }
+        }
+        RegexNode::Seq(items) => {
+            for item in items {
+                extract_node_literals(item, out, best);
+            }
+        }
+        RegexNode::Repeat { node: inner, min, max } if *min >= 1 => {
+            extract_node_literals(inner, out, best);
+            if !(*min == 1 && *max == Some(1)) {
+                out.clear();
+            }
+        }
+        _ => {
+            out.clear();
+        }
+    }
+}
+
+fn extract_required_literal(node: &RegexNode) -> Option<String> {
+    let mut cur = String::new();
+    let mut best = String::new();
+    extract_node_literals(node, &mut cur, &mut best);
+    (!best.is_empty()).then_some(best)
+}
+
+fn extract_prefix_literal(node: &RegexNode) -> String {
+    let mut out = String::new();
+    match node {
+        RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(ch))) => out.push(*ch),
+        RegexNode::Seq(items) => {
+            for item in items {
+                match item {
+                    RegexNode::Assert(Assertion::StartOfLine) => {}
+                    RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(ch))) => out.push(*ch),
+                    RegexNode::Repeat { node: inner, min, .. } if *min >= 1 => {
+                        if let RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(ch))) =
+                            inner.as_ref()
+                        {
+                            out.push(*ch);
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        RegexNode::Repeat { node: inner, min, .. } if *min >= 1 => {
+            if let RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(ch))) = inner.as_ref() {
+                out.push(*ch);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn is_start_anchored(node: &RegexNode) -> bool {
+    match node {
+        RegexNode::Assert(Assertion::StartOfLine) => true,
+        RegexNode::Seq(items) => items.first().is_some_and(is_start_anchored),
+        RegexNode::Alt(branches) => !branches.is_empty() && branches.iter().all(is_start_anchored),
+        _ => false,
+    }
+}
+
+/// Zero-dependency Thompson NFA regex matcher (linear time per starting position, no backtracking)
+/// with SIMD literal prefiltering, start-anchor short-circuiting, and prefix skipping.
 struct Regex {
     states: Vec<NfaState>,
     start: usize,
     case_sensitive: bool,
+    anchored_start: bool,
+    required_prefilter: Option<RegexPrefilter>,
+    prefix_prefilter: Option<RegexPrefilter>,
 }
 
 impl Regex {
     fn compile(pattern: &str, case_sensitive: bool) -> Result<Self> {
         let ast = RegexParser::new(pattern).parse()?;
+        let anchored_start = is_start_anchored(&ast);
+        let required_prefilter = extract_required_literal(&ast)
+            .and_then(|lit| RegexPrefilter::from_literal(&lit, case_sensitive));
+        let prefix_lit = extract_prefix_literal(&ast);
+        let prefix_prefilter = if !anchored_start && !prefix_lit.is_empty() {
+            RegexPrefilter::from_literal(&prefix_lit, case_sensitive)
+        } else {
+            None
+        };
         let mut states = Vec::new();
         let match_state = states.len();
         states.push(NfaState::Match);
@@ -1613,7 +1784,17 @@ impl Regex {
             states,
             start,
             case_sensitive,
+            anchored_start,
+            required_prefilter,
+            prefix_prefilter,
         })
+    }
+
+    fn may_match_file(&self, bytes: &[u8]) -> bool {
+        match &self.required_prefilter {
+            Some(pre) => pre.matches_bytes(bytes),
+            None => true,
+        }
     }
 
     fn epsilon_closure(
@@ -1654,7 +1835,16 @@ impl Regex {
     }
 
     fn find_ranges(&self, line: &str, whole_word: bool, scratch: &mut RegexScratch) -> Vec<(usize, usize)> {
-        let chars: Vec<char> = line.chars().collect();
+        if let Some(ref pre) = self.required_prefilter
+            && !pre.matches_bytes(line.as_bytes())
+        {
+            return Vec::new();
+        }
+        let line_is_ascii = line.is_ascii();
+        let line_bytes = line.as_bytes();
+        scratch.chars.clear();
+        scratch.chars.extend(line.chars());
+        let chars_len = scratch.chars.len();
         if scratch.visited.len() != self.states.len() {
             scratch.visited.resize(self.states.len(), 0);
         } else {
@@ -1664,8 +1854,20 @@ impl Regex {
         let mut ranges = Vec::new();
 
         let mut start_pos = 0usize;
-        while start_pos <= chars.len() && ranges.len() < MAX_SEARCH_PREVIEW_CHARS {
-            if whole_word && start_pos > 0 && is_word_char(chars[start_pos - 1]) {
+        while start_pos <= chars_len && ranges.len() < MAX_SEARCH_PREVIEW_CHARS {
+            if self.anchored_start && start_pos > 0 {
+                break;
+            }
+            if !self.anchored_start
+                && line_is_ascii
+                && let Some(ref prefix) = self.prefix_prefilter
+            {
+                let Some(next_pos) = prefix.find_from(line_bytes, start_pos) else {
+                    break;
+                };
+                start_pos = next_pos;
+            }
+            if whole_word && start_pos > 0 && is_word_char(scratch.chars[start_pos - 1]) {
                 start_pos += 1;
                 continue;
             }
@@ -1678,7 +1880,7 @@ impl Regex {
             }
             self.epsilon_closure(
                 &scratch.seeds,
-                &chars,
+                &scratch.chars,
                 start_pos,
                 &mut scratch.current,
                 &mut scratch.visited,
@@ -1687,8 +1889,8 @@ impl Regex {
             );
 
             let mut best_end: Option<usize> = None;
-            for pos in start_pos..=chars.len() {
-                let end_word_ok = !whole_word || pos == chars.len() || !is_word_char(chars[pos]);
+            for pos in start_pos..=chars_len {
+                let end_word_ok = !whole_word || pos == chars_len || !is_word_char(scratch.chars[pos]);
                 if end_word_ok
                     && scratch
                         .current
@@ -1697,10 +1899,10 @@ impl Regex {
                 {
                     best_end = Some(pos);
                 }
-                if pos == chars.len() {
+                if pos == chars_len {
                     break;
                 }
-                let ch = chars[pos];
+                let ch = scratch.chars[pos];
                 scratch.seeds.clear();
                 for &state_id in &scratch.current {
                     if let NfaState::Char(ref matcher, next_state) = self.states[state_id]
@@ -1719,7 +1921,7 @@ impl Regex {
                 }
                 self.epsilon_closure(
                     &scratch.seeds,
-                    &chars,
+                    &scratch.chars,
                     pos + 1,
                     &mut scratch.next,
                     &mut scratch.visited,
@@ -2103,12 +2305,139 @@ fn add_ignore_next(tokens: &[IgnoreToken], next: &mut [bool], mut position: usiz
     }
 }
 
+#[inline]
+fn add_ignore_next_u128(tokens: &[IgnoreToken], next: &mut u128, mut position: usize) {
+    let token_count = tokens.len();
+    while position <= token_count {
+        let bit = 1u128 << position;
+        if (*next & bit) != 0 {
+            return;
+        }
+        *next |= bit;
+        match tokens.get(position) {
+            Some(IgnoreToken::Star) | Some(IgnoreToken::Any) | Some(IgnoreToken::Folders) => {
+                position += 1;
+            }
+            _ => return,
+        }
+    }
+}
+
+fn ignore_glob_fast_path(tokens: &[IgnoreToken], path: &[u8]) -> Option<bool> {
+    // Pure literal pattern (zero allocations).
+    if tokens.iter().all(|t| matches!(t, IgnoreToken::Char(_))) {
+        if tokens.len() != path.len() {
+            return Some(false);
+        }
+        return Some(tokens.iter().zip(path).all(|(t, &b)| {
+            matches!(t, IgnoreToken::Char(expected) if *expected == b)
+        }));
+    }
+    // Single `Star` split: `<prefix>*<suffix>` (covers `*.log`, `foo*`, `dir/*.ts`, etc.).
+    if let Some(star_pos) = tokens.iter().position(|t| matches!(t, IgnoreToken::Star))
+        && tokens[..star_pos].iter().all(|t| matches!(t, IgnoreToken::Char(_)))
+        && tokens[star_pos + 1..].iter().all(|t| matches!(t, IgnoreToken::Char(_)))
+    {
+        let prefix_len = star_pos;
+        let suffix_len = tokens.len() - star_pos - 1;
+        if path.len() < prefix_len + suffix_len {
+            return Some(false);
+        }
+        let prefix_ok = tokens[..star_pos]
+            .iter()
+            .zip(&path[..prefix_len])
+            .all(|(t, &b)| matches!(t, IgnoreToken::Char(expected) if *expected == b));
+        if !prefix_ok {
+            return Some(false);
+        }
+        let suffix_start = path.len() - suffix_len;
+        let suffix_ok = tokens[star_pos + 1..]
+            .iter()
+            .zip(&path[suffix_start..])
+            .all(|(t, &b)| matches!(t, IgnoreToken::Char(expected) if *expected == b));
+        if !suffix_ok {
+            return Some(false);
+        }
+        let middle = &path[prefix_len..suffix_start];
+        return Some(memchr::memchr(b'/', middle).is_none());
+    }
+    None
+}
+
 /// Gitignore glob matcher over bytes: `*` and `?` never cross `/`, `**/` folds folders, and
 /// character classes use Git's ASCII byte classes. Linear in pattern states × path length.
+/// Uses literal/`*` fast paths and a stack `u128` bitset for patterns up to 63 tokens.
 fn ignore_glob_matches(tokens: &[IgnoreToken], path: &[u8]) -> bool {
+    if let Some(hit) = ignore_glob_fast_path(tokens, path) {
+        return hit;
+    }
     let token_count = tokens.len();
     let folder_offset = token_count + 1;
     let total_states = folder_offset * 2;
+    if total_states <= 128 {
+        let mut current = 0u128;
+        add_ignore_next_u128(tokens, &mut current, 0);
+
+        for &byte in path {
+            let mut next = 0u128;
+            let mut active = current;
+            while active != 0 {
+                let state = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let position = if state >= folder_offset {
+                    state - folder_offset
+                } else {
+                    state
+                };
+                let Some(token) = tokens.get(position) else {
+                    continue;
+                };
+                match token {
+                    IgnoreToken::Char(expected) => {
+                        if byte == *expected {
+                            add_ignore_next_u128(tokens, &mut next, position + 1);
+                        }
+                    }
+                    IgnoreToken::One => {
+                        if byte != b'/' {
+                            add_ignore_next_u128(tokens, &mut next, position + 1);
+                        }
+                    }
+                    IgnoreToken::Class { negated, ranges } => {
+                        if byte != b'/' {
+                            let hit = ranges
+                                .iter()
+                                .any(|&(start, end)| byte >= start && byte <= end);
+                            if hit != *negated {
+                                add_ignore_next_u128(tokens, &mut next, position + 1);
+                            }
+                        }
+                    }
+                    IgnoreToken::Star => {
+                        if byte != b'/' {
+                            add_ignore_next_u128(tokens, &mut next, position);
+                        }
+                    }
+                    IgnoreToken::Any => {
+                        add_ignore_next_u128(tokens, &mut next, position);
+                    }
+                    IgnoreToken::Folders => {
+                        if byte == b'/' {
+                            add_ignore_next_u128(tokens, &mut next, position);
+                        } else {
+                            next |= 1u128 << (position + folder_offset);
+                        }
+                    }
+                }
+            }
+            if next == 0 {
+                return false;
+            }
+            current = next;
+        }
+        return (current & (1u128 << token_count)) != 0;
+    }
+
     let mut current = vec![false; total_states];
     let mut next = vec![false; total_states];
     add_ignore_next(tokens, &mut current, 0);
@@ -2664,7 +2993,12 @@ fn search_single_file(
             // Non-ASCII file: fall through to exact Unicode char matcher to preserve
             // mappings like U+212A (Kelvin sign) -> 'k' and U+017F (long s) -> 's'.
         }
-        SearchMatcher::UnicodeLiteralCi(_) | SearchMatcher::Regex(_) => {}
+        SearchMatcher::UnicodeLiteralCi(_) => {}
+        SearchMatcher::Regex(regex) => {
+            if !regex.may_match_file(buf) {
+                return;
+            }
+        }
     }
 
     let _ = case_sensitive;
@@ -2722,15 +3056,43 @@ fn read_dir_sorted(dir: &Path) -> Result<(Vec<(std::ffi::OsString, fs::FileType)
     Ok((entries, has_ignore, has_gitignore, has_dot_git))
 }
 
-fn walk_search(
+fn search_walked_files_parallel(
+    root: &Path,
+    matcher: &SearchMatcher,
+    case_sensitive: bool,
+    whole_word: bool,
+    state: &mut ContentSearchState,
+) -> Result<()> {
+    let mut batch: Vec<(PathBuf, String)> = Vec::with_capacity(PARALLEL_WALK_BATCH_FILES);
+    let mut rel_buf = String::new();
+    let mut ignore_layers = Vec::new();
+    collect_and_search_batches(
+        root,
+        &mut rel_buf,
+        0,
+        matcher,
+        case_sensitive,
+        whole_word,
+        &mut batch,
+        state,
+        &mut ignore_layers,
+    )?;
+    if !batch.is_empty() && !state.is_full() {
+        flush_search_batch(&batch, matcher, case_sensitive, whole_word, state);
+        batch.clear();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_and_search_batches(
     dir: &Path,
     rel_buf: &mut String,
     depth: usize,
     matcher: &SearchMatcher,
     case_sensitive: bool,
     whole_word: bool,
-    buf: &mut Vec<u8>,
-    regex_scratch: &mut RegexScratch,
+    batch: &mut Vec<(PathBuf, String)>,
     state: &mut ContentSearchState,
     ignore_layers: &mut Vec<IgnoreLayer>,
 ) -> Result<()> {
@@ -2772,34 +3134,147 @@ fn walk_search(
         }
         let path = dir.join(&fname);
         if is_dir {
-            walk_search(
+            collect_and_search_batches(
                 &path,
                 rel_buf,
                 depth + 1,
                 matcher,
                 case_sensitive,
                 whole_word,
-                buf,
-                regex_scratch,
+                batch,
                 state,
                 ignore_layers,
             )?;
         } else {
-            search_single_file(
-                &path,
-                rel_buf,
-                matcher,
-                case_sensitive,
-                whole_word,
-                buf,
-                regex_scratch,
-                state,
-            );
+            batch.push((path, rel_buf.clone()));
+            if batch.len() >= PARALLEL_WALK_BATCH_FILES {
+                flush_search_batch(batch, matcher, case_sensitive, whole_word, state);
+                batch.clear();
+            }
         }
         rel_buf.truncate(prefix_len);
     }
     ignore_layers.truncate(layer_count);
     Ok(())
+}
+
+fn flush_search_batch(
+    batch: &[(PathBuf, String)],
+    matcher: &SearchMatcher,
+    case_sensitive: bool,
+    whole_word: bool,
+    state: &mut ContentSearchState,
+) {
+    if batch.len() < PARALLEL_SEARCH_MIN_FILES {
+        let mut buf = Vec::new();
+        let mut regex_scratch = RegexScratch::default();
+        for (path, rel) in batch {
+            if state.is_full() {
+                break;
+            }
+            search_single_file(
+                path,
+                rel,
+                matcher,
+                case_sensitive,
+                whole_word,
+                &mut buf,
+                &mut regex_scratch,
+                state,
+            );
+        }
+        return;
+    }
+    let chunks: Vec<&[(PathBuf, String)]> = batch.chunks(PARALLEL_SEARCH_CHUNK_FILES).collect();
+    let chunk_count = chunks.len();
+    let workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, PARALLEL_SEARCH_MAX_WORKERS)
+        .min(chunk_count);
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let results: Mutex<Vec<Option<ChunkSearchResult>>> =
+        Mutex::new((0..chunk_count).map(|_| None).collect());
+    let max_results = state.max_results;
+    let scan_limit = state.scan_limit;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut buf = Vec::new();
+                let mut regex_scratch = RegexScratch::default();
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk_idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if chunk_idx >= chunk_count {
+                        break;
+                    }
+                    let mut chunk_state = ContentSearchState {
+                        matches: Vec::new(),
+                        max_results,
+                        scan_limit,
+                        file_capped: false,
+                    };
+                    for (path, rel) in chunks[chunk_idx] {
+                        if chunk_state.is_full()
+                            || stop.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        search_single_file(
+                            path,
+                            rel,
+                            matcher,
+                            case_sensitive,
+                            whole_word,
+                            &mut buf,
+                            &mut regex_scratch,
+                            &mut chunk_state,
+                        );
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard[chunk_idx] = Some(ChunkSearchResult {
+                            matches: chunk_state.matches,
+                            file_capped: chunk_state.file_capped,
+                        });
+                        let mut total = 0usize;
+                        let mut capped = false;
+                        for slot in guard.iter() {
+                            let Some(res) = slot.as_ref() else {
+                                break;
+                            };
+                            total += res.matches.len();
+                            capped |= res.file_capped;
+                            if total >= scan_limit || (capped && total >= max_results) {
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Ok(mut guard) = results.lock() {
+        for slot in guard.iter_mut() {
+            if state.is_full() {
+                break;
+            }
+            let Some(res) = slot.take() else {
+                continue;
+            };
+            let remaining = state.scan_limit.saturating_sub(state.matches.len());
+            if res.matches.len() > remaining {
+                state.matches.extend(res.matches.into_iter().take(remaining));
+                break;
+            }
+            state.matches.extend(res.matches);
+            state.file_capped |= res.file_capped;
+        }
+    }
 }
 
 /// Browse host directories starting from `path` (defaults to `$HOME` or `/`).
@@ -2886,6 +3361,82 @@ struct CachedEntry {
     is_image: bool,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryMetaStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn capture_entry_stamp(path: &Path) -> EntryMetaStamp {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            EntryMetaStamp {
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            }
+        }
+        Err(_) => EntryMetaStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+        },
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+struct EntryStatFingerprint {
+    entries: Vec<(PathBuf, EntryMetaStamp)>,
+    captured_at: std::time::SystemTime,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl EntryStatFingerprint {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            captured_at: std::time::SystemTime::now(),
+        }
+    }
+
+    fn push(&mut self, path: PathBuf) -> bool {
+        if self.entries.len() >= MAX_ENTRY_STAT_PATHS {
+            return false;
+        }
+        let stamp = capture_entry_stamp(&path);
+        self.entries.push((path, stamp));
+        true
+    }
+
+    fn is_valid(&self) -> bool {
+        let racy_threshold = self.captured_at.checked_sub(Duration::from_millis(15));
+        for (path, expected) in &self.entries {
+            let current = capture_entry_stamp(path);
+            if current != *expected {
+                return false;
+            }
+            if current.exists
+                && let (Some(modified), Some(threshold)) = (current.modified, racy_threshold)
+                && modified >= threshold
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 struct CachedEntryIndex {
     entries: Vec<CachedEntry>,
     /// Indices of regular non-ignored files in `entries` (sorted DFS order for content search).
@@ -2894,6 +3445,78 @@ struct CachedEntryIndex {
     built_at: Instant,
     #[cfg(target_os = "linux")]
     watcher: Option<EntryDirWatcher>,
+    #[cfg(target_os = "linux")]
+    watch_overflowed: bool,
+    #[cfg(not(target_os = "linux"))]
+    stat_fingerprint: Option<EntryStatFingerprint>,
+}
+
+struct EntryInFlight {
+    generation: u64,
+    state: Mutex<Option<Option<Arc<CachedEntryIndex>>>>,
+    cv: std::sync::Condvar,
+}
+
+impl EntryInFlight {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            state: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn complete(&self, value: Option<Arc<CachedEntryIndex>>) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = Some(value);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Option<Arc<CachedEntryIndex>> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.is_none() {
+            guard = self.cv.wait(guard).ok()?;
+        }
+        guard.as_ref().and_then(Clone::clone)
+    }
+}
+
+struct EntryFlightGuard {
+    key: PathBuf,
+    slot: Arc<EntryInFlight>,
+    completed: bool,
+}
+
+impl EntryFlightGuard {
+    fn finish(mut self, value: Option<Arc<CachedEntryIndex>>) {
+        self.completed = true;
+        if let Ok(mut cache) = entry_index_cache().lock()
+            && cache
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+        {
+            cache.in_flight.remove(&self.key);
+        }
+        self.slot.complete(value);
+    }
+}
+
+impl Drop for EntryFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut cache) = entry_index_cache().lock()
+                && cache
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+            {
+                cache.in_flight.remove(&self.key);
+            }
+            self.slot.complete(None);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2917,10 +3540,10 @@ impl EntryDirWatcher {
         })
     }
 
-    fn watch_dir(&mut self, dir: &Path) -> bool {
+    fn watch_dir(&mut self, dir: &Path) -> Result<(), bool> {
         use rustix::fs::inotify::{self, WatchFlags as Watch};
         if self.watch_count >= MAX_INOTIFY_WATCHES_PER_ROOT {
-            return false;
+            return Err(true);
         }
         let mask = Watch::ONLYDIR
             | Watch::CREATE
@@ -2931,16 +3554,16 @@ impl EntryDirWatcher {
             | Watch::CLOSE_WRITE;
         if inotify::add_watch(&self.fd, dir, mask).is_ok() {
             self.watch_count += 1;
-            true
+            Ok(())
         } else {
-            false
+            Err(false)
         }
     }
 
-    fn watch_git_dir(&mut self, dir: &Path, is_info_dir: bool) -> bool {
+    fn watch_git_dir(&mut self, dir: &Path, is_info_dir: bool) -> Result<(), bool> {
         use rustix::fs::inotify::{self, WatchFlags as Watch};
         if self.watch_count >= MAX_INOTIFY_WATCHES_PER_ROOT {
-            return false;
+            return Err(true);
         }
         let mask = Watch::ONLYDIR
             | Watch::CREATE
@@ -2961,9 +3584,9 @@ impl EntryDirWatcher {
                 } else {
                     self.git_dirs.insert(wd);
                 }
-                true
+                Ok(())
             }
-            Err(_) => false,
+            Err(_) => Err(false),
         }
     }
 
@@ -3018,6 +3641,8 @@ impl EntryDirWatcher {
 struct EntryIndexCache {
     entries: HashMap<PathBuf, Arc<CachedEntryIndex>>,
     last_used: HashMap<PathBuf, Instant>,
+    in_flight: HashMap<PathBuf, Arc<EntryInFlight>>,
+    overflow_until: HashMap<PathBuf, Instant>,
     generation: u64,
 }
 
@@ -3026,6 +3651,8 @@ impl EntryIndexCache {
         Self {
             entries: HashMap::new(),
             last_used: HashMap::new(),
+            in_flight: HashMap::new(),
+            overflow_until: HashMap::new(),
             generation: 0,
         }
     }
@@ -3040,70 +3667,134 @@ fn invalidate_entry_index(canonical_root: &Path) {
     if let Ok(mut cache) = entry_index_cache().lock() {
         cache.entries.remove(canonical_root);
         cache.last_used.remove(canonical_root);
+        cache.in_flight.remove(canonical_root);
         cache.generation = cache.generation.wrapping_add(1);
     }
 }
 
 fn get_or_build_entry_index(root: &Path) -> Result<Arc<CachedEntryIndex>> {
-    let gen_before = {
-        let mut cache = entry_index_cache()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("entry index cache lock poisoned"))?;
-        if let Some(existing) = cache.entries.get(root) {
-            let expired = existing.built_at.elapsed() >= ENTRY_INDEX_MAX_AGE;
-            #[cfg(target_os = "linux")]
-            let dirty = existing.watcher.as_ref().is_none_or(EntryDirWatcher::take_dirty);
-            #[cfg(not(target_os = "linux"))]
-            let dirty = true;
-            if !expired && !dirty {
-                let cloned = Arc::clone(existing);
-                cache.last_used.insert(root.to_path_buf(), Instant::now());
-                return Ok(cloned);
+    loop {
+        let (gen_before, skip_watch, guard) = {
+            let mut cache = entry_index_cache()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("entry index cache lock poisoned"))?;
+            if let Some(existing) = cache.entries.get(root) {
+                #[cfg(target_os = "linux")]
+                let expired = existing.built_at.elapsed() >= ENTRY_INDEX_MAX_AGE;
+                #[cfg(not(target_os = "linux"))]
+                let expired = existing.built_at.elapsed() >= ENTRY_STAT_MAX_AGE;
+                #[cfg(target_os = "linux")]
+                let dirty = existing.watcher.as_ref().is_none_or(EntryDirWatcher::take_dirty);
+                #[cfg(not(target_os = "linux"))]
+                let dirty = existing
+                    .stat_fingerprint
+                    .as_ref()
+                    .is_none_or(|fp| !fp.is_valid());
+                if !expired && !dirty {
+                    let cloned = Arc::clone(existing);
+                    cache.last_used.insert(root.to_path_buf(), Instant::now());
+                    return Ok(cloned);
+                }
+                // Drop stale/dirty entry immediately so concurrent readers also rebuild.
+                cache.entries.remove(root);
+                cache.last_used.remove(root);
             }
-            // Drop stale/dirty entry immediately so concurrent readers also rebuild.
-            cache.entries.remove(root);
-            cache.last_used.remove(root);
-        }
-        cache.generation
-    };
-
-    let built = Arc::new(build_entry_index(root)?);
-    #[cfg(target_os = "linux")]
-    let cacheable = built.watcher.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let cacheable = false;
-
-    if cacheable
-        && let Ok(mut cache) = entry_index_cache().lock()
-        && cache.generation == gen_before
-    {
-        if !cache.entries.contains_key(root) && cache.entries.len() >= MAX_CACHED_ENTRY_ROOTS {
-            if let Some(lru_key) = cache
-                .last_used
-                .iter()
-                .min_by_key(|(_, ts)| **ts)
-                .map(|(k, _)| k.clone())
-            {
-                cache.entries.remove(&lru_key);
-                cache.last_used.remove(&lru_key);
+            if let Some(slot) = cache.in_flight.get(root).cloned() {
+                drop(cache);
+                if let Some(result) = slot.wait() {
+                    let still_fresh = entry_index_cache()
+                        .lock()
+                        .is_ok_and(|c| c.generation == slot.generation);
+                    if still_fresh {
+                        return Ok(result);
+                    }
+                }
+                continue;
             }
+            let now = Instant::now();
+            let skip_watch = cache
+                .overflow_until
+                .get(root)
+                .is_some_and(|&until| now < until);
+            if !skip_watch {
+                cache.overflow_until.remove(root);
+            }
+            let gen_before = cache.generation;
+            let slot = Arc::new(EntryInFlight::new(gen_before));
+            cache.in_flight.insert(root.to_path_buf(), Arc::clone(&slot));
+            let guard = EntryFlightGuard {
+                key: root.to_path_buf(),
+                slot,
+                completed: false,
+            };
+            (gen_before, skip_watch, guard)
+        };
+
+        let built = match build_entry_index(root, skip_watch) {
+            Ok(index) => Arc::new(index),
+            Err(err) => {
+                guard.finish(None);
+                return Err(err);
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        if built.watch_overflowed
+            && let Ok(mut cache) = entry_index_cache().lock()
+        {
+            cache
+                .overflow_until
+                .insert(root.to_path_buf(), Instant::now() + ENTRY_WATCH_OVERFLOW_COOLDOWN);
         }
-        let now = Instant::now();
-        cache.entries.insert(root.to_path_buf(), Arc::clone(&built));
-        cache.last_used.insert(root.to_path_buf(), now);
+
+        #[cfg(target_os = "linux")]
+        let cacheable = built.watcher.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let cacheable = built.stat_fingerprint.is_some();
+
+        if cacheable
+            && let Ok(mut cache) = entry_index_cache().lock()
+            && cache.generation == gen_before
+        {
+            if !cache.entries.contains_key(root) && cache.entries.len() >= MAX_CACHED_ENTRY_ROOTS {
+                if let Some(lru_key) = cache
+                    .last_used
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.entries.remove(&lru_key);
+                    cache.last_used.remove(&lru_key);
+                }
+            }
+            let now = Instant::now();
+            cache.entries.insert(root.to_path_buf(), Arc::clone(&built));
+            cache.last_used.insert(root.to_path_buf(), now);
+        }
+
+        guard.finish(Some(Arc::clone(&built)));
+        return Ok(built);
     }
-
-    Ok(built)
 }
 
-fn build_entry_index(root: &Path) -> Result<CachedEntryIndex> {
+fn build_entry_index(root: &Path, skip_watch: bool) -> Result<CachedEntryIndex> {
     let mut entries = Vec::new();
     let mut file_indices = Vec::new();
     let mut scan_truncated = false;
     let mut rel_buf = String::new();
     let mut ignore_layers = Vec::new();
     #[cfg(target_os = "linux")]
-    let mut watcher = EntryDirWatcher::new();
+    let mut watcher = if skip_watch {
+        None
+    } else {
+        EntryDirWatcher::new()
+    };
+    #[cfg(target_os = "linux")]
+    let mut watch_overflowed = false;
+    #[cfg(not(target_os = "linux"))]
+    let _ = skip_watch;
+    #[cfg(not(target_os = "linux"))]
+    let mut stat_fingerprint = Some(EntryStatFingerprint::new());
 
     walk_build_entry_index(
         root,
@@ -3115,6 +3806,10 @@ fn build_entry_index(root: &Path) -> Result<CachedEntryIndex> {
         &mut ignore_layers,
         #[cfg(target_os = "linux")]
         &mut watcher,
+        #[cfg(target_os = "linux")]
+        &mut watch_overflowed,
+        #[cfg(not(target_os = "linux"))]
+        &mut stat_fingerprint,
     )?;
 
     Ok(CachedEntryIndex {
@@ -3124,6 +3819,10 @@ fn build_entry_index(root: &Path) -> Result<CachedEntryIndex> {
         built_at: Instant::now(),
         #[cfg(target_os = "linux")]
         watcher,
+        #[cfg(target_os = "linux")]
+        watch_overflowed,
+        #[cfg(not(target_os = "linux"))]
+        stat_fingerprint,
     })
 }
 
@@ -3137,21 +3836,40 @@ fn walk_build_entry_index(
     file_indices: &mut Vec<usize>,
     ignore_layers: &mut Vec<IgnoreLayer>,
     #[cfg(target_os = "linux")] watcher: &mut Option<EntryDirWatcher>,
+    #[cfg(target_os = "linux")] watch_overflowed: &mut bool,
+    #[cfg(not(target_os = "linux"))] stat_fingerprint: &mut Option<EntryStatFingerprint>,
 ) -> Result<()> {
     if entries.len() >= MAX_ENTRY_SCAN {
         *scan_truncated = true;
         return Ok(());
     }
-    // Always register the inotify watch BEFORE reading the directory so any concurrent
-    // mutation during the scan emits an event after the watch is active.
+    // Always register the inotify watch (or capture dir stat) BEFORE reading the directory so
+    // any concurrent mutation during the scan is detected on the next lookup.
     #[cfg(target_os = "linux")]
     if let Some(w) = watcher.as_mut()
-        && !w.watch_dir(dir)
+        && let Err(overflow) = w.watch_dir(dir)
     {
+        if overflow {
+            *watch_overflowed = true;
+        }
         *watcher = None;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(fp) = stat_fingerprint.as_mut()
+        && !fp.push(dir.to_path_buf())
+    {
+        *stat_fingerprint = None;
     }
     let layer_count = ignore_layers.len();
     let (dir_entries, has_ignore, has_gitignore, has_dot_git) = read_dir_sorted(dir)?;
+    #[cfg(not(target_os = "linux"))]
+    if let Some(fp) = stat_fingerprint.as_mut() {
+        if has_ignore && !fp.push(dir.join(".ignore")) {
+            *stat_fingerprint = None;
+        } else if has_gitignore && !fp.push(dir.join(".gitignore")) {
+            *stat_fingerprint = None;
+        }
+    }
     let git_watch_dirs = push_directory_ignore_layers(
         dir,
         rel_buf,
@@ -3165,17 +3883,34 @@ fn walk_build_entry_index(
     if let Some((dot_git, info_dir)) = git_watch_dirs
         && let Some(w) = watcher.as_mut()
     {
-        if !w.watch_git_dir(&dot_git, false) {
+        if let Err(overflow) = w.watch_git_dir(&dot_git, false) {
+            if overflow {
+                *watch_overflowed = true;
+            }
             *watcher = None;
         } else if let Some(info) = info_dir
             && info.is_dir()
-            && !w.watch_git_dir(&info, true)
+            && let Err(overflow) = w.watch_git_dir(&info, true)
         {
+            if overflow {
+                *watch_overflowed = true;
+            }
             *watcher = None;
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = git_watch_dirs;
+    if let Some((dot_git, info_dir)) = git_watch_dirs
+        && let Some(fp) = stat_fingerprint.as_mut()
+    {
+        if !fp.push(dot_git) {
+            *stat_fingerprint = None;
+        } else if let Some(info) = info_dir
+            && info.is_dir()
+            && (!fp.push(info.clone()) || !fp.push(info.join("exclude")))
+        {
+            *stat_fingerprint = None;
+        }
+    }
 
     let prefix_len = rel_buf.len();
     for (fname, file_type) in dir_entries {
@@ -3235,6 +3970,10 @@ fn walk_build_entry_index(
                 ignore_layers,
                 #[cfg(target_os = "linux")]
                 watcher,
+                #[cfg(target_os = "linux")]
+                watch_overflowed,
+                #[cfg(not(target_os = "linux"))]
+                stat_fingerprint,
             )?;
         }
         rel_buf.truncate(prefix_len);
@@ -3548,4 +4287,98 @@ pub fn discover_project_scripts(root_path: impl AsRef<Path>) -> Result<ProjectSc
         }
     }
     Ok(ProjectScriptsSnapshot { setup: None, revision: String::new(), scripts, warnings })
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn ignore_glob_fast_paths_u128_and_large_pattern_fallback() {
+        let rules = IgnoreRules::parse(
+            "exact.txt\n*.log\nbuild/*.o\ndir/**/foo?.rs\n[a-z][0-9].dat\n",
+        );
+        assert_eq!(rules.decide("exact.txt", false), Some(true));
+        assert_eq!(rules.decide("sub/exact.txt", false), Some(true));
+        assert_eq!(rules.decide("app.log", false), Some(true));
+        assert_eq!(rules.decide("app.logs", false), None);
+        assert_eq!(rules.decide("build/main.o", false), Some(true));
+        assert_eq!(rules.decide("build/sub/main.o", false), None);
+        assert_eq!(rules.decide("dir/foo1.rs", false), Some(true));
+        assert_eq!(rules.decide("dir/a/b/fooX.rs", false), Some(true));
+        assert_eq!(rules.decide("dir/a/b/foo/.rs", false), None);
+        assert_eq!(rules.decide("a5.dat", false), Some(true));
+        assert_eq!(rules.decide("A5.dat", false), None);
+
+        // Pattern with >63 tokens exercises the heap-backed fallback path cleanly.
+        let long_pat = format!("{}?end", "a".repeat(70));
+        let long_rules = IgnoreRules::parse(&long_pat);
+        assert_eq!(long_rules.decide(&format!("{}xend", "a".repeat(70)), false), Some(true));
+        assert_eq!(long_rules.decide(&format!("{}xend2", "a".repeat(70)), false), None);
+    }
+
+    #[test]
+    fn regex_prefilter_anchor_and_unicode_ci_match_accurately() {
+        let mut scratch = RegexScratch::default();
+
+        let re = Regex::compile(r"fn\s+alpha_beta", true).unwrap();
+        assert!(re.required_prefilter.is_some());
+        assert!(!re.may_match_file(b"no match here"));
+        assert!(re.may_match_file(b"pub fn alpha_beta() {}"));
+        assert_eq!(re.find_ranges("pub fn   alpha_beta() {}", false, &mut scratch), vec![(4, 19)]);
+        assert!(re.find_ranges("pub fn ALPHA_BETA() {}", false, &mut scratch).is_empty());
+
+        let anchored = Regex::compile(r"^prefix_[0-9]+", true).unwrap();
+        assert!(anchored.anchored_start);
+        assert_eq!(anchored.find_ranges("prefix_42 ok", false, &mut scratch), vec![(0, 9)]);
+        assert!(anchored.find_ranges("x prefix_42", false, &mut scratch).is_empty());
+
+        // Case-insensitive ASCII prefilter must not break Unicode case-folding (Kelvin sign U+212A).
+        let ci = Regex::compile(r"kelvin", false).unwrap();
+        assert!(ci.may_match_file("\u{212a}elvin".as_bytes()));
+        assert_eq!(ci.find_ranges("\u{212a}elvin", false, &mut scratch), vec![(0, 6)]);
+    }
+
+    #[test]
+    fn entry_stat_fingerprint_detects_file_and_dir_changes() {
+        let dir = std::env::temp_dir().join(format!("cgear-entry-stat-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, "v1\n").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let mut fp = EntryStatFingerprint::new();
+        assert!(fp.push(dir.clone()));
+        assert!(fp.push(file.clone()));
+        assert!(fp.is_valid());
+
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(&file, "v2\n").unwrap();
+        assert!(!fp.is_valid());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_index_single_flight_coalesces_concurrent_builds() {
+        let dir = std::env::temp_dir().join(format!("cgear-entry-sf-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        invalidate_entry_index(&canon);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let canon = canon.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    get_or_build_entry_index(&canon).unwrap()
+                })
+            })
+            .collect();
+        let indices: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(indices.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

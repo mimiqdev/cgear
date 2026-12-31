@@ -11,7 +11,8 @@ use cgear_workspace::{
     GitWorktreeBackend, PtyEvent, PtyManager, apply_handoff_bundle,
     branch_name_for_thread, browse_directory, capture_baseline_checkpoint, capture_checkpoint,
     check_rollback_safety, checkpoint_base_ref, classify_git_error, diff_checkpoint_refs,
-    diff_thread_repositories, discover_project_scripts, inspect_checkpoint_evidence,
+    diff_thread_repositories, discover_nested_git_repositories, discover_project_scripts,
+    inspect_checkpoint_evidence,
     export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
     git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
@@ -1531,6 +1532,76 @@ fn checkpoint_baseline_excludes_preexisting_dirty_changes_and_aggregates_nested_
     assert_eq!(plain_repos.len(), 2);
     assert_eq!(plain_repos[0].relative_path, "svc-a");
     assert_eq!(plain_repos[1].relative_path, "svc-b");
+}
+
+#[test]
+fn gitignored_nested_repo_is_included_in_checkpoint_diff_evidence_and_rollback() {
+    let dir = TestDir::new("cp-gitignored-nested");
+    let root = dir.join("workspace");
+    init_repo(&root);
+    write_and_commit(
+        &root,
+        &[(".gitignore", "backend/\n"), ("root.txt", "root v0\n")],
+        "initial root ignoring backend",
+    );
+
+    let backend = root.join("backend");
+    init_repo(&backend);
+    write_and_commit(&backend, &[("service.rs", "fn v() -> u32 { 0 }\n")], "initial backend");
+
+    let discovered = discover_nested_git_repositories(&root).expect("discover nested repos");
+    let rels: Vec<&str> = discovered.iter().map(|(_, rel)| rel.as_str()).collect();
+    assert_eq!(rels, vec!["backend"]);
+
+    let tid = ThreadId::new("thread_gitignored_backend");
+    let r1 = RunId::new("run_1");
+    capture_baseline_checkpoint(&root, &tid).expect("capture baseline");
+
+    // Turn 1 modifies both root and the parent-.gitignore'd nested backend repo.
+    fs::write(root.join("root.txt"), "root v1\n").unwrap();
+    fs::write(backend.join("service.rs"), "fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(backend.join("turn1_only.rs"), "// turn 1\n").unwrap();
+    let (cp1, _) = capture_checkpoint(&root, &tid, &r1).expect("capture turn 1 checkpoint");
+
+    // Turn diff includes backend edits.
+    let (combined, truncated, repos) =
+        diff_thread_repositories(&root, &tid, None, &cp1, &cp1, false)
+            .expect("diff_thread_repositories");
+    assert!(!truncated);
+    assert!(combined.contains("root v1"));
+    assert!(combined.contains("fn v() -> u32 { 1 }"));
+    assert!(combined.contains("// turn 1"));
+    assert_eq!(repos.len(), 2, "expected root + backend diffs: {repos:?}");
+    assert_eq!(repos[0].relative_path, ".");
+    assert_eq!(repos[1].relative_path, "backend");
+    assert!(repos[1].diff.contains("fn v() -> u32 { 1 }"));
+
+    // Evidence check finds paths inside backend checkpoint.
+    let (found_paths, _) = inspect_checkpoint_evidence(
+        &root,
+        &cp1,
+        &["backend/turn1_only.rs".to_owned(), "backend/missing.rs".to_owned()],
+        &[],
+    )
+    .expect("inspect evidence");
+    assert_eq!(found_paths, vec![true, false]);
+
+    // Turn 2 makes further edits in both repos, then rolls back to cp1.
+    fs::write(root.join("root.txt"), "root v2\n").unwrap();
+    fs::write(backend.join("service.rs"), "fn v() -> u32 { 2 }\n").unwrap();
+    fs::write(backend.join("turn2_only.rs"), "// turn 2\n").unwrap();
+    rollback_to_checkpoint(&root, &cp1).expect("rollback to cp1");
+
+    assert_eq!(fs::read_to_string(root.join("root.txt")).unwrap(), "root v1\n");
+    assert_eq!(
+        fs::read_to_string(backend.join("service.rs")).unwrap(),
+        "fn v() -> u32 { 1 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(backend.join("turn1_only.rs")).unwrap(),
+        "// turn 1\n"
+    );
+    assert!(!backend.join("turn2_only.rs").exists());
 }
 
 #[test]

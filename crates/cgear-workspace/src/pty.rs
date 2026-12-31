@@ -8,7 +8,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +20,9 @@ use tokio::sync::broadcast;
 /// Maximum bytes retained in a session's replay ring buffer.
 pub const PTY_RING_BUFFER_BYTES: usize = 256 * 1024;
 const PTY_BROADCAST_CAPACITY: usize = 1024;
+const PTY_READ_BUFFER_BYTES: usize = 64 * 1024;
+const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
+const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 
 /// Event streamed to attached terminal clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,7 @@ struct PtySession {
     child_pid: libc::pid_t,
     master: Mutex<File>,
     state: Mutex<SessionState>,
+    exit_cv: Condvar,
     tx: broadcast::Sender<PtyEvent>,
 }
 
@@ -235,15 +239,21 @@ fn signal_child(pid: libc::pid_t, signal: libc::c_int) {
 
 fn wait_until_exited(session: &PtySession, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    loop {
-        if !lock_state(&session.state).running {
-            return true;
-        }
-        if Instant::now() >= deadline {
+    let mut state = lock_state(&session.state);
+    while state.running {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (next_state, wait_result) = session
+            .exit_cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = next_state;
+        if wait_result.timed_out() && state.running {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
+    true
 }
 
 /// Sequence counts the UTF-8 bytes actually delivered, not raw PTY reads.
@@ -270,7 +280,14 @@ fn snapshot(state: &SessionState, after: Option<u64>, limit: usize) -> PtySnapsh
     while start < state.ring.len() && state.ring[start] & 0xc0 == 0x80 {
         start += 1;
     }
-    let bytes = state.ring.range(start..).copied().collect();
+    let mut bytes = Vec::with_capacity(state.ring.len() - start);
+    let (front, back) = state.ring.as_slices();
+    if start < front.len() {
+        bytes.extend_from_slice(&front[start..]);
+        bytes.extend_from_slice(back);
+    } else {
+        bytes.extend_from_slice(&back[start - front.len()..]);
+    }
     let prefix = if valid.is_none() {
         state.ring.range(..start).copied().fold(state.prefix.clone(), advance)
     } else {
@@ -312,8 +329,9 @@ fn publish(session: &PtySession, data: String) {
 }
 
 fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
-    let mut buffer = [0u8; 8192];
-    let mut pending = Vec::new();
+    let mut buffer = [0u8; PTY_READ_BUFFER_BYTES];
+    let mut pending = Vec::with_capacity(PTY_READ_BUFFER_BYTES);
+    let mut eof = false;
     loop {
         let count = unsafe {
             libc::read(
@@ -324,7 +342,57 @@ fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
         };
         if count > 0 {
             pending.extend_from_slice(&buffer[..count as usize]);
+            // Coalesce burst output for a short window so rapid stdout writes emit fewer
+            // mutex acquisitions and broadcast frames.
+            let deadline = Instant::now() + PTY_COALESCE_WINDOW;
+            while pending.len() < PTY_COALESCE_MAX_BYTES {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+                if timeout_ms == 0 {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let polled = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if polled < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eof = true;
+                    break;
+                }
+                if polled == 0 || (pfd.revents & libc::POLLIN) == 0 {
+                    break;
+                }
+                let max_more = (PTY_COALESCE_MAX_BYTES - pending.len()).min(buffer.len());
+                let more = unsafe {
+                    libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), max_more)
+                };
+                if more > 0 {
+                    pending.extend_from_slice(&buffer[..more as usize]);
+                } else if more == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if error.kind() != std::io::ErrorKind::WouldBlock {
+                        eof = true;
+                    }
+                    break;
+                }
+            }
             publish(&session, decode_ready(&mut pending, false));
+            if eof {
+                break;
+            }
         } else if count == 0 {
             break;
         } else {
@@ -361,6 +429,7 @@ fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
     let mut state = lock_state(&session.state);
     state.running = false;
     state.exit_code = exit_code;
+    session.exit_cv.notify_all();
     let _ = session.tx.send(PtyEvent::Exit(exit_code));
 }
 
@@ -655,9 +724,11 @@ impl PtyManager {
                 exit_code: None,
                 cols,
                 rows,
-                prefix: ReplayPrefix::default(), ring: VecDeque::new(),
+                prefix: ReplayPrefix::default(),
+                ring: VecDeque::with_capacity(PTY_RING_BUFFER_BYTES),
                 sequence: 0,
             }),
+            exit_cv: Condvar::new(),
             tx,
         });
 

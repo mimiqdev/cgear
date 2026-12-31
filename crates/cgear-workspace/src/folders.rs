@@ -186,10 +186,13 @@ pub fn scan_project_folders(project: &str) -> Result<WorkspaceScanFoldersResult>
             name,
             is_git_repository: git,
             has_commits: git
-                && crate::vcs::git_succeeds(
-                    &real,
-                    &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                ),
+                && match crate::vcs::fast_refs::read_current_head(&real) {
+                    crate::vcs::fast_refs::FastLookup::Value(head) => head.is_some(),
+                    crate::vcs::fast_refs::FastLookup::Fallback => crate::vcs::git_succeeds(
+                        &real,
+                        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                    ),
+                },
             source,
         });
         seen.insert(real);

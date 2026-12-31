@@ -52,9 +52,19 @@ impl GitWorktreeBackend {
         new_branch: Option<&str>,
         repositories: &[String],
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        let plan = plan_task_folder(repo_root, base_ref, repositories)?;
-        let branch = requested_branch(&plan.project_root, thread_id, new_branch)?;
-        self.create_task_folder(plan, thread_id, branch)
+        let backend = self.clone();
+        let repo_root = repo_root.to_owned();
+        let thread_id = thread_id.clone();
+        let base_ref = base_ref.map(str::to_owned);
+        let new_branch = new_branch.map(str::to_owned);
+        let repositories = repositories.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let plan = plan_task_folder(&repo_root, base_ref.as_deref(), &repositories)?;
+            let branch = requested_branch(&plan.project_root, &thread_id, new_branch.as_deref())?;
+            backend.create_task_folder(plan, &thread_id, branch)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
     }
 
     fn create_task_folder(

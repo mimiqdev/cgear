@@ -3,7 +3,10 @@ use anyhow::{Context, Result, ensure};
 use cgear_contracts::{ReviewDiffChangeType as Change, ReviewDiffFileStat};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn adjust_unborn(
@@ -82,14 +85,188 @@ fn raw_rows<'a>(
 
 // Attributes come from the checkout even for fixed trees. A missing, oversized
 // or unreadable config/attribute response must prevent reuse, never block review.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DiffEnvironment {
     config: String,
     attrs: HashMap<String, Vec<(String, String)>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            FileStamp {
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+                #[cfg(unix)]
+                ctime: meta.ctime(),
+                #[cfg(unix)]
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        Err(_) => FileStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        },
+    }
+}
+
+struct CachedDiffEnv {
+    stamp: Vec<(PathBuf, FileStamp)>,
+    config_sha: String,
+    attrs: HashMap<String, Vec<(String, String)>>,
+    built_at: Instant,
+    last_used: Instant,
+}
+
+const MAX_DIFF_ENV_ROOTS: usize = 8;
+const DIFF_ENV_CACHE_TTL: Duration = Duration::from_secs(10);
+
+fn diff_env_cache() -> &'static Mutex<HashMap<PathBuf, CachedDiffEnv>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDiffEnv>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn diff_env_stamp(root: &Path, paths: &[&str]) -> Option<Vec<(PathBuf, FileStamp)>> {
+    let layout = match super::fast_refs::discover_layout(root) {
+        super::fast_refs::FastLookup::Value(Some(layout)) => layout,
+        _ => return None,
+    };
+    // Skip caching when config uses `include` / `includeIf` (external included files aren't tracked).
+    if matches!(
+        super::fast_refs::parse_config_file(&layout.common_dir),
+        super::fast_refs::FastLookup::Fallback
+    ) {
+        return None;
+    }
+    let mut files = vec![
+        layout.common_dir.join("config"),
+        layout.git_dir.join("config.worktree"),
+        layout.common_dir.join("info").join("attributes"),
+        root.join(".gitattributes"),
+    ];
+    let mut seen_dirs = std::collections::HashSet::new();
+    for path in paths {
+        let mut cursor = Path::new(path).parent();
+        while let Some(dir) = cursor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if seen_dirs.insert(dir.to_path_buf()) {
+                files.push(root.join(dir).join(".gitattributes"));
+            }
+            cursor = dir.parent();
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        files.push(PathBuf::from(&xdg).join("git/config"));
+        files.push(PathBuf::from(&xdg).join("git/attributes"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        files.push(PathBuf::from(&home).join(".gitconfig"));
+        files.push(PathBuf::from(&home).join(".config/git/config"));
+        files.push(PathBuf::from(&home).join(".config/git/attributes"));
+    }
+    files.sort();
+    files.dedup();
+    Some(files.into_iter().map(|p| {
+        let s = file_stamp(&p);
+        (p, s)
+    }).collect())
+}
+
+fn stamps_match(cached: &[(PathBuf, FileStamp)], current: &[(PathBuf, FileStamp)]) -> bool {
+    if current.len() != cached.len() {
+        // Check if every file in `current` matches the cached stamp (and no new .gitattributes exists).
+        return false;
+    }
+    cached == current
+}
+
 impl DiffEnvironment {
     fn read(root: &Path, paths: &[&str]) -> Option<Self> {
+        let key = fs::canonicalize(root).ok();
+        let stamp = diff_env_stamp(root, paths);
+
+        if let (Some(key), Some(stamp)) = (&key, &stamp)
+            && let Ok(mut cache) = diff_env_cache().lock()
+            && let Some(entry) = cache.get_mut(key)
+        {
+            if entry.built_at.elapsed() < DIFF_ENV_CACHE_TTL && stamps_match(&entry.stamp, stamp) {
+                let missing: Vec<&str> = paths
+                    .iter()
+                    .copied()
+                    .filter(|p| !entry.attrs.contains_key(*p))
+                    .collect();
+                if missing.is_empty() {
+                    entry.last_used = Instant::now();
+                    let mut attrs = HashMap::with_capacity(paths.len());
+                    for p in paths {
+                        if let Some(val) = entry.attrs.get(*p) {
+                            attrs.insert((*p).to_owned(), val.clone());
+                        }
+                    }
+                    return Some(Self {
+                        config: entry.config_sha.clone(),
+                        attrs,
+                    });
+                }
+                let config_sha = entry.config_sha.clone();
+                drop(cache);
+                let extra = Self::read_attrs(root, &missing)?;
+                let mut combined = HashMap::with_capacity(paths.len());
+                if let Ok(mut cache) = diff_env_cache().lock()
+                    && let Some(entry) = cache.get_mut(key)
+                    && entry.config_sha == config_sha
+                    && stamps_match(&entry.stamp, stamp)
+                {
+                    for (k, v) in extra {
+                        entry.attrs.insert(k, v);
+                    }
+                    entry.last_used = Instant::now();
+                    for p in paths {
+                        if let Some(val) = entry.attrs.get(*p) {
+                            combined.insert((*p).to_owned(), val.clone());
+                        }
+                    }
+                    return Some(Self {
+                        config: config_sha,
+                        attrs: combined,
+                    });
+                }
+            } else {
+                cache.remove(key);
+            }
+        }
+
         let config = run_git_bounded(
             root,
             &["config", "-z", "--get-regexp", r"^(core|diff|filter)\."],
@@ -99,10 +276,43 @@ impl DiffEnvironment {
         if config.truncated || !config.status.success() {
             return None;
         }
-        let mut env = Self {
-            config: super::sha256_hex(&config.stdout),
-            ..Self::default()
+        let config_sha = super::sha256_hex(&config.stdout);
+        let attrs = Self::read_attrs(root, paths)?;
+        let env = Self {
+            config: config_sha.clone(),
+            attrs: attrs.clone(),
         };
+
+        if let (Some(key), Some(stamp)) = (key, stamp)
+            && let Ok(mut cache) = diff_env_cache().lock()
+        {
+            if !cache.contains_key(&key)
+                && cache.len() >= MAX_DIFF_ENV_ROOTS
+                && let Some(lru) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&lru);
+            }
+            let now = Instant::now();
+            cache.insert(
+                key,
+                CachedDiffEnv {
+                    stamp,
+                    config_sha,
+                    attrs,
+                    built_at: now,
+                    last_used: now,
+                },
+            );
+        }
+
+        Some(env)
+    }
+
+    fn read_attrs(root: &Path, paths: &[&str]) -> Option<HashMap<String, Vec<(String, String)>>> {
+        let mut attrs: HashMap<String, Vec<(String, String)>> = HashMap::new();
         // Limit argv size and the number of attribute reads on very large reviews.
         let mut budget = DIFF_METADATA_MAX_BYTES;
         for chunk in paths.chunks(512).take(32) {
@@ -114,18 +324,18 @@ impl DiffEnvironment {
             }
             budget -= result.stdout.len();
             for path in chunk {
-                env.attrs.entry((*path).to_owned()).or_default();
+                attrs.entry((*path).to_owned()).or_default();
             }
             let mut fields = std::str::from_utf8(&result.stdout)
                 .ok()?
                 .split_terminator('\0');
             while let Some(path) = fields.next() {
-                env.attrs
+                attrs
                     .get_mut(path)?
                     .push((fields.next()?.into(), fields.next()?.into()));
             }
         }
-        Some(env)
+        Some(attrs)
     }
 
     fn fingerprint(

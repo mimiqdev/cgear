@@ -325,41 +325,25 @@ fn git_status_uncached(
     } else {
         0
     };
-    let mut ahead = ahead_of_default_count;
-    let mut behind = 0u32;
-    if upstream_ref.is_some() {
-        ahead = 0;
-        let mut command = git_base_command(root);
-        command.env("GIT_OPTIONAL_LOCKS", "0").args([
-            "rev-list",
-            "--left-right",
-            "--count",
-            "HEAD...@{upstream}",
-        ]);
-        if let Ok(output) = command.output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut parts = text.split_whitespace();
-            ahead = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            behind = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        }
-    }
-
     let mut status_command = git_base_command(root);
     status_command
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["status", "--porcelain=v1", "-z"]);
+        .args(["status", "--porcelain=v2", "--branch", "-z"]);
     let status_output = status_command
         .output()
         .context("failed to run git status")?;
     if !status_output.status.success() {
         return Err(command_failure(
-            &["status", "--porcelain=v1", "-z"],
+            &["status", "--porcelain=v2", "--branch", "-z"],
             &status_output,
         ));
     }
-    let entries = parse_porcelain_v1_z(&status_output.stdout);
+    let (entries, branch_ab) = parse_porcelain_v2_z(&status_output.stdout);
+    let (ahead, behind) = if upstream_ref.is_some() {
+        branch_ab.unwrap_or((0, 0))
+    } else {
+        (ahead_of_default_count, 0u32)
+    };
 
     Ok(GitStatusSnapshot {
         root_path: root.to_string_lossy().into_owned(),
@@ -376,71 +360,131 @@ fn git_status_uncached(
     })
 }
 
-fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<GitChangeEntry> {
+fn entry_from_xy(x: char, y: char, path: String, old_path: Option<String>) -> GitChangeEntry {
+    let x = if x == '.' { ' ' } else { x };
+    let y = if y == '.' { ' ' } else { y };
+    let (status, staged, unstaged) = if matches!(
+        (x, y),
+        ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
+    ) {
+        (GitChangeStatus::Conflicted, true, true)
+    } else if x == '?' && y == '?' {
+        (GitChangeStatus::Untracked, false, true)
+    } else {
+        let staged = x != ' ' && x != '?' && x != '!';
+        let unstaged = y != ' ' && y != '?' && y != '!';
+        let status = match x {
+            'R' => GitChangeStatus::Renamed,
+            'C' => GitChangeStatus::Added,
+            'A' => GitChangeStatus::Added,
+            'D' => GitChangeStatus::Deleted,
+            'M' | 'T' => GitChangeStatus::Modified,
+            _ => match y {
+                'D' => GitChangeStatus::Deleted,
+                'R' => GitChangeStatus::Renamed,
+                'M' | 'T' => GitChangeStatus::Modified,
+                _ => GitChangeStatus::Modified,
+            },
+        };
+        (status, staged, unstaged)
+    };
+
+    GitChangeEntry {
+        path,
+        old_path,
+        staged,
+        unstaged,
+        status,
+    }
+}
+
+fn split_n_ascii_spaces<'a>(mut bytes: &'a [u8], field_count: usize) -> Option<(&'a [u8], &'a [u8])> {
+    // Returns (xy, remainder_after_field_count_spaces) where field_count is the index of the path field.
+    let mut xy: &[u8] = &[];
+    for i in 0..field_count {
+        let pos = bytes.iter().position(|&b| b == b' ')?;
+        if i == 1 {
+            xy = &bytes[..pos];
+        }
+        bytes = &bytes[pos + 1..];
+    }
+    Some((xy, bytes))
+}
+
+fn parse_porcelain_v2_z(bytes: &[u8]) -> (Vec<GitChangeEntry>, Option<(u32, u32)>) {
     let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
     let mut entries = Vec::new();
+    let mut branch_ab = None;
     let mut index = 0usize;
     while index < records.len() {
         let record = records[index];
         index += 1;
-        if record.len() < 4 {
+        if record.is_empty() {
             continue;
         }
-        let x = record[0] as char;
-        let y = record[1] as char;
-        if x == '!' && y == '!' {
-            continue;
-        }
-        if record[2] != b' ' {
-            continue;
-        }
-        let path = String::from_utf8_lossy(&record[3..]).into_owned();
-        let mut old_path = None;
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            if index < records.len() {
-                let original = records[index];
-                index += 1;
-                if !original.is_empty() {
-                    old_path = Some(String::from_utf8_lossy(original).into_owned());
+        match record[0] {
+            b'#' => {
+                if let Some(rest) = record.strip_prefix(b"# branch.ab ") {
+                    let text = String::from_utf8_lossy(rest);
+                    let mut parts = text.split_whitespace();
+                    let ahead = parts
+                        .next()
+                        .and_then(|v| v.strip_prefix('+'))
+                        .and_then(|v| v.parse::<u32>().ok());
+                    let behind = parts
+                        .next()
+                        .and_then(|v| v.strip_prefix('-'))
+                        .and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(a), Some(b)) = (ahead, behind) {
+                        branch_ab = Some((a, b));
+                    }
                 }
             }
+            b'1' => {
+                // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+                if let Some((xy, path_bytes)) = split_n_ascii_spaces(record, 8)
+                    && xy.len() == 2
+                {
+                    let path = String::from_utf8_lossy(path_bytes).into_owned();
+                    entries.push(entry_from_xy(xy[0] as char, xy[1] as char, path, None));
+                }
+            }
+            b'2' => {
+                // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>`
+                if let Some((xy, path_bytes)) = split_n_ascii_spaces(record, 9)
+                    && xy.len() == 2
+                {
+                    let path = String::from_utf8_lossy(path_bytes).into_owned();
+                    let mut old_path = None;
+                    if index < records.len() {
+                        let original = records[index];
+                        index += 1;
+                        if !original.is_empty() {
+                            old_path = Some(String::from_utf8_lossy(original).into_owned());
+                        }
+                    }
+                    entries.push(entry_from_xy(xy[0] as char, xy[1] as char, path, old_path));
+                }
+            }
+            b'u' => {
+                // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+                if let Some((xy, path_bytes)) = split_n_ascii_spaces(record, 10)
+                    && xy.len() == 2
+                {
+                    let path = String::from_utf8_lossy(path_bytes).into_owned();
+                    entries.push(entry_from_xy(xy[0] as char, xy[1] as char, path, None));
+                }
+            }
+            b'?' => {
+                if let Some(path_bytes) = record.strip_prefix(b"? ") {
+                    let path = String::from_utf8_lossy(path_bytes).into_owned();
+                    entries.push(entry_from_xy('?', '?', path, None));
+                }
+            }
+            _ => {}
         }
-
-        let (status, staged, unstaged) = if matches!(
-            (x, y),
-            ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
-        ) {
-            (GitChangeStatus::Conflicted, true, true)
-        } else if x == '?' && y == '?' {
-            (GitChangeStatus::Untracked, false, true)
-        } else {
-            let staged = x != ' ' && x != '?' && x != '!';
-            let unstaged = y != ' ' && y != '?' && y != '!';
-            let status = match x {
-                'R' => GitChangeStatus::Renamed,
-                'C' => GitChangeStatus::Added,
-                'A' => GitChangeStatus::Added,
-                'D' => GitChangeStatus::Deleted,
-                'M' | 'T' => GitChangeStatus::Modified,
-                _ => match y {
-                    'D' => GitChangeStatus::Deleted,
-                    'R' => GitChangeStatus::Renamed,
-                    'M' | 'T' => GitChangeStatus::Modified,
-                    _ => GitChangeStatus::Modified,
-                },
-            };
-            (status, staged, unstaged)
-        };
-
-        entries.push(GitChangeEntry {
-            path,
-            old_path,
-            staged,
-            unstaged,
-            status,
-        });
     }
-    entries
+    (entries, branch_ab)
 }
 
 fn truncate_patch(mut patch: String, already_truncated: bool, limit: usize) -> (String, bool) {
@@ -522,11 +566,11 @@ fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
     }
 }
 
-struct BoundedGitOutput {
-    stdout: Vec<u8>,
-    truncated: bool,
-    status: ExitStatus,
-    stderr: Vec<u8>,
+pub(crate) struct BoundedGitOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) truncated: bool,
+    pub(crate) status: ExitStatus,
+    pub(crate) stderr: Vec<u8>,
 }
 
 fn read_bounded_stdout(reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
@@ -546,18 +590,32 @@ pub(crate) fn git_has_output(root: &Path, args: &[&str]) -> Result<bool> {
     Ok(false)
 }
 
-fn run_git_bounded(
+pub(crate) fn run_git_bounded(
     root: &Path,
     args: &[&str],
     max_stdout_bytes: usize,
 ) -> Result<BoundedGitOutput> {
-    run_git_bounded_index(root, args, max_stdout_bytes, None)
+    run_git_bounded_with_index_path(root, args, max_stdout_bytes, None)
 }
 
-fn run_git_bounded_index(root: &Path, args: &[&str], max_stdout_bytes: usize, index: Option<&review_index::ReviewIndex>) -> Result<BoundedGitOutput> {
+fn run_git_bounded_index(
+    root: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+    index: Option<&review_index::ReviewIndex>,
+) -> Result<BoundedGitOutput> {
+    run_git_bounded_with_index_path(root, args, max_stdout_bytes, index.map(|i| i.path.as_path()))
+}
+
+pub(crate) fn run_git_bounded_with_index_path(
+    root: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+    index_path: Option<&Path>,
+) -> Result<BoundedGitOutput> {
     let mut command = git_base_command(root);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", &index.path);
+    if let Some(path) = index_path {
+        command.env("GIT_INDEX_FILE", path);
     }
     command.args(args);
     command
@@ -2118,7 +2176,7 @@ pub fn git_diff_scoped(
 enum ReviewMode { Patch, Metadata { fingerprints: bool, tracked_only: bool } }
 
 mod cache;
-mod fast_refs;
+pub(crate) mod fast_refs;
 mod review_index;
 
 pub(crate) use cache::invalidate_vcs_cache;
@@ -2615,6 +2673,11 @@ fn path_touches_git_metadata(path: &Path) -> bool {
     })
 }
 
+fn estimate_objects_disk_usage(root: &Path, range: &str) -> Option<u64> {
+    let out = run_git_stdout(root, &["rev-list", "--objects", "--disk-usage", range]).ok()?;
+    out.trim().parse::<u64>().ok()
+}
+
 /// Summarize the workspace work a handoff would carry: branch, HEAD, unpushed commits, dirty
 /// files, and an estimated bundle size in bytes.
 pub fn summarize_handoff_workspace(root_path: impl AsRef<Path>) -> Result<HandoffWorkspaceSummary> {
@@ -2623,7 +2686,20 @@ pub fn summarize_handoff_workspace(root_path: impl AsRef<Path>) -> Result<Handof
     let branch = current_branch(root);
     let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
-    let unpushed_commits = if let Some(upstream) = upstream_ref(root) {
+    let fast_repo = match fast_refs::read_repo_snapshot(root) {
+        fast_refs::FastLookup::Value(Some(snap)) => Some(snap),
+        _ => None,
+    };
+    let upstream = match (fast_repo.as_ref(), branch.as_deref()) {
+        (Some(repo), Some(name)) => match repo.resolve_upstream_ref(name) {
+            fast_refs::FastLookup::Value(val) => val,
+            fast_refs::FastLookup::Fallback => upstream_ref(root),
+        },
+        (Some(_), None) => None,
+        (None, _) => upstream_ref(root),
+    };
+
+    let unpushed_commits = if let Some(ref upstream) = upstream {
         let range = format!("{upstream}..HEAD");
         run_git_stdout(root, &["rev-list", "--count", &range])
             .ok()
@@ -2639,8 +2715,20 @@ pub fn summarize_handoff_workspace(root_path: impl AsRef<Path>) -> Result<Handof
     let status = git_status(root)?;
     let dirty_files: Vec<String> = status.entries.into_iter().map(|entry| entry.path).collect();
 
-    let (_, bundle_bytes) = bundle_plan(root)?;
-    let mut estimate = bundle_bytes.as_ref().map(|bytes| bytes.len() as u64).unwrap_or(0);
+    let mut estimate = if let Some(ref upstream) = upstream {
+        if unpushed_commits > 0 {
+            let range = format!("{upstream}..HEAD");
+            estimate_objects_disk_usage(root, &range)
+                .or_else(|| bundle_plan(root).ok().and_then(|(_, b)| b.map(|v| v.len() as u64)))
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        estimate_objects_disk_usage(root, "HEAD")
+            .or_else(|| bundle_plan(root).ok().and_then(|(_, b)| b.map(|v| v.len() as u64)))
+            .unwrap_or(0)
+    };
     if let Some(patch) = dirty_patch(root)? {
         estimate = estimate.saturating_add(patch.len() as u64);
     }
@@ -2962,36 +3050,79 @@ pub fn file_sha256(content: &str) -> String {
 /// Resolve the checked-out branch's configured remote even if its tracking ref is missing.
 /// Never infer a remote from a branch name, URL, or a detached HEAD.
 pub fn status_fetch_command(root: &Path) -> Option<((PathBuf, String), Command)> {
-    let head = run_git_stdout(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
-    let head = head.trim();
-    if !head.starts_with("refs/heads/") {
-        return None;
-    }
-    let info = run_git_stdout(root, &["for-each-ref", "--format=%(refname)%09%(upstream:remotename)", head]).ok()?;
-    let remote = info.lines().find_map(|row| {
-        let (name, remote) = row.split_once('\t')?;
-        (name == head).then_some(remote)
-    })?;
-    if remote.is_empty() || remote == "." || !list_remote_names(root).iter().any(|name| name == remote) {
-        return None;
-    }
-    let common = run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
-    let common = fs::canonicalize(common.trim_end_matches(['\r', '\n'])).ok()?;
-    // Only background-update configured tracking refs. Skip mirror and custom
-    // destinations that could update local branches, tags, or checkpoint refs.
-    let specs = run_git_stdout(root, &["config", "--get-all", &format!("remote.{remote}.fetch")]).ok()?;
+    let (common, remote) = if let fast_refs::FastLookup::Value(Some(snap)) =
+        fast_refs::read_repo_snapshot(root)
+    {
+        let fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { name: branch, .. }) =
+            snap.read_head()
+        else {
+            return None;
+        };
+        let (Some(remote), _) = snap.config.branches.get(&branch)? else {
+            return None;
+        };
+        if remote.is_empty()
+            || remote == "."
+            || !snap.config.remotes.iter().any(|name| name == remote)
+        {
+            return None;
+        }
+        let common = fs::canonicalize(&snap.layout.common_dir).ok()?;
+        (common, remote.clone())
+    } else {
+        let head = run_git_stdout(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+        let head = head.trim();
+        if !head.starts_with("refs/heads/") {
+            return None;
+        }
+        let info = run_git_stdout(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(upstream:remotename)",
+                head,
+            ],
+        )
+        .ok()?;
+        let remote = info.lines().find_map(|row| {
+            let (name, remote) = row.split_once('\t')?;
+            (name == head).then_some(remote)
+        })?;
+        if remote.is_empty()
+            || remote == "."
+            || !list_remote_names(root).iter().any(|name| name == remote)
+        {
+            return None;
+        }
+        let common =
+            run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .ok()?;
+        let common = fs::canonicalize(common.trim_end_matches(['\r', '\n'])).ok()?;
+        (common, remote.to_owned())
+    };
+    // Only background-update configured tracking refs. Always inspect effective
+    // config (global, system, includeIf, and local) so inherited mirror or
+    // custom destinations that could update local branches, tags, or checkpoint
+    // refs are rejected.
+    let specs =
+        run_git_stdout(root, &["config", "--get-all", &format!("remote.{remote}.fetch")]).ok()?;
     let prefix = format!("refs/remotes/{remote}/");
-    if specs.trim().is_empty() || specs.lines().any(|spec| {
-        !spec.starts_with('^') && !spec.split_once(':').is_some_and(|(_, dst)| dst.starts_with(&prefix))
-    }) {
+    if specs.trim().is_empty()
+        || specs.lines().any(|spec| {
+            !spec.starts_with('^')
+                && !spec
+                    .split_once(':')
+                    .is_some_and(|(_, dst)| dst.starts_with(&prefix))
+        })
+    {
         return None;
     }
     let mut cmd = git_base_command(root);
     cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false",
               "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-prune",
-              "--no-recurse-submodules", "--no-auto-maintenance", "--", remote])
+              "--no-recurse-submodules", "--no-auto-maintenance", "--", &remote])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    Some(((common, remote.to_owned()), cmd))
+    Some(((common, remote), cmd))
 }
 
 #[cfg(test)]
@@ -3133,5 +3264,128 @@ mod askpass_env_tests {
             Some("git@github.com:org/upstream.git")
         );
         assert_eq!(info.default_branch, None);
+    }
+
+    #[test]
+    fn porcelain_parser_handles_branch_ab_renames_spaces_conflicts_and_untracked() {
+        let raw = b"# branch.oid abc123\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +3 -2\0\
+1 .M N... 100644 100644 100644 aaa bbb src/my file.rs\0\
+1 A. N... 000000 100644 100644 000 ccc added.rs\0\
+2 RM N... 100644 100644 100644 ddd eee R095 new name.rs\0old name.rs\0\
+u UU N... 100644 100644 100644 100644 111 222 333 conflict.rs\0\
+? untracked file.txt\0\
+! ignored.tmp\0";
+        let (entries, ab) = parse_porcelain_v2_z(raw);
+        assert_eq!(ab, Some((3, 2)));
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].path, "src/my file.rs");
+        assert!(!entries[0].staged && entries[0].unstaged);
+        assert_eq!(entries[1].path, "added.rs");
+        assert!(entries[1].staged && !entries[1].unstaged);
+        assert_eq!(entries[1].status, GitChangeStatus::Added);
+        assert_eq!(entries[2].path, "new name.rs");
+        assert_eq!(entries[2].old_path.as_deref(), Some("old name.rs"));
+        assert!(entries[2].staged && entries[2].unstaged);
+        assert_eq!(entries[2].status, GitChangeStatus::Renamed);
+        assert_eq!(entries[3].path, "conflict.rs");
+        assert_eq!(entries[3].status, GitChangeStatus::Conflicted);
+        assert_eq!(entries[4].path, "untracked file.txt");
+        assert_eq!(entries[4].status, GitChangeStatus::Untracked);
+    }
+
+    #[test]
+    fn status_fetch_command_rejects_global_refspec_overwriting_local_branch() {
+        struct LocalTempDir(PathBuf);
+        impl LocalTempDir {
+            fn new(prefix: &str) -> Self {
+                let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for LocalTempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe { std::env::set_var(key, val) };
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let dir = LocalTempDir::new("cgear-fetch-global-refspec");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        let global_cfg = dir.path().join("gitconfig");
+        fs::write(&global_cfg, "").expect("create empty global config");
+
+        let _global = EnvGuard::set("GIT_CONFIG_GLOBAL", &global_cfg);
+        let _nosystem = EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+
+        for args in [
+            &["init", "-b", "main"][..],
+            &["remote", "add", "origin", "https://example.com/org/repo.git"][..],
+            &["config", "branch.main.remote", "origin"][..],
+            &["config", "branch.main.merge", "refs/heads/main"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=T",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            assert!(
+                run_git_output(&repo, args).expect("run git").status.success(),
+                "git {:?} failed",
+                args
+            );
+        }
+
+        assert!(
+            matches!(
+                fast_refs::read_repo_snapshot(&repo),
+                fast_refs::FastLookup::Value(Some(_))
+            ),
+            "expected fast_refs snapshot fast path"
+        );
+        let ((_, remote), _) =
+            status_fetch_command(&repo).expect("tracking-only refspec should be allowed");
+        assert_eq!(remote, "origin");
+
+        fs::write(
+            &global_cfg,
+            "[remote \"origin\"]\n\tfetch = +refs/heads/main:refs/heads/vendor-main\n",
+        )
+        .expect("write global config with local-branch fetch refspec");
+
+        assert!(
+            status_fetch_command(&repo).is_none(),
+            "inherited global fetch refspec targeting refs/heads/ must be rejected"
+        );
     }
 }
