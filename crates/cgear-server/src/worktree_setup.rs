@@ -6,12 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use cgear_contracts::{RuntimeMode, TerminalSessionInfo, ThreadId, WorkspaceBinding};
+use cgear_contracts::{RuntimeMode, TerminalSessionInfo, ThreadId, WorkspaceBackend, WorkspaceBinding};
 use cgear_core::{
     Database, ProjectionStore, SettingsStore, orchestrator::setup_authorized,
     workspace_hooks::WorktreeSetup,
 };
-use cgear_workspace::{PtyManager, pty::PtyLocation, worktree::validate_script_worktree};
+use cgear_workspace::{PtyManager, WorkspaceBackendRouter, pty::PtyLocation};
 use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::Mutex as Gate;
 
@@ -21,7 +21,7 @@ use crate::workspace_api::project_scripts::{SetupMode, SetupScript, resolve_proj
 pub(crate) struct SetupRunner {
     db: Arc<Mutex<Database>>,
     terminals: Arc<PtyManager>,
-    root: PathBuf,
+    workspace_router: Arc<WorkspaceBackendRouter>,
     workspace_gates: crate::workspace_api::WorkspaceGates,
     ceiling: RuntimeMode,
     gates: Arc<Mutex<HashMap<ThreadId, Weak<Gate<()>>>>>,
@@ -38,14 +38,14 @@ impl SetupRunner {
     pub fn new(
         db: Arc<Mutex<Database>>,
         terminals: Arc<PtyManager>,
-        root: PathBuf,
+        workspace_router: Arc<WorkspaceBackendRouter>,
         workspace_gates: crate::workspace_api::WorkspaceGates,
         ceiling: RuntimeMode,
     ) -> Self {
         Self {
             db,
             terminals,
-            root,
+            workspace_router,
             workspace_gates,
             ceiling,
             gates: Default::default(),
@@ -116,7 +116,8 @@ impl SetupRunner {
             return Ok(None);
         };
         let _permit = self.workspace_gates.script_launch(owner);
-        validate_script_worktree(&self.root, &plan.project, owner, &plan.workspace)?;
+        self.workspace_router
+            .validate_managed_workspace(&plan.project, owner, &plan.workspace)?;
         let location = PtyLocation {
             project_root: plan.project.clone(),
             cwd: plan.workspace.root_path.clone().into(),

@@ -301,6 +301,7 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
             branch: None,
             base_commit: None,
             repositories: Vec::new(),
+            layerfs: None,
         })
     } else {
         source.workspace.clone()
@@ -411,6 +412,7 @@ impl Orchestrator {
                 up_to_run_id,
                 title,
                 workspace_mode,
+                workspace_backend: None,
                 side_chat: false,
             })
             .await?;

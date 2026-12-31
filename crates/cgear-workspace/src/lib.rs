@@ -15,8 +15,8 @@ pub use cgear_contracts::{
     PullRequestCreateRequest,
     PullRequestInfo, PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadPullRequestSnapshot, ThreadTurnDiff, ThreadTurnRepositoryDiff,
-    VcsDiffSnapshot, WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind,
-    WorkspaceBinding, WorkspaceMode,
+    VcsDiffSnapshot, WorkspaceBackend, WorkspaceBackendCapabilities, WorkspaceBackendError,
+    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, LayerfsBindingMeta, LayerfsCapability,
 };
 
 pub mod checkpoint;
@@ -27,9 +27,11 @@ pub mod filesystem;
 pub mod folders;
 pub mod forge;
 pub mod forge_issues;
+pub mod layerfs_probe;
 pub mod pr_head;
 mod git_progress;
 pub mod pty;
+pub mod router;
 pub mod stacked;
 pub mod vcs;
 #[cfg(target_os = "linux")]
@@ -53,7 +55,11 @@ pub use forge::{
     get_branch_pull_request, list_pull_requests_with_details, parse_forge_remote,
     parse_github_pr_json, rerun_ci,
 };
+pub use layerfs_probe::{
+    MIN_LAYERFS_VERSION, parse_layerfs_version, platform_mount_route, probe_layerfs_capability,
+};
 pub use pty::{PTY_RING_BUFFER_BYTES, PtyEvent, PtyManager};
+pub use router::WorkspaceBackendRouter;
 pub use vcs::{
     DEFAULT_READONLY_DIFF_MAX_BYTES, DEFAULT_READONLY_LOG_LIMIT, DEFAULT_READONLY_LOG_MAX_BYTES,
     DEFAULT_READONLY_STATUS_MAX_FILES, MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES,

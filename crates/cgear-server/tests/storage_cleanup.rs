@@ -226,6 +226,7 @@ fn seed_thread_and_run(
             branch: Some(format!("mmq/{thread_id}")),
             base_commit: None,
             repositories: vec![],
+            layerfs: None,
         });
         let run_id = run_status.map(|_| RunId::new(format!("run-{thread_id}")));
         let active_run_id = match run_status {
@@ -620,4 +621,88 @@ async fn storage_summary_and_cleanup_handle_attachments_worktrees_and_dry_run() 
     assert_eq!(live_report.summary_after.orphan_attachment_count, 0);
     assert_eq!(live_report.summary_after.worktree_target_count, 1);
     assert_eq!(live_report.summary_after.archived_clean_worktree_count, 0);
+}
+
+#[tokio::test]
+async fn storage_cleanup_never_deletes_layerfs_workspace_or_target() {
+    let app = setup_app();
+    let repo_dir = app.dir.path.join("repo-lfs");
+    init_git_repo(&repo_dir);
+
+    let lfs_dir = app.state.worktrees_root.join("thread-layerfs");
+    std::fs::create_dir_all(lfs_dir.join(".git")).expect("mkdir fake standalone .git");
+    std::fs::create_dir_all(lfs_dir.join("target/debug")).expect("mkdir lfs target");
+    std::fs::write(lfs_dir.join("target/debug/bin"), [7u8; 4096]).expect("write lfs target");
+    std::fs::write(lfs_dir.join("keep.txt"), "keep").expect("write keep");
+
+    seed_thread_and_run(
+        &app,
+        "proj-lfs",
+        &repo_dir,
+        "thread-layerfs",
+        Some(&lfs_dir),
+        true,
+        Some(RunStatus::Completed),
+        vec![],
+    );
+    {
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: lfs_dir.to_string_lossy().into_owned(),
+            branch: Some("thread-layerfs".to_owned()),
+            base_commit: None,
+            repositories: vec![],
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/proj-lfs".to_owned(),
+                branch: "thread-layerfs".to_owned(),
+                parent_branch: None,
+                workspace_handle: "host:thread-layerfs".to_owned(),
+                workspace_id: None,
+                caller: None,
+                base_layerfs_commit: None,
+                last_commit_id: None,
+            }),
+        };
+        let json = serde_json::to_string(&binding).expect("serialize layerfs binding");
+        let db = app.state.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE threads SET workspace_json = ?1 WHERE id = 'thread-layerfs'",
+                [json],
+            )
+            .expect("update workspace_json");
+    }
+
+    let req = StorageCleanupRequest {
+        dry_run: false,
+        orphan_attachments: false,
+        stale_worktree_targets: true,
+        archived_clean_worktrees: true,
+        temp_files: false,
+        wal_checkpoint: false,
+        vacuum: false,
+    };
+    let (status, body) = post_cleanup(&app.state, &app.operate_token, &req).await;
+    assert_eq!(status, StatusCode::OK);
+    let report: StorageCleanupReport = serde_json::from_slice(&body).expect("parse report");
+    assert!(lfs_dir.exists(), "LayerFS directory must never be deleted");
+    assert!(
+        lfs_dir.join("target/debug/bin").exists(),
+        "LayerFS target/ must never be deleted"
+    );
+    assert!(report.entries.iter().any(|e| {
+        e.category == "archived_worktree"
+            && e.action == StorageCleanupAction::Skipped
+            && e.bytes == 0
+            && e.reason.contains("LayerFS")
+    }));
+    assert!(report.entries.iter().any(|e| {
+        e.category == "worktree_target"
+            && e.action == StorageCleanupAction::Skipped
+            && e.bytes == 0
+            && e.reason.contains("LayerFS")
+    }));
 }

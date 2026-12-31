@@ -142,6 +142,7 @@ async fn setup_thread(
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -589,6 +590,7 @@ exit 1
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })

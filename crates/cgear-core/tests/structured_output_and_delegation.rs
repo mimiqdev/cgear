@@ -101,6 +101,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -305,6 +306,7 @@ async fn output_schema_validation_rejects_non_object_and_oversized() {
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 link_origin: None,
                 output_schema: Some(bad_schema),
             })
@@ -382,6 +384,7 @@ async fn run_submit_output_validates_and_persists_across_reopen() {
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 link_origin: None,
                 output_schema: Some(schema.clone()),
             })
@@ -628,6 +631,7 @@ async fn delegated_task_acknowledge_completion_transitions_delivered_to_acknowle
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: None,
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
@@ -787,6 +791,7 @@ async fn stale_queued_question_wake_cancelled_on_answer_dismiss_and_settle() {
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: None,
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,

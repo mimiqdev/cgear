@@ -6,7 +6,7 @@ use crate::ids::{IsoDateTime, ProjectId, SessionId, ThreadId};
 use crate::permissions::RuntimeMode;
 use crate::provider::ModelSelection;
 use crate::rpc::AuthScope;
-use crate::workspace::WorkspaceMode;
+use crate::workspace::{WorkspaceBackendKind, WorkspaceMode};
 
 /// Sentinel ISO timestamp used when a thread is snoozed indefinitely.
 pub const INDEFINITE_SNOOZE_UNTIL: &str = "9999-12-31T23:59:59.000Z";
@@ -17,6 +17,10 @@ fn default_full_access_runtime_mode() -> RuntimeMode {
 
 fn default_shared_workspace_mode() -> WorkspaceMode {
     WorkspaceMode::Shared
+}
+
+fn default_git_worktree_backend() -> WorkspaceBackendKind {
+    WorkspaceBackendKind::GitWorktree
 }
 
 fn default_git_fetch_interval() -> u64 {
@@ -38,6 +42,8 @@ pub struct ServerSettings {
     pub default_runtime_mode: RuntimeMode,
     #[serde(default = "default_shared_workspace_mode")]
     pub default_workspace_mode: WorkspaceMode,
+    #[serde(default = "default_git_worktree_backend")]
+    pub default_workspace_backend: WorkspaceBackendKind,
     #[serde(default = "default_auto_title_enabled")]
     pub auto_title_enabled: bool,
     /// Holds an OS sleep inhibitor while agents are working (default true, matching T3 Code).
@@ -61,6 +67,10 @@ pub struct ServerSettings {
     pub agy_bin: Option<String>,
     #[serde(default)]
     pub agy_gemini_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layerfs_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layerfs_root: Option<String>,
     #[serde(default)]
     pub custom_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +84,7 @@ impl Default for ServerSettings {
         Self {
             default_runtime_mode: RuntimeMode::FullAccess,
             default_workspace_mode: WorkspaceMode::Shared,
+            default_workspace_backend: WorkspaceBackendKind::GitWorktree,
             auto_title_enabled: true,
             keep_awake_while_agents_work: true,
             continue_threads_after_server_update: true,
@@ -83,6 +94,8 @@ impl Default for ServerSettings {
             codex_bin: None,
             agy_bin: None,
             agy_gemini_dir: None,
+            layerfs_bin: None,
+            layerfs_root: None,
             custom_instructions: None,
             auto_compact_threshold_tokens: None,
             auto_compact_idle_minutes: None,

@@ -118,7 +118,8 @@ impl Orchestrator {
                 initial_text: None, worktree_base_ref: None,
                 worktree_branch: None,
                 worktree_pull_request: None,
-                worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared), link_origin: None,
+                worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared),
+                workspace_backend: None, link_origin: None,
                 output_schema: None,
             };
             let mut commit = match build_command(tx, create, mode, None, None, &mut Vec::new(), None, None, None, None, None, &mut None)? {
@@ -225,6 +226,7 @@ impl Orchestrator {
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: Some(WorkspaceMode::Shared),
+                workspace_backend: None,
                 link_origin: None,
                 output_schema: None,
             };

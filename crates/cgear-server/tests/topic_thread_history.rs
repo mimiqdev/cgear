@@ -146,6 +146,7 @@ async fn fixture() -> Fixture {
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(project),
             target_thread_id: None,

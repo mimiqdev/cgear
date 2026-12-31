@@ -191,6 +191,7 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(proj_id.clone()),
             target_thread_id: None,

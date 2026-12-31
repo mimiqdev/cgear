@@ -68,6 +68,55 @@ pub enum WorkspaceBackendKind {
     Layerfs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayerfsStoreKind {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsBindingMeta {
+    pub store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_kind: Option<LayerfsStoreKind>,
+    pub project: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_branch: Option<String>,
+    pub workspace_handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_layerfs_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsCapability {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBackendCapabilities {
+    pub git_worktree: bool,
+    pub layerfs: LayerfsCapability,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceBinding {
@@ -81,6 +130,8 @@ pub struct WorkspaceBinding {
     /// Nested checkouts relative to both the registered project and the isolated root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layerfs: Option<LayerfsBindingMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +140,41 @@ pub enum WorkspaceBackendError {
         backend: WorkspaceBackendKind,
         operation: String,
     },
+    Unavailable {
+        backend: WorkspaceBackendKind,
+        reason: String,
+    },
+    MountUnavailable {
+        path: String,
+        reason: String,
+        remediation: Option<String>,
+    },
+    MountBroken {
+        path: String,
+        reason: String,
+        remediation: Option<String>,
+    },
+    CapacityExceeded {
+        reason: String,
+        remediation: Option<String>,
+    },
     NotARepository(String),
     Io(String),
     CommandFailed(String),
+}
+
+impl WorkspaceBackendError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unsupported { .. } | Self::Unavailable { .. } => "workspace_backend_unavailable",
+            Self::MountUnavailable { .. } => "workspace_mount_unavailable",
+            Self::MountBroken { .. } => "workspace_mount_broken",
+            Self::CapacityExceeded { .. } => "workspace_capacity_exceeded",
+            Self::NotARepository(_) => "workspace_not_a_repository",
+            Self::Io(_) => "workspace_io_error",
+            Self::CommandFailed(_) => "workspace_command_failed",
+        }
+    }
 }
 
 impl fmt::Display for WorkspaceBackendError {
@@ -99,6 +182,41 @@ impl fmt::Display for WorkspaceBackendError {
         match self {
             Self::Unsupported { backend, operation } => {
                 write!(f, "workspace backend {backend:?} does not support {operation}")
+            }
+            Self::Unavailable { backend, reason } => {
+                write!(f, "workspace backend {backend:?} is unavailable: {reason}")
+            }
+            Self::MountUnavailable {
+                path,
+                reason,
+                remediation,
+            } => {
+                if let Some(hint) = remediation {
+                    write!(f, "workspace mount unavailable at {path}: {reason} ({hint})")
+                } else {
+                    write!(f, "workspace mount unavailable at {path}: {reason}")
+                }
+            }
+            Self::MountBroken {
+                path,
+                reason,
+                remediation,
+            } => {
+                if let Some(hint) = remediation {
+                    write!(f, "workspace mount broken at {path}: {reason} ({hint})")
+                } else {
+                    write!(f, "workspace mount broken at {path}: {reason}")
+                }
+            }
+            Self::CapacityExceeded {
+                reason,
+                remediation,
+            } => {
+                if let Some(hint) = remediation {
+                    write!(f, "workspace capacity exceeded: {reason} ({hint})")
+                } else {
+                    write!(f, "workspace capacity exceeded: {reason}")
+                }
             }
             Self::NotARepository(path) => write!(f, "{path} is not a git repository"),
             Self::Io(message) => write!(f, "workspace io error: {message}"),
@@ -137,6 +255,33 @@ pub struct ReviewFastForward {
 pub trait WorkspaceBackend: Send + Sync {
     fn kind(&self) -> WorkspaceBackendKind;
 
+    /// Fail-closed check verifying that an existing binding is mounted/present and usable.
+    fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceBackendError> {
+        if binding.backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend: binding.backend,
+                reason: format!("workspace backend {:?} is not registered", binding.backend),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify that a managed workspace binding still belongs to `thread_id` under `project_root`.
+    fn validate_managed_workspace(
+        &self,
+        _project_root: &std::path::Path,
+        _thread_id: &ThreadId,
+        binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        if binding.backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend: binding.backend,
+                reason: format!("workspace backend {:?} is not registered", binding.backend),
+            });
+        }
+        Ok(())
+    }
+
     /// Resolve and fetch before acquiring the orchestration command lock.
     async fn fetch_pull_request_base(
         &self,
@@ -147,6 +292,21 @@ pub trait WorkspaceBackend: Send + Sync {
             backend: self.kind(),
             operation: "pull request worktree".to_owned(),
         })
+    }
+
+    async fn fetch_pull_request_base_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+        selection: &WorktreePullRequest,
+    ) -> Result<String, WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.fetch_pull_request_base(repo_root, selection).await
     }
 
     /// Verify the live checkout and associate the review branch with its source PR.
@@ -174,6 +334,24 @@ pub trait WorkspaceBackend: Send + Sync {
         })
     }
 
+    async fn checkout_existing_branch_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        branch: &str,
+        expected_sha: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.checkout_existing_branch(repo_root, thread_id, branch, expected_sha)
+            .await
+    }
+
     async fn prepare_worktree(
         &self,
         repo_root: &str,
@@ -181,6 +359,24 @@ pub trait WorkspaceBackend: Send + Sync {
         base_ref: Option<&str>,
         new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError>;
+
+    async fn prepare_worktree_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        base_ref: Option<&str>,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.prepare_worktree(repo_root, thread_id, base_ref, new_branch)
+            .await
+    }
 
     async fn prepare_task_folder(
         &self,
@@ -194,6 +390,25 @@ pub trait WorkspaceBackend: Send + Sync {
             backend: self.kind(),
             operation: "multi-repository task folder".to_owned(),
         })
+    }
+
+    async fn prepare_task_folder_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        base_ref: Option<&str>,
+        new_branch: Option<&str>,
+        repositories: &[String],
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if backend != self.kind() {
+            return Err(WorkspaceBackendError::Unavailable {
+                backend,
+                reason: format!("workspace backend {backend:?} is not registered"),
+            });
+        }
+        self.prepare_task_folder(repo_root, thread_id, base_ref, new_branch, repositories)
+            .await
     }
 
     async fn remove_worktree(
@@ -210,6 +425,17 @@ pub trait WorkspaceBackend: Send + Sync {
     /// `Some(false)` if it does not yet exist, or `None` if unknown.
     fn worktree_path_exists(&self, _thread_id: &ThreadId) -> Option<bool> {
         None
+    }
+
+    fn worktree_path_exists_for(
+        &self,
+        backend: WorkspaceBackendKind,
+        thread_id: &ThreadId,
+    ) -> Option<bool> {
+        if backend != self.kind() {
+            return None;
+        }
+        self.worktree_path_exists(thread_id)
     }
 }
 
@@ -1500,4 +1726,70 @@ pub struct LinkIssueRequest {
     pub number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layerfs_binding_meta_round_trips_positioning_b_fields() {
+        let meta = LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/app".to_owned(),
+            branch: "worker/task_1".to_owned(),
+            parent_branch: Some("topic/topic_1".to_owned()),
+            workspace_handle: "host:worker-task_1".to_owned(),
+            workspace_id: Some("ws_123".to_owned()),
+            caller: Some("topic:topic_1:worker:thread_1".to_owned()),
+            base_layerfs_commit: Some("abc".to_owned()),
+            last_commit_id: Some("def".to_owned()),
+        };
+        let value = serde_json::to_value(&meta).expect("serialize");
+        assert_eq!(value["storeKind"], "sqlite");
+        assert_eq!(value["parentBranch"], "topic/topic_1");
+        assert_eq!(value["workspaceId"], "ws_123");
+        assert_eq!(value["caller"], "topic:topic_1:worker:thread_1");
+        assert!(value.get("mountId").is_none());
+
+        let parsed: LayerfsBindingMeta = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(parsed, meta);
+
+        let pg: LayerfsStoreKind = serde_json::from_str("\"postgres\"").expect("deserialize pg");
+        assert_eq!(pg, LayerfsStoreKind::Postgres);
+        assert_eq!(serde_json::to_string(&pg).expect("serialize pg"), "\"postgres\"");
+
+        let minimal: LayerfsBindingMeta = serde_json::from_value(serde_json::json!({
+            "store": "cgear",
+            "project": "cgear/app",
+            "branch": "thread/t1",
+            "workspaceHandle": "host:thread-t1"
+        }))
+        .expect("deserialize minimal");
+        assert_eq!(minimal.store_kind, None);
+        assert_eq!(minimal.parent_branch, None);
+        assert_eq!(minimal.workspace_id, None);
+        assert_eq!(minimal.caller, None);
+    }
+
+    #[test]
+    fn workspace_backend_error_codes_cover_layerfs_runtime_states() {
+        let broken = WorkspaceBackendError::MountBroken {
+            path: "/mnt/lfs/t1".to_owned(),
+            reason: "EIO after parallel rm".to_owned(),
+            remediation: Some("remount workspace".to_owned()),
+        };
+        assert_eq!(broken.code(), "workspace_mount_broken");
+        assert!(broken.to_string().contains("EIO after parallel rm"));
+        assert!(broken.to_string().contains("remount workspace"));
+
+        let capacity = WorkspaceBackendError::CapacityExceeded {
+            reason: "daemon workspace slots full".to_owned(),
+            remediation: Some("unmount idle workspaces".to_owned()),
+        };
+        assert_eq!(capacity.code(), "workspace_capacity_exceeded");
+        assert!(capacity.to_string().contains("daemon workspace slots full"));
+        assert!(capacity.to_string().contains("unmount idle workspaces"));
+    }
 }

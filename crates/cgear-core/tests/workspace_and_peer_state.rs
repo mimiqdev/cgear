@@ -225,6 +225,7 @@ impl WorkspaceBackend for MockWorkspaceBackend {
             branch: Some(format!("mmq/{thread_id}")),
             base_commit: Some("abc1234".to_owned()),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 
@@ -246,6 +247,7 @@ impl WorkspaceBackend for MockWorkspaceBackend {
             branch: Some("main".to_owned()),
             base_commit: Some("abc1234".to_owned()),
             repositories: Vec::new(),
+            layerfs: None,
         })
     }
 }
@@ -384,6 +386,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -443,6 +446,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             interaction_mode: InteractionMode::Default,
             client_request_id: Some("req_wt_1".to_owned()),
             isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
@@ -500,6 +504,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -707,6 +712,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })
@@ -811,6 +817,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
                 link_origin: None,
                 output_schema: None,
@@ -881,6 +888,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
                 target_project_id: None,
                 target_thread_id: None,
@@ -938,6 +946,7 @@ async fn thread_handoff_state_machine_and_handback() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -1129,6 +1138,7 @@ async fn thread_handoff_state_machine_and_handback() {
         branch: Some("handoff/thr_ho".to_owned()),
         base_commit: None,
         repositories: Vec::new(),
+        layerfs: None,
     };
     let adopted = target
         .adopt_handoff(payload.clone(), Some(adopted_ws.clone()))
@@ -1343,6 +1353,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
             worktree_pull_request: None,
             worktree_repositories: (0..count).map(|i| format!("packages/{i}")).collect(),
             workspace_mode: Some(mode),
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         };
@@ -1380,6 +1391,7 @@ async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() 
         }),
         worktree_repositories: Vec::new(),
         workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     };
@@ -1398,4 +1410,289 @@ async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() 
     let replay = tokio::time::timeout(Duration::from_secs(1), orch.dispatch(command))
         .await.expect("receipt replay must skip fetch").unwrap();
     assert_eq!(replay.error, receipt.error);
+}
+
+#[tokio::test]
+async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_checkout() {
+    let backend = Arc::new(MockWorkspaceBackend::default());
+
+    for with_backend in [false, true] {
+        let orch = make_orchestrator();
+        if with_backend {
+            orch.set_workspace_backend(backend.clone());
+        }
+        let project_id = create_project(&orch, "layerfs_proj", "/repo/main").await;
+
+        // 1. ThreadCreate with explicit LayerFS never creates a host-checkout thread.
+        for (mode, expected_substr) in [
+            (None, "workspace_backend_unavailable"),
+            (Some(WorkspaceMode::Shared), "requires isolated workspace mode"),
+            (Some(WorkspaceMode::Worktree), "workspace_backend_unavailable"),
+        ] {
+            let thread_id = ThreadId::generate();
+            let receipt = orch
+                .dispatch(OrchestrationCommand::ThreadCreate {
+                    command_id: CommandId::generate(),
+                    thread_id: thread_id.clone(),
+                    project_id: Some(project_id.clone()),
+                    title: "LayerFS thread".into(),
+                    model_selection: model_selection("pi-mock"),
+                    runtime_mode: RuntimeMode::Auto,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    initial_text: None,
+                    worktree_base_ref: None,
+                    worktree_branch: None,
+                    worktree_pull_request: None,
+                    worktree_repositories: Vec::new(),
+                    workspace_mode: mode,
+                    workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+                    link_origin: None,
+                    output_schema: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                receipt.status,
+                CommandReceiptStatus::Rejected,
+                "ThreadCreate with_backend={with_backend} mode={mode:?} must reject"
+            );
+            assert!(
+                receipt
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_substr),
+                "unexpected error for ThreadCreate mode={mode:?}: {:?}",
+                receipt.error
+            );
+            assert!(orch.get_thread_shell(&thread_id).unwrap().is_none());
+        }
+
+        // Seed a normal host-checkout parent thread and a run for fork + delegation checks.
+        let parent_thread_id = ThreadId::generate();
+        let create_parent = orch
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: parent_thread_id.clone(),
+                project_id: Some(project_id.clone()),
+                title: "Parent thread".into(),
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: Some(WorkspaceMode::Shared),
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(create_parent.status, CommandReceiptStatus::Accepted);
+
+        let parent_run_id = RunId::generate();
+        let send_parent = orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: parent_thread_id.clone(),
+                run_id: parent_run_id.clone(),
+                text: "seed".into(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(send_parent.status, CommandReceiptStatus::Accepted);
+
+        // 2. ThreadFork with explicit LayerFS fails closed for None, Shared, Worktree, and side_chat.
+        for (mode, side_chat, expected_substr) in [
+            (None, false, "workspace_backend_unavailable"),
+            (Some(WorkspaceMode::Shared), false, "requires isolated workspace mode"),
+            (Some(WorkspaceMode::Worktree), false, "workspace_backend_unavailable"),
+            (None, true, "requires isolated workspace mode"),
+        ] {
+            let fork_id = ThreadId::generate();
+            let receipt = orch
+                .dispatch(OrchestrationCommand::ThreadFork {
+                    command_id: CommandId::generate(),
+                    source_thread_id: parent_thread_id.clone(),
+                    new_thread_id: fork_id.clone(),
+                    up_to_run_id: None,
+                    title: Some("LayerFS fork".into()),
+                    workspace_mode: mode,
+                    workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+                    side_chat,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                receipt.status,
+                CommandReceiptStatus::Rejected,
+                "ThreadFork with_backend={with_backend} mode={mode:?} side_chat={side_chat} must reject"
+            );
+            assert!(
+                receipt
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_substr),
+                "unexpected error for ThreadFork mode={mode:?} side_chat={side_chat}: {:?}",
+                receipt.error
+            );
+            assert!(orch.get_thread_shell(&fork_id).unwrap().is_none());
+        }
+
+        // 3. DelegatedTaskCreate with explicit LayerFS fails closed for None, Shared, and Worktree,
+        // and records the parent thread ID on rejection receipts so command-ID replay succeeds.
+        for (isolation, expected_substr) in [
+            (None, "workspace_backend_unavailable"),
+            (Some(WorkspaceMode::Shared), "requires isolated workspace mode"),
+            (Some(WorkspaceMode::Worktree), "workspace_backend_unavailable"),
+        ] {
+            let child_id = ThreadId::generate();
+            let child_run_id = RunId::generate();
+            let cmd = OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: parent_thread_id.clone(),
+                parent_run_id: parent_run_id.clone(),
+                child_thread_id: child_id.clone(),
+                child_run_id,
+                title: "LayerFS child".into(),
+                task: "do work".into(),
+                role: None,
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation,
+                workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            };
+            let receipt = orch.dispatch(cmd.clone()).await.unwrap();
+            assert_eq!(
+                receipt.status,
+                CommandReceiptStatus::Rejected,
+                "DelegatedTaskCreate with_backend={with_backend} isolation={isolation:?} must reject"
+            );
+            assert_eq!(
+                receipt.aggregate_id,
+                parent_thread_id.to_string(),
+                "DelegatedTaskCreate rejection receipt must record parent_thread_id for replay"
+            );
+            assert!(
+                receipt
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_substr),
+                "unexpected error for DelegatedTaskCreate isolation={isolation:?}: {:?}",
+                receipt.error
+            );
+            let replayed = orch
+                .dispatch(cmd)
+                .await
+                .expect("replaying rejected DelegatedTaskCreate must not raise CommandIdConflict");
+            assert_eq!(replayed.status, CommandReceiptStatus::Rejected);
+            assert_eq!(replayed.command_id, receipt.command_id);
+            assert_eq!(replayed.error, receipt.error);
+            assert!(orch.get_thread_shell(&child_id).unwrap().is_none());
+        }
+
+        // 4. DelegatedTaskCreate reusing a non-LayerFS child thread rejects explicit LayerFS.
+        let existing_child_id = ThreadId::generate();
+        let existing_child_run_id = RunId::generate();
+        let created_child = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: parent_thread_id.clone(),
+                parent_run_id: parent_run_id.clone(),
+                child_thread_id: existing_child_id.clone(),
+                child_run_id: existing_child_run_id.clone(),
+                title: "Git child".into(),
+                task: "seed".into(),
+                role: None,
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: Some(WorkspaceMode::Shared),
+                workspace_backend: None,
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created_child.status, CommandReceiptStatus::Accepted);
+
+        let reuse_run_id = RunId::generate();
+        let reuse_receipt = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: parent_thread_id.clone(),
+                parent_run_id: parent_run_id.clone(),
+                child_thread_id: ThreadId::generate(),
+                child_run_id: reuse_run_id.clone(),
+                title: "LayerFS reuse".into(),
+                task: "follow up".into(),
+                role: None,
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+                wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: Some(existing_child_id.clone()),
+                context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reuse_receipt.status, CommandReceiptStatus::Rejected);
+        assert!(
+            reuse_receipt
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unavailable"),
+            "unexpected error for reuse: {:?}",
+            reuse_receipt.error
+        );
+    }
+
+    assert!(
+        backend.state.lock().unwrap().prepared.is_empty(),
+        "GitWorktree backend must never be called for explicit LayerFS requests"
+    );
 }

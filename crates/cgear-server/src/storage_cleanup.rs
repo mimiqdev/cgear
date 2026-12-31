@@ -18,7 +18,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use cgear_contracts::{
     AuthScope, IsoDateTime, StorageCleanupAction, StorageCleanupEntry, StorageCleanupReport,
-    StorageCleanupRequest, StorageSummaryResponse, WorkspaceBinding,
+    StorageCleanupRequest, StorageSummaryResponse, WorkspaceBackendKind, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
@@ -513,6 +513,7 @@ struct WorktreeUsage {
     thread_count: usize,
     archived_count: usize,
     has_active: bool,
+    has_layerfs: bool,
 }
 
 impl WorktreeUsage {
@@ -523,6 +524,16 @@ impl WorktreeUsage {
 
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn canonical_parent_or_lexical(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    match (normalized.parent(), normalized.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            canonical_or_lexical(parent).join(name)
+        }
+        _ => normalized,
+    }
 }
 
 fn canonicalize_set(paths: &HashSet<PathBuf>) -> HashSet<PathBuf> {
@@ -568,7 +579,12 @@ fn load_worktree_usage(conn: &Connection) -> Result<HashMap<PathBuf, WorktreeUsa
         if root_path.is_empty() {
             continue;
         }
-        let key = canonical_or_lexical(Path::new(root_path));
+        let is_layerfs = binding.backend == WorkspaceBackendKind::Layerfs;
+        let key = if is_layerfs {
+            canonical_parent_or_lexical(Path::new(root_path))
+        } else {
+            canonical_or_lexical(Path::new(root_path))
+        };
         let entry = usage_map.entry(key).or_default();
         entry.thread_count += 1;
         if archived_at.is_some() {
@@ -579,6 +595,9 @@ fn load_worktree_usage(conn: &Connection) -> Result<HashMap<PathBuf, WorktreeUsa
             || status == "running"
         {
             entry.has_active = true;
+        }
+        if is_layerfs {
+            entry.has_layerfs = true;
         }
     }
 
@@ -777,12 +796,20 @@ struct WorktreeStats {
     archived_clean_count: u64,
 }
 
-fn managed_worktree_dirs(worktrees_root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+fn managed_worktree_dirs(
+    worktrees_root: &Path,
+    usage_map: &HashMap<PathBuf, WorktreeUsage>,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
     let canonical_root = fs::canonicalize(worktrees_root).ok()?;
     let read_dir = fs::read_dir(&canonical_root).ok()?;
     let mut dirs = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
+        if usage_map.get(&path).is_some_and(|u| u.has_layerfs) {
+            // Avoid stat/canonicalize on LayerFS mount roots so a stalled FUSE mount cannot block cleanup.
+            dirs.push(path);
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -824,10 +851,13 @@ fn inspect_worktrees(
     usage_map: &HashMap<PathBuf, WorktreeUsage>,
 ) -> WorktreeStats {
     let mut stats = WorktreeStats::default();
-    let Some((_canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((_canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return stats;
     };
     for dir in dirs {
+        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
+            continue;
+        }
         let size = dir_size_bytes(&dir);
         stats.total_bytes = stats.total_bytes.saturating_add(size);
         stats.total_count += 1;
@@ -904,7 +934,7 @@ fn cleanup_archived_worktrees(
 ) -> (Vec<StorageCleanupEntry>, HashSet<PathBuf>) {
     let mut entries = Vec::new();
     let mut handled = HashSet::new();
-    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return (entries, handled);
     };
     for dir in dirs {
@@ -915,6 +945,16 @@ fn cleanup_archived_worktrees(
             continue;
         }
         let path_str = dir.to_string_lossy().into_owned();
+        if usage.has_layerfs {
+            entries.push(StorageCleanupEntry {
+                category: "archived_worktree".to_owned(),
+                path: path_str,
+                bytes: 0,
+                action: StorageCleanupAction::Skipped,
+                reason: "LayerFS workspaces are not removed by filesystem cleanup".to_owned(),
+            });
+            continue;
+        }
         let bytes = dir_size_bytes(&dir);
         if usage.has_active {
             entries.push(StorageCleanupEntry {
@@ -992,7 +1032,7 @@ fn cleanup_worktree_targets(
     dry_run: bool,
 ) -> Vec<StorageCleanupEntry> {
     let mut entries = Vec::new();
-    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root) else {
+    let Some((canonical_root, dirs)) = managed_worktree_dirs(worktrees_root, usage_map) else {
         return entries;
     };
     for dir in dirs {
@@ -1000,6 +1040,17 @@ fn cleanup_worktree_targets(
             continue;
         }
         let target_dir = dir.join("target");
+        let path_str = target_dir.to_string_lossy().into_owned();
+        if usage_map.get(&dir).is_some_and(|u| u.has_layerfs) {
+            entries.push(StorageCleanupEntry {
+                category: "worktree_target".to_owned(),
+                path: path_str,
+                bytes: 0,
+                action: StorageCleanupAction::Skipped,
+                reason: "Skipping target/ cleanup inside LayerFS workspace".to_owned(),
+            });
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&target_dir) else {
             continue;
         };
@@ -1007,7 +1058,6 @@ fn cleanup_worktree_targets(
             continue;
         }
         let bytes = dir_size_bytes(&target_dir);
-        let path_str = target_dir.to_string_lossy().into_owned();
         if usage_map.get(&dir).is_some_and(|u| u.has_active) {
             entries.push(StorageCleanupEntry {
                 category: "worktree_target".to_owned(),

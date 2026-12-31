@@ -75,6 +75,7 @@ impl Fixture {
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
+                workspace_backend: None,
                 link_origin: None,
                 output_schema: None,
             })
@@ -129,6 +130,7 @@ impl Fixture {
                 interaction_mode: InteractionMode::Default,
                 client_request_id: None,
                 isolation: None,
+                workspace_backend: None,
                 wake_policy: DelegatedWakePolicy::OnComplete,
                 target_project_id: None,
                 target_thread_id,

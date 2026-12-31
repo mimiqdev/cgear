@@ -72,6 +72,7 @@ async fn shell_stream_projects_activity_transitions_without_leaking_command_args
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     })

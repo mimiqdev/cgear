@@ -65,6 +65,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -149,6 +150,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
     let settings = ServerSettings {
         default_runtime_mode: RuntimeMode::Auto,
         default_workspace_mode: cgear_contracts::WorkspaceMode::Worktree,
+        default_workspace_backend: cgear_contracts::WorkspaceBackendKind::GitWorktree,
         auto_title_enabled: false,
         keep_awake_while_agents_work: true,
         continue_threads_after_server_update: false,
@@ -158,6 +160,8 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         codex_bin: Some("/opt/codex".to_owned()),
         agy_bin: None,
         agy_gemini_dir: Some("/tmp/agy".to_owned()),
+        layerfs_bin: None,
+        layerfs_root: None,
         custom_instructions: Some("Be concise.".to_owned()),
         auto_compact_threshold_tokens: None,
         auto_compact_idle_minutes: None,

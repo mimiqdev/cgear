@@ -815,6 +815,7 @@ impl OrchestratorMcpService {
                         up_to_run_id: source_run_id,
                         title,
                         workspace_mode: None,
+                        workspace_backend: None,
                         side_chat: false,
                     })
                     .await

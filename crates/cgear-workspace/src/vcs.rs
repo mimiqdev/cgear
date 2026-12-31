@@ -3013,6 +3013,7 @@ pub fn apply_handoff_bundle(
             branch: Some(branch),
             base_commit: Some(base_sha),
             repositories: Vec::new(),
+            layerfs: None,
         })
     })();
 

@@ -80,6 +80,7 @@ async fn create_thread(
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -532,6 +533,7 @@ async fn forked_thread_injects_copied_history_on_first_turn_only() {
             up_to_run_id: None,
             title: Some("Forked".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -1032,6 +1034,7 @@ async fn side_chat_fork_succeeds_on_normal_thread_and_rejects_nesting() {
             up_to_run_id: None,
             title: Some("Quick Side Chat".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: true,
         })
         .await
@@ -1055,6 +1058,7 @@ async fn side_chat_fork_succeeds_on_normal_thread_and_rejects_nesting() {
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: true,
         })
         .await
@@ -1099,6 +1103,7 @@ async fn side_chat_fork_succeeds_on_normal_thread_and_rejects_nesting() {
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: true,
         })
         .await
@@ -1135,6 +1140,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
         branch: Some("feature/side-chat".to_owned()),
         base_commit: None,
         repositories: Vec::new(),
+        layerfs: None,
     };
     {
         let mut db = orch.db().lock().expect("db lock");
@@ -1156,6 +1162,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
             up_to_run_id: None,
             title: None,
             workspace_mode: Some(cgear_contracts::WorkspaceMode::Worktree),
+            workspace_backend: None,
             side_chat: true,
         })
         .await
@@ -1193,6 +1200,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: true,
         })
         .await
@@ -1322,6 +1330,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
             up_to_run_id: None,
             title: Some("Promoted Fork".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -1344,6 +1353,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -1406,6 +1416,7 @@ async fn thread_delete_only_if_unused_and_side_chat_lifecycle_cascades() {
                 up_to_run_id: None,
                 title: None,
                 workspace_mode: None,
+                workspace_backend: None,
                 side_chat: true,
             })
             .await
@@ -1498,6 +1509,7 @@ async fn thread_delete_only_if_unused_and_side_chat_lifecycle_cascades() {
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -1627,6 +1639,7 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
             isolation: None,
+            workspace_backend: None,
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,

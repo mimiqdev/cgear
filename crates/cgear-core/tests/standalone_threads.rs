@@ -184,6 +184,7 @@ fn create_standalone_cmd(
         worktree_pull_request: None,
         worktree_repositories,
         workspace_mode,
+        workspace_backend: None,
         link_origin: None,
         output_schema: None,
     }
@@ -395,6 +396,7 @@ async fn standalone_thread_create_rejects_worktree_and_runs_with_isolated_cwd_an
             up_to_run_id: Some(run_id.clone()),
             title: Some("Standalone fork".to_owned()),
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: false,
         })
         .await
@@ -414,6 +416,7 @@ async fn standalone_thread_create_rejects_worktree_and_runs_with_isolated_cwd_an
             up_to_run_id: None,
             title: None,
             workspace_mode: None,
+            workspace_backend: None,
             side_chat: true,
         })
         .await

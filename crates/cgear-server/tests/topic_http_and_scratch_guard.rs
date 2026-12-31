@@ -348,6 +348,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })

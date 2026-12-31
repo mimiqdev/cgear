@@ -210,6 +210,7 @@ async fn workspace_search_and_git_http_routes() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -438,6 +439,7 @@ async fn workspace_search_and_git_http_routes() {
             worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
+            workspace_backend: None,
             link_origin: None,
             output_schema: None,
         })
@@ -456,6 +458,7 @@ async fn workspace_search_and_git_http_routes() {
                 branch: Some("feat/derived".to_owned()),
                 base_commit: None,
                 repositories: Vec::new(),
+                layerfs: None,
             });
             cgear_core::ProjectionStore::upsert_thread(tx, &wt_thread)?;
             Ok(())

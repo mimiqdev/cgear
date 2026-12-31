@@ -115,6 +115,7 @@ impl GitWorktreeBackend {
                 .iter()
                 .map(|repo| repo.relative.to_string_lossy().into_owned())
                 .collect(),
+            layerfs: None,
         })
     }
 }
