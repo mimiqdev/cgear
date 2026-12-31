@@ -35,7 +35,7 @@ import {
   type ComposerStashController,
 } from "./composerStashController";
 import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
 
 export interface ComposerStashNoticeBannerProps {
   registry: ClientRegistry;
@@ -275,9 +275,9 @@ export function ComposerStashPanel(props: ComposerStashPanelProps) {
                       }
                     >
                       <Badge
-                        variant="destructive"
+                        variant="outline"
                         label="Other env"
-                        class="shrink-0 px-1.5 py-0 text-[10px] font-medium"
+                        class={`shrink-0 px-1.5 py-0 text-[10px] ${SOFT_DANGER_BADGE_CLASS}`}
                       />
                     </If>
                     <If when={entry().attachments.some((att) => att.kind === "image")}>

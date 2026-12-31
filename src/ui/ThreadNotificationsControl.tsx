@@ -18,7 +18,7 @@ import {
 import type { CGearChromePalette } from "./cgearTheme";
 import { CGearHexButton } from "./CGearHexButton";
 import { UiIcon, HoverView } from "./icons";
-import { UiButton, UiTooltip } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton, UiTooltip } from "./primitives";
 import {
   NOTIFICATION_MODE_DESCRIPTIONS,
   NOTIFICATION_MODE_LABELS,
@@ -163,12 +163,14 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
             }
           />
           <If when={badgeCount() > 0}>
-            <Badge
-              variant="destructive"
-              label={badgeCount() > 9 ? "9+" : String(badgeCount())}
-              testID="sidebar-notifications-badge"
-              class="absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 px-1 py-0 text-[9px] font-semibold leading-none tabular-nums"
-            />
+            <View class="pointer-events-none absolute -right-0.5 -top-0.5 rounded-md bg-background">
+              <Badge
+                variant="outline"
+                label={badgeCount() > 9 ? "9+" : String(badgeCount())}
+                testID="sidebar-notifications-badge"
+                class={`${SOFT_DANGER_BADGE_CLASS} h-3.5 min-w-3.5 px-1 py-0 text-[9px] font-semibold leading-none`}
+              />
+            </View>
           </If>
         </HoverView>
             )

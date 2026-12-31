@@ -67,6 +67,10 @@ export const DANGER_ACTION_BUTTON_CLASS =
 export const GHOST_TOOLBAR_BUTTON_CLASS =
   "border-0 border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-accent/70 hover:text-foreground active:opacity-80";
 
+/** Shared soft-tinted danger/attention badge classes (overrides Badge's solid destructive pill). */
+export const SOFT_DANGER_BADGE_CLASS =
+  "rounded-md border border-red-500/25 bg-red-500/12 text-red-700 dark:border-red-400/25 dark:bg-red-500/15 dark:text-red-300 font-medium tabular-nums";
+
 export type ButtonVariant = "primary" | "success" | "secondary" | "ghost" | "danger";
 export type ChamferedButtonVariant = "primary" | "success" | "danger" | "secondary";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";

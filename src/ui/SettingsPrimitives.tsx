@@ -29,7 +29,7 @@ import {
 import type { WorkspaceMode } from "../contracts";
 import { RUNTIME_MODES, runtimeModeLabel, type Tone } from "./logic";
 import { type IconName, UiIcon } from "./icons";
-import { UiButton } from "./primitives";
+import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
 import { MIXED_SETTING_LABEL } from "./settingsScopeLogic";
 import {
   settingsScopeBadgeLabel,
@@ -63,12 +63,11 @@ const SHADCN_INPUT_CLASS =
 const SHADCN_TEXTAREA_CLASS =
   "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-none transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
-export function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+export function badgeVariantForTone(tone: Tone): "default" | "secondary" | "outline" {
   switch (tone) {
-    case "danger":
-      return "destructive";
     case "accent":
       return "default";
+    case "danger":
     case "success":
     case "warning":
     case "info":
@@ -80,6 +79,8 @@ export function badgeVariantForTone(tone: Tone): "default" | "secondary" | "dest
 
 export function badgeToneClass(tone: Tone): string | undefined {
   switch (tone) {
+    case "danger":
+      return SOFT_DANGER_BADGE_CLASS;
     case "success":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
     case "warning":
