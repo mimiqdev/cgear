@@ -73,6 +73,24 @@ describe("parsePairingInput", () => {
       useTls: false,
       code: "c1",
     });
+    expect(
+      parsePairingInput("http://192.0.2.10:7319/?code=ONE_TIME_CODE&key=SERVER_PUBLIC_KEY"),
+    ).toEqual({
+      host: "192.0.2.10",
+      port: 7319,
+      useTls: false,
+      code: "ONE_TIME_CODE",
+      serverPublicKey: "SERVER_PUBLIC_KEY",
+    });
+    expect(
+      parsePairingInput("https://[::1]:8443/?code=a%2Bb%2Fc%3D&key=pk-xyz"),
+    ).toEqual({
+      host: "::1",
+      port: 8443,
+      useTls: true,
+      code: "a+b/c=",
+      serverPublicKey: "pk-xyz",
+    });
   });
 
   test("returns null for plain codes and malformed payloads", () => {

@@ -112,6 +112,15 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct InviteArgs {
+    /// Reachable host, IP, or DNS name to advertise in the pairing link or --json payload (must not be 0.0.0.0 or ::).
+    #[arg(long, value_parser = cli::invite::parse_invite_host_arg)]
+    host: Option<String>,
+    /// Port to advertise in the pairing link or --json payload (defaults to the active server port, or 7319).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
+    port: Option<u16>,
+    /// Advertise an HTTPS/WSS endpoint (`https://` in the pairing link, `"useTls": true` in --json).
+    #[arg(long)]
+    tls: bool,
     /// Allow workspace reads and terminal observation only. Applies to all threads in this environment.
     #[arg(long, conflicts_with = "max_permission")]
     read_only_with_terminals: bool,
@@ -565,6 +574,12 @@ struct CliInviteOutput {
     #[serde(flatten)]
     invite: cgear_contracts::PairingInvite,
     environment_id: cgear_contracts::EnvironmentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    use_tls: Option<bool>,
 }
 
 fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
@@ -581,6 +596,26 @@ fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
     } else {
         (default_scopes(), args.max_permission)
     };
+    let active_lock = cgear_server::lock::read_active_lock_info(&data_dir);
+    let lan_ipv4s: Vec<std::net::Ipv4Addr> = if args.host.is_none()
+        && active_lock
+            .as_ref()
+            .is_some_and(|info| cli::invite::is_unspecified_host(&info.host))
+    {
+        cgear_server::exposure::list_lan_ipv4_addresses()
+            .into_iter()
+            .map(|(_, ip)| ip)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let resolution = cli::invite::resolve_invite_endpoint(
+        args.host.as_deref(),
+        args.port,
+        args.tls,
+        active_lock.as_ref(),
+        &lan_ipv4s,
+    );
     let invite = create_invite(
         &mut db,
         args.label,
@@ -588,17 +623,49 @@ fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
         mode,
         args.ttl_secs,
     )?;
-    if invite.server_public_key.as_deref().is_none_or(str::is_empty) {
+    let Some(server_public_key) = invite
+        .server_public_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    else {
         anyhow::bail!("failed to initialize server X25519 identity public key");
-    }
+    };
+    let server_public_key = server_public_key.to_owned();
     if args.json {
+        let (host, port, use_tls) = match resolution {
+            cli::invite::EndpointResolution::Resolved(endpoint) => {
+                (Some(endpoint.host), Some(endpoint.port), Some(endpoint.use_tls))
+            }
+            cli::invite::EndpointResolution::Unresolved { hint } => {
+                if let Some(msg) = hint {
+                    eprintln!("hint: {msg}");
+                }
+                (None, None, None)
+            }
+        };
         let output = CliInviteOutput {
             invite,
             environment_id: meta.environment_id,
+            host,
+            port,
+            use_tls,
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
-        println!("{}", invite.code);
+        match resolution {
+            cli::invite::EndpointResolution::Resolved(endpoint) => {
+                println!(
+                    "{}",
+                    cli::invite::format_pairing_url(&endpoint, &invite.code, &server_public_key)
+                );
+            }
+            cli::invite::EndpointResolution::Unresolved { hint } => {
+                if let Some(msg) = hint {
+                    eprintln!("hint: {msg}");
+                }
+                println!("{}", invite.code);
+            }
+        }
     }
     Ok(())
 }

@@ -258,6 +258,10 @@ fn cli_help_and_argument_errors_exit_2() {
         &["invite", "--ttl-secs", "0"][..],
         &["invite", "--read-only-with-terminals", "--max-permission", "full-access"][..],
         &["invite", "--ttl-secs", "2592001"][..],
+        &["invite", "--host", "0.0.0.0"][..],
+        &["invite", "--host", "::"][..],
+        &["invite", "--host", "http://192.0.2.10"][..],
+        &["invite", "--port", "0"][..],
         &["revoke"][..],
     ] {
         let out = run_cli(home.path(), bad_args, None);
@@ -961,6 +965,8 @@ fn invite_json_initializes_environment_meta_and_server_public_key() {
     assert!(doc["id"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(doc["code"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(doc["expiresAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc.get("host").is_none(), "offline invite without --host omits host");
+    assert!(doc.get("port").is_none(), "offline invite without --host omits port");
 
     // A second invite against the same data_dir returns the same environmentId & serverPublicKey.
     let second = run_cli(
@@ -972,6 +978,183 @@ fn invite_json_initializes_environment_meta_and_server_public_key() {
     let second_doc = parse_json(&second.stdout, "second invite json");
     assert_eq!(second_doc["environmentId"].as_str(), Some(env_id));
     assert_eq!(second_doc["serverPublicKey"].as_str(), Some(pub_key));
+}
+
+#[test]
+fn invite_explicit_host_port_tls_emits_paste_invite_link_and_json() {
+    let root = TempDir::new("invite-endpoint");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    // Without --host or an active server lock, default output stays a bare code.
+    let bare = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "invite"],
+        None,
+    );
+    assert_eq!(bare.status.code(), Some(0));
+    let bare_stdout = String::from_utf8_lossy(&bare.stdout);
+    let bare_code = bare_stdout.trim();
+    assert!(!bare_code.is_empty() && !bare_code.contains("://"), "got: {bare_code}");
+
+    // With --host and --port, default output is a single-line pairing URL with key pinned.
+    let link_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--host",
+            "192.0.2.10",
+            "--port",
+            "7319",
+        ],
+        None,
+    );
+    assert_eq!(link_out.status.code(), Some(0));
+    let link_stdout = String::from_utf8_lossy(&link_out.stdout);
+    let link = link_stdout.trim();
+    assert!(!link.contains('\n'), "expected single line, got: {link}");
+    assert!(link.starts_with("http://192.0.2.10:7319/?code="), "got: {link}");
+    assert!(link.contains("&key="), "expected key param, got: {link}");
+
+    // With --host (IPv6), --port, and --tls, brackets IPv6 and switches scheme to https.
+    let v6_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--host",
+            "::1",
+            "--port",
+            "8443",
+            "--tls",
+        ],
+        None,
+    );
+    assert_eq!(v6_out.status.code(), Some(0));
+    let v6_stdout = String::from_utf8_lossy(&v6_out.stdout);
+    let v6_link = v6_stdout.trim();
+    assert!(v6_link.starts_with("https://[::1]:8443/?code="), "got: {v6_link}");
+    assert!(v6_link.contains("&key="), "got: {v6_link}");
+
+    // With --json, includes host, numeric port, and useTls matching Paste Invite schema.
+    let json_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--host",
+            "192.0.2.10",
+            "--port",
+            "8443",
+            "--tls",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let doc = parse_json(&json_out.stdout, "invite endpoint json");
+    assert_eq!(doc["host"].as_str(), Some("192.0.2.10"));
+    assert_eq!(doc["port"].as_u64(), Some(8443));
+    assert_eq!(doc["useTls"].as_bool(), Some(true));
+    assert!(doc["code"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["serverPublicKey"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["environmentId"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[cfg(unix)]
+#[test]
+fn invite_against_wildcard_serve_never_emits_wildcard_and_inherits_port() {
+    let root = TempDir::new("invite-wildcard");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    let port = pick_free_port();
+    let child = base_cmd(&home)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wildcard cgear serve");
+    let mut guard = ChildGuard::new(child);
+
+    let env_doc = wait_for_environment_http(&mut guard, port, Duration::from_secs(15));
+
+    // Without --host, never emit 0.0.0.0 or ::.
+    let auto_json = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "invite", "--json"],
+        None,
+    );
+    assert_eq!(auto_json.status.code(), Some(0));
+    let auto_doc = parse_json(&auto_json.stdout, "wildcard auto invite json");
+    if let Some(host) = auto_doc.get("host").and_then(Value::as_str) {
+        assert_ne!(host, "0.0.0.0", "must never emit wildcard host");
+        assert_ne!(host, "::", "must never emit wildcard host");
+        assert_eq!(auto_doc["port"].as_u64(), Some(u64::from(port)));
+    } else {
+        let stderr = String::from_utf8_lossy(&auto_json.stderr);
+        assert!(stderr.contains("--host"), "expected --host hint on stderr, got: {stderr}");
+    }
+
+    // With --host, inherits the active server port from cgear.lock.
+    let explicit_link = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--host",
+            "192.0.2.10",
+        ],
+        None,
+    );
+    assert_eq!(explicit_link.status.code(), Some(0));
+    let link_stdout = String::from_utf8_lossy(&explicit_link.stdout);
+    let link = link_stdout.trim();
+    assert!(
+        link.starts_with(&format!("http://192.0.2.10:{port}/?code=")),
+        "expected inherited port {port} in pairing link, got: {link}"
+    );
+    assert!(
+        link.contains(&format!("&key={}", env_doc["serverPublicKey"].as_str().unwrap())),
+        "expected pinned key in pairing link, got: {link}"
+    );
+
+    let explicit_json = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--host",
+            "192.0.2.10",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(explicit_json.status.code(), Some(0));
+    let doc = parse_json(&explicit_json.stdout, "wildcard explicit invite json");
+    assert_eq!(doc["host"].as_str(), Some("192.0.2.10"));
+    assert_eq!(doc["port"].as_u64(), Some(u64::from(port)));
+    assert_eq!(doc["useTls"].as_bool(), Some(false));
+
+    let _ = guard.terminate_gracefully(Duration::from_secs(10));
 }
 
 #[cfg(unix)]
@@ -1028,7 +1211,7 @@ fn serve_writes_private_lockfile_rejects_duplicate_and_allows_reacquire_after_si
     assert_eq!(lock_doc["port"].as_u64(), Some(u64::from(port)));
     assert!(lock_doc["startedAt"].as_str().is_some_and(|s| !s.is_empty()));
 
-    // Authoritative invite metadata matches the live server identity.
+    // Authoritative invite metadata matches the live server identity and includes bound endpoint.
     let invite_out = run_cli(
         &home,
         &["--data-dir", data_dir.to_str().unwrap(), "invite", "--json"],
@@ -1038,6 +1221,28 @@ fn serve_writes_private_lockfile_rejects_duplicate_and_allows_reacquire_after_si
     let invite_doc = parse_json(&invite_out.stdout, "invite json");
     assert_eq!(invite_doc["environmentId"], env_doc["environmentId"]);
     assert_eq!(invite_doc["serverPublicKey"], env_doc["serverPublicKey"]);
+    assert_eq!(invite_doc["host"].as_str(), Some("127.0.0.1"));
+    assert_eq!(invite_doc["port"].as_u64(), Some(u64::from(port)));
+    assert_eq!(invite_doc["useTls"].as_bool(), Some(false));
+
+    // Default text output emits a single-line pairing link when the server lock is active.
+    let link_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "invite"],
+        None,
+    );
+    assert_eq!(link_out.status.code(), Some(0));
+    let link_line = String::from_utf8_lossy(&link_out.stdout);
+    let link = link_line.trim();
+    assert!(!link.contains('\n'), "pairing link must be single-line: {link}");
+    assert!(
+        link.starts_with(&format!("http://127.0.0.1:{port}/?code=")),
+        "unexpected pairing link: {link}"
+    );
+    assert!(
+        link.contains(&format!("&key={}", env_doc["serverPublicKey"].as_str().unwrap())),
+        "pairing link must pin serverPublicKey: {link}"
+    );
 
     // Duplicate server against the same data_dir is refused even on a different port.
     let dup = run_cli(
