@@ -146,12 +146,19 @@ jobs:
             .nsh/describe-stat-cache.json
             .nsh/types
             .nsh/tsc.tsbuildinfo
-          key: ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+            target/wasm32-unknown-unknown/web/nsh_app_*_web.wasm
+            target/describe/nsh-app-*-describe
+          key: ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-
             ${{ runner.os }}-${{ runner.arch }}-web-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Package Web UI
         run: |
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            export CARGO_PROFILE_WEB_LTO=thin
+            export CARGO_PROFILE_WEB_CODEGEN_UNITS=16
+          fi
           nsh package . --target web -o dist/web
           test -f dist/web/c-gear/index.html
 
@@ -276,8 +283,13 @@ jobs:
             .nsh/describe-stat-cache.json
             .nsh/types
             .nsh/tsc.tsbuildinfo
-          key: ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
+            target/describe/nsh-app-*-describe
+            target/runner/nsh-app-*
+            target/aarch64-apple-darwin/runner/nsh-app-*
+            target/x86_64-apple-darwin/runner/nsh-app-*
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.lock', 'nsh.json', 'vendor/kubai-icons-nsh/Cargo.toml', 'vendor/kubai-icons-nsh/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-v2-${{ inputs.channel }}-${{ env.NSH_VERSION }}-
             ${{ runner.os }}-${{ runner.arch }}-macos-universal-nsh-build-${{ env.NSH_VERSION }}-
 
       - name: Import macOS signing certificate (optional)
@@ -310,6 +322,11 @@ jobs:
           else
             echo "::warning::MACOS_SIGN_IDENTITY is unset; building ad-hoc signed macOS app without update archive."
             SIGN_ARG="-"
+          fi
+
+          if [ "${RELEASE_CHANNEL}" = "nightly" ]; then
+            export CARGO_PROFILE_RUNNER_LTO=false
+            export CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16
           fi
 
           nsh package . --target macos --arch universal --sign "$SIGN_ARG" -o dist/macos-raw
