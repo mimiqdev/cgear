@@ -234,27 +234,30 @@ export default function TopicLeadUiFixture() {
   const registry = new ClientRegistry();
   // Wire the seeded in-memory store directly onto the registry for isolated UI testing.
   const regAny = registry as unknown as {
-    connections: Map<EnvironmentId, { store: EnvironmentStore }>;
+    connections: Map<EnvironmentId, { environmentId: EnvironmentId; saved: unknown; store: EnvironmentStore }>;
     activeEnvironmentId: { set: (v: EnvironmentId | null) => void };
     activeProjectId: { set: (v: ProjectId | null) => void };
     activeThreadId: { set: (v: ThreadId | null) => void };
     environments: { set: (v: unknown[]) => void };
   };
-  regAny.environments.set([
-    {
-      environmentId: ENV_ID,
-      displayName: "Studio Host",
-      host: "127.0.0.1",
-      port: 7319,
-      scheme: "http",
-      sessionId: "sess-1",
-      maxRuntimeMode: "full-access",
-      scopes: ["orchestration:read", "orchestration:operate"],
-      expiresAt: "2027-01-01T00:00:00Z",
-      lastConnectedAt: null,
-    },
-  ]);
-  regAny.connections.set(ENV_ID, { store });
+  const savedEnv = {
+    environmentId: ENV_ID,
+    displayName: "Studio Host",
+    host: "127.0.0.1",
+    port: 7319,
+    scheme: "http",
+    sessionId: "sess-1",
+    maxRuntimeMode: "full-access",
+    scopes: ["orchestration:read", "orchestration:operate"],
+    expiresAt: "2027-01-01T00:00:00Z",
+    lastConnectedAt: null,
+  };
+  regAny.environments.set([savedEnv]);
+  regAny.connections.set(ENV_ID, {
+    environmentId: ENV_ID,
+    saved: savedEnv,
+    store,
+  });
   regAny.activeEnvironmentId.set(ENV_ID);
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_THREAD_ID);

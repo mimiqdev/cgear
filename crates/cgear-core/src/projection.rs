@@ -2238,6 +2238,15 @@ impl ProjectionStore {
         Ok(count.max(0) as u32)
     }
 
+    pub fn count_child_threads(conn: &Connection, parent_thread_id: &ThreadId) -> Result<u32> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM threads WHERE parent_thread_id = ?1 AND id != ?1",
+            [parent_thread_id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
+
     pub fn list_live_side_chat_ids(
         conn: &Connection,
         parent_thread_id: &ThreadId,

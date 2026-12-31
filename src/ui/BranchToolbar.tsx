@@ -13,6 +13,10 @@ import { Combobox, Input, Menu, MenuItem, MenuSeparator, type ComboboxRef } from
 import {
   Alert,
   AlertDescription,
+  DropdownMenu,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -26,6 +30,7 @@ import type {
   GitBranchInfo,
   GitBranchesSnapshot,
   GitRefKind,
+  ProjectId,
   ThreadId,
   WorkspaceMode,
 } from "../contracts";
@@ -51,7 +56,7 @@ import {
   shouldRestoreBranchTriggerFocus,
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
-import { UiIcon, UiIconButton, HoverView } from "./icons";
+import { HoverDropdownMenuTrigger, HoverView, UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById, resolvePiModelSelection } from "./logic";
 import {
   clearPendingWorktree,
@@ -63,6 +68,15 @@ import {
   updatePendingWorktreeBaseRef,
 } from "./pendingWorktree";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import {
+  formatTargetServerLabel,
+  hasChildThreadsFor,
+  isSessionOperable,
+  isThreadTargetMutable,
+  resolveAvailableTargetProjects,
+  resolveAvailableTargetServers,
+  resolveContextStripVisibility,
+} from "./threadTargetStripLogic";
 import { isTopicLeadThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 
@@ -72,6 +86,9 @@ interface BranchWorktreeTarget extends WorktreeTarget {
 
 export interface BranchToolbarProps {
   registry: ClientRegistry;
+  onChangeServer?: (nextEnvironmentId: EnvironmentId) => void;
+  onChangeProject?: (nextProjectId: ProjectId | null) => void;
+  retargeting?: boolean;
 }
 
 interface FailedBranchLoad {
@@ -128,6 +145,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
   const workspaceMenuOpen = signal(false);
+  const serverMenuOpen = signal(false);
+  const projectMenuOpen = signal(false);
   const switchingWorkspace = signal(false);
   const worktreeTargets = signal<BranchWorktreeTarget[]>([]);
 
@@ -184,12 +203,24 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (tid === null || currentStore === null) return null;
     return currentStore.getTopicByLeadThreadId(tid);
   });
+  const topicForThread = computed(() => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return null;
+    return props.registry.getTopicForThread(env, tid);
+  });
   const isTopicLead = computed(() =>
     isTopicLeadThread({
       threadId: threadId(),
       topicByLeadThread: activeTopic(),
     }),
   );
+  const isTopicWorker = computed(() => {
+    const tid = threadId();
+    const topic = topicForThread();
+    return tid !== null && topic !== null && topic.leadThreadId !== tid;
+  });
+  const isSideChat = computed(() => activeThread()?.sideChat === true);
   const effectiveProjectId = computed(() =>
     resolveEffectiveProjectId({
       thread: activeThread(),
@@ -199,14 +230,59 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }),
   );
   const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const skipBranches = computed(() => needsBoundProject() || effectiveProjectId() === null);
+
+  const allEntries = computed(() => props.registry.allEnvironmentEntries());
+  const availableServers = computed(() => resolveAvailableTargetServers(allEntries()));
+  const availableProjects = computed(() => resolveAvailableTargetProjects(store()));
+  const activeProjectLabel = computed(() => {
+    const pid = effectiveProjectId();
+    if (pid === null) return "No project";
+    return availableProjects().find((project) => project.id === pid)?.title ?? "No project";
+  });
+  const hasChildThreads = computed(() => {
+    const tid = threadId();
+    return tid !== null && hasChildThreadsFor(threads(), tid);
+  });
+  const currentEnvOperable = computed(() => isSessionOperable(store()?.sessionScopes() ?? []));
+  const isTargetMutable = computed(() =>
+    isThreadTargetMutable({
+      thread: activeThread(),
+      detail: detail(),
+      activeThreadId: threadId(),
+      isTopicLead: isTopicLead(),
+      isTopicWorker: isTopicWorker(),
+      hasChildThreads: hasChildThreads(),
+      isSideChat: isSideChat(),
+      readOnly: !currentEnvOperable(),
+      busy: props.retargeting === true,
+    }),
+  );
 
   const machineLabel = computed(() => {
     const env = savedEnvironment();
     if (env === null) return null;
-    const display = env.displayName.trim();
-    if (display !== "") return display;
-    return `${env.host}:${env.port}`;
+    return formatTargetServerLabel(
+      env,
+      allEntries().map((entry) => entry.saved),
+    );
   });
+
+  const stripVisibility = computed(() =>
+    resolveContextStripVisibility({
+      hasActiveThread: activeThread() !== null,
+      effectiveProjectId: effectiveProjectId(),
+      isTopicLead: isTopicLead(),
+      isTopicWorker: isTopicWorker(),
+      isSideChat: isSideChat(),
+      totalServerCount: allEntries().length,
+      availableServerCount: availableServers().length,
+      isTargetMutable: isTargetMutable(),
+      canRetargetServer: props.onChangeServer !== undefined,
+      canRetargetProject: props.onChangeProject !== undefined,
+      hasServerLabel: machineLabel() !== null,
+    }),
+  );
 
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
   const pendingWorktree = computed(() => getPendingWorktree(environmentId(), threadId()));
@@ -440,7 +516,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       append?: boolean;
     },
   ) => {
-    if (needsBoundProject()) return;
+    if (skipBranches()) return;
     const epoch = contextEpoch;
     if (!isCurrentContext(env, tid, epoch)) return;
     if (untracked(() => occupied()) !== null) {
@@ -494,7 +570,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const unbound = needsBoundProject();
+    const unbound = skipBranches();
     contextEpoch += 1;
     actionGeneration += 1;
     generation += 1;
@@ -518,6 +594,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
     batch(() => {
       if (untracked(open)) open.set(false);
       if (untracked(workspaceMenuOpen)) workspaceMenuOpen.set(false);
+      if (untracked(serverMenuOpen)) serverMenuOpen.set(false);
+      if (untracked(projectMenuOpen)) projectMenuOpen.set(false);
       if (untracked(switchingWorkspace)) switchingWorkspace.set(false);
       if (untracked(searchQuery) !== "") searchQuery.set("");
       if (untracked(refKind) !== "local") refKind.set("local");
@@ -555,7 +633,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || needsBoundProject() || !open() || busy() || newBranchOpen()) return;
+    if (!env || !tid || !current || skipBranches() || !open() || busy() || newBranchOpen()) return;
     const epoch = contextEpoch;
     return current.vcsStatusStreams.observeRefs(tid, (revision) => {
       if (
@@ -581,7 +659,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || needsBoundProject() || !initialized() || busy() || lifecycle() === "background") {
+    if (!env || !tid || !current || skipBranches() || !initialized() || busy() || lifecycle() === "background") {
       return;
     }
     const epoch = contextEpoch;
@@ -956,29 +1034,214 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   return (
-    <If when={!needsBoundProject() && effectiveProjectId() !== null && (machineLabel() !== null || activeThread() !== null)}>
+    <If when={stripVisibility().showStrip}>
       <View
         testID="branch-toolbar"
         class="w-full self-center flex-row items-center justify-between gap-2 px-2 pt-1.5"
         style={{ maxWidth: 736 }}
       >
         <View class="min-w-0 flex-row items-center gap-2">
-          <If when={machineLabel()}>
-            {(label) => (
-              <View class="min-w-0 flex-row items-center gap-1">
-                <UiIcon name="server" class="size-3 shrink-0 tint-muted-foreground" />
-                <Text class="truncate text-xs text-muted-foreground" style={{ maxWidth: 160 }}>
-                  {label()}
-                </Text>
-              </View>
-            )}
+          <If when={stripVisibility().showServerPicker}>
+            <DropdownMenu
+              open={serverMenuOpen()}
+              onOpenChange={({ open: nextOpen }) => {
+                if (nextOpen && props.retargeting === true) return;
+                serverMenuOpen.set(nextOpen);
+              }}
+              side="top"
+              align="start"
+              sideOffset={6}
+              contentClass="w-56 overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+              trigger={
+                <HoverDropdownMenuTrigger
+                  variant="ghost"
+                  size="sm"
+                  accessibilityLabel={`Server: ${machineLabel() ?? ""}, change server`}
+                  testID="composer-server-picker"
+                  class="h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+                  classList={{ "pointer-events-none opacity-50": props.retargeting === true }}
+                >
+                  <If
+                    when={props.retargeting === true}
+                    else={
+                      <UiIcon
+                        name="server"
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                    }
+                  >
+                    <Spinner class="size-3 shrink-0 text-muted-foreground" />
+                  </If>
+                  <Text class="truncate text-xs text-muted-foreground" style={{ maxWidth: 160 }}>
+                    {machineLabel() ?? ""}
+                  </Text>
+                  <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+                </HoverDropdownMenuTrigger>
+              }
+            >
+              <DropdownMenuLabel
+                label="Server"
+                class="px-2 py-1 text-[11px] font-medium text-muted-foreground"
+              />
+              <Each of={availableServers()} key={(server) => server.environmentId}>
+                {(server) => {
+                  const selected = () => server().environmentId === environmentId();
+                  return (
+                    <DropdownMenuItem
+                      testID={`composer-server-option-${server().environmentId}`}
+                      disabled={props.retargeting === true}
+                      class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                      onSelect={() => {
+                        serverMenuOpen.set(false);
+                        if (server().environmentId === environmentId()) return;
+                        props.onChangeServer?.(server().environmentId);
+                      }}
+                    >
+                      <UiIcon name="server" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                        {server().label}
+                      </Text>
+                      <If when={selected()}>
+                        <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
+                      </If>
+                    </DropdownMenuItem>
+                  );
+                }}
+              </Each>
+            </DropdownMenu>
           </If>
 
-          <If when={machineLabel() !== null && activeThread() !== null}>
+          <If when={stripVisibility().showServerIndicator}>
+            <View
+              testID="composer-server-indicator"
+              class="min-w-0 flex-row items-center gap-1"
+            >
+              <UiIcon name="server" class="size-3 shrink-0 tint-muted-foreground" />
+              <Text class="truncate text-xs text-muted-foreground" style={{ maxWidth: 160 }}>
+                {machineLabel() ?? ""}
+              </Text>
+            </View>
+          </If>
+
+          <If
+            when={
+              (stripVisibility().showServerPicker || stripVisibility().showServerIndicator) &&
+              (stripVisibility().showProjectPicker ||
+                stripVisibility().showProjectIndicator ||
+                stripVisibility().showGitControls)
+            }
+          >
             <Separator orientation="vertical" class="h-3 bg-border/70" />
           </If>
 
-          <If when={activeThread() !== null}>
+          <If when={stripVisibility().showProjectPicker}>
+            <DropdownMenu
+              open={projectMenuOpen()}
+              onOpenChange={({ open: nextOpen }) => {
+                if (nextOpen && props.retargeting === true) return;
+                projectMenuOpen.set(nextOpen);
+              }}
+              side="top"
+              align="start"
+              sideOffset={6}
+              contentClass="w-60 overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+              trigger={
+                <HoverDropdownMenuTrigger
+                  variant="ghost"
+                  size="sm"
+                  accessibilityLabel={`Project: ${activeProjectLabel()}, change project`}
+                  testID="composer-project-picker"
+                  class="h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+                  classList={{ "pointer-events-none opacity-50": props.retargeting === true }}
+                >
+                  <If
+                    when={props.retargeting === true}
+                    else={
+                      <UiIcon
+                        name="folder"
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                    }
+                  >
+                    <Spinner class="size-3 shrink-0 text-muted-foreground" />
+                  </If>
+                  <Text class="truncate text-xs text-muted-foreground" style={{ maxWidth: 180 }}>
+                    {activeProjectLabel()}
+                  </Text>
+                  <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+                </HoverDropdownMenuTrigger>
+              }
+            >
+              <DropdownMenuLabel
+                label="Project"
+                class="px-2 py-1 text-[11px] font-medium text-muted-foreground"
+              />
+              <DropdownMenuItem
+                testID="composer-project-option-none"
+                disabled={props.retargeting === true}
+                class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                onSelect={() => {
+                  projectMenuOpen.set(false);
+                  if (effectiveProjectId() === null) return;
+                  props.onChangeProject?.(null);
+                }}
+              >
+                <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                <Text class="min-w-0 flex-1 truncate text-xs text-foreground">No project</Text>
+                <If when={effectiveProjectId() === null}>
+                  <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
+                </If>
+              </DropdownMenuItem>
+              <If when={availableProjects().length > 0}>
+                <DropdownMenuSeparator class="my-1" />
+              </If>
+              <Each of={availableProjects()} key={(project) => project.id}>
+                {(project) => {
+                  const selected = () => project().id === effectiveProjectId();
+                  return (
+                    <DropdownMenuItem
+                      testID={`composer-project-option-${project().id}`}
+                      disabled={props.retargeting === true}
+                      class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                      onSelect={() => {
+                        projectMenuOpen.set(false);
+                        if (project().id === effectiveProjectId()) return;
+                        props.onChangeProject?.(project().id);
+                      }}
+                    >
+                      <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                        {project().title}
+                      </Text>
+                      <If when={selected()}>
+                        <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
+                      </If>
+                    </DropdownMenuItem>
+                  );
+                }}
+              </Each>
+            </DropdownMenu>
+          </If>
+
+          <If when={stripVisibility().showProjectIndicator}>
+            <View
+              testID="composer-project-indicator"
+              class="min-w-0 flex-row items-center gap-1"
+            >
+              <UiIcon name="folder" class="size-3 shrink-0 tint-muted-foreground" />
+              <Text class="truncate text-xs text-muted-foreground">No project</Text>
+            </View>
+          </If>
+
+          <If
+            when={
+              stripVisibility().showProjectPicker && stripVisibility().showGitControls
+            }
+          >
+            <Separator orientation="vertical" class="h-3 bg-border/70" />
+          </If>
+
+          <If when={stripVisibility().showGitControls}>
             <If
               when={canSwitchWorkspaceMode()}
               else={
@@ -1107,7 +1370,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
           </If>
         </View>
 
-        <If when={showBranchSwitcher()}>
+        <If when={stripVisibility().showGitControls && showBranchSwitcher()}>
           <Combobox
             ref={(el) => {
               comboboxRef = el;

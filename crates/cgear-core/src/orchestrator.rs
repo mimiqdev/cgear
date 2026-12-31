@@ -9064,7 +9064,8 @@ fn build_command(
             if only_if_unused {
                 let runs = ProjectionStore::count_runs(tx, &thread_id)?;
                 let items = ProjectionStore::count_turn_items(tx, &thread_id)?;
-                if runs > 0 || items > 0 {
+                let child_threads = ProjectionStore::count_child_threads(tx, &thread_id)?;
+                if runs > 0 || items > 0 || child_threads > 0 {
                     return Ok(CommandDecision::Commit(CommandCommit {
                         command_id,
                         aggregate_kind: AggregateKind::Thread,
