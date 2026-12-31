@@ -4401,8 +4401,16 @@ async fn execute_effect(
                 if existing_layerfs_commit.is_none()
                     && let Some((ws, caller)) = layerfs_commit_target
                 {
-                    commit_layerfs_checkpoint(orchestrator, &cp.id, thread_id, run_id, &ws, &caller)
-                        .await?;
+                    return commit_layerfs_checkpoint(
+                        orchestrator,
+                        stored,
+                        &cp.id,
+                        thread_id,
+                        run_id,
+                        &ws,
+                        &caller,
+                    )
+                    .await;
                 }
                 return Ok(EffectOutcome::Completed);
             }
@@ -4453,15 +4461,16 @@ async fn execute_effect(
                     if existing_layerfs_commit.is_none()
                         && let Some((ws, caller)) = layerfs_commit_target
                     {
-                        commit_layerfs_checkpoint(
+                        return commit_layerfs_checkpoint(
                             orchestrator,
+                            stored,
                             &checkpoint.id,
                             thread_id,
                             run_id,
                             &ws,
                             &caller,
                         )
-                        .await?;
+                        .await;
                     }
                     Ok(EffectOutcome::Completed)
                 }
@@ -4487,16 +4496,29 @@ async fn execute_effect(
     }
 }
 
+const LAYERFS_CHECKPOINT_MAX_ATTEMPTS: u32 = 4;
+
+fn is_transient_layerfs_commit_error(err: &cgear_contracts::WorkspaceBackendError) -> bool {
+    matches!(
+        err,
+        cgear_contracts::WorkspaceBackendError::MountUnavailable { .. }
+            | cgear_contracts::WorkspaceBackendError::Unavailable { .. }
+            | cgear_contracts::WorkspaceBackendError::Io(_)
+            | cgear_contracts::WorkspaceBackendError::CommandFailed(_)
+    )
+}
+
 async fn commit_layerfs_checkpoint(
     orchestrator: &Orchestrator,
+    stored: &StoredOutboxEffect,
     checkpoint_id: &str,
     thread_id: &ThreadId,
     run_id: &RunId,
     ws: &cgear_contracts::WorkspaceBinding,
     caller: &str,
-) -> Result<()> {
+) -> Result<EffectOutcome> {
     let Some(backend) = orchestrator.workspace_backend() else {
-        return Ok(());
+        return Ok(EffectOutcome::Completed);
     };
     let message = format!("cgear: turn {run_id} checkpoint");
     match backend.commit_workspace_state(ws, &message, caller).await {
@@ -4512,18 +4534,53 @@ async fn commit_layerfs_checkpoint(
                     &commit_id,
                 )
             })?;
+            Ok(EffectOutcome::Completed)
         }
-        Ok(None) => {}
+        Ok(None) => Ok(EffectOutcome::Completed),
         Err(err) => {
+            let should_retry = is_transient_layerfs_commit_error(&err)
+                && stored.attempt_count < LAYERFS_CHECKPOINT_MAX_ATTEMPTS;
+            if should_retry {
+                let delay_ms = 250_i64 << stored.attempt_count.saturating_sub(1).min(7);
+                let next = (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let err_text = err.to_string();
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    tx.execute(
+                        "UPDATE effect_outbox SET status = 'pending', available_at = ?1,
+                         updated_at = ?2, lease_owner = NULL, lease_expires_at = NULL, last_error = ?3
+                         WHERE effect_id = ?4 AND status = 'running' AND attempt_count = ?5",
+                        params![
+                            next,
+                            IsoDateTime::now().as_str(),
+                            err_text,
+                            stored.effect_id,
+                            stored.attempt_count,
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+                tracing::warn!(
+                    thread_id = %thread_id,
+                    run_id = %run_id,
+                    attempt = stored.attempt_count,
+                    delay_ms,
+                    error = %err,
+                    "transient LayerFS turn-boundary commit failed; scheduled outbox retry without redoing Git capture"
+                );
+                return Ok(EffectOutcome::AlreadySettled);
+            }
             tracing::warn!(
                 thread_id = %thread_id,
                 run_id = %run_id,
+                attempt = stored.attempt_count,
                 error = %err,
-                "LayerFS turn-boundary commit failed after Git checkpoint capture; layerfs_commit_id left unset for retry"
+                "LayerFS turn-boundary commit failed after Git checkpoint capture; giving up on outbox retries"
             );
+            Err(anyhow::anyhow!("LayerFS turn-boundary commit failed: {err}"))
         }
     }
-    Ok(())
 }
 
 /// Checks a delegated Worker run's evidence against its captured checkpoint, when owed.

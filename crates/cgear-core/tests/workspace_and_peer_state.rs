@@ -2510,24 +2510,7 @@ async fn turn_boundary_retries_layerfs_commit_without_redoing_git_capture() {
         list[0].clone()
     };
 
-    // Re-enqueue CaptureCheckpoint (simulating retry after failure/restart).
-    orch.event_sink()
-        .write_internal_with(|_tx| {
-            Ok(cgear_core::InternalWrite {
-                command_id: None,
-                events: Vec::new(),
-                effects: vec![cgear_core::PendingEffect::new(
-                    tid.clone(),
-                    cgear_contracts::OutboxEffect::CaptureCheckpoint {
-                        thread_id: tid.clone(),
-                        run_id: cp.run_id.clone(),
-                    },
-                )],
-                notifications: Vec::new(),
-            })
-        })
-        .expect("enqueue retry captureCheckpoint");
-
+    // Do NOT manually re-enqueue: let the real outbox retry loop retry with backoff automatically.
     wait_until(Duration::from_secs(5), || {
         let db = orch.db().lock().unwrap();
         ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &cp.id)

@@ -1329,8 +1329,14 @@ impl LayerfsBackend {
                 branch_head,
                 ..
             } => {
-                self.verify_live_workspace_binding(meta, &mount_str, &caller)?;
+                // On explicit recovery remount, adopt a refreshed live workspace_id when
+                // path, project, and branch all match.
+                let live_id =
+                    self.verify_live_workspace_binding_inner(meta, &mount_str, &caller, true)?;
                 let mut updated_meta = meta.clone();
+                if let Some(id) = live_id {
+                    updated_meta.workspace_id = Some(id);
+                }
                 if let Some(c) = branch_head.or(commit) {
                     updated_meta.last_commit_id = Some(c);
                 }
@@ -1863,6 +1869,17 @@ impl LayerfsBackend {
         root_path: &str,
         caller: &str,
     ) -> Result<(), WorkspaceBackendError> {
+        self.verify_live_workspace_binding_inner(meta, root_path, caller, false)
+            .map(|_| ())
+    }
+
+    fn verify_live_workspace_binding_inner(
+        &self,
+        meta: &LayerfsBindingMeta,
+        root_path: &str,
+        caller: &str,
+        allow_id_update: bool,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
         let expected_path = normalize_mount_parent_lexical(Path::new(root_path));
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
@@ -1927,20 +1944,21 @@ impl LayerfsBackend {
                         remediation: Some("remount the LayerFS workspace".to_owned()),
                     });
                 }
-                if let Some(expected_id) = meta.workspace_id.as_deref() {
-                    let live_id = item.get("id").and_then(|v| v.as_str());
-                    if live_id != Some(expected_id) {
-                        return Err(WorkspaceBackendError::MountUnavailable {
-                            path: root_path.to_owned(),
-                            reason: format!(
-                                "live LayerFS workspace '{}' has id {:?}, expected '{expected_id}'",
-                                meta.workspace_handle, live_id
-                            ),
-                            remediation: Some("remount the LayerFS workspace".to_owned()),
-                        });
-                    }
+                let live_id = item.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                if !allow_id_update
+                    && let Some(expected_id) = meta.workspace_id.as_deref()
+                    && live_id.as_deref() != Some(expected_id)
+                {
+                    return Err(WorkspaceBackendError::MountUnavailable {
+                        path: root_path.to_owned(),
+                        reason: format!(
+                            "live LayerFS workspace '{}' has id {:?}, expected '{expected_id}'",
+                            meta.workspace_handle, live_id
+                        ),
+                        remediation: Some("remount the LayerFS workspace".to_owned()),
+                    });
                 }
-                return Ok(());
+                return Ok(live_id);
             }
             let next = val
                 .get("next_cursor")
@@ -4468,6 +4486,49 @@ else:
                 ..
             }
         ));
+
+        // 4. Ready remount adopts refreshed live workspace_id when path/project/branch match,
+        //    while ensure_ready remains strict on mismatched workspace_id.
+        fs::remove_file(&mount_path).unwrap();
+        let ready_bin = write_script(
+            &base,
+            "layerfs-ready-new-id",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["workspace", "status"]:
+    print(json.dumps({{"state": "ready", "branch": "thread-b1", "commit": "c-live", "branch_head": "c-live", "changes": []}}))
+elif args[:2] == ["workspace", "list"]:
+    print(json.dumps({{"items": [{{
+        "workspace": "host:cgear-t1",
+        "path": {mount_path:?},
+        "project": "cgear/p1",
+        "branch": "thread-b1",
+        "id": "ws-live-new"
+    }}]}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": f"unexpected {{args}}"}}))
+    sys.exit(125)
+"#,
+                mount_path = mount_path.to_string_lossy().into_owned(),
+            ),
+        );
+        let ready_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &ready_bin,
+            base.join("lfs"),
+            &mounts_root,
+        ));
+        assert!(
+            ready_backend.ensure_ready(&binding).is_err(),
+            "ensure_ready must still reject stale workspace_id"
+        );
+        let adopted = rt
+            .block_on(WorkspaceBackend::remount_workspace(&ready_backend, &binding, "thread:t1"))
+            .expect("remount should adopt live workspace_id when path/project/branch match");
+        let adopted_meta = adopted.layerfs.unwrap();
+        assert_eq!(adopted_meta.workspace_id.as_deref(), Some("ws-live-new"));
+        assert_eq!(adopted_meta.last_commit_id.as_deref(), Some("c-live"));
 
         let _ = fs::remove_dir_all(&base);
     }
