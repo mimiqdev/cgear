@@ -1,15 +1,29 @@
 import { describe, expect, test } from "nsh/test";
+import type {
+  NotificationPermission,
+  NotificationPress,
+  NotificationsEvent,
+  ShowNotificationOptions,
+} from "nsh";
 
 import type { PendingAttentionItem, ThreadShell } from "../contracts";
 import { attentionItemKey } from "./needsYouLogic";
 import {
+  applyNotificationModeChange,
   attentionLevel,
+  createBrowserNotificationCapabilities,
+  createNotificationSettings,
   createThreadNotificationCoordinator,
+  decodeNotificationId,
+  encodeNotificationId,
+  resolvePermissionDeniedMessage,
+  type NativeNotificationsLike,
   type NotificationCapabilities,
   type NotificationObservedEnvironment,
   type NotificationTarget,
   type ThreadNotificationPreferences,
 } from "./threadNotifications";
+import type { AsyncStorageLike } from "./sidebarSnooze";
 
 const ENV = "env_local";
 const TOPIC = "topic_1";
@@ -215,5 +229,431 @@ describe("threadNotifications attention tiers", () => {
     loud.observe([thread("plain", "idle")], []);
     expect(loud.shown.map((entry) => entry.title)).toEqual(["Thread completed"]);
     expect(loud.sounds).toEqual(["completion"]);
+  });
+});
+
+function createFakeNativeNotifications(initial: NotificationPermission = "default") {
+  let perm: NotificationPermission = initial;
+  let nextRequest: NotificationPermission | Error = initial;
+  let permissionImpl: (() => Promise<NotificationPermission>) | null = null;
+  let requestImpl: (() => Promise<NotificationPermission>) | null = null;
+  let showImpl: ((options: ShowNotificationOptions) => Promise<boolean>) | null = null;
+  let setBadgeImpl: ((count: number) => Promise<void>) | null = null;
+  let unsubscribedCount = 0;
+
+  const shown: ShowNotificationOptions[] = [];
+  const closed: string[] = [];
+  const badges: number[] = [];
+  const listeners = new Set<(press: NotificationPress) => void>();
+
+  const native: NativeNotificationsLike = {
+    permission: () => (permissionImpl ? permissionImpl() : Promise.resolve(perm)),
+    requestPermission: () => {
+      if (requestImpl) return requestImpl();
+      if (nextRequest instanceof Error) return Promise.reject(nextRequest);
+      perm = nextRequest;
+      return Promise.resolve(nextRequest);
+    },
+    show: (options) => {
+      shown.push(options);
+      return showImpl ? showImpl(options) : Promise.resolve(true);
+    },
+    close: (id) => {
+      closed.push(id);
+      return Promise.resolve();
+    },
+    closeAll: () => Promise.resolve(),
+    setBadge: (count) => {
+      badges.push(count);
+      return setBadgeImpl ? setBadgeImpl(count) : Promise.resolve();
+    },
+    on: (event: NotificationsEvent, listener: (press: NotificationPress) => void) => {
+      if (event !== "press") return () => {};
+      listeners.add(listener);
+      return () => {
+        unsubscribedCount += 1;
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    native,
+    shown,
+    closed,
+    badges,
+    listenerCount: () => listeners.size,
+    unsubscribedCount: () => unsubscribedCount,
+    emitPress: (id: string, action: string | null = null) => {
+      for (const listener of [...listeners]) {
+        listener({ id, action });
+      }
+    },
+    setPermissionValue: (value: NotificationPermission) => {
+      perm = value;
+    },
+    setNextRequest: (value: NotificationPermission | Error) => {
+      nextRequest = value;
+    },
+    setPermissionImpl: (fn: (() => Promise<NotificationPermission>) | null) => {
+      permissionImpl = fn;
+    },
+    setRequestImpl: (fn: (() => Promise<NotificationPermission>) | null) => {
+      requestImpl = fn;
+    },
+    setShowImpl: (fn: ((options: ShowNotificationOptions) => Promise<boolean>) | null) => {
+      showImpl = fn;
+    },
+    setBadgeImpl: (fn: ((count: number) => Promise<void>) | null) => {
+      setBadgeImpl = fn;
+    },
+  };
+}
+
+function createMemoryStorage(): AsyncStorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: async (key) => map.get(key) ?? null,
+    setItem: async (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: async (key) => {
+      map.delete(key);
+    },
+  };
+}
+
+async function flushMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe("NSH native notifications", () => {
+  test("hydrates async permission values for default, granted, denied, and unavailable", async () => {
+    const cases: Array<{
+      nativeValue: NotificationPermission;
+      expected: NotificationCapabilities["getPermission"] extends () => infer R ? R : never;
+    }> = [
+      { nativeValue: "default", expected: "default" },
+      { nativeValue: "granted", expected: "granted" },
+      { nativeValue: "denied", expected: "denied" },
+      { nativeValue: "unavailable", expected: "unsupported" },
+    ];
+
+    for (const entry of cases) {
+      const fake = createFakeNativeNotifications(entry.nativeValue);
+      const caps = createBrowserNotificationCapabilities({
+        native: fake.native,
+        hostContext: { isDesktop: true, os: "macos" },
+      });
+      expect(caps.getPermission()).toBe("default");
+      const refreshed = await caps.refreshPermission!();
+      expect(refreshed).toBe(entry.expected);
+      expect(caps.getPermission()).toBe(entry.expected);
+    }
+
+    // Rejected permission() degrades safely to unsupported.
+    const failing = createFakeNativeNotifications("granted");
+    failing.setPermissionImpl(() => Promise.reject(new Error("ERR_ACCESS_DENIED")));
+    const failingCaps = createBrowserNotificationCapabilities({
+      native: failing.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+    expect(await failingCaps.refreshPermission!()).toBe("unsupported");
+    expect(failingCaps.getPermission()).toBe("unsupported");
+  });
+
+  test("requestPermission transitions default to granted or denied and returns macOS desktop copy", async () => {
+    const allowFake = createFakeNativeNotifications("default");
+    allowFake.setNextRequest("granted");
+    const allowCaps = createBrowserNotificationCapabilities({
+      native: allowFake.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+    const allowed = await applyNotificationModeChange("notifications-and-sound", allowCaps);
+    expect(allowed).toEqual({
+      ok: true,
+      mode: "notifications-and-sound",
+      permissionState: "granted",
+    });
+    expect(allowCaps.getPermission()).toBe("granted");
+
+    const denyFake = createFakeNativeNotifications("default");
+    denyFake.setNextRequest("denied");
+    const denyCaps = createBrowserNotificationCapabilities({
+      native: denyFake.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+    const denied = await applyNotificationModeChange("notifications", denyCaps);
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) {
+      expect(denied.permissionState).toBe("denied");
+      expect(denied.message).toContain("System Settings");
+      expect(denied.message).not.toContain("HTTPS");
+    }
+    expect(denyCaps.getPermission()).toBe("denied");
+
+    const macUnavailableMsg = resolvePermissionDeniedMessage("unsupported", {
+      isDesktop: true,
+      os: "macos",
+    });
+    expect(macUnavailableMsg).toContain("unsigned");
+    expect(macUnavailableMsg).not.toContain("HTTPS");
+
+    const webUnavailableMsg = resolvePermissionDeniedMessage("unsupported", {
+      isDesktop: false,
+      os: "linux",
+    });
+    expect(webUnavailableMsg).toContain("HTTPS");
+  });
+
+  test("createNotificationSettings hydrates async permission on mount without clobbering selectMode", async () => {
+    let resolveInitial!: (value: NotificationPermission) => void;
+    const fake = createFakeNativeNotifications("default");
+    fake.setPermissionImpl(
+      () =>
+        new Promise<NotificationPermission>((resolve) => {
+          resolveInitial = resolve;
+        }),
+    );
+    fake.setNextRequest("granted");
+
+    const caps = createBrowserNotificationCapabilities({
+      native: fake.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+    const settings = createNotificationSettings(caps, createMemoryStorage());
+
+    expect(settings.permission()).toBe("default");
+    await settings.selectMode("notifications");
+    expect(settings.permission()).toBe("granted");
+
+    // Stale initial permission() resolving afterward must not overwrite granted state.
+    resolveInitial("denied");
+    await flushMicrotasks();
+    expect(settings.permission()).toBe("granted");
+  });
+
+  test("encodes and decodes notification ids for warm and cold-start press navigation", () => {
+    const threadTarget: NotificationTarget = {
+      environmentId: "env_1",
+      projectId: "proj_1",
+      threadId: "thread_42",
+      attentionKey: null,
+    };
+    const encoded = encodeNotificationId("deadbeef", threadTarget, false);
+    expect(decodeNotificationId(encoded)).toEqual(threadTarget);
+
+    const attentionTarget: NotificationTarget = {
+      environmentId: "env_1",
+      projectId: null,
+      threadId: "worker_9",
+      attentionKey: "env_1:worker_9:secret_request:s1" as NotificationTarget["attentionKey"],
+    };
+    const encodedAttention = encodeNotificationId("cafebabe", attentionTarget, false);
+    expect(decodeNotificationId(encodedAttention)).toEqual(attentionTarget);
+
+    expect(encodeNotificationId("shorttag", threadTarget, true)).toBe("shorttag");
+    expect(decodeNotificationId("shorttag")).toBeNull();
+    expect(decodeNotificationId("cgear:not-json")).toBeNull();
+    expect(decodeNotificationId("cgear:[]")).toBeNull();
+  });
+
+  test("dispatches via native show(), preserves replaced id, handles warm & cold press, and unsubscribes on dispose", async () => {
+    const fake = createFakeNativeNotifications("granted");
+    const baseCaps = createBrowserNotificationCapabilities({
+      native: fake.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+    await baseCaps.refreshPermission!();
+
+    let focusedCount = 0;
+    const caps: NotificationCapabilities = {
+      ...baseCaps,
+      isWindowFocused: () => false,
+      focusWindow: () => {
+        focusedCount += 1;
+      },
+      playSound: () => false,
+    };
+    const opened: NotificationTarget[] = [];
+    const coordinator = createThreadNotificationCoordinator({
+      capabilities: caps,
+      onOpen: (target) => opened.push(target),
+      completionAutoDismissMs: 0,
+    });
+    expect(fake.listenerCount()).toBe(1);
+
+    const prefs: ThreadNotificationPreferences = {
+      mode: "notifications-and-sound",
+      inAppEnabled: false,
+      onlyWhenNeeded: false,
+    };
+    const observe = (threads: ThreadShell[], pendingAttention: PendingAttentionItem[]) =>
+      coordinator.observe({
+        environments: [
+          {
+            environmentId: ENV,
+            connectionState: "connected",
+            threads,
+            getThreadDetail: () => null,
+            isThreadUnread: () => true,
+            shellHydrated: true,
+            pendingAttention,
+            topicTitle: () => "Release Topic",
+          },
+        ],
+        activeEnvironmentId: ENV,
+        activeThreadId: "other",
+        scopedProject: null,
+        snoozeEntries: {},
+        nowMs: Date.parse("2026-12-28T00:00:00Z"),
+        preferences: prefs,
+      });
+
+    observe([thread("t1", "running")], []);
+    observe([thread("t1", "idle")], []);
+    expect(fake.shown.length).toBe(1);
+    const first = fake.shown[0]!;
+    expect(first.title).toBe("Thread completed");
+    expect(first.body).toBe("Title t1");
+    // When Web Audio playSound returns false, macOS native notification plays system sound.
+    expect(first.silent).toBe(false);
+    expect("data" in first).toBe(false);
+    expect(fake.badges).toEqual([1]);
+
+    // Replacing the same notification id must not close the new notification when the old handle closes.
+    const sameThreadTarget: NotificationTarget = {
+      environmentId: ENV,
+      projectId: "proj_1",
+      threadId: "t1",
+      attentionKey: null,
+    };
+    const oldHandle = caps.showSystemNotification({
+      title: "Thread completed",
+      body: "First",
+      tag: "tag1",
+      silent: true,
+      requireInteraction: false,
+      target: sameThreadTarget,
+    });
+    const newHandle = caps.showSystemNotification({
+      title: "Thread completed",
+      body: "Updated",
+      tag: "tag1",
+      silent: true,
+      requireInteraction: false,
+      target: sameThreadTarget,
+    });
+    expect(oldHandle).not.toBeNull();
+    expect(newHandle).not.toBeNull();
+    const secondId = fake.shown[1]!.id;
+    const thirdId = fake.shown[2]!.id;
+    expect(secondId).toBe(first.id);
+    expect(thirdId).toBe(first.id);
+    oldHandle!.close();
+    expect(fake.closed).toEqual([]);
+    // Closing the active handle dismisses the id once.
+    newHandle!.close();
+    expect(fake.closed).toEqual([first.id]);
+
+    // Show a fresh alert via coordinator and verify warm press closes it and clears badge.
+    const t2Target: NotificationTarget = {
+      environmentId: ENV,
+      projectId: "proj_1",
+      threadId: "t2",
+      attentionKey: null,
+    };
+    const t2Id = encodeNotificationId("t2", t2Target, false);
+    observe([thread("t2", "running")], []);
+    observe([thread("t2", "idle")], []);
+    fake.closed.length = 0;
+    fake.emitPress(t2Id);
+    expect(opened).toEqual([t2Target]);
+    expect(focusedCount).toBe(1);
+    expect(fake.closed).toEqual([t2Id]);
+    expect(fake.badges[fake.badges.length - 1]).toBe(0);
+
+    // Cold-start press (no in-memory click handler) decodes the id and navigates.
+    const coldTarget: NotificationTarget = {
+      environmentId: "env_cold",
+      projectId: "proj_cold",
+      threadId: "thread_cold",
+      attentionKey: null,
+    };
+    fake.emitPress(encodeNotificationId("cold", coldTarget, false));
+    expect(opened).toEqual([t2Target, coldTarget]);
+    expect(focusedCount).toBe(2);
+
+    // Disposing unsubscribes from Notifications.on("press").
+    coordinator.dispose();
+    expect(fake.listenerCount()).toBe(0);
+    expect(fake.unsubscribedCount()).toBe(1);
+  });
+
+  test("setBadge updates and clears native Dock badge and ignores rejections and invalid counts", async () => {
+    const fake = createFakeNativeNotifications("granted");
+    const caps = createBrowserNotificationCapabilities({
+      native: fake.native,
+      hostContext: { isDesktop: true, os: "macos" },
+    });
+
+    caps.setBadge(3);
+    caps.setBadge(0);
+    caps.setBadge(-2);
+    caps.setBadge(2.9);
+    caps.setBadge(Number.NaN);
+    expect(fake.badges).toEqual([3, 0, 0, 2, 0]);
+
+    fake.setBadgeImpl(() => Promise.reject(new Error("permission denied")));
+    expect(() => caps.setBadge(5)).not.toThrow();
+    await flushMicrotasks();
+
+    fake.setBadgeImpl(() => {
+      throw new Error("sync failure");
+    });
+    expect(() => caps.setBadge(4)).not.toThrow();
+  });
+
+  test("falls back to browser Notification when native Notifications is absent", async () => {
+    const host = globalThis as {
+      Notification?: unknown;
+      isSecureContext?: unknown;
+    };
+    const prevNotification = host.Notification;
+    const prevSecure = host.isSecureContext;
+    const created: Array<{ title: string; body?: string }> = [];
+    class FakeBrowserNotification {
+      static permission = "granted";
+      static requestPermission = async () => "granted";
+      onclick: (() => void) | null = null;
+      constructor(title: string, options?: { body?: string }) {
+        created.push({ title, body: options?.body });
+      }
+      close() {}
+    }
+    host.Notification = FakeBrowserNotification;
+    host.isSecureContext = true;
+    try {
+      const caps = createBrowserNotificationCapabilities({
+        native: null,
+        hostContext: { isDesktop: false, os: "linux" },
+      });
+      expect(caps.getPermission()).toBe("granted");
+      expect(await caps.refreshPermission!()).toBe("granted");
+      const handle = caps.showSystemNotification({
+        title: "Browser alert",
+        body: "Hello",
+        tag: "tag_b",
+        silent: true,
+        requireInteraction: false,
+      });
+      expect(handle).not.toBeNull();
+      expect(created).toEqual([{ title: "Browser alert", body: "Hello" }]);
+    } finally {
+      host.Notification = prevNotification;
+      host.isSecureContext = prevSecure;
+    }
   });
 });

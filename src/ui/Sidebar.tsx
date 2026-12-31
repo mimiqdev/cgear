@@ -1,6 +1,6 @@
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef } from "nsh";
-import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal, Text, View, type ListRef } from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, setColorScheme, signal, Text, untracked, View, type ListRef } from "nsh";
 import { ContextMenu, Input, Popover } from "nsh/base";
 import {
   Badge,
@@ -986,11 +986,21 @@ export function Sidebar(props: SidebarProps) {
     const win = host.window;
     if (!win?.addEventListener || !win.removeEventListener) return;
     const onFocus = () => {
-      notificationPermission.set(notificationCapabilities.getPermission());
+      void notifications.refreshPermission();
       notificationCoordinator.handleWindowFocus();
     };
     win.addEventListener("focus", onFocus);
     return () => win.removeEventListener?.("focus", onFocus);
+  });
+
+  let prevLifecycle = untracked(lifecycle);
+  effect(() => {
+    const nextLifecycle = lifecycle();
+    const woke = prevLifecycle !== "active" && nextLifecycle === "active";
+    prevLifecycle = nextLifecycle;
+    if (!woke) return;
+    void notifications.refreshPermission();
+    notificationCoordinator.handleWindowFocus();
   });
 
   effect(() => {

@@ -29,6 +29,7 @@ export interface AppearanceSectionProps {
 }
 
 export function AppearanceSection(props: AppearanceSectionProps) {
+  void props.notifications.refreshPermission?.();
   return (
     <View class="gap-5" testID="settings-section-appearance">
       <SettingsSectionHeading
@@ -87,6 +88,7 @@ export function AppearanceSection(props: AppearanceSectionProps) {
             preferences={props.notifications.preferences()}
             permissionState={props.notifications.permission()}
             permissionMessage={props.notifications.message()}
+            showStorageNote={false}
             onSelectMode={props.notifications.selectMode}
             onToggleInApp={(inAppEnabled) => void props.notifications.update({ inAppEnabled })}
             onToggleOnlyWhenNeeded={(onlyWhenNeeded) =>
