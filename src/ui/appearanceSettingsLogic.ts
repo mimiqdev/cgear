@@ -93,8 +93,6 @@ export type AppearanceLastAction = "applied" | "undone" | "reset" | null;
 export interface AppearanceDraftState {
   /** Last persisted theme preference (device-local `Storage`). */
   readonly savedTheme: ThemePreference;
-  /** Live-previewed theme preference not yet persisted; null when idle. */
-  readonly previewTheme: ThemePreference | null;
   /** Previous persisted theme enabling single-step Undo after apply/reset. */
   readonly undoTheme: ThemePreference | null;
   /** Action label shown alongside Undo feedback. */
@@ -130,7 +128,6 @@ export function resolveEffectiveAppearance(
 export function createAppearanceState(savedTheme: ThemePreference): AppearanceDraftState {
   return {
     savedTheme,
-    previewTheme: null,
     undoTheme: null,
     lastAction: null,
     saving: false,
@@ -145,53 +142,20 @@ export function syncSavedTheme(
   nextSaved: ThemePreference,
 ): AppearanceDraftState {
   if (state.savedTheme === nextSaved) return state;
-  const previewTheme = state.previewTheme === nextSaved ? null : state.previewTheme;
   const undoTheme = state.undoTheme === nextSaved ? null : state.undoTheme;
   return {
     ...state,
     savedTheme: nextSaved,
-    previewTheme,
     undoTheme,
     lastAction: undoTheme === null && state.lastAction !== "undone" ? null : state.lastAction,
   };
 }
 
-export function beginThemePreview(
+export function shouldCommitThemeSelection(
   state: AppearanceDraftState,
-  candidate: ThemePreference,
-): AppearanceDraftState {
-  const previewTheme = candidate === state.savedTheme ? null : candidate;
-  if (
-    state.previewTheme === previewTheme &&
-    state.error === null &&
-    state.failedTheme === null
-  ) {
-    return state;
-  }
-  return {
-    ...state,
-    previewTheme,
-    error: null,
-    failedTheme: null,
-    failedKind: null,
-  };
-}
-
-export function revertThemePreview(state: AppearanceDraftState): AppearanceDraftState {
-  if (
-    state.previewTheme === null &&
-    state.error === null &&
-    state.failedTheme === null
-  ) {
-    return state;
-  }
-  return {
-    ...state,
-    previewTheme: null,
-    error: null,
-    failedTheme: null,
-    failedKind: null,
-  };
+  mode: ThemePreference,
+): boolean {
+  return !state.saving && mode !== state.savedTheme;
 }
 
 export function markThemeSaving(state: AppearanceDraftState): AppearanceDraftState {
@@ -213,7 +177,6 @@ export function completeThemeSave(
   if (kind === "undo") {
     return {
       savedTheme: appliedTheme,
-      previewTheme: null,
       undoTheme: null,
       lastAction: "undone",
       saving: false,
@@ -225,7 +188,6 @@ export function completeThemeSave(
   const changed = appliedTheme !== previousSaved;
   return {
     savedTheme: appliedTheme,
-    previewTheme: null,
     undoTheme: changed ? previousSaved : state.undoTheme,
     lastAction: changed ? (kind === "reset" ? "reset" : "applied") : state.lastAction,
     saving: false,
@@ -250,14 +212,6 @@ export function failThemeSave(
   };
 }
 
-export function activeAppearanceTheme(state: AppearanceDraftState): ThemePreference {
-  return state.previewTheme ?? state.savedTheme;
-}
-
-export function hasActiveThemePreview(state: AppearanceDraftState): boolean {
-  return state.previewTheme !== null && state.previewTheme !== state.savedTheme;
-}
-
 export function canUndoTheme(state: AppearanceDraftState): boolean {
   return (
     state.undoTheme !== null &&
@@ -267,22 +221,11 @@ export function canUndoTheme(state: AppearanceDraftState): boolean {
 }
 
 export function shouldShowThemeReset(state: AppearanceDraftState): boolean {
-  return state.savedTheme !== "system" && !hasActiveThemePreview(state);
+  return state.savedTheme !== "system";
 }
 
 export function shouldApplyThemeResult(currentSeq: number, capturedSeq: number): boolean {
   return currentSeq === capturedSeq;
-}
-
-export function shouldRevertThemeOnEscape(
-  state: AppearanceDraftState,
-  searchQuery: string,
-  section: string,
-  projectEscapeGuard: boolean,
-): boolean {
-  if (section === "projects" && projectEscapeGuard) return false;
-  if (searchQuery.trim() !== "") return false;
-  return hasActiveThemePreview(state);
 }
 
 export function nextThemeOption(
@@ -330,19 +273,10 @@ export function formatThemeStatusSummary(
     state.savedTheme === "system" && systemScheme !== undefined
       ? ` (${themeModeLabel(systemScheme)})`
       : "";
-  if (hasActiveThemePreview(state) && state.previewTheme !== null) {
-    const previewLabel = themeModeLabel(state.previewTheme);
-    const previewResolved =
-      state.previewTheme === "system" && systemScheme !== undefined
-        ? ` (${themeModeLabel(systemScheme)})`
-        : "";
-    return `Previewing ${previewLabel}${previewResolved} · Saved: ${savedLabel}${savedResolved}`;
-  }
   return `Saved: ${savedLabel}${savedResolved}`;
 }
 
 export function formatThemeUndoFeedback(state: AppearanceDraftState): string | null {
-  if (hasActiveThemePreview(state)) return null;
   if (canUndoTheme(state) && state.undoTheme !== null) {
     const verb = state.lastAction === "reset" ? "Reset to" : "Applied";
     return `${verb} ${themeModeLabel(state.savedTheme)}. Previous: ${themeModeLabel(state.undoTheme)}.`;

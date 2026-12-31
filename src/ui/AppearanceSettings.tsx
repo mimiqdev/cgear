@@ -1,18 +1,17 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
-import { Alert, AlertDescription, Badge, Spinner } from "nsh-shadcn";
+import { Alert, AlertDescription, Badge } from "nsh-shadcn";
 
 import type { ThemePreference } from "../runtime";
 import {
   THEME_MODE_OPTIONS,
   WIREFRAME_PALETTES,
-  activeAppearanceTheme,
   canUndoTheme,
   formatThemeDeviceScopeNote,
   formatThemeStatusSummary,
   formatThemeUndoFeedback,
-  hasActiveThemePreview,
+  shouldCommitThemeSelection,
   shouldShowThemeReset,
   themeModeLabel,
   themeTileTestId,
@@ -279,9 +278,7 @@ export interface AppearanceSettingsProps {
   systemScheme?: ResolvedAppearance;
   environmentName: string | null;
   scopedProjectTitle: string | null;
-  onPreview: (mode: ThemePreference) => void;
   onApply: (mode: ThemePreference) => void;
-  onRevert: () => void;
   onUndo: () => void;
   onReset: () => void;
   onRetry: () => void;
@@ -300,7 +297,7 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
   };
 
   const focusActiveTile = () => {
-    focusTile(activeAppearanceTheme(props.state));
+    focusTile(props.state.savedTheme);
   };
 
   const registerTileRef = (mode: ThemePreference, el: ViewRef | null) => {
@@ -311,7 +308,6 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
     }
   };
 
-  const previewing = () => hasActiveThemePreview(props.state);
   const undoAvailable = () => canUndoTheme(props.state);
   const undoFeedback = () => formatThemeUndoFeedback(props.state);
   const statusSummary = () => formatThemeStatusSummary(props.state, props.systemScheme);
@@ -331,28 +327,25 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
         <Each of={THEME_MODE_OPTIONS} key={(option) => option.value}>
           {(option) => {
             const mode = option().value;
-            const isActive = () => activeAppearanceTheme(props.state) === mode;
             const isSaved = () => props.state.savedTheme === mode;
-            const isPreviewed = () =>
-              props.state.previewTheme !== null &&
-              props.state.previewTheme !== props.state.savedTheme &&
-              props.state.previewTheme === mode;
 
             return (
               <Toggle
                 ref={(el) => registerTileRef(mode, el)}
-                pressed={isActive()}
+                pressed={isSaved()}
                 disabled={props.state.saving}
                 accessibilityLabel={option().accessibilityLabel}
                 testID={themeTileTestId(mode)}
                 onChange={() => {
                   focusTile(mode);
-                  props.onPreview(mode);
+                  if (shouldCommitThemeSelection(props.state, mode)) {
+                    props.onApply(mode);
+                  }
                 }}
                 class="flex-1 min-w-0 cursor-pointer flex-col items-stretch gap-2 rounded-xl border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
                 classList={{
-                  "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isActive(),
-                  "border-border bg-card hover:bg-accent/20": !isActive(),
+                  "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isSaved(),
+                  "border-border bg-card hover:bg-accent/20": !isSaved(),
                 }}
               >
                 <ThemeModeWireframe mode={mode} />
@@ -361,31 +354,21 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
                     <UiIcon
                       name={option().icon}
                       class={`size-3.5 shrink-0 ${
-                        isActive() ? "tint-foreground" : "tint-muted-foreground"
+                        isSaved() ? "tint-foreground" : "tint-muted-foreground"
                       }`}
                     />
                     <Text
                       class="truncate text-sm font-medium"
                       classList={{
-                        "text-foreground": isActive(),
-                        "text-muted-foreground": !isActive(),
+                        "text-foreground": isSaved(),
+                        "text-muted-foreground": !isSaved(),
                       }}
                     >
                       {option().label}
                     </Text>
                   </View>
-                  <If when={isPreviewed()}>
-                    <Badge
-                      label="Preview"
-                      variant="outline"
-                      class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
-                    />
-                  </If>
-                  <If when={!isPreviewed() && isSaved()}>
-                    <Badge
-                      label={previewing() ? "Saved" : "Active"}
-                      variant={previewing() ? "secondary" : "default"}
-                    />
+                  <If when={isSaved()}>
+                    <Badge label="Active" variant="default" />
                   </If>
                 </View>
               </Toggle>
@@ -393,48 +376,6 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
           }}
         </Each>
       </ToggleGroup>
-
-      {/* Live preview bar (shown when previewing an unsaved theme) */}
-      <If when={previewing()}>
-        <View
-          testID="settings-theme-preview-bar"
-          class="flex-row flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5"
-        >
-          <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-2">
-            <Badge
-              label="Previewing"
-              variant="outline"
-              class="border-amber-500/40 bg-amber-500/15 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
-            />
-            <Text class="text-sm font-medium text-foreground">{statusSummary()}</Text>
-          </View>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <UiButton
-              size="sm"
-              variant="ghost"
-              label="Revert"
-              disabled={props.state.saving}
-              onPress={() => {
-                props.onRevert();
-                focusTile(props.state.savedTheme);
-              }}
-              testID="settings-theme-revert"
-            />
-            <UiButton
-              size="sm"
-              variant="primary"
-              label={props.state.saving ? "Applying…" : "Apply"}
-              disabled={props.state.saving}
-              leading={props.state.saving ? <Spinner class="size-3.5" /> : undefined}
-              onPress={() => {
-                const target = props.state.previewTheme;
-                if (target !== null) props.onApply(target);
-              }}
-              testID="settings-theme-apply"
-            />
-          </View>
-        </View>
-      </If>
 
       {/* Save error with Retry */}
       <If when={props.state.error}>
@@ -457,48 +398,46 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       </If>
 
       {/* Undo / Reset & live status line */}
-      <If when={!previewing()}>
-        <View
-          testID="settings-theme-status-row"
-          class="flex-row flex-wrap items-center justify-between gap-2 px-0.5"
+      <View
+        testID="settings-theme-status-row"
+        class="flex-row flex-wrap items-center justify-between gap-2 px-0.5"
+      >
+        <Text
+          testID="settings-theme-status-text"
+          class="flex-1 min-w-0 text-sm text-muted-foreground"
         >
-          <Text
-            testID="settings-theme-status-text"
-            class="flex-1 min-w-0 text-sm text-muted-foreground"
-          >
-            {undoFeedback() ?? statusSummary()}
-          </Text>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <If when={undoAvailable()}>
-              <UiButton
-                size="sm"
-                variant="secondary"
-                label={`Undo (${themeModeLabel(props.state.undoTheme!)})`}
-                disabled={props.state.saving}
-                onPress={() => {
-                  const target = props.state.undoTheme;
-                  props.onUndo();
-                  if (target !== null) focusTile(target);
-                }}
-                testID="settings-theme-undo"
-              />
-            </If>
-            <If when={shouldShowThemeReset(props.state)}>
-              <UiButton
-                size="sm"
-                variant="ghost"
-                label="Reset to Auto"
-                disabled={props.state.saving}
-                onPress={() => {
-                  props.onReset();
-                  focusTile("system");
-                }}
-                testID="settings-theme-reset"
-              />
-            </If>
-          </View>
+          {undoFeedback() ?? statusSummary()}
+        </Text>
+        <View class="shrink-0 flex-row items-center gap-2">
+          <If when={undoAvailable()}>
+            <UiButton
+              size="sm"
+              variant="secondary"
+              label={`Undo (${themeModeLabel(props.state.undoTheme!)})`}
+              disabled={props.state.saving}
+              onPress={() => {
+                const target = props.state.undoTheme;
+                props.onUndo();
+                if (target !== null) focusTile(target);
+              }}
+              testID="settings-theme-undo"
+            />
+          </If>
+          <If when={shouldShowThemeReset(props.state)}>
+            <UiButton
+              size="sm"
+              variant="ghost"
+              label="Reset to Auto"
+              disabled={props.state.saving}
+              onPress={() => {
+                props.onReset();
+                focusTile("system");
+              }}
+              testID="settings-theme-reset"
+            />
+          </If>
         </View>
-      </If>
+      </View>
 
       {/* Device-scope linkage note */}
       <View

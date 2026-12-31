@@ -37,16 +37,12 @@ import {
 import type { LinkedPairingPrefill } from "../../runtime/linkedEnvironmentConnect";
 import { shouldReusePendingAttempt } from "../AddProjectDialog";
 import {
-  activeAppearanceTheme,
-  beginThemePreview,
   completeThemeSave,
   createAppearanceState,
   failThemeSave,
-  hasActiveThemePreview,
   markThemeSaving,
-  revertThemePreview,
   shouldApplyThemeResult,
-  shouldRevertThemeOnEscape,
+  shouldCommitThemeSelection,
   syncSavedTheme,
   themeModeLabel,
   type AppearanceDraftState,
@@ -214,9 +210,6 @@ export function SettingsPage(props: SettingsPageProps) {
         savedPillTimer = null;
       }
       clearJumpTimers();
-      if (hasActiveThemePreview(appearanceState())) {
-        setColorScheme(appearanceState().savedTheme);
-      }
       themeFocusHandle = null;
       targetRefs.clear();
       controlRefs.clear();
@@ -292,7 +285,7 @@ export function SettingsPage(props: SettingsPageProps) {
     createAppearanceState(props.registry.theme()),
   );
   const resolvedSystemScheme = signal<"light" | "dark">("light");
-  const currentTheme = computed(() => activeAppearanceTheme(appearanceState()));
+  const currentTheme = computed(() => appearanceState().savedTheme);
 
   effect(() => {
     const persisted = props.registry.theme();
@@ -301,7 +294,7 @@ export function SettingsPage(props: SettingsPageProps) {
   });
 
   effect(() => {
-    const active = activeAppearanceTheme(appearanceState());
+    const active = appearanceState().savedTheme;
     const current = colorScheme();
     if (active === "system" && (current === "light" || current === "dark")) {
       resolvedSystemScheme.set(current);
@@ -634,7 +627,7 @@ export function SettingsPage(props: SettingsPageProps) {
     });
   });
 
-  // Escape handler respecting active dialogs, recorders, guards, search clear, and theme preview.
+  // Escape handler respecting active dialogs, recorders, guards, and search clear.
   effect(() => {
     return keymap.bind(
       "escape",
@@ -654,17 +647,6 @@ export function SettingsPage(props: SettingsPageProps) {
           projectEscapeGuard() || (section() === "mcp" && mcpEscapeGuard());
         if (shouldClearSearchOnEscape(searchQuery(), section(), activeSectionGuard)) {
           clearSearch(true);
-          return;
-        }
-        if (
-          shouldRevertThemeOnEscape(
-            appearanceState(),
-            searchQuery(),
-            section(),
-            activeSectionGuard,
-          )
-        ) {
-          revertPreviewTheme();
           return;
         }
         if (isCompact() && mobileShowDetail()) {
@@ -943,19 +925,6 @@ export function SettingsPage(props: SettingsPageProps) {
     setTimeout(() => {
       themeFocusHandle?.focus();
     }, 0);
-  };
-
-  const previewTheme = (candidate: ThemePreference) => {
-    const next = beginThemePreview(appearanceState(), candidate);
-    appearanceState.set(next);
-    setColorScheme(activeAppearanceTheme(next));
-  };
-
-  const revertPreviewTheme = () => {
-    const next = revertThemePreview(appearanceState());
-    appearanceState.set(next);
-    setColorScheme(next.savedTheme);
-    focusThemeTileIfAppearance();
   };
 
   const commitTheme = (theme: ThemePreference, kind: AppearanceSaveKind) => {
@@ -1404,9 +1373,11 @@ export function SettingsPage(props: SettingsPageProps) {
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}
             onControlRef={registerControlRef}
-            onPreviewTheme={previewTheme}
-            onSelectTheme={(mode) => commitTheme(mode, "apply")}
-            onRevertTheme={revertPreviewTheme}
+            onSelectTheme={(mode) => {
+              if (shouldCommitThemeSelection(appearanceState(), mode)) {
+                commitTheme(mode, "apply");
+              }
+            }}
             onUndoTheme={() => {
               const undo = appearanceState().undoTheme;
               if (undo !== null) commitTheme(undo, "undo");
