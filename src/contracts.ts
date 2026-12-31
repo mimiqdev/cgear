@@ -2462,7 +2462,19 @@ export type AttentionRequestKind =
   | "secret_request"
   | "automation_paused"
   | "summary_interrupted"
-  | "topic_ask_approval";
+  | "topic_ask_approval"
+  | "acceptance_decision";
+
+export interface AcceptanceDecisionAttention {
+  taskId: DelegatedTaskId;
+  childRunId: RunId;
+  /** Checkpoint tree SHA the evidence was checked against, when available. */
+  revision?: string;
+  /** True when evidence has no missing required items and Accept is allowed. */
+  canAccept: boolean;
+  /** Number of missing required evidence items. */
+  missingCount?: number;
+}
 
 export interface PendingAttentionItem {
   threadId: ThreadId;
@@ -2479,6 +2491,8 @@ export interface PendingAttentionItem {
   pauseReason?: AutomationPauseReason;
   /** Set only for `topic_ask_approval`. */
   topicAsk?: TopicAskApprovalSummary;
+  /** Set only for `acceptance_decision`; `requestId` identifies `(taskId, childRunId, revision)`. */
+  acceptanceDecision?: AcceptanceDecisionAttention;
 }
 
 export interface InterruptedSummary {

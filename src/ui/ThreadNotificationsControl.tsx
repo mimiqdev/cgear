@@ -392,6 +392,7 @@ function showNotificationToast(
     case "secret":
     case "paused":
     case "summary":
+    case "acceptance":
       return toast.warning(title, options);
   }
 }

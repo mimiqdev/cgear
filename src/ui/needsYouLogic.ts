@@ -1,6 +1,7 @@
 import type {
   AttentionRequestKind,
   CommandReceipt,
+  DelegatedAcceptanceState,
   EnvironmentId,
   OrchestrationCommand,
   PeerLinkRecord,
@@ -367,6 +368,40 @@ export async function dispatchResummarize(
   }
 }
 
+/**
+ * Dispatches a user acceptance decision for an `acceptance_decision` attention item.
+ * Refreshes the authoritative projection on rejection or failure so stale cards update.
+ */
+export async function dispatchAcceptanceDecision(
+  dispatch: (
+    environmentId: EnvironmentId,
+    command: Extract<OrchestrationCommand, { type: "delegatedTaskRecordAcceptance" }>,
+  ) => Promise<CommandReceipt>,
+  entry: Pick<ScopedAttentionItem, "environmentId" | "item">,
+  state: Exclude<DelegatedAcceptanceState, "pending">,
+  refresh: (environmentId: EnvironmentId) => Promise<void>,
+): Promise<string | null> {
+  const decision = entry.item.acceptanceDecision;
+  if (entry.item.requestKind !== "acceptance_decision" || decision === undefined) return null;
+  try {
+    const receipt = await dispatch(entry.environmentId, {
+      type: "delegatedTaskRecordAcceptance",
+      commandId: crypto.randomUUID(),
+      taskId: decision.taskId,
+      childRunId: decision.childRunId,
+      ...(decision.revision !== undefined ? { revision: decision.revision } : {}),
+      state,
+      actor: "user",
+    });
+    if (receipt.status !== "rejected") return null;
+    await refresh(entry.environmentId).catch(() => undefined);
+    return receipt.error ?? "Acceptance decision was rejected.";
+  } catch (error) {
+    await refresh(entry.environmentId).catch(() => undefined);
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 export function formatAttentionKindLabel(kind: AttentionRequestKind): string {
   switch (kind) {
     case "command":
@@ -389,6 +424,8 @@ export function formatAttentionKindLabel(kind: AttentionRequestKind): string {
       return "Summary interrupted";
     case "topic_ask_approval":
       return "Cross-Topic ask";
+    case "acceptance_decision":
+      return "Acceptance";
   }
 }
 
@@ -399,7 +436,8 @@ export function isHighAttentionKind(kind: AttentionRequestKind): boolean {
     kind === "file_change" ||
     kind === "permission" ||
     kind === "summary_interrupted" ||
-    kind === "topic_ask_approval"
+    kind === "topic_ask_approval" ||
+    kind === "acceptance_decision"
   );
 }
 

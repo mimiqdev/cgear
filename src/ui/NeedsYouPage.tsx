@@ -1,11 +1,17 @@
 import { Scroll, Text, View, computed, signal } from "nsh";
 import { Alert, AlertDescription, Badge } from "nsh-shadcn";
 
-import type { EnvironmentId, TopicAskApprovalDecision, TopicId } from "../contracts";
+import type {
+  DelegatedAcceptanceState,
+  EnvironmentId,
+  TopicAskApprovalDecision,
+  TopicId,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
 import { CGearHexField } from "./CGearHexField";
 import { UiIcon } from "./icons";
 import {
+  dispatchAcceptanceDecision,
   dispatchResummarize,
   filterAttentionByTopic,
   formatAttentionKindLabel,
@@ -34,7 +40,12 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
       entry,
       props.registry.getStore(entry.item.targetEnvironmentId ?? entry.environmentId),
     );
-    if (blocker === null) return "Open in Chat →";
+    if (blocker === null) {
+      if (entry.item.requestKind === "acceptance_decision") {
+        return entry.item.topicId !== undefined ? "Review in Overview →" : "Open Worker →";
+      }
+      return "Open in Chat →";
+    }
     const linked = linkedAttentionTarget(entry, props.registry.getStore(entry.environmentId)?.peerLinks() ?? []);
     return linked === null ? blocker : `View read-only · runs on ${linked.link.peerName} →`;
   };
@@ -42,6 +53,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
   const errorMessage = signal<string | null>(null);
   const resummarizingKey = signal<string | null>(null);
   const answeringAskKey = signal<string | null>(null);
+  const decidingAcceptanceKey = signal<string | null>(null);
 
   const allItems = computed<ScopedAttentionItem[]>(() => props.registry.getAllPendingAttention());
   const visibleItems = computed<ScopedAttentionItem[]>(() =>
@@ -108,6 +120,23 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
     } finally {
       answeringAskKey.set(null);
     }
+  }
+
+  async function handleAcceptanceDecision(
+    entry: ScopedAttentionItem,
+    state: Exclude<DelegatedAcceptanceState, "pending">,
+  ): Promise<void> {
+    if (decidingAcceptanceKey() !== null) return;
+    decidingAcceptanceKey.set(entry.key);
+    errorMessage.set(null);
+    const error = await dispatchAcceptanceDecision(
+      (environmentId, command) => props.registry.dispatchCommand(environmentId, command),
+      entry,
+      state,
+      (environmentId) => props.registry.refreshShell(environmentId),
+    );
+    errorMessage.set(error);
+    decidingAcceptanceKey.set(null);
   }
 
   return (
@@ -193,7 +222,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
             >
               <Text class="text-sm font-medium text-foreground">All caught up</Text>
               <Text class="text-xs text-muted-foreground">
-                No approvals, secrets, paused Topics, or interrupted summaries need your attention.
+                No approvals, acceptances, secrets, paused Topics, or interrupted summaries need your attention.
               </Text>
             </View>
           </If>
@@ -312,6 +341,43 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                       disabled={answeringAskKey() === entry().key}
                       testID={`needs-you-ask-deny-${entry().item.requestId}`}
                       onPress={() => void handleTopicAskDecision(entry(), "deny")}
+                    />
+                  </View>
+                </If>
+                <If
+                  when={
+                    entry().item.requestKind === "acceptance_decision" &&
+                    entry().item.acceptanceDecision !== undefined &&
+                    !entry().stale
+                  }
+                >
+                  <View class="shrink-0 flex-row items-center gap-1">
+                    <UiButton
+                      variant="success"
+                      size="xs"
+                      label="Accept"
+                      disabled={
+                        decidingAcceptanceKey() === entry().key ||
+                        !entry().item.acceptanceDecision!.canAccept
+                      }
+                      testID={`needs-you-accept-${entry().item.requestId}`}
+                      onPress={() => void handleAcceptanceDecision(entry(), "accepted")}
+                    />
+                    <UiButton
+                      variant="secondary"
+                      size="xs"
+                      label="Request changes"
+                      disabled={decidingAcceptanceKey() === entry().key}
+                      testID={`needs-you-changes-${entry().item.requestId}`}
+                      onPress={() => void handleAcceptanceDecision(entry(), "changes_requested")}
+                    />
+                    <UiButton
+                      variant="ghost"
+                      size="xs"
+                      label="Mark blocked"
+                      disabled={decidingAcceptanceKey() === entry().key}
+                      testID={`needs-you-blocked-${entry().item.requestId}`}
+                      onPress={() => void handleAcceptanceDecision(entry(), "blocked")}
                     />
                   </View>
                 </If>

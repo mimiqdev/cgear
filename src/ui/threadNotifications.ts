@@ -92,7 +92,8 @@ export type ThreadNotificationKind =
   | "input"
   | "secret"
   | "paused"
-  | "summary";
+  | "summary"
+  | "acceptance";
 export type NotificationSoundKind = "completion" | "input";
 
 export const NOTIFICATION_TITLES: Readonly<Record<ThreadNotificationKind, string>> = {
@@ -103,6 +104,7 @@ export const NOTIFICATION_TITLES: Readonly<Record<ThreadNotificationKind, string
   secret: "Secret requested",
   paused: "Topic paused",
   summary: "Summary interrupted",
+  acceptance: "Decision needed",
 };
 
 /**
@@ -129,6 +131,8 @@ export function attentionLevel(
     case "summary_interrupted":
       // A queued or running re-summarize turn is already fixing it.
       return item.interruptedSummary?.recoveryRunId !== undefined ? "quiet" : "interrupt";
+    case "acceptance_decision":
+      return "interrupt";
     default:
       return "interrupt";
   }
@@ -146,6 +150,8 @@ export function attentionNotificationKind(
       return "paused";
     case "summary_interrupted":
       return "summary";
+    case "acceptance_decision":
+      return "acceptance";
     default:
       return "approval";
   }
