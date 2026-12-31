@@ -1450,8 +1450,8 @@ async fn human_correction_survives_dense_automated_notices_and_overflow_is_expli
         let db = orch.db().lock().unwrap();
         db.connection()
             .execute(
-                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'user_message', ?5, ?6, ?6)",
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, history_seq, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'user_message', ?5, ?6, ?6)",
                 rusqlite::params![
                     id,
                     lead_tid.as_str(),
