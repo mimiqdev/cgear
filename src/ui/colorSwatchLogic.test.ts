@@ -8,15 +8,10 @@ import {
   splitTextWithInlineColorCodes,
 } from "./colorSwatchLogic";
 
-test("parseCssColorLiteral normalizes 3/4/6/8 digit hex colors", () => {
+test("parseCssColorLiteral normalizes 6/8 digit hex colors", () => {
   expect(parseCssColorLiteral("#E4D7F5")).toBe("#e4d7f5");
   expect(parseCssColorLiteral("  #11131A  ")).toBe("#11131a");
   expect(parseCssColorLiteral("#143BC7")).toBe("#143bc7");
-  expect(parseCssColorLiteral("#fff")).toBe("#ffffff");
-  expect(parseCssColorLiteral("#0A8")).toBe("#00aa88");
-  expect(parseCssColorLiteral("#414")).toBe("#441144");
-  expect(parseCssColorLiteral("#0f8f")).toBe("#00ff88");
-  expect(parseCssColorLiteral("#0f88")).toBe("#00ff8888");
   expect(parseCssColorLiteral("#143BC7FF")).toBe("#143bc7");
   expect(parseCssColorLiteral("#143BC780")).toBe("#143bc780");
 });
@@ -53,6 +48,17 @@ test("parseCssColorLiteral rejects invalid, out-of-range, and non-color inputs",
     "",
     "   ",
     "#12",
+    "#125",
+    "#236",
+    "#340",
+    "#414",
+    "#418",
+    "#fff",
+    "#0A8",
+    "#1024",
+    "#0f8f",
+    "#0f88",
+    "#f0a8",
     "#12345",
     "#1234567",
     "#123456789",
@@ -148,7 +154,8 @@ test("splitTextWithInlineColorCodes extracts backtick color literals and bare 6/
   expect(hasInlineColorCode("https://example.com/page#E4D7F5")).toBe(false);
   expect(hasInlineColorCode("plain #E4D7F5")).toBe(true);
   expect(hasInlineColorCode("use `#E4D7F5` here")).toBe(true);
-  expect(hasInlineColorCode("use `#414` here")).toBe(true);
+  expect(hasInlineColorCode("use `#414` here")).toBe(false);
+  expect(hasInlineColorCode("use `#236` and `#418` and `#fff` and `#f0a8` here")).toBe(false);
   expect(hasInlineColorCode("use `not-a-color` here")).toBe(false);
   expect(hasInlineColorCode("use `color: #E4D7F5;` here")).toBe(false);
 
