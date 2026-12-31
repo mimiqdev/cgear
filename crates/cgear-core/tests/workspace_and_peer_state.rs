@@ -2542,3 +2542,108 @@ async fn turn_boundary_retries_layerfs_commit_without_redoing_git_capture() {
 
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
+    let orch = make_orchestrator();
+    let backend = FailOnceCommitBackend {
+        commits: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_superseded_lfs", "/repo/superseded-lfs").await;
+    let tid = ThreadId::new("thr_superseded_lfs");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: Some(project_id),
+            title: "Superseded LayerFS commit".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Wait for run 1's first LayerFS commit attempt (fails transiently, schedules 250ms retry).
+    wait_until(Duration::from_secs(5), || {
+        backend.commits.lock().unwrap().len() == 1
+    })
+    .await;
+    let run1_cp = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_checkpoints(db.connection(), &tid).unwrap()[0].clone()
+    };
+
+    // Start run 2 immediately while run 1's retry is in backoff.
+    let run2_id = RunId::generate();
+    let receipt2 = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            run_id: run2_id.clone(),
+            text: "turn 2".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send turn 2");
+    assert_eq!(receipt2.status, CommandReceiptStatus::Accepted);
+
+    // Wait until run 2's checkpoint commits AND past run 1's 250ms backoff window.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &format!("cp_{run2_id}"))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("lfs-retry-commit-2")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let commits = backend.commits.lock().unwrap().clone();
+    let run1_msg = format!("cgear: turn {} checkpoint", run1_cp.run_id);
+    assert_eq!(
+        commits.iter().filter(|m| *m == &run1_msg).count(),
+        1,
+        "superseded run 1 must not retry commit_workspace_state: {commits:?}"
+    );
+    let db = orch.db().lock().unwrap();
+    assert_eq!(
+        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run1_cp.id).unwrap(),
+        None,
+        "superseded run 1 checkpoint must leave layerfs_commit_id NULL"
+    );
+    drop(db);
+
+    worker.shutdown().await;
+}

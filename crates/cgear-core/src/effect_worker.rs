@@ -4508,6 +4508,42 @@ fn is_transient_layerfs_commit_error(err: &cgear_contracts::WorkspaceBackendErro
     )
 }
 
+fn is_layerfs_checkpoint_run_superseded(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
+        return Ok(true);
+    };
+    if thread
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active| active != run_id)
+    {
+        return Ok(true);
+    }
+    let current_ordinal: Option<i64> = conn
+        .query_row(
+            "SELECT ordinal FROM runs WHERE id = ?1 AND thread_id = ?2",
+            params![run_id.as_str(), thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(ordinal) = current_ordinal else {
+        return Ok(true);
+    };
+    let newer_run: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM runs WHERE thread_id = ?1 AND ordinal > ?2 LIMIT 1",
+            params![thread_id.as_str(), ordinal],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(newer_run.is_some())
+}
+
 async fn commit_layerfs_checkpoint(
     orchestrator: &Orchestrator,
     stored: &StoredOutboxEffect,
@@ -4520,6 +4556,18 @@ async fn commit_layerfs_checkpoint(
     let Some(backend) = orchestrator.workspace_backend() else {
         return Ok(EffectOutcome::Completed);
     };
+    let superseded = orchestrator.with_read_connection(|conn| {
+        is_layerfs_checkpoint_run_superseded(conn, thread_id, run_id)
+    })?;
+    if superseded {
+        tracing::warn!(
+            thread_id = %thread_id,
+            run_id = %run_id,
+            checkpoint_id = %checkpoint_id,
+            "skipping LayerFS turn-boundary commit because a newer run superseded this checkpoint"
+        );
+        return Ok(EffectOutcome::Completed);
+    }
     let message = format!("cgear: turn {run_id} checkpoint");
     match backend.commit_workspace_state(ws, &message, caller).await {
         Ok(Some(commit_id)) => {

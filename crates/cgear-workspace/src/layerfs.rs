@@ -1358,8 +1358,16 @@ impl LayerfsBackend {
                     );
                 }
             }
-            LayerfsWorkspaceHealth::IdleOrUnmounted { .. }
-            | LayerfsWorkspaceHealth::CapacityExceeded { .. } => {}
+            LayerfsWorkspaceHealth::IdleOrUnmounted { .. } => {}
+            LayerfsWorkspaceHealth::CapacityExceeded {
+                reason,
+                remediation,
+            } => {
+                return Err(WorkspaceBackendError::CapacityExceeded {
+                    reason,
+                    remediation,
+                });
+            }
         }
 
         validate_or_create_empty_mount_dir(&mount_path)?;
@@ -4529,6 +4537,35 @@ else:
         let adopted_meta = adopted.layerfs.unwrap();
         assert_eq!(adopted_meta.workspace_id.as_deref(), Some("ws-live-new"));
         assert_eq!(adopted_meta.last_commit_id.as_deref(), Some("c-live"));
+
+        // 5. CapacityExceeded health check is preserved and never falls through to mountpoint checks.
+        let cap_log = base.join("cap-calls.log");
+        let cap_bin = write_script(
+            &base,
+            "layerfs-capacity",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({cap_log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+print(json.dumps({{"error": "Capacity", "message": "store quota reached", "fix": "free space"}}))
+sys.exit(125)
+"#,
+                cap_log = cap_log.display().to_string(),
+            ),
+        );
+        let cap_backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &cap_bin,
+            base.join("lfs"),
+            &mounts_root,
+        ));
+        let cap_err = rt
+            .block_on(WorkspaceBackend::remount_workspace(&cap_backend, &binding, "thread:t1"))
+            .unwrap_err();
+        assert!(matches!(cap_err, WorkspaceBackendError::CapacityExceeded { .. }), "got: {cap_err}");
+        let cap_calls = fs::read_to_string(&cap_log).unwrap_or_default();
+        assert!(!cap_calls.contains("workspace mount"), "must not call mount on CapacityExceeded:\n{cap_calls}");
 
         let _ = fs::remove_dir_all(&base);
     }
