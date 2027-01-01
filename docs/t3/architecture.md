@@ -72,7 +72,7 @@ flowchart TB
 - **Provenance & `.git/` rules**: Branches fork recursively (`project base → Topic/Lead → Worker` via `--at <commit>`), passing `--caller <actor>` for audit provenance. `/.lww` is scoped to ignored/build artifacts only; code export always uses Git-native fetch (`POST /api/threads/{id}/workspace/export-git-branch`), never `layerfs branch merge`.
 - **Turn-boundary readiness & external Cargo cache**:
   - `ensure_ready` polls `state=busy` every 250 ms (30 s default budget) during prior-turn commits and re-verifies mount path, project, branch, and workspace identity before starting the next turn.
-  - Because `layerfs 2.0.2` snapshots include ignored files, `EffectWorker` injects an external `CARGO_BUILD_TARGET_DIR` (hashed per mount path: `<data_dir>/layerfs-mounts/.cargo-targets/<hash>` in `full-access`, system temp dir otherwise) for provider processes unless `CARGO_BUILD_TARGET_DIR` or `CARGO_TARGET_DIR` is already set.
+  - Because `layerfs 2.0.2` snapshots include ignored files, `EffectWorker` injects an external `CARGO_BUILD_TARGET_DIR` (hashed per mount path: `<data_dir>/layerfs-mounts/.cargo-targets/<hash>` in `full-access`, system temp dir otherwise) for provider processes unless already configured; an explicit `CARGO_TARGET_DIR` takes precedence.
 - **Time-travel & sandbox workflows**:
   - **Timeline Fork at Turn**: `CheckpointRecord.layerfsCommitId` lets `ThreadFork` (`side_chat: false`) fork a new LayerFS workspace at any completed turn's snapshot while truncating history cleanly.
   - **Side-Chat COW Sandbox**: Side-Chats default to sharing the parent workspace, or can opt into an isolated LayerFS sandbox (`workspace_mode: Worktree`, `workspace_backend: Layerfs`) cleaned up on delete when unreferenced.
