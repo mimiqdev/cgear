@@ -15,7 +15,7 @@ use crate::protocol::{
     extract_compaction_reason, parse_lody_activity_update, parse_lody_rate_limits_update,
     parse_lody_subagent_event, parse_lody_usage_update, parse_usage, session_id_matches_params,
 };
-use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcError, json_str};
+use cgear_acp_rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcError, json_str};
 use crate::session_state::{PermissionDecision, PromptOutcome, SessionState, SettledTurn, StreamKind};
 
 const EOF_PROMPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);

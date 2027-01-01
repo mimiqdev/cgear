@@ -25,7 +25,7 @@ use crate::protocol::{
     find_model_config_option_id, find_thinking_config_option, flatten_select_option_values,
     option_id_for_kind, parse_usage, permission_disposition, permission_response_for_decision,
 };
-use crate::rpc::{json_i32, json_str};
+use cgear_acp_rpc::{json_i32, json_str};
 
 pub(crate) struct OpenToolCall {
     pub item_id: TurnItemId,

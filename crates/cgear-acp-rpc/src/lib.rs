@@ -1,3 +1,5 @@
+//! Shared strict LF-delimited JSONL stdio JSON-RPC 2.0 transport for ACP v1 agents.
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
@@ -18,31 +20,8 @@ const DROPPED_RECORD_HEAD_BYTES: usize = 256;
 const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 const TERMINATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDOUT_CLOSE_EXIT_WAIT: Duration = Duration::from_millis(250);
+const CHILD_EXIT_DRAIN_WAIT: Duration = Duration::from_millis(100);
 const ACP_ERROR_DETAIL_MAX_CHARS: usize = 400;
-
-/// Environment variables stripped when isolating an Antigravity profile directory.
-/// Matches `removedEnvironmentKeys` in T3 Code's `antigravityAuthSupport.ts`.
-const REMOVED_ENV_KEYS: &[&str] = &[
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_CLOUD_QUOTA_PROJECT",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "GCLOUD_PROJECT",
-    "CLOUDSDK_CORE_PROJECT",
-    "AGY_ACP_CCPA_PROJECT",
-    "AGY_ACP_ENABLE_OAUTH",
-    "GEMINI_HOME",
-    "AGY_ACP_FORCE_FILE_STORAGE",
-    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-    "AGY_CLI_DISABLE_AUTO_UPDATE",
-    "BROWSER",
-    "PYTHONUNBUFFERED",
-    "ELECTRON_RUN_AS_NODE",
-    "CHROME_CRASHPAD_PIPE_NAME",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpRpcError {
@@ -65,26 +44,23 @@ pub enum AcpRpcError {
 impl fmt::Display for AcpRpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(detail) => write!(f, "Antigravity ACP spawn failed: {detail}"),
-            Self::Write(detail) => write!(f, "Antigravity ACP write failed: {detail}"),
-            Self::Read(detail) => write!(f, "Antigravity ACP read failed: {detail}"),
+            Self::Spawn(detail) => write!(f, "ACP spawn failed: {detail}"),
+            Self::Write(detail) => write!(f, "ACP write failed: {detail}"),
+            Self::Read(detail) => write!(f, "ACP read failed: {detail}"),
             Self::Timeout {
                 operation,
                 timeout_ms,
-            } => write!(
-                f,
-                "Antigravity ACP {operation} timed out after {timeout_ms}ms"
-            ),
+            } => write!(f, "ACP {operation} timed out after {timeout_ms}ms"),
             Self::Remote {
                 operation,
                 code,
                 detail,
             } => match code {
-                Some(code) => write!(f, "Antigravity ACP {operation} failed ({code}): {detail}"),
-                None => write!(f, "Antigravity ACP {operation} failed: {detail}"),
+                Some(code) => write!(f, "ACP {operation} failed ({code}): {detail}"),
+                None => write!(f, "ACP {operation} failed: {detail}"),
             },
-            Self::Protocol(detail) => write!(f, "Antigravity ACP protocol error: {detail}"),
-            Self::Closed(detail) => write!(f, "Antigravity ACP transport closed: {detail}"),
+            Self::Protocol(detail) => write!(f, "ACP protocol error: {detail}"),
+            Self::Closed(detail) => write!(f, "ACP transport closed: {detail}"),
         }
     }
 }
@@ -114,8 +90,7 @@ pub fn json_i64(input: &Value, key: &str) -> Option<i64> {
 }
 
 pub fn json_i32(input: &Value, key: &str) -> Option<i32> {
-    let val = json_i64(input, key)?;
-    i32::try_from(val).ok()
+    i32::try_from(json_i64(input, key)?).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,90 +209,6 @@ impl AcpRpcSpawnOptions {
     }
 }
 
-/// Builds `agy acp` spawn options matching T3 Code's `buildAntigravityAcpSpawnInput`.
-pub fn build_antigravity_acp_spawn_options(
-    binary_path: impl Into<String>,
-    gemini_dir: Option<&PathBuf>,
-    log_file: Option<&PathBuf>,
-    extra_args: &[String],
-    cwd: Option<PathBuf>,
-    env_overrides: &BTreeMap<String, String>,
-) -> AcpRpcSpawnOptions {
-    let mut args = vec!["acp".to_owned()];
-    if let Some(dir) = gemini_dir {
-        args.push("--gemini-dir".to_owned());
-        args.push(dir.to_string_lossy().into_owned());
-        args.push("--app-data-dir".to_owned());
-        args.push("antigravity-acp".to_owned());
-    }
-    if let Some(log) = log_file {
-        args.push("--log-file".to_owned());
-        args.push(log.to_string_lossy().into_owned());
-    }
-    args.extend(extra_args.iter().cloned());
-
-    let mut env_remove = Vec::new();
-    let mut env = BTreeMap::new();
-
-    if let Some(dir) = gemini_dir {
-        env_remove.extend(REMOVED_ENV_KEYS.iter().map(|k| (*k).to_owned()));
-        env.insert("GEMINI_HOME".to_owned(), dir.to_string_lossy().into_owned());
-        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_owned(), "1".to_owned());
-        env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(), "1".to_owned());
-        if !env_overrides.contains_key("SSH_CONNECTION")
-            && std::env::var_os("SSH_CONNECTION").is_none()
-        {
-            env.insert("SSH_CONNECTION".to_owned(), "127.0.0.1 0 127.0.0.1 0".to_owned());
-        }
-    }
-
-    env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned());
-    env.insert("PYTHONUNBUFFERED".to_owned(), "1".to_owned());
-
-    if std::env::var_os("SSL_CERT_FILE").is_none()
-        && std::env::var_os("SSL_CERT_DIR").is_none()
-        && !env_overrides.contains_key("SSL_CERT_FILE")
-        && !env_overrides.contains_key("SSL_CERT_DIR")
-        && let Some(ca_bundle) = resolve_linux_ca_bundle()
-    {
-        env.insert("SSL_CERT_FILE".to_owned(), ca_bundle);
-    }
-
-    for (key, value) in env_overrides {
-        env.insert(key.clone(), value.clone());
-    }
-
-    AcpRpcSpawnOptions {
-        command: binary_path.into(),
-        args,
-        cwd,
-        env,
-        env_remove,
-        max_line_bytes: MAX_ACP_RECORD_BYTES,
-    }
-}
-
-fn resolve_linux_ca_bundle() -> Option<String> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let nix = std::env::var("NIX_SSL_CERT_FILE").ok();
-    let candidates = [
-        nix.as_deref(),
-        Some("/etc/ssl/certs/ca-bundle.crt"),
-        Some("/etc/ssl/certs/ca-certificates.crt"),
-        Some("/etc/pki/tls/certs/ca-bundle.crt"),
-        Some("/etc/ssl/cert.pem"),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        let path = std::path::Path::new(candidate);
-        if path.is_absolute() && path.exists() {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
-}
-
 struct PendingRequest {
     operation: String,
     tx: oneshot::Sender<Result<Value, AcpRpcError>>,
@@ -379,7 +270,7 @@ impl AcpRpcConnection {
         let mut child = cmd.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 AcpRpcError::Spawn(format!(
-                    "Antigravity CLI (`{}`) is not installed or not on PATH: {err}",
+                    "ACP command (`{}`) is not installed or not on PATH: {err}",
                     options.command
                 ))
             } else {
@@ -423,6 +314,7 @@ impl AcpRpcConnection {
         tokio::spawn(async move {
             read_stdout(
                 stdout,
+                pid,
                 max_line_bytes,
                 reader_state,
                 reader_down_tx,
@@ -500,7 +392,7 @@ impl AcpRpcConnection {
             self.down_rx
                 .borrow()
                 .clone()
-                .unwrap_or_else(|| AcpRpcError::Closed("agy stdin writer closed".into()))
+                .unwrap_or_else(|| AcpRpcError::Closed("ACP stdin writer closed".into()))
         })
     }
 
@@ -544,12 +436,9 @@ impl AcpRpcConnection {
             .await
     }
 
-    /// Sends a JSON-RPC request and waits for its response without imposing a wall-clock timeout
-    /// (used for long-running `session/prompt` calls whose lifetime is governed by cancellation).
     pub async fn request_unbounded(&self, method: &str, params: Value) -> Result<Value, AcpRpcError> {
         let (key, rx) = self.register_and_send(method, params).await?;
-        let res = self.await_response(&key, rx).await;
-        res
+        self.await_response(&key, rx).await
     }
 
     pub async fn request_with_timeout(
@@ -571,7 +460,7 @@ impl AcpRpcConnection {
         }
     }
 
-    pub(crate) async fn register_and_send(
+    pub async fn register_and_send(
         &self,
         method: &str,
         params: Value,
@@ -610,30 +499,27 @@ impl AcpRpcConnection {
         Ok((key, rx))
     }
 
-    pub(crate) async fn await_response(
+    pub fn closed_error(&self) -> AcpRpcError {
+        self.down_rx
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| AcpRpcError::Closed("response channel dropped".into()))
+    }
+
+    pub async fn await_response(
         &self,
         _key: &str,
         rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
     ) -> Result<Value, AcpRpcError> {
-        let mut down_rx = self.down_rx.clone();
-        tokio::select! {
-            res = rx => res.unwrap_or_else(|_| Err(AcpRpcError::Closed("response channel dropped".into()))),
-            _ = async {
-                loop {
-                    if down_rx.borrow().is_some() {
-                        break;
-                    }
-                    if down_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {
-                Err(down_rx.borrow().clone().unwrap_or_else(|| AcpRpcError::Closed("agy transport closed".into())))
-            }
+        // `fail_transport()` resolves every pending sender with an error, so awaiting
+        // `rx` directly guarantees an already-delivered response is never discarded.
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(self.closed_error()),
         }
     }
 
-    /// Gracefully terminates the `agy` process group (idempotent).
+    /// Gracefully terminates the ACP process group (idempotent).
     pub async fn terminate(&self) {
         {
             let mut terminated = self.terminated.lock().await;
@@ -645,30 +531,35 @@ impl AcpRpcConnection {
 
         {
             let mut st = self.state.lock().await;
-            st.fail_transport(AcpRpcError::Closed("agy process was stopped".into()));
+            st.fail_transport(AcpRpcError::Closed("ACP process was stopped".into()));
         }
 
         let Some(pid) = self.pid else {
             return;
         };
 
-        if self.exit_rx.borrow().is_some() {
-            return;
-        }
-
         #[cfg(unix)]
         {
+            if self.exit_rx.borrow().is_some() {
+                if process_group_alive(pid) {
+                    let _ = signal_process_group(pid, libc::SIGKILL);
+                }
+                return;
+            }
             if !signal_process_group(pid, libc::SIGTERM) {
                 return;
             }
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
                 if self.exit_rx.borrow().is_some() || !process_group_alive(pid) {
+                    if process_group_alive(pid) {
+                        let _ = signal_process_group(pid, libc::SIGKILL);
+                    }
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            if self.exit_rx.borrow().is_none() && process_group_alive(pid) {
+            if process_group_alive(pid) {
                 let _ = signal_process_group(pid, libc::SIGKILL);
             }
         }
@@ -683,7 +574,7 @@ impl AcpRpcConnection {
 impl Drop for AcpRpcConnection {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.try_lock() {
-            st.fail_transport(AcpRpcError::Closed("agy connection dropped".into()));
+            st.fail_transport(AcpRpcError::Closed("ACP connection dropped".into()));
         }
     }
 }
@@ -692,7 +583,7 @@ async fn watch_child_exit(mut child: Child, exit_tx: watch::Sender<Option<Option
     let code = match child.wait().await {
         Ok(status) => status.code(),
         Err(err) => {
-            debug!("agy wait error: {err}");
+            debug!("ACP wait error: {err}");
             None
         }
     };
@@ -705,12 +596,13 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
         if n == 0 {
             break;
         }
-        debug!(stderr_bytes = n, "agy stderr");
+        debug!(stderr_bytes = n, "ACP stderr");
     }
 }
 
 async fn read_stdout(
     mut stdout: tokio::process::ChildStdout,
+    pid: Option<u32>,
     max_line_bytes: usize,
     state: Arc<Mutex<TransportState>>,
     down_tx: watch::Sender<Option<AcpRpcError>>,
@@ -719,34 +611,102 @@ async fn read_stdout(
 ) {
     let mut framer = JsonlFramer::new(max_line_bytes);
     let mut buf = [0u8; 16 * 1024];
+    let mut exited_code: Option<Option<i32>> = *exit_rx.borrow();
+    let mut exit_deadline: Option<tokio::time::Instant> =
+        exited_code.map(|_| tokio::time::Instant::now() + CHILD_EXIT_DRAIN_WAIT);
 
     loop {
-        match stdout.read(&mut buf).await {
-            Ok(0) => {
+        tokio::select! {
+            read_res = stdout.read(&mut buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let flushed = framer.flush();
+                        if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await
+                        {
+                            #[cfg(unix)]
+                            if let Some(child_pid) = pid
+                                && process_group_alive(child_pid)
+                            {
+                                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                            }
+                            return;
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let batch = framer.push(&buf[..n]);
+                        if !route_batch(batch, max_line_bytes, &state, &down_tx, &events_tx).await {
+                            #[cfg(unix)]
+                            if let Some(child_pid) = pid
+                                && process_group_alive(child_pid)
+                            {
+                                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                            }
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        #[cfg(unix)]
+                        if let Some(child_pid) = pid
+                            && process_group_alive(child_pid)
+                        {
+                            let _ = signal_process_group(child_pid, libc::SIGKILL);
+                        }
+                        let rpc_err = AcpRpcError::Read(err.to_string());
+                        let mut st = state.lock().await;
+                        if st.fail_transport(rpc_err.clone()) {
+                            let _ = down_tx.send(Some(rpc_err));
+                        }
+                        return;
+                    }
+                }
+            }
+            changed = exit_rx.changed(), if exit_deadline.is_none() => {
+                let code = if changed.is_ok() {
+                    *exit_rx.borrow()
+                } else {
+                    Some(None)
+                };
+                if let Some(code) = code {
+                    exited_code = Some(code);
+                    exit_deadline = Some(tokio::time::Instant::now() + CHILD_EXIT_DRAIN_WAIT);
+                }
+            }
+            _ = async {
+                if let Some(deadline) = exit_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if exit_deadline.is_some() => {
                 let flushed = framer.flush();
-                route_batch(flushed, max_line_bytes, &state, &events_tx).await;
+                if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await {
+                    #[cfg(unix)]
+                    if let Some(child_pid) = pid
+                        && process_group_alive(child_pid)
+                    {
+                        let _ = signal_process_group(child_pid, libc::SIGKILL);
+                    }
+                    return;
+                }
                 break;
             }
-            Ok(n) => {
-                let batch = framer.push(&buf[..n]);
-                route_batch(batch, max_line_bytes, &state, &events_tx).await;
-            }
-            Err(err) => {
-                let rpc_err = AcpRpcError::Read(err.to_string());
-                let mut st = state.lock().await;
-                if st.fail_transport(rpc_err.clone()) {
-                    let _ = down_tx.send(Some(rpc_err));
-                }
-                return;
-            }
         }
+    }
+
+    // Reap any surviving descendants in the child's process group (e.g. a grandchild holding stdout open).
+    #[cfg(unix)]
+    if let Some(child_pid) = pid
+        && process_group_alive(child_pid)
+    {
+        let _ = signal_process_group(child_pid, libc::SIGKILL);
     }
 
     {
         state.lock().await.diagnosing_stdout_close = true;
     }
 
-    let maybe_code = if let Some(code) = *exit_rx.borrow() {
+    let maybe_code = if let Some(code) = exited_code.or(*exit_rx.borrow()) {
         code
     } else {
         tokio::time::timeout(STDOUT_CLOSE_EXIT_WAIT, async {
@@ -764,8 +724,8 @@ async fn read_stdout(
     };
 
     let detail = match maybe_code {
-        Some(code) => format!("agy process exited with code {code}"),
-        None => "agy process closed stdout".to_owned(),
+        Some(code) => format!("ACP process exited with code {code}"),
+        None => "ACP process closed stdout".to_owned(),
     };
     let rpc_err = AcpRpcError::Closed(detail);
     let mut st = state.lock().await;
@@ -782,23 +742,37 @@ fn id_to_key(id: &Value) -> Option<String> {
     }
 }
 
+fn oversized_record_error(max_line_bytes: usize, byte_len: usize) -> AcpRpcError {
+    if max_line_bytes == MAX_ACP_RECORD_BYTES {
+        AcpRpcError::Protocol(format!(
+            "ACP RPC record exceeded 16 MiB limit ({byte_len} bytes)"
+        ))
+    } else {
+        AcpRpcError::Protocol(format!(
+            "ACP RPC record exceeded {max_line_bytes} byte limit ({byte_len} bytes)"
+        ))
+    }
+}
+
 async fn route_batch(
     batch: FramedBatch,
     max_line_bytes: usize,
     state: &Arc<Mutex<TransportState>>,
+    down_tx: &watch::Sender<Option<AcpRpcError>>,
     events_tx: &mpsc::UnboundedSender<AcpIncomingEvent>,
-) {
-    for dropped in batch.dropped {
-        debug!(
-            record_bytes = dropped.byte_len,
-            max_bytes = max_line_bytes,
-            "dropping oversized agy stdout record"
-        );
+) -> bool {
+    if let Some(dropped) = batch.dropped.first() {
+        let err = oversized_record_error(max_line_bytes, dropped.byte_len);
+        let mut st = state.lock().await;
+        if st.fail_transport(err.clone()) {
+            let _ = down_tx.send(Some(err));
+        }
+        return false;
     }
 
     for line in batch.lines {
         let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
-            debug!(line_len = line.len(), "dropping non-JSON agy stdout line");
+            debug!(line_len = line.len(), "dropping non-JSON ACP stdout line");
             continue;
         };
         let Some(obj) = record.as_object_mut() else {
@@ -847,6 +821,8 @@ async fn route_batch(
             (false, false) => {}
         }
     }
+
+    true
 }
 
 fn summarize_acp_error(error: &Value) -> String {
@@ -877,4 +853,34 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 fn process_group_alive(pid: u32) -> bool {
     signal_process_group(pid, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_rpc_record_fails_pending_request_immediately() {
+        let mut opts = AcpRpcSpawnOptions::new(
+            "sh",
+            vec![
+                "-c".to_owned(),
+                "read _line; printf '%0512d\\n' 0; sleep 30".to_owned(),
+            ],
+        );
+        opts.max_line_bytes = 256;
+        let (conn, _rx) = AcpRpcConnection::spawn(opts).await.expect("spawn");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.request("test/ping", json!({})),
+        )
+        .await
+        .expect("oversized record must fail pending request promptly")
+        .expect_err("oversized record must return error");
+        assert!(
+            matches!(err, AcpRpcError::Protocol(ref m) if m.contains("exceeded")),
+            "unexpected error: {err:?}"
+        );
+        conn.terminate().await;
+    }
 }

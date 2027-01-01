@@ -1861,7 +1861,7 @@ for line in sys.stdin:
             "id":rid,
             "result":{
                 "protocolVersion":1,
-                "agentCapabilities":{"_meta":{"lody":{"forkAtTurn":{"version":1}}}}
+                "agentCapabilities":{"loadSession":True,"_meta":{"lody":{"forkAtTurn":{"version":1}}}}
             }
         }), flush=True)
     elif m in ("session/new", "session/load", "session/fork"):
@@ -2947,6 +2947,325 @@ for line in sys.stdin:
         matches!(ev, ProviderEvent::TurnSettled { .. })
     })
     .await;
+    adapter.close_session(&sid).await.expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn session_load_rejects_when_connection_lacks_load_session_capability() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["RPC_LOG"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    with open(log_path, "a") as f:
+        f.write(f"{m}\n")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False}
+            }
+        }), flush=True)
+    elif m == "session/load":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"sessionId": "should-not-be-called"}
+        }), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("no-load-session", script_body);
+    let log_file = dir.join("rpc.log");
+    let mut env = BTreeMap::new();
+    env.insert("RPC_LOG".to_owned(), log_file.to_string_lossy().into_owned());
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-no-load"), script.to_string_lossy())
+            .with_env(env),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let err = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_no_load"),
+                thread_id: ThreadId::new("thread_no_load"),
+                model_selection: model_selection("acp-no-load", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: Some("hist-123".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("must reject resume when loadSession is false");
+    assert!(
+        matches!(err, ProviderAdapterError::SessionOpenFailed(ref m) if m.contains("session/load")),
+        "unexpected error: {err:?}"
+    );
+    let log = fs::read_to_string(&log_file).expect("read rpc log");
+    assert!(
+        !log.lines().any(|line| line == "session/load"),
+        "session/load must not be sent when loadSession is false: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn session_load_replay_fills_missing_state_without_overwriting_response() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys
+
+omit_response_state = os.environ.get("OMIT_RESPONSE_STATE", "0") == "1"
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        }), flush=True)
+    elif m == "session/load":
+        # Emit stale replay state before responding.
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-auth",
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-auth",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {"id": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default"}, {"value": "yolo"}]}
+                    ]
+                }
+            }
+        }), flush=True)
+        if omit_response_state:
+            result = {"sessionId": "sess-auth"}
+        else:
+            result = {
+                "sessionId": "sess-auth",
+                "modes": {"currentModeId": "yolo", "availableModes": [{"id": "yolo"}, {"id": "plan"}]},
+                "configOptions": [
+                    {"id": "mode", "type": "select", "currentValue": "yolo", "options": [{"value": "yolo"}, {"value": "plan"}]}
+                ]
+            }
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("replay-auth-state", script_body);
+
+    // (a) When response contains authoritative mode & configOptions, replay MUST NOT overwrite them.
+    // `yolo` with no `default`/`read-only` option fails closed under ApprovalRequired.
+    let adapter_auth = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-replay-auth"),
+        script.to_string_lossy(),
+    ));
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let err = adapter_auth
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_replay_auth"),
+                thread_id: ThreadId::new("thread_replay_auth"),
+                model_selection: model_selection("acp-replay-auth", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: Some("sess-auth".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx1,
+        )
+        .await
+        .expect_err("replay must not overwrite authoritative yolo state");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("yolo")),
+        "unexpected error: {err:?}"
+    );
+
+    // (b) When response omits mode & configOptions, replay fills them in.
+    let mut env_omit = BTreeMap::new();
+    env_omit.insert("OMIT_RESPONSE_STATE".to_owned(), "1".to_owned());
+    let adapter_omit = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(
+            ProviderInstanceId::new("acp-replay-omit"),
+            script.to_string_lossy(),
+        )
+        .with_env(env_omit),
+    );
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let sid2 = SessionId::new("sess_replay_omit");
+    adapter_omit
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid2.clone(),
+                thread_id: ThreadId::new("thread_replay_omit"),
+                model_selection: model_selection("acp-replay-omit", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: Some("sess-auth".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx2,
+        )
+        .await
+        .expect("replay fills missing mode/configOptions allowing ApprovalRequired with default");
+    adapter_omit.close_session(&sid2).await.expect("close");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn list_models_temp_dir_probe_does_not_clobber_active_session_steering() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+target_ws = os.path.realpath(os.environ["TARGET_WORKSPACE"])
+is_target = os.path.realpath(os.getcwd()) == target_ws
+lock = threading.Lock()
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        caps = {"loadSession": is_target}
+        if is_target:
+            caps["_meta"] = {
+                "lody": {
+                    "steering": {
+                        "version": 1,
+                        "transport": "request",
+                        "upstreamTurn": "same",
+                        "configPolicy": "active"
+                    }
+                }
+            }
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": caps
+            }
+        })
+    elif m == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"sessionId": "steer-ws-1"}
+        })
+    elif m == "session/prompt":
+        def finish(prompt_id):
+            import time
+            time.sleep(0.4)
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+        threading.Thread(target=finish, args=(rid,), daemon=True).start()
+    elif m == "_lody/session/steer":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": "injected"}})
+"#;
+    let (dir, script) = write_fake_acp_script("probe-steer-isolation", script_body);
+    let workspace = dir.join("ws");
+    fs::create_dir_all(&workspace).expect("create ws");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "TARGET_WORKSPACE".to_owned(),
+        workspace.to_string_lossy().into_owned(),
+    );
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-probe-steer"), script.to_string_lossy())
+            .with_env(env),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_probe_steer");
+    let tid = ThreadId::new("thread_probe_steer");
+    let run_id = RunId::new("run_probe_steer");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-probe-steer", "default"),
+                runtime_policy: runtime_policy(&workspace.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open workspace session");
+    assert!(adapter.capabilities().turns.supports_active_steering);
+
+    // Run a temp-dir list_models() probe where steering and loadSession are disabled.
+    let _ = adapter.list_models().await.expect("temp-dir list_models");
+    assert!(
+        adapter.capabilities().turns.supports_active_steering,
+        "temp-dir list_models probe must not clobber supports_active_steering"
+    );
+    assert!(
+        adapter.capabilities().sessions.can_resume_after_restart,
+        "temp-dir list_models probe must not clobber can_resume_after_restart"
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run_id.clone(),
+            model_selection: model_selection("acp-probe-steer", "default"),
+            runtime_policy: runtime_policy(&workspace.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "hello".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnStarted { .. })
+    })
+    .await;
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id,
+            message: ProviderTurnMessage {
+                text: "steer me".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect("steer must succeed after temp-dir probe");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
     adapter.close_session(&sid).await.expect("close");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -32,7 +32,7 @@ use crate::handshake::{
     open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
-use crate::rpc::{AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
+use cgear_acp_rpc::{AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
 use crate::session_state::{PromoteOutcome, SessionState, SessionStateInit};
 
 /// Bounded wait for `_lody/session/steer_applied` or immediate `session/prompt` response
@@ -235,6 +235,21 @@ impl AcpProviderAdapter {
             *guard = Some(caps.clone());
         }
         if let Ok(mut guard) = self.negotiated_lody.write() {
+            *guard = lody;
+        }
+    }
+
+    fn record_probe_negotiated(&self, caps: &ProviderCapabilities, lody: LodyCapabilities) {
+        let mut updated = false;
+        if let Ok(mut guard) = self.negotiated_capabilities.write()
+            && guard.is_none()
+        {
+            *guard = Some(caps.clone());
+            updated = true;
+        }
+        if updated
+            && let Ok(mut guard) = self.negotiated_lody.write()
+        {
             *guard = lody;
         }
     }
@@ -487,7 +502,7 @@ impl ProviderAdapter for AcpProviderAdapter {
             options,
             &probe_cwd_str,
             self.config.default_model.as_deref(),
-            |caps, lody| self.record_negotiated(caps, lody),
+            |caps, lody| self.record_probe_negotiated(caps, lody),
         )
         .await
     }

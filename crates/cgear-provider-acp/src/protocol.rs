@@ -13,7 +13,7 @@ use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{ProviderModelInfo, ProviderModelOption, ProviderOptionValue};
 use serde_json::{Value, json};
 
-use crate::rpc::json_str;
+use cgear_acp_rpc::json_str;
 
 pub const ACP_DEFAULT_MODEL: &str = "acp-default";
 pub const ACP_CANONICAL_THINKING_OPTION_ID: &str = "thought_level";
