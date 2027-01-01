@@ -39,7 +39,7 @@ Authoritative DDL lives in [crates/cgear-core/src/persistence/schema.sql](../cra
 ## 3. Permission Model, Lead Modes & MCP Allowlists
 
 ### 3.1 Lead Modes (`read_only` vs `full`)
-- **`read_only` (default)**: Coordinator-only gating (`CoordinatorReadOnly`), `strict_enforcement` active, external MCP isolated, `cwd = <data_dir>/topic-cwd/<topic_id>`. Providers declare gating enforcement (`enforced` for Codex/Claude/Pi with tool/sandbox restrictions; `advisory` for Antigravity, rejected when `strict_enforcement = 1`).
+- **`read_only` (default)**: Coordinator-only gating (`CoordinatorReadOnly`), external MCP isolated, `cwd = <data_dir>/topic-cwd/<topic_id>`. Providers declare gating enforcement (`enforced` for Codex/Claude/Pi with tool/sandbox restrictions; `advisory` for Antigravity). `strict_enforcement` defaults to `0` (`false`, allowing advisory providers) and is opt-in per Topic to reject `advisory` providers; `TopicAsk` always enforces strict gating.
 - **`full`**: Disables read-only coordinator gating and external MCP isolation; `cwd` resolves to the primary (or sole) bound project's workspace root. Execution remains bounded by `min(Host, Session, thread.runtime_mode)`.
 - Switching `lead_mode` or `cwd` forces session close/reopen on the next turn and re-verifies `latest_topic.lead_mode` after `open_session()`.
 

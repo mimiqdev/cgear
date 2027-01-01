@@ -6,7 +6,7 @@ See also: [Architecture](architecture.md) · [Topic + Lead Spec](../topic-lead.m
 
 ## 1. Execution Model & Permission Ceilings
 
-- **Single kernel**: Every user action, scheduled task, PeerLink call, and MCP tool invocation dispatches through `Orchestrator` with idempotent `CommandId` / `clientRequestId` handling.
+- **Single orchestration kernel**: Domain orchestration commands from UI actions, CLI, PeerLink relays, and MCP orchestration tools dispatch through `Orchestrator` with idempotent `CommandId` / `clientRequestId` receipts. Non-orchestration MCP tools (such as `schedule_task` writing to `SettingsStore` or `issue_create` calling GitHub/Forgejo directly) run through their dedicated server handlers without `command_receipts`.
 - **Monotonic permission narrowing**: Effective runtime mode for any delegated run is the intersection of `Host (--max-permission)`, `PairedSession` (or `PeerLink` ceiling), `Topic.worker_runtime_ceiling` (when inside a Topic), and parent run `delegation_grant`. Changing provider/model or receiving an automatic wakeup can never escalate permissions.
 - **Isolated vs shared workspaces**: `delegate_task` supports `isolation: "shared"` (same workspace) or `"worktree"` (new Git worktree or LayerFS branch forked from parent commit).
 

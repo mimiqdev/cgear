@@ -23,7 +23,7 @@ flowchart TB
 
 - **Server owns durable state and execution**: Projects, Topics, Threads, Runs, TurnItems, DelegatedTasks, Approvals, Checkpoints, Settings, and Provider processes all live on the execution host (`cgear-server`). Closing a client window never stops running work; disconnecting never fails over to another host.
 - **Client owns view state and local drafts**: Multi-environment connections, selection/navigation history, unsent composer drafts, panel layout, and theme preferences live in `src/runtime/` and `src/ui/` (persisted via NSH `Storage` through `src/ui/nshPersistence.ts`, never raw `localStorage`).
-- **Single command path**: UI actions, CLI commands, MCP tool calls, and authorized PeerLink requests all converge on `Orchestrator::dispatch` with idempotent `CommandId` receipts and uniform permission ceiling enforcement.
+- **Unified orchestration command path**: Domain mutations across UI actions, CLI commands, MCP orchestration tools, and authorized PeerLink calls converge on `Orchestrator::dispatch` with idempotent `CommandId` receipts and uniform permission ceiling enforcement (side-service operations such as settings/scheduler writes in `SettingsStore`, file/PTY/VCS operations, and external GitHub/Forgejo API calls run through their dedicated server handlers without `command_receipts`).
 
 ## 2. Workspace Crates & Client Modules
 
@@ -44,7 +44,7 @@ flowchart TB
 
 ## 3. Persistence, Command Pipeline & Streams
 
-- **Transactional writes**: Every mutation runs through `Orchestrator` → `EventSink` in a single SQLite WAL transaction (`PRAGMA foreign_keys = ON`), atomically committing domain events, materialized projections, `command_receipts`, and `effect_outbox` rows.
+- **Transactional writes**: Orchestration domain commands run through `Orchestrator` → `EventSink` in a single SQLite WAL transaction (`PRAGMA foreign_keys = ON`), atomically committing domain events, materialized projections, `command_receipts`, and `effect_outbox` rows. Non-orchestration writes (such as `SettingsStore` updates or scheduled task definitions) persist directly to SQLite without `command_receipts`.
 - **Ordered side effects**: `EffectWorker` drains `effect_outbox` per thread, invoking provider adapters, checkpoint capture/rollback, workspace teardown, and delegated-task wakeups. Provider events flow back through ingestion into `Orchestrator`.
 - **Dual stream model**: Clients subscribe per environment to `ShellStream` (projects, topics, thread shells, `PendingAttentionItem` summaries, live `activeActivity`) and per active thread to `ThreadStream` (runs, paginated turn items, runtime requests, checkpoints, preview state). Reconnects reconcile sequence numbers and fall back to snapshot reload on gaps.
 - **Restart recovery**: In-flight ordinary runs are marked interrupted (never silently replayed); eligible `/goal` loops, delegated wakeups, and persisted pending handoff exports reconcile safely using transactional receipts.
