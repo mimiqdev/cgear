@@ -11,7 +11,6 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   continueThreadsAfterServerUpdate: true,
   allowPeerClientPairing: true,
   automaticGitFetchInterval: 30_000,
-  providers: {},
   layerfsBin: null,
   layerfsRoot: null,
   customInstructions: null,
@@ -137,6 +136,19 @@ export async function resolveEnvironmentSettingsBaseline(params: {
   return params.registry.getServerSettings(params.environmentId);
 }
 
+function mergeSettingsPatchForSave(
+  baseline: ServerSettings,
+  patch: Partial<ServerSettings>,
+): ServerSettings {
+  const payload: ServerSettings = { ...baseline, ...patch };
+  // Never resend cached or default `providers` on unrelated saves so server-side
+  // provider configs and write-only secrets are never overwritten or erased.
+  if (!Object.prototype.hasOwnProperty.call(patch, "providers")) {
+    delete payload.providers;
+  }
+  return payload;
+}
+
 export async function saveSettingsPatchAcrossMachines(params: {
   registry: Pick<ClientRegistry, "getServerSettings" | "saveServerSettings">;
   targets: readonly EnvironmentId[];
@@ -148,10 +160,10 @@ export async function saveSettingsPatchAcrossMachines(params: {
       const baseline =
         params.baselineByEnv[targetId] ??
         (await params.registry.getServerSettings(targetId));
-      const saved = await params.registry.saveServerSettings(targetId, {
-        ...baseline,
-        ...params.patch,
-      });
+      const saved = await params.registry.saveServerSettings(
+        targetId,
+        mergeSettingsPatchForSave(baseline, params.patch),
+      );
       return { targetId, saved };
     }),
   );
@@ -174,10 +186,10 @@ export async function saveSettingsPatchOnEnvironment(params: {
   baseline: ServerSettings;
   patch: Partial<ServerSettings>;
 }): Promise<ServerSettings> {
-  return params.registry.saveServerSettings(params.environmentId, {
-    ...params.baseline,
-    ...params.patch,
-  });
+  return params.registry.saveServerSettings(
+    params.environmentId,
+    mergeSettingsPatchForSave(params.baseline, params.patch),
+  );
 }
 
 export function enqueueSingleEnvironmentSettingsSave(params: {

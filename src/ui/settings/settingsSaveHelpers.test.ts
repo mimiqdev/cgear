@@ -48,7 +48,7 @@ describe("settingsSaveHelpers", () => {
     ).toBe(false);
   });
 
-  test("applies captured patch onto captured baseline without reading mutable state", async () => {
+  test("omits providers on unrelated saves even when baseline contains providers or defaults", async () => {
     const calls: Array<{ envId: EnvironmentId; settings: ServerSettings }> = [];
     const baselineA: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
@@ -70,15 +70,34 @@ describe("settingsSaveHelpers", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.envId).toBe(ENV_A);
-    expect(saved.providers?.pi?.command).toBe("/opt/pi-a");
+    expect("providers" in calls[0]!.settings).toBe(false);
     expect(saved.customInstructions).toBe("snapshot-a");
+
+    // Even when saving against DEFAULT_SERVER_SETTINGS (before load / after failure),
+    // `providers` must stay omitted so server-stored providers are never wiped.
+    expect("providers" in DEFAULT_SERVER_SETTINGS).toBe(false);
+    const defaultSave = await saveSettingsPatchOnEnvironment({
+      registry: {
+        saveServerSettings: async (envId, settings) => {
+          calls.push({ envId, settings });
+          return settings;
+        },
+      },
+      environmentId: ENV_A,
+      baseline: DEFAULT_SERVER_SETTINGS,
+      patch: { autoTitleEnabled: false },
+    });
+    expect("providers" in calls[1]!.settings).toBe(false);
+    expect(defaultSave.autoTitleEnabled).toBe(false);
   });
 
   test("saves patches across multiple machines and reports partial failures", async () => {
+    const calls: Array<{ envId: EnvironmentId; settings: ServerSettings }> = [];
     const result = await saveSettingsPatchAcrossMachines({
       registry: {
         getServerSettings: async () => ({ ...DEFAULT_SERVER_SETTINGS }),
         saveServerSettings: async (envId, settings) => {
+          calls.push({ envId, settings });
           if (envId === ENV_B) throw new Error("offline");
           return settings;
         },
@@ -96,8 +115,9 @@ describe("settingsSaveHelpers", () => {
     expect(result.total).toBe(2);
     expect(result.savedByEnv).toHaveLength(1);
     expect(result.savedByEnv[0]!.targetId).toBe(ENV_A);
-    expect(result.savedByEnv[0]!.saved.providers?.codex?.command).toBe("/usr/local/bin/codex");
+    expect("providers" in result.savedByEnv[0]!.saved).toBe(false);
     expect(result.savedByEnv[0]!.saved.customInstructions).toBe("shared");
+    expect(calls.every((call) => !("providers" in call.settings))).toBe(true);
     expect(result.failures).toHaveLength(1);
   });
 

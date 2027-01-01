@@ -2146,3 +2146,129 @@ async fn get_provider_models_short_circuits_when_disabled() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn put_settings_omitting_providers_preserves_map_and_explicit_empty_clears() {
+    let dir = TempDir::new("cgear-put-settings-omit-providers");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Omit Providers Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    registry.set_instance_rebuilder(Arc::new(cgear_server::ConfiguredProviderRebuilder::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed both a built-in override and a custom ACP entry with secret env.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": "/custom/pi",
+                    "env": { "PI_SECRET": "keep-me-pi" }
+                },
+                "acp-keep": {
+                    "driver": "acp",
+                    "displayName": "Keep ACP",
+                    "command": "/nonexistent/keep-acp",
+                    "env": { "ACP_SECRET": "keep-me-acp" },
+                    "enabled": false
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "seed PUT /api/settings failed: {put_body}");
+
+    // Unrelated PUT omitting `providers` must preserve all entries and secrets verbatim.
+    let (status, unrelated_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "autoTitleEnabled": false,
+            "customInstructions": "Stay concise."
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "unrelated PUT failed: {unrelated_body}");
+    let stored = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert!(!stored.auto_title_enabled);
+    assert_eq!(stored.providers.len(), 2);
+    assert_eq!(stored.providers["pi"].env.get("PI_SECRET").map(String::as_str), Some("keep-me-pi"));
+    assert_eq!(
+        stored.providers["acp-keep"].env.get("ACP_SECRET").map(String::as_str),
+        Some("keep-me-acp")
+    );
+
+    // Explicit `"providers": {}` clears the entire map.
+    let (status, clear_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({ "providers": {} })),
+    )
+    .await;
+    assert_eq!(status, 200, "explicit clear PUT failed: {clear_body}");
+    let stored_after = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert!(stored_after.providers.is_empty());
+
+    server_handle.abort();
+}
