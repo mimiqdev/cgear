@@ -19,6 +19,14 @@ pub const ACP_DEFAULT_MODEL: &str = "acp-default";
 pub const ACP_CANONICAL_THINKING_OPTION_ID: &str = "thought_level";
 pub const ORIGIN_PROJECT_PATH_ENV: &str = "CGEAR_ORIGIN_PROJECT_PATH";
 
+/// Returns `true` when `params.sessionId` is absent or matches `expected_session_id`.
+pub fn session_id_matches_params(expected_session_id: &str, params: &Value) -> bool {
+    match params.get("sessionId").and_then(Value::as_str) {
+        Some(sid) => sid == expected_session_id,
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDisposition {
     Allow,

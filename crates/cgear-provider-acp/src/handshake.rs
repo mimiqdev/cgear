@@ -18,7 +18,7 @@ use crate::capabilities::{LodyCapabilities, acp_capabilities_from_initialize};
 use crate::protocol::{
     default_model_catalog, extract_model_catalog, extract_origin_project_path,
     find_mode_config_option_id, find_model_config_option_id, parse_available_modes,
-    parse_lody_rate_limits_update,
+    parse_lody_rate_limits_update, session_id_matches_params,
 };
 use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcSpawnOptions, json_str};
 
@@ -331,6 +331,10 @@ where
         while let Ok(ev) = agent.incoming_rx.try_recv() {
             match ev {
                 AcpIncomingEvent::Notification { method, params: ev_params } => {
+                    if !session_id_matches_params(&native_session_id, &ev_params) {
+                        debug!(method, "ignoring replay notification with mismatched sessionId");
+                        continue;
+                    }
                     if method == "session/update"
                         && let Some(update) = ev_params.get("update")
                     {
@@ -357,8 +361,9 @@ where
                         replay_rate_limits = Some(windows);
                     }
                 }
-                AcpIncomingEvent::Request { id, method, .. } => {
+                AcpIncomingEvent::Request { id, method, params: req_params } => {
                     if method == "session/request_permission" {
+                        let _ = &req_params;
                         cancel_replay_reqs.push(id);
                     }
                 }

@@ -13,7 +13,7 @@ use tracing::debug;
 
 use crate::protocol::{
     extract_compaction_reason, parse_lody_activity_update, parse_lody_rate_limits_update,
-    parse_lody_subagent_event, parse_lody_usage_update, parse_usage,
+    parse_lody_subagent_event, parse_lody_usage_update, parse_usage, session_id_matches_params,
 };
 use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcError, json_str};
 use crate::session_state::{PermissionDecision, PromptOutcome, SessionState, SettledTurn, StreamKind};
@@ -260,10 +260,8 @@ fn emit_compaction_if_negotiated(handle: &Arc<AcpSessionHandle>, params: &Value,
 }
 
 fn session_id_matches(handle: &Arc<AcpSessionHandle>, params: &Value) -> bool {
-    match params.get("sessionId").and_then(Value::as_str) {
-        Some(sid) => handle.lock_state().native_session_id() == sid,
-        None => true,
-    }
+    let expected = handle.lock_state().native_session_id().to_owned();
+    session_id_matches_params(&expected, params)
 }
 
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {

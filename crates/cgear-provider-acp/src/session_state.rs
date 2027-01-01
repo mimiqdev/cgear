@@ -432,6 +432,12 @@ impl SessionState {
         self.begin_prompt_steer_with_waiter(run_id, format!("test-steer-{}", run_id), tx)
     }
 
+    pub(crate) fn register_steer_waiter(&mut self, steer_id: String, ack_tx: oneshot::Sender<()>) {
+        if let TurnPhase::Active(turn) = &mut self.turn_phase {
+            turn.pending_steer_acks.insert(steer_id, ack_tx);
+        }
+    }
+
     pub(crate) fn remove_steer_waiter(&mut self, steer_id: &str) {
         if let TurnPhase::Active(turn) = &mut self.turn_phase {
             turn.pending_steer_acks.remove(steer_id);
@@ -1357,20 +1363,17 @@ fn pick_mode_candidate(
 ) -> Option<String> {
     let max_level = requested_permission_level(runtime_mode, interaction_mode);
     if interaction_mode == InteractionMode::Plan {
-        for cand in ["plan", "read-only", "read_only", "readonly"] {
-            if let Some(found) = available_modes.iter().find(|m| m.eq_ignore_ascii_case(cand)) {
-                return Some(found.clone());
-            }
-        }
-        return None;
+        return ["plan", "read-only", "read_only", "readonly"]
+            .iter()
+            .find_map(|cand| {
+                available_modes
+                    .iter()
+                    .find(|m| m.eq_ignore_ascii_case(cand))
+                    .cloned()
+            });
     }
 
-    runtime_mode_to_acp_mode(runtime_mode, available_modes)
-        .filter(|m| native_mode_permission_level(m) <= max_level)
-}
-
-fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Option<String> {
-    let candidates: &[&str] = match mode {
+    let candidates: &[&str] = match runtime_mode {
         RuntimeMode::FullAccess => &[
             "agent-full-access",
             "agent_full_access",
@@ -1392,7 +1395,7 @@ fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Op
     candidates.iter().find_map(|cand| {
         available_modes
             .iter()
-            .find(|m| m.eq_ignore_ascii_case(cand))
+            .find(|m| m.eq_ignore_ascii_case(cand) && native_mode_permission_level(m) <= max_level)
             .cloned()
     })
 }
@@ -2220,6 +2223,32 @@ mod tests {
                 .is_err(),
             "unknown mode must fail closed under ApprovalRequired"
         );
+
+        let mut skip_unknown = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_skip_unknown"),
+            thread_id: ThreadId::new("thread_skip_unknown"),
+            native_session_id: "native_skip_unknown".to_owned(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            lead_gating: None,
+            available_modes: vec![
+                "auto".to_owned(),
+                "default".to_owned(),
+                "read-only".to_owned(),
+                "agent-full-access".to_owned(),
+            ],
+            current_mode: Some("agent-full-access".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+        let auto_plan = skip_unknown
+            .plan_mode_change(RuntimeMode::Auto, InteractionMode::Default)
+            .expect("Auto skips unknown `auto` and selects `default`")
+            .expect("must switch mode");
+        assert_eq!(auto_plan.target_mode, "default");
     }
 
     #[test]

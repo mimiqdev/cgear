@@ -32,8 +32,12 @@ use crate::handshake::{
     open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
-use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
+use crate::rpc::{AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
 use crate::session_state::{PromoteOutcome, SessionState, SessionStateInit};
+
+/// Bounded wait for `_lody/session/steer_applied` or immediate `session/prompt` response
+/// before releasing `EffectWorker`'s serial per-thread `Control` lane.
+pub const DEFAULT_PROMPT_STEER_ACK_WINDOW: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct AcpAdapterConfig {
@@ -45,6 +49,26 @@ pub struct AcpAdapterConfig {
     pub default_model: Option<String>,
     pub origin_project_path: Option<String>,
     pub request_timeout: Duration,
+    pub prompt_steer_ack_window: Duration,
+}
+
+fn classify_prompt_steer_result(
+    result: &Result<Value, AcpRpcError>,
+    already_acked: bool,
+) -> Result<(), ProviderAdapterError> {
+    match result {
+        Ok(resp) => {
+            if resp.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
+                Err(ProviderAdapterError::SteerFailed(
+                    "steering prompt cancelled".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(AcpRpcError::Closed(_)) if already_acked => Ok(()),
+        Err(err) => Err(ProviderAdapterError::SteerFailed(err.to_string())),
+    }
 }
 
 fn resolve_command_path(command: String) -> String {
@@ -72,6 +96,7 @@ impl AcpAdapterConfig {
             default_model: None,
             origin_project_path: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            prompt_steer_ack_window: DEFAULT_PROMPT_STEER_ACK_WINDOW,
         }
     }
 
@@ -102,6 +127,11 @@ impl AcpAdapterConfig {
 
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_prompt_steer_ack_window(mut self, window: Duration) -> Self {
+        self.prompt_steer_ack_window = window;
         self
     }
 }
@@ -695,7 +725,11 @@ impl ProviderAdapter for AcpProviderAdapter {
         match steering.transport {
             LodySteeringTransport::Request => {
                 let steer_id = RequestId::generate().as_str().to_owned();
-                let resp = handle
+                let (ack_tx, mut ack_rx) = oneshot::channel();
+                handle
+                    .lock_state()
+                    .register_steer_waiter(steer_id.clone(), ack_tx);
+                let result = handle
                     .conn
                     .request_with_timeout(
                         "_lody/session/steer",
@@ -706,8 +740,15 @@ impl ProviderAdapter for AcpProviderAdapter {
                         }),
                         self.config.request_timeout,
                     )
-                    .await
-                    .map_err(|err| ProviderAdapterError::SteerFailed(err.to_string()))?;
+                    .await;
+                handle.lock_state().remove_steer_waiter(&steer_id);
+                let resp = match result {
+                    Ok(resp) => resp,
+                    Err(AcpRpcError::Closed(_)) if ack_rx.try_recv().is_ok() => {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(ProviderAdapterError::SteerFailed(err.to_string())),
+                };
                 match resp.get("outcome").and_then(Value::as_str) {
                     Some("injected") => Ok(()),
                     Some("failed") => Err(ProviderAdapterError::SteerFailed(
@@ -750,6 +791,7 @@ impl ProviderAdapter for AcpProviderAdapter {
                     }
                 };
 
+                let ack_window = self.config.prompt_steer_ack_window;
                 tokio::select! {
                     biased;
                     ack_res = &mut ack_rx => {
@@ -757,18 +799,20 @@ impl ProviderAdapter for AcpProviderAdapter {
                             spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
                             return Ok(());
                         }
-                        let result = handle.conn.await_response(&key, rx).await;
                         handle.lock_state().remove_steer_waiter(&steer_id);
-                        let err_msg = result.as_ref().err().map(ToString::to_string);
-                        let _ = handle.prompt_done_tx.send(PromptCompletion {
-                            run_id: input.run_id,
-                            is_steering: true,
-                            outcome: prompt_outcome_from_rpc(result),
-                        });
-                        match err_msg {
-                            Some(msg) => Err(ProviderAdapterError::SteerFailed(msg)),
-                            None => Ok(()),
+                        if let Ok(inner) = rx.try_recv() {
+                            let status = classify_prompt_steer_result(&inner, false);
+                            let _ = handle.prompt_done_tx.send(PromptCompletion {
+                                run_id: input.run_id,
+                                is_steering: true,
+                                outcome: prompt_outcome_from_rpc(inner),
+                            });
+                            return status;
                         }
+                        spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
+                        Err(ProviderAdapterError::SteerFailed(
+                            "active turn ended before steering was acknowledged".into(),
+                        ))
                     }
                     raw_res = &mut rx => {
                         handle.lock_state().remove_steer_waiter(&steer_id);
@@ -776,16 +820,19 @@ impl ProviderAdapter for AcpProviderAdapter {
                             Ok(inner) => inner,
                             Err(_) => Err(handle.conn.closed_error()),
                         };
-                        let err_msg = result.as_ref().err().map(ToString::to_string);
+                        let acked = ack_rx.try_recv().is_ok();
+                        let status = classify_prompt_steer_result(&result, acked);
                         let _ = handle.prompt_done_tx.send(PromptCompletion {
                             run_id: input.run_id,
                             is_steering: true,
                             outcome: prompt_outcome_from_rpc(result),
                         });
-                        match err_msg {
-                            Some(msg) => Err(ProviderAdapterError::SteerFailed(msg)),
-                            None => Ok(()),
-                        }
+                        status
+                    }
+                    () = tokio::time::sleep(ack_window) => {
+                        handle.lock_state().remove_steer_waiter(&steer_id);
+                        spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
+                        Ok(())
                     }
                 }
             }

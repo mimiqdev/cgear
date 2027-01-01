@@ -2796,3 +2796,65 @@ for line in sys.stdin:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_load_replay_ignores_mismatched_session_id_mode_update() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}
+        }), flush=True)
+    elif m == "session/load":
+        # Replay a spoofed/stale current_mode_update for a DIFFERENT session before responding.
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"other-session",
+                "update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"sess-a",
+                "modes":{"currentModeId":"yolo","availableModes":[{"id":"yolo"},{"id":"plan"}]}
+            }
+        }), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("replay-sid-mismatch", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-replay-sid"),
+        script.to_string_lossy(),
+    ));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let err = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_replay_sid"),
+                thread_id: ThreadId::new("thread_replay_sid"),
+                model_selection: model_selection("acp-replay-sid", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: Some("sess-a".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("mismatched replay current_mode_update must not overwrite yolo, so ApprovalRequired fails closed");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("yolo")),
+        "unexpected error: {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

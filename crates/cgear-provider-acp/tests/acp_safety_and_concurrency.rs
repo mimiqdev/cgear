@@ -1177,3 +1177,284 @@ for line in sys.stdin:
     adapter.close_session(&sid).await.expect("close session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn prompt_steer_returns_within_ack_window_so_approval_and_interrupt_proceed() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+primary_pid = None
+steer_pid = None
+perm_done = threading.Event()
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        send({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "protocolVersion":1,
+                "agentCapabilities":{
+                    "_meta":{"lody":{"steering":{"version":1,"transport":"prompt","upstreamTurn":"same","configPolicy":"active"}}}
+                }
+            }
+        })
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"deadlock-sess"}})
+    elif m == "session/prompt":
+        steer_meta = ((params.get("_meta") or {}).get("lody") or {}).get("steer")
+        if steer_meta is None:
+            primary_pid = rid
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"deadlock-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"running"}}}})
+        else:
+            steer_pid = rid
+            # Intentionally emit NO steer_applied ack and block on a permission request.
+            send({
+                "jsonrpc":"2.0",
+                "id":901,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"deadlock-sess",
+                    "toolCall":{"toolCallId":"tc-steer-perm","kind":"execute","title":"run steer cmd"},
+                    "options":[
+                        {"optionId":"allow_1","kind":"allow_once","name":"Allow"},
+                        {"optionId":"reject_1","kind":"reject_once","name":"Reject"}
+                    ]
+                }
+            })
+    elif m is None and rid == 901:
+        perm_done.set()
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"deadlock-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"perm-answered"}}}})
+    elif m == "session/cancel":
+        if steer_pid is not None:
+            send({"jsonrpc":"2.0","id":steer_pid,"result":{"stopReason":"cancelled"}})
+            steer_pid = None
+        if primary_pid is not None:
+            send({"jsonrpc":"2.0","id":primary_pid,"result":{"stopReason":"cancelled"}})
+            primary_pid = None
+"#;
+    let (dir, script) = write_fake_acp_script("steer-ack-window", script_body);
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-ack-win"), script.to_string_lossy())
+            .with_prompt_steer_ack_window(Duration::from_millis(120)),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_ack_win");
+    let tid = ThreadId::new("thread_ack_win");
+    let run = RunId::new("run_ack_win");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-ack-win", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-ack-win", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "running")
+    })
+    .await;
+
+    // Must return within the bounded ACK window even though steer never sent steer_applied and blocks on approval.
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            message: ProviderTurnMessage {
+                text: "steer".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        }),
+    )
+    .await
+    .expect("steer_turn must unblock within bounded ACK window")
+    .expect("steer_turn releases control lane with Ok");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Control lane can now answer the permission request and interrupt the turn.
+    let req_id = match recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::RuntimeRequestOpened { .. })
+    })
+    .await
+    {
+        ProviderEvent::RuntimeRequestOpened { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    adapter
+        .respond_to_request(ProviderRespondRequestInput {
+            session_id: sid.clone(),
+            request_id: req_id,
+            native_request_id: None,
+            decision: Some(ApprovalDecision::Accept),
+            feedback: None,
+            answers: None,
+        })
+        .await
+        .expect("approval succeeds without deadlock");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "perm-answered")
+    })
+    .await;
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+        })
+        .await
+        .expect("interrupt succeeds without deadlock");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn prompt_steer_cancelled_returns_steer_failed() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+primary_pid = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "protocolVersion":1,
+                "agentCapabilities":{
+                    "_meta":{"lody":{"steering":{"version":1,"transport":"prompt","upstreamTurn":"same","configPolicy":"active"}}}
+                }
+            }
+        }), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sc-sess"}}), flush=True)
+    elif m == "session/prompt":
+        steer_meta = ((params.get("_meta") or {}).get("lody") or {}).get("steer")
+        if steer_meta is None:
+            primary_pid = rid
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sc-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"open"}}}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}}), flush=True)
+            if primary_pid is not None:
+                print(json.dumps({"jsonrpc":"2.0","id":primary_pid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("steer-cancelled", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-sc"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_sc");
+    let tid = ThreadId::new("thread_sc");
+    let run = RunId::new("run_sc");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-sc", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-sc", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "open")
+    })
+    .await;
+
+    let err = adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+            message: ProviderTurnMessage {
+                text: "nudge".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect_err("cancelled steering prompt must return SteerFailed");
+    assert!(
+        matches!(err, ProviderAdapterError::SteerFailed(ref m) if m.contains("cancelled")),
+        "unexpected error: {err:?}"
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}
