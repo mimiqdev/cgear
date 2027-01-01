@@ -891,3 +891,133 @@ async fn unexpected_exit_removes_dead_handle_from_sessions_map() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+const PROMPT_OK_THEN_IMMEDIATE_EXIT_ACP: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"sessionId": "fast-exit-sess"}
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        payload = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "done-before-exit"}
+                    }
+                }
+            })
+            + "\n"
+            + json.dumps({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"stopReason": "end_turn"}
+            })
+            + "\n"
+        )
+        os.write(1, payload.encode("utf-8"))
+        os._exit(0)
+"#;
+
+#[tokio::test]
+async fn prompt_response_immediately_followed_by_exit_settles_as_completed() {
+    let (dir, script) =
+        write_fake_acp_script("prompt-ok-exit", PROMPT_OK_THEN_IMMEDIATE_EXIT_ACP);
+
+    for iter in 0..10 {
+        let instance = format!("acp-fast-exit-{iter}");
+        let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+            ProviderInstanceId::new(&instance),
+            script.to_string_lossy(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sid = SessionId::new(format!("sess_fast_exit_{iter}"));
+        let tid = ThreadId::new(format!("thread_fast_exit_{iter}"));
+        adapter
+            .open_session(
+                ProviderOpenSessionInput {
+                    session_id: sid.clone(),
+                    thread_id: tid.clone(),
+                    model_selection: model_selection(&instance, "default"),
+                    runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                    native_thread_id: None,
+                    extra_mcp_servers: Vec::new(),
+                    developer_instructions: None,
+                },
+                tx,
+            )
+            .await
+            .expect("open session");
+
+        adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: sid,
+                thread_id: tid,
+                run_id: RunId::new(format!("run_fast_exit_{iter}")),
+                model_selection: model_selection(&instance, "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                message: ProviderTurnMessage {
+                    text: "finish and exit".to_owned(),
+                    sender_thread_id: None,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                },
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("start turn");
+
+        let mut saw_chunk = false;
+        let mut saw_settled = false;
+        let mut saw_closed = false;
+        while !(saw_settled && saw_closed) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for turn settlement and close")
+                .expect("channel open");
+            match ev {
+                ProviderEvent::TextDelta { delta, .. } if delta == "done-before-exit" => {
+                    saw_chunk = true;
+                }
+                ProviderEvent::TurnSettled { .. } => {
+                    assert!(
+                        saw_chunk,
+                        "iter={iter}: preceding chunk must arrive before TurnSettled"
+                    );
+                    saw_settled = true;
+                }
+                ProviderEvent::TurnFailed { message, .. } => {
+                    panic!(
+                        "iter={iter}: valid prompt response followed by exit must settle as Completed, got TurnFailed: {message}"
+                    );
+                }
+                ProviderEvent::SessionClosed { .. } => {
+                    saw_closed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_chunk, "iter={iter}: missing chunk");
+        assert!(saw_settled, "iter={iter}: missing TurnSettled");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

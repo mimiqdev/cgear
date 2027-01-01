@@ -1577,3 +1577,357 @@ async fn model_switch_recomputes_reasoning_option_id_and_surfaces_errors() {
     adapter_fail.close_session(&sid_f).await.expect("close fail session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn config_option_update_syncs_model_and_mode_for_next_turn() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+seen = []
+cur_model = "model-a"
+cur_mode = "default"
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"cfg-sync-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"model-a"},{"value":"model-b"}]},
+                    {"id":"mode","category":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"auto_edit"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        seen.append(f"{cid}={val}")
+        if cid == "model":
+            cur_model = val
+        elif cid == "mode":
+            cur_mode = val
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"model-a"},{"value":"model-b"}]},
+                    {"id":"mode","category":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"auto_edit"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "turn1":
+            # Out-of-band update changes model A -> B and mode default -> auto_edit.
+            cur_model = "model-b"
+            cur_mode = "auto_edit"
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "method":"session/update",
+                "params":{
+                    "update":{
+                        "sessionUpdate":"config_option_update",
+                        "configOptions":[
+                            {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"model-a"},{"value":"model-b"}]},
+                            {"id":"mode","category":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"auto_edit"}]}
+                        ]
+                    }
+                }
+            }), flush=True)
+        else:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "method":"session/update",
+                "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(seen)}}}
+            }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("cfg-sync", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-cfg-sync"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_cfg_sync");
+    let tid = ThreadId::new("thread_cfg_sync");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-cfg-sync", "model-a"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    // Turn 1 triggers config_option_update changing model A->B and mode default->auto_edit.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: RunId::new("run_cfg_sync_1"),
+            model_selection: model_selection("acp-cfg-sync", "model-a"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "turn1".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn 1");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    // Turn 2 requests model-a and ApprovalRequired (default) -> must emit both switches.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_cfg_sync_2"),
+            model_selection: model_selection("acp-cfg-sync", "model-a"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "turn2".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn 2");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=default,model=model-a")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_switch_preserves_custom_reasoning_value_across_custom_ids() {
+    use cgear_contracts::provider::{ProviderOptionSelection, ProviderOptionValue};
+
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+seen = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"custom-id-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1"},{"value":"m2"}]},
+                    {"id":"reasoningEffort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        seen.append(f"{cid}={val}")
+        if cid == "model" and val == "m2":
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":rid,
+                "result":{
+                    "configOptions":[
+                        {"id":"model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1"},{"value":"m2"}]},
+                        {"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"medium"},{"value":"high"}]}
+                    ]
+                }
+            }), flush=True)
+        else:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":rid,
+                "result":{
+                    "configOptions":[
+                        {"id":"model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1"},{"value":"m2"}]},
+                        {"id":"effort","category":"thought_level","type":"select","currentValue":val,"options":[{"value":"medium"},{"value":"high"}]}
+                    ]
+                }
+            }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(seen)}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("custom-id-think", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-custom-think"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_custom_think");
+    let tid = ThreadId::new("thread_custom_think");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-custom-think", "m1"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_custom_think"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-custom-think"),
+                model: "m2".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "reasoningEffort".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "model=m2,effort=high")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn whitespace_session_id_is_rejected_for_models_open_and_fork() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"_meta":{"lody":{"forkAtTurn":{"version":1}}}}
+            }
+        }), flush=True)
+    elif m in ("session/new", "session/load", "session/fork"):
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"   "}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("ws-sid", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-ws-sid"),
+        script.to_string_lossy(),
+    ));
+
+    let err_models = adapter
+        .list_models()
+        .await
+        .expect_err("list_models must reject whitespace sessionId");
+    assert!(matches!(err_models, ProviderAdapterError::SessionOpenFailed(ref m) if m.contains("sessionId")));
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let err_new = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_ws_new"),
+                thread_id: ThreadId::new("thread_ws_new"),
+                model_selection: model_selection("acp-ws-sid", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("session/new must reject whitespace sessionId");
+    assert!(matches!(err_new, ProviderAdapterError::SessionOpenFailed(ref m) if m.contains("sessionId")));
+
+    let (tx_load, _rx_load) = mpsc::unbounded_channel();
+    let err_load = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_ws_load"),
+                thread_id: ThreadId::new("thread_ws_load"),
+                model_selection: model_selection("acp-ws-sid", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: Some("native-existing".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx_load,
+        )
+        .await
+        .expect_err("session/load must reject whitespace sessionId");
+    assert!(matches!(err_load, ProviderAdapterError::SessionOpenFailed(ref m) if m.contains("sessionId")));
+
+    let err_fork = adapter
+        .native_fork_at_turn(NativeForkAtTurnRequest {
+            source_session_id: None,
+            source_native_thread_id: "native-existing".to_owned(),
+            target_thread_id: ThreadId::new("thread_ws_fork"),
+            up_to_run_id: None,
+            up_to_native_turn_id: None,
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            model_selection: model_selection("acp-ws-sid", "default"),
+        })
+        .await
+        .expect_err("session/fork must reject whitespace sessionId");
+    assert!(matches!(err_fork, ProviderAdapterError::Protocol(ref m) if m.contains("sessionId")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

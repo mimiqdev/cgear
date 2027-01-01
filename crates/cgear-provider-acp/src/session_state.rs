@@ -21,8 +21,8 @@ use crate::attachments::AcpPromptCapabilities;
 use crate::capabilities::{LodyCapabilities, LodySteeringCapability};
 use crate::protocol::{
     ACP_DEFAULT_MODEL, PermissionDisposition, find_mode_config_option_id,
-    find_model_config_option_id, find_thinking_config_option, option_id_for_kind, parse_usage,
-    permission_disposition, permission_response_for_decision,
+    find_model_config_option_id, find_thinking_config_option, flatten_select_option_values,
+    option_id_for_kind, parse_usage, permission_disposition, permission_response_for_decision,
 };
 use crate::rpc::{json_i32, json_str};
 
@@ -619,11 +619,7 @@ impl SessionState {
     }
 
     /// Merges an incoming usage snapshot (context-only or cumulative) into the active turn.
-    pub(crate) fn record_usage_update(
-        &mut self,
-        mut usage: TokenUsage,
-        has_explicit_context: bool,
-    ) -> Option<TokenUsage> {
+    pub(crate) fn record_usage_update(&mut self, mut usage: TokenUsage) -> Option<TokenUsage> {
         let TurnPhase::Active(turn) = &mut self.turn_phase else {
             return None;
         };
@@ -640,8 +636,8 @@ impl SessionState {
                 usage.cache_write_tokens = prev.cache_write_tokens;
                 usage.total_tokens = prev.total_tokens;
             }
-            if !has_explicit_context || usage.context_tokens.is_none() {
-                usage.context_tokens = prev.context_tokens.or(usage.context_tokens);
+            if usage.context_tokens.is_none() {
+                usage.context_tokens = prev.context_tokens;
             }
         }
         turn.usage = Some(usage);
@@ -650,6 +646,51 @@ impl SessionState {
 
     pub(crate) fn update_config_options(&mut self, opts: Vec<Value>) {
         self.config_options = opts;
+
+        // Keep applied_model in sync with live config snapshots while preserving initial_model_id.
+        if let Some(model_id) = find_model_config_option_id(&self.config_options)
+            && let Some(value) = self.config_options.iter().find_map(|opt| {
+                if json_str(opt, "id") == Some(model_id.as_str()) {
+                    json_str(opt, "currentValue")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+        {
+            self.applied_model = Some(value);
+        }
+
+        // Keep available_modes and current_mode in sync with live mode config option.
+        if let Some(mode_id) = find_mode_config_option_id(&self.config_options)
+            && let Some(mode_opt) = self
+                .config_options
+                .iter()
+                .find(|opt| json_str(opt, "id") == Some(mode_id.as_str()))
+        {
+            let modes: Vec<String> = flatten_select_option_values(mode_opt)
+                .into_iter()
+                .map(|(value, _, _)| value)
+                .filter(|v| !v.is_empty())
+                .collect();
+            if !modes.is_empty() {
+                self.available_modes = modes;
+            }
+            if let Some(current) = json_str(mode_opt, "currentValue").filter(|s| !s.trim().is_empty())
+            {
+                self.current_mode = Some(current.to_owned());
+            }
+        }
+
+        // Keep applied_thought_level in sync (clearing if removed or empty).
+        self.applied_thought_level = find_thinking_config_option(&self.config_options).and_then(
+            |(_, opt)| {
+                json_str(opt, "currentValue")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            },
+        );
     }
 
     pub(crate) fn update_current_mode(&mut self, mode_id: String) {
@@ -681,7 +722,7 @@ impl SessionState {
         self.runtime_mode = runtime_mode;
         self.current_mode = Some(target_mode);
         if let Some(opts) = config_options {
-            self.config_options = opts;
+            self.update_config_options(opts);
         }
     }
 
@@ -724,9 +765,7 @@ impl SessionState {
     ) {
         self.applied_model = Some(model);
         if let Some(opts) = config_options {
-            self.config_options = opts;
-            self.applied_thought_level = find_thinking_config_option(&self.config_options)
-                .and_then(|(_, opt)| json_str(opt, "currentValue").map(ToOwned::to_owned));
+            self.update_config_options(opts);
         }
     }
 
@@ -741,12 +780,11 @@ impl SessionState {
         (id, current)
     }
 
-    pub(crate) fn plan_thinking_change(
-        &self,
-        selection: &ModelSelection,
-    ) -> Option<ThinkingApplyPlan> {
-        let (thinking_config_id, current_thought) = self.resolve_thinking_config_option();
-        let requested_thought = selection.options.iter().find_map(|opt| {
+    /// Resolves the requested reasoning/thinking value using the currently negotiated
+    /// `thought_level` option ID as well as the canonical `"thought_level"` / `"thinking"` IDs.
+    pub(crate) fn extract_requested_thinking(&self, selection: &ModelSelection) -> Option<String> {
+        let (thinking_config_id, _) = self.resolve_thinking_config_option();
+        selection.options.iter().find_map(|opt| {
             let matches_id = thinking_config_id
                 .as_deref()
                 .is_some_and(|id| opt.id == id)
@@ -762,7 +800,18 @@ impl SessionState {
             } else {
                 None
             }
-        })?;
+        })
+    }
+
+    pub(crate) fn plan_thinking_change(
+        &self,
+        selection: &ModelSelection,
+        pre_switch_requested: Option<&str>,
+    ) -> Option<ThinkingApplyPlan> {
+        let (thinking_config_id, current_thought) = self.resolve_thinking_config_option();
+        let requested_thought = self
+            .extract_requested_thinking(selection)
+            .or_else(|| pre_switch_requested.map(ToOwned::to_owned))?;
 
         if current_thought.as_deref() == Some(requested_thought.as_str()) {
             return None;
@@ -782,7 +831,7 @@ impl SessionState {
     ) {
         self.applied_thought_level = Some(level);
         if let Some(opts) = config_options {
-            self.config_options = opts;
+            self.update_config_options(opts);
         }
     }
 
@@ -960,24 +1009,6 @@ impl SessionState {
         });
         Some(out)
     }
-}
-
-pub(crate) fn payload_has_explicit_context(value: &Value) -> bool {
-    let target = value.get("usage").unwrap_or(value);
-    target.as_object().is_some_and(|obj| {
-        [
-            "used",
-            "contextUsed",
-            "context_used",
-            "contextTokens",
-            "context_tokens",
-        ]
-        .iter()
-        .any(|k| {
-            obj.get(*k)
-                .is_some_and(|v| v.as_u64().is_some() || v.as_f64().is_some_and(|f| f >= 0.0))
-        })
-    })
 }
 
 fn add_token_usage(existing: Option<TokenUsage>, next: TokenUsage) -> TokenUsage {
@@ -1268,11 +1299,11 @@ mod tests {
             st.begin_turn(ThreadId::new("thread_1"), RunId::new("run_1"))
                 .unwrap();
             let merged = if cumulative_first {
-                st.record_usage_update(cumulative, false);
-                st.record_usage_update(context_only, true).unwrap()
+                st.record_usage_update(cumulative);
+                st.record_usage_update(context_only).unwrap()
             } else {
-                st.record_usage_update(context_only, true);
-                st.record_usage_update(cumulative, false).unwrap()
+                st.record_usage_update(context_only);
+                st.record_usage_update(cumulative).unwrap()
             };
             assert_eq!(merged.input_tokens, 300);
             assert_eq!(merged.output_tokens, 70);
@@ -1320,9 +1351,101 @@ mod tests {
             }],
         };
         let plan = st
-            .plan_thinking_change(&selection)
+            .plan_thinking_change(&selection, None)
             .expect("should plan thinking update against new option id");
         assert_eq!(plan.config_option_id, "effort");
         assert_eq!(plan.target_level, "high");
+    }
+
+    #[test]
+    fn config_option_update_syncs_model_mode_and_thought_level() {
+        let mut st = make_state(
+            RuntimeMode::ApprovalRequired,
+            vec![
+                json!({
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "model-a",
+                    "options": [{"value": "model-a"}, {"value": "model-b"}]
+                }),
+                json!({
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [{"value": "default"}, {"value": "auto_edit"}]
+                }),
+                json!({
+                    "id": "reasoningEffort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [{"value": "low"}, {"value": "high"}]
+                }),
+            ],
+        );
+
+        // Agent changes model A -> B, mode default -> auto_edit, thought low -> high via notification.
+        st.update_config_options(vec![
+            json!({
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "model-b",
+                "options": [{"value": "model-a"}, {"value": "model-b"}]
+            }),
+            json!({
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "auto_edit",
+                "options": [{"value": "default"}, {"value": "auto_edit"}, {"value": "yolo"}]
+            }),
+            json!({
+                "id": "effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low"}, {"value": "high"}]
+            }),
+        ]);
+
+        // Requesting model-a (or default) must now plan a switch back to model-a.
+        let model_plan = st
+            .plan_model_change(&ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-test"),
+                model: "model-a".to_owned(),
+                options: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(model_plan.target_model.as_deref(), Some("model-a"));
+
+        let default_plan = st
+            .plan_model_change(&ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-test"),
+                model: ACP_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(default_plan.target_model.as_deref(), Some("model-a"));
+
+        // Requesting ApprovalRequired (default) must plan a switch back from auto_edit.
+        let mode_plan = st
+            .plan_mode_change(RuntimeMode::ApprovalRequired)
+            .expect("must switch mode back to default");
+        assert_eq!(mode_plan.target_mode, "default");
+
+        // Newly advertised mode ("yolo") must also be available.
+        let yolo_plan = st
+            .plan_mode_change(RuntimeMode::FullAccess)
+            .expect("must pick up newly advertised yolo mode");
+        assert_eq!(yolo_plan.target_mode, "yolo");
+
+        // Thought level reflects the live snapshot.
+        assert_eq!(
+            st.resolve_thinking_config_option(),
+            (Some("effort".to_owned()), Some("high".to_owned()))
+        );
     }
 }

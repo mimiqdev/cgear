@@ -506,6 +506,7 @@ impl AcpRpcConnection {
     ) -> Result<Value, AcpRpcError> {
         let mut down_rx = self.down_rx.clone();
         tokio::select! {
+            biased;
             res = rx => res.unwrap_or_else(|_| Err(AcpRpcError::Closed("response channel dropped".into()))),
             _ = async {
                 loop {

@@ -361,6 +361,76 @@ async fn session_activity_usage_and_subagent_events_are_tracked_cleanly() {
     assert_eq!(live.model_usage["model-a"].total_tokens, 15);
     assert_eq!(live.scope_id.as_deref(), Some("turn-scope"));
 
+    // Cumulative-only and delta-only updates without explicit context occupancy preserve context_tokens.
+    orch.ingest_provider_event(ProviderEvent::UsageUpdated {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        usage: TokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 0,
+            context_tokens: Some(4500),
+        },
+        model_usage: None,
+        delta: None,
+        scope_id: None,
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::UsageUpdated {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        usage: TokenUsage {
+            input_tokens: 300,
+            output_tokens: 70,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 370,
+            context_tokens: None,
+        },
+        model_usage: None,
+        delta: None,
+        scope_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.live_usage(&thread_id).unwrap().run_usage[&run_id].context_tokens,
+        Some(4500)
+    );
+    orch.ingest_provider_event(ProviderEvent::UsageUpdated {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        usage: TokenUsage {
+            input_tokens: 400,
+            output_tokens: 90,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 490,
+            context_tokens: None,
+        },
+        model_usage: None,
+        delta: Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 120,
+            context_tokens: None,
+        }),
+        scope_id: None,
+    })
+    .await
+    .unwrap();
+    let preserved = orch.live_usage(&thread_id).unwrap();
+    assert_eq!(preserved.run_usage[&run_id].total_tokens, 490);
+    assert_eq!(preserved.run_usage[&run_id].context_tokens, Some(4500));
+
     // Provider-native subagent event does not create Topic Worker threads.
     let threads_before: i64 = orch
         .with_read_connection(|conn| {

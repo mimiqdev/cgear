@@ -17,7 +17,8 @@ use crate::attachments::AcpPromptCapabilities;
 use crate::capabilities::{LodyCapabilities, acp_capabilities_from_initialize};
 use crate::protocol::{
     default_model_catalog, extract_model_catalog, extract_origin_project_path,
-    find_model_config_option_id, parse_available_modes, parse_lody_rate_limits_update,
+    find_mode_config_option_id, find_model_config_option_id, parse_available_modes,
+    parse_lody_rate_limits_update,
 };
 use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcSpawnOptions, json_str};
 
@@ -85,6 +86,13 @@ pub(crate) fn initialize_params() -> Value {
             "version": CLIENT_INFO_VERSION,
         },
     })
+}
+
+pub(crate) fn extract_non_empty_session_id(resp: &Value) -> Option<String> {
+    json_str(resp, "sessionId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub(crate) fn validate_initialize_protocol_version(
@@ -177,7 +185,7 @@ where
     agent.conn.terminate().await;
 
     let session_resp = result?;
-    if json_str(&session_resp, "sessionId").is_none_or(|s| s.trim().is_empty()) {
+    if extract_non_empty_session_id(&session_resp).is_none() {
         return Err(ProviderAdapterError::SessionOpenFailed(
             "session/new response missing sessionId".into(),
         ));
@@ -241,9 +249,16 @@ where
                 .await
             {
                 Ok(resp) => {
-                    let sid = json_str(&resp, "sessionId")
-                        .unwrap_or(requested_id)
-                        .to_owned();
+                    let sid = match resp.get("sessionId") {
+                        None | Some(Value::Null) => requested_id.to_owned(),
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                        Some(_) => {
+                            agent.conn.terminate().await;
+                            return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                                "session/load response returned empty or invalid sessionId for `{requested_id}`"
+                            )));
+                        }
+                    };
                     (sid, resp, SessionOpenDisposition::Resumed)
                 }
                 Err(err) => {
@@ -266,7 +281,7 @@ where
                 .request_with_timeout("session/new", new_params, params.timeout)
                 .await
             {
-                Ok(resp) => match json_str(&resp, "sessionId").map(ToOwned::to_owned) {
+                Ok(resp) => match extract_non_empty_session_id(&resp) {
                     Some(sid) => (sid, resp, SessionOpenDisposition::Created),
                     None => {
                         agent.conn.terminate().await;
@@ -344,6 +359,20 @@ where
         }
     }
 
+    if current_mode.is_none() {
+        current_mode = find_mode_config_option_id(&config_options).and_then(|id| {
+            config_options.iter().find_map(|opt| {
+                if json_str(opt, "id") == Some(id.as_str()) {
+                    json_str(opt, "currentValue")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+        });
+    }
+
     let initial_model_id = find_model_config_option_id(&config_options)
         .and_then(|id| {
             config_options.iter().find_map(|opt| {
@@ -396,11 +425,9 @@ where
             .request_with_timeout("session/fork", fork_params, timeout)
             .await
             .map_err(|err| ProviderAdapterError::Protocol(format!("session/fork failed: {err}")))?;
-        json_str(&resp, "sessionId")
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| {
-                ProviderAdapterError::Protocol("session/fork response missing sessionId".into())
-            })
+        extract_non_empty_session_id(&resp).ok_or_else(|| {
+            ProviderAdapterError::Protocol("session/fork response missing sessionId".into())
+        })
     }
     .await;
     agent.conn.terminate().await;

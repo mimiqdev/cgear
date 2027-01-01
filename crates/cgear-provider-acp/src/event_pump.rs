@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::time::Duration;
 
 use cgear_contracts::adapter::{ProviderEvent, ProviderRateLimitWindow};
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tracing::debug;
 
 use crate::protocol::{
@@ -15,10 +16,14 @@ use crate::protocol::{
     parse_lody_subagent_event, parse_lody_usage_update, parse_usage,
 };
 use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcError, json_str};
-use crate::session_state::{
-    PermissionDecision, PromptOutcome, SessionState, SettledTurn, StreamKind,
-    payload_has_explicit_context,
-};
+use crate::session_state::{PermissionDecision, PromptOutcome, SessionState, SettledTurn, StreamKind};
+
+const EOF_PROMPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct PromptCompletion {
+    pub run_id: RunId,
+    pub outcome: PromptOutcome,
+}
 
 pub(crate) type SessionRegistry = Arc<AsyncMutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>;
 pub(crate) type WeakSessionRegistry = Weak<AsyncMutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>;
@@ -28,7 +33,8 @@ pub(crate) struct AcpSessionHandle {
     pub conn: Arc<AcpRpcConnection>,
     pub state: Arc<StdMutex<SessionState>>,
     pub events: mpsc::UnboundedSender<ProviderEvent>,
-    pub flush_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    pub prompt_done_tx: mpsc::UnboundedSender<PromptCompletion>,
+    pub turn_state_notify: Arc<Notify>,
     pub cached_rate_limits: Arc<RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
 }
 
@@ -37,11 +43,8 @@ impl AcpSessionHandle {
         self.state.lock().expect("ACP session state lock poisoned")
     }
 
-    pub(crate) async fn flush_event_pump(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.flush_tx.send(tx).is_ok() {
-            let _ = rx.await;
-        }
+    pub(crate) fn notify_turn_state_changed(&self) {
+        self.turn_state_notify.notify_waiters();
     }
 
     pub(crate) async fn dispatch_settled(
@@ -74,6 +77,7 @@ impl AcpSessionHandle {
             st.settle_turn(expected_run_id, failure, code)
         };
         if let Some(settled) = settled {
+            self.notify_turn_state_changed();
             self.dispatch_settled(settled, cancel_pending_on_wire).await;
         }
     }
@@ -99,7 +103,6 @@ pub(crate) fn spawn_prompt_completion(
 ) {
     tokio::spawn(async move {
         let result = handle.conn.await_response(&key, rx).await;
-        handle.flush_event_pump().await;
 
         let outcome = match result {
             Ok(resp) => PromptOutcome::Ok(resp),
@@ -115,33 +118,44 @@ pub(crate) fn spawn_prompt_completion(
             }
         };
 
-        let settled = {
-            let mut st = handle.lock_state();
-            st.complete_prompt(&run_id, outcome)
-        };
-
-        if let Some(settled) = settled {
-            handle.dispatch_settled(settled, true).await;
-        }
+        // Route prompt settlement through the event pump so preceding notifications
+        // and valid responses arriving right before stdout EOF settle in order.
+        let _ = handle.prompt_done_tx.send(PromptCompletion { run_id, outcome });
     });
 }
 
 pub(crate) fn spawn_event_pump(
     handle: Arc<AcpSessionHandle>,
     incoming_rx: mpsc::UnboundedReceiver<AcpIncomingEvent>,
-    flush_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    prompt_done_rx: mpsc::UnboundedReceiver<PromptCompletion>,
     sessions: WeakSessionRegistry,
     session_id: SessionId,
 ) {
     tokio::spawn(async move {
-        run_event_pump(handle, incoming_rx, flush_rx, sessions, session_id).await;
+        run_event_pump(handle, incoming_rx, prompt_done_rx, sessions, session_id).await;
     });
+}
+
+async fn apply_prompt_completion(
+    handle: &Arc<AcpSessionHandle>,
+    incoming_rx: &mut mpsc::UnboundedReceiver<AcpIncomingEvent>,
+    done: PromptCompletion,
+    cancel_pending_on_wire: bool,
+) {
+    while let Ok(event) = incoming_rx.try_recv() {
+        handle_incoming_event(handle, event).await;
+    }
+    let settled = handle.lock_state().complete_prompt(&done.run_id, done.outcome);
+    if let Some(settled) = settled {
+        handle.notify_turn_state_changed();
+        handle.dispatch_settled(settled, cancel_pending_on_wire).await;
+    }
 }
 
 async fn run_event_pump(
     handle: Arc<AcpSessionHandle>,
     mut incoming_rx: mpsc::UnboundedReceiver<AcpIncomingEvent>,
-    mut flush_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    mut prompt_done_rx: mpsc::UnboundedReceiver<PromptCompletion>,
     sessions: WeakSessionRegistry,
     session_id: SessionId,
 ) {
@@ -154,14 +168,9 @@ async fn run_event_pump(
                     None => break,
                 }
             }
-            maybe_flush = flush_rx.recv() => {
-                if let Some(ack) = maybe_flush {
-                    while let Ok(event) = incoming_rx.try_recv() {
-                        handle_incoming_event(&handle, event).await;
-                    }
-                    let _ = ack.send(());
-                } else {
-                    break;
+            maybe_done = prompt_done_rx.recv() => {
+                if let Some(done) = maybe_done {
+                    apply_prompt_completion(&handle, &mut incoming_rx, done, true).await;
                 }
             }
         }
@@ -174,6 +183,41 @@ async fn run_event_pump(
             .is_some_and(|live| Arc::ptr_eq(live, &handle))
         {
             map.remove(&session_id);
+        }
+    }
+
+    // Drain any already-ready prompt completions (e.g. response followed immediately by EOF)
+    // before falling back to an EOF failure for turns that never received a response.
+    let deadline = tokio::time::Instant::now() + EOF_PROMPT_DRAIN_TIMEOUT;
+    loop {
+        let notified = handle.turn_state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        while let Ok(done) = prompt_done_rx.try_recv() {
+            apply_prompt_completion(&handle, &mut incoming_rx, done, false).await;
+        }
+        if !handle.lock_state().is_turn_active() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_res = tokio::time::timeout(remaining, async {
+            tokio::select! {
+                biased;
+                maybe_done = prompt_done_rx.recv() => maybe_done,
+                () = notified => None,
+            }
+        })
+        .await;
+        match wait_res {
+            Ok(Some(done)) => {
+                apply_prompt_completion(&handle, &mut incoming_rx, done, false).await;
+            }
+            Ok(None) => continue,
+            Err(_) => break,
         }
     }
 
@@ -239,11 +283,10 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                     let session_id = st.session_id().clone();
                     let thread_id = st.thread_id().clone();
                     let active_run_id = st.active_run_id();
-                    let has_explicit_context = payload_has_explicit_context(&params);
                     let mut ev =
                         parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
                     if let Some(ProviderEvent::UsageUpdated { usage, .. }) = ev.as_mut()
-                        && let Some(merged) = st.record_usage_update(*usage, has_explicit_context)
+                        && let Some(merged) = st.record_usage_update(*usage)
                     {
                         *usage = merged;
                     }
@@ -312,10 +355,9 @@ fn emit_usage_update(handle: &Arc<AcpSessionHandle>, update: &Value) {
     let Some(usage) = parse_usage(update) else {
         return;
     };
-    let has_explicit_context = payload_has_explicit_context(update);
     let event = {
         let mut st = handle.lock_state();
-        st.record_usage_update(usage, has_explicit_context)
+        st.record_usage_update(usage)
             .map(|recorded| ProviderEvent::UsageUpdated {
                 session_id: st.session_id().clone(),
                 thread_id: st.thread_id().clone(),

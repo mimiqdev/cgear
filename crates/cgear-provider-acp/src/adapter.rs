@@ -19,7 +19,7 @@ use cgear_contracts::provider::{
     ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo, ProviderStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use crate::attachments::build_acp_prompt_blocks;
 use crate::capabilities::{LodyCapabilities, LodySteeringTransport, base_acp_capabilities};
@@ -27,10 +27,11 @@ use crate::event_pump::{
     AcpSessionHandle, SessionRegistry, spawn_event_pump, spawn_prompt_completion,
 };
 use crate::handshake::{
-    OpenSessionParams, discover_models, fork_with_fresh_connection, open_or_load_session,
+    OpenSessionParams, discover_models, extract_non_empty_session_id, fork_with_fresh_connection,
+    open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
-use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT, json_str};
+use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
 use crate::session_state::{SessionState, SessionStateInit};
 
 #[derive(Debug, Clone)]
@@ -296,7 +297,12 @@ impl AcpProviderAdapter {
         handle: &Arc<AcpSessionHandle>,
         selection: &ModelSelection,
     ) -> Result<(), ProviderAdapterError> {
-        let model_plan = handle.lock_state().plan_model_change(selection)?;
+        let (model_plan, pre_switch_thinking) = {
+            let st = handle.lock_state();
+            let plan = st.plan_model_change(selection)?;
+            let pre_thinking = st.extract_requested_thinking(selection);
+            (plan, pre_thinking)
+        };
 
         if let Some(model_to_apply) = model_plan.target_model {
             let result = if let Some(config_id) = model_plan.model_config_id {
@@ -342,8 +348,12 @@ impl AcpProviderAdapter {
             }
         }
 
-        // Recompute thinking/reasoning option ID and current value after any model switch.
-        let Some(thinking_plan) = handle.lock_state().plan_thinking_change(selection) else {
+        // Recompute thinking/reasoning option ID and current value after any model switch,
+        // preserving a custom-ID request captured before the switch.
+        let Some(thinking_plan) = handle
+            .lock_state()
+            .plan_thinking_change(selection, pre_switch_thinking.as_deref())
+        else {
             return Ok(());
         };
 
@@ -475,7 +485,8 @@ impl ProviderAdapter for AcpProviderAdapter {
             None
         };
 
-        let (flush_tx, flush_rx) = mpsc::unbounded_channel();
+        let (prompt_done_tx, prompt_done_rx) = mpsc::unbounded_channel();
+        let turn_state_notify = Arc::new(Notify::new());
         let state = Arc::new(StdMutex::new(SessionState::new(SessionStateInit {
             session_id: input.session_id.clone(),
             thread_id: input.thread_id.clone(),
@@ -497,14 +508,15 @@ impl ProviderAdapter for AcpProviderAdapter {
             conn: Arc::clone(&conn),
             state,
             events,
-            flush_tx,
+            prompt_done_tx,
+            turn_state_notify,
             cached_rate_limits: Arc::clone(&self.cached_rate_limits),
         });
 
         spawn_event_pump(
             Arc::clone(&handle),
             opened.agent.incoming_rx,
-            flush_rx,
+            prompt_done_rx,
             Arc::downgrade(&self.sessions),
             input.session_id.clone(),
         );
@@ -586,6 +598,7 @@ impl ProviderAdapter for AcpProviderAdapter {
                 handle
                     .lock_state()
                     .rollback_begin_turn(&input.run_id, pending_instructions);
+                handle.notify_turn_state_changed();
                 return Err(ProviderAdapterError::TurnStartFailed(err.to_string()));
             }
         };
@@ -655,6 +668,7 @@ impl ProviderAdapter for AcpProviderAdapter {
                     Err(err) => {
                         let settled = handle.lock_state().rollback_prompt_steer(&input.run_id);
                         if let Some(settled) = settled {
+                            handle.notify_turn_state_changed();
                             handle.dispatch_settled(settled, true).await;
                         }
                         return Err(ProviderAdapterError::SteerFailed(err.to_string()));
@@ -772,11 +786,9 @@ impl ProviderAdapter for AcpProviderAdapter {
                 .map_err(|err| {
                     ProviderAdapterError::Protocol(format!("session/fork failed: {err}"))
                 })?;
-            let native_thread_id = json_str(&resp, "sessionId")
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| {
-                    ProviderAdapterError::Protocol("session/fork response missing sessionId".into())
-                })?;
+            let native_thread_id = extract_non_empty_session_id(&resp).ok_or_else(|| {
+                ProviderAdapterError::Protocol("session/fork response missing sessionId".into())
+            })?;
             return Ok(NativeForkAtTurnResult { native_thread_id });
         }
 

@@ -169,16 +169,30 @@ pub fn find_model_config_option_id(config_options: &[Value]) -> Option<String> {
 }
 
 pub fn find_thinking_config_option(config_options: &[Value]) -> Option<(String, &Value)> {
-    config_options.iter().find_map(|option| {
-        if json_str(option, "category") == Some("thought_level")
-            && json_str(option, "type") == Some("select")
-        {
-            let id = json_str(option, "id")?.to_owned();
-            Some((id, option))
-        } else {
-            None
-        }
-    })
+    config_options
+        .iter()
+        .find_map(|option| {
+            if json_str(option, "category") == Some("thought_level")
+                && json_str(option, "type") == Some("select")
+            {
+                let id = json_str(option, "id")?.to_owned();
+                Some((id, option))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            config_options.iter().find_map(|option| {
+                if matches!(json_str(option, "id"), Some("thought_level" | "thinking"))
+                    && json_str(option, "type") == Some("select")
+                {
+                    let id = json_str(option, "id")?.to_owned();
+                    Some((id, option))
+                } else {
+                    None
+                }
+            })
+        })
 }
 
 pub fn flatten_select_option_values(
@@ -381,9 +395,7 @@ pub fn parse_usage_object(value: &Value) -> Option<TokenUsage> {
     } else {
         0
     });
-    let context_tokens = explicit_context
-        .or(used)
-        .or_else(|| (total_tokens > 0).then_some(total_tokens));
+    let context_tokens = explicit_context.or(used);
 
     Some(TokenUsage {
         input_tokens,
@@ -649,7 +661,7 @@ mod tests {
         assert_eq!(token_counts.cache_read_tokens, 20);
         assert_eq!(token_counts.cache_write_tokens, 5);
         assert_eq!(token_counts.total_tokens, 175);
-        assert_eq!(token_counts.context_tokens, Some(175));
+        assert_eq!(token_counts.context_tokens, None);
 
         let both = parse_usage(&json!({
             "used": 4200,
@@ -660,6 +672,24 @@ mod tests {
         .unwrap();
         assert_eq!(both.total_tokens, 125);
         assert_eq!(both.context_tokens, Some(4200));
+
+        let lody_delta = parse_lody_usage_update(
+            SessionId::new("s"),
+            ThreadId::new("t"),
+            None,
+            &json!({
+                "usage": { "inputTokens": 300, "outputTokens": 70, "totalTokens": 370 },
+                "delta": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            }),
+        )
+        .unwrap();
+        match lody_delta {
+            ProviderEvent::UsageUpdated { usage, delta, .. } => {
+                assert_eq!(usage.context_tokens, None);
+                assert_eq!(delta.unwrap().context_tokens, None);
+            }
+            other => panic!("expected UsageUpdated, got {other:?}"),
+        }
     }
 
     #[test]
