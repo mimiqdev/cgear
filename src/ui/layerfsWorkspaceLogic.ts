@@ -2,6 +2,7 @@ import type {
   LayerfsCapability,
   LayerfsCompactResult,
   LayerfsProjectStatus,
+  OrchestratorMode,
   RunId,
   ThreadShell,
   WorkspaceBackendKind,
@@ -42,6 +43,14 @@ export const WORKSPACE_BACKEND_OPTIONS: readonly {
 }[] = [
   { value: "git-worktree", title: "Git Worktree (default)" },
   { value: "layerfs", title: "LayerFS" },
+];
+
+export const ORCHESTRATOR_MODE_OPTIONS: readonly {
+  readonly value: OrchestratorMode;
+  readonly title: string;
+}[] = [
+  { value: "v1", title: "v1 (classic)" },
+  { value: "v2", title: "v2 (LayerFS)" },
 ];
 
 export function isLayerfsWorkspace(

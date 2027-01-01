@@ -188,6 +188,7 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
                 acceptance: Some(Box::new(DelegatedAcceptancePolicy { acceptor, ..Default::default() })),
                 reviews_task_id: None,
                 preset: None,
+                from_snapshot: None,
             })
             .await
             .expect("delegate");
@@ -359,6 +360,7 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
             })),
             reviews_task_id: None,
             preset: None,
+            from_snapshot: None,
         })
         .await
         .expect("delegate capped");
@@ -585,6 +587,7 @@ async fn mcp_top_level_rework_preserves_original_request_provenance() {
             })),
             reviews_task_id: None,
             preset: None,
+            from_snapshot: None,
         })
         .await
         .expect("delegate task 1");

@@ -243,6 +243,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -273,6 +274,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -303,6 +305,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -334,6 +337,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -483,6 +487,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -538,6 +543,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+                from_snapshot: None,
             },
             RuntimeMode::ApprovalRequired,
             Some("sess_low".to_owned()),
@@ -604,6 +610,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -663,6 +670,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -695,6 +703,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -739,6 +748,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -808,6 +818,7 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -1015,6 +1026,7 @@ async fn delegate(
         preset: None,
         acceptance: None,
         reviews_task_id: None,
+        from_snapshot: None,
     })
     .await
     .expect("delegate")
@@ -1351,6 +1363,7 @@ async fn acceptance_quotes_bind_to_the_users_words_and_labeled_requirements_need
                     preset: None,
                     acceptance: acceptance.map(Box::new),
                     reviews_task_id: None,
+                    from_snapshot: None,
                 })
                 .await
                 .expect("delegate");

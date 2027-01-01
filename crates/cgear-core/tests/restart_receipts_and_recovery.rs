@@ -2120,6 +2120,7 @@ async fn delegate_from_lead_run(
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         },
         session_mode,
         Some(session_id.to_owned()),

@@ -8,16 +8,16 @@ use cgear_contracts::{
     DelegatedAcceptor, DelegatedReviewTarget, DelegatedTaskWorkState, DelegatedWakePolicy,
     EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    NativeForkAtTurnRequest, OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId,
+    NativeForkAtTurnRequest, OrchestrationCommand, OrchestrationEvent, OrchestratorMode, OutboxEffect, PeerLinkId,
     ProjectId, ProjectShell, ProviderEvent, ProviderInstanceId, ProviderRateLimitWindow,
     ProviderRuntimePolicy, RequestId, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
     RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionActivityState, SessionId,
-    SettlementOverride, SubagentEventKind, SystemNoteLevel, ThreadContextPolicy, ThreadDetail,
+    SettlementOverride, SubagentEventKind, SystemNoteLevel, TaskWorkspaceSnapshot, ThreadContextPolicy, ThreadDetail,
     ThreadGoal, ThreadGoalAction, ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord,
     ThreadHandoffStatus, ThreadId, ThreadItemsPage, ThreadLineage, ThreadRelationship,
     ThreadSearchResult, ThreadShell, ThreadStatus, TokenUsage, ToolCallStatus, TopicDetail,
     TopicId, TopicMemoryEntryId, TopicMemoryHistoryRecord, TopicShell, TurnItem, TurnItemId,
-    WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreeBranch,
+    WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorkspaceSnapshotRef, WorktreeBranch,
     narrow_runtime_mode,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -397,6 +397,7 @@ pub struct Orchestrator {
     shell_stream: ShellStream,
     thread_stream: ThreadStream,
     command_lock: Arc<AsyncMutex<()>>,
+    snapshot_prep_locks: Arc<StdMutex<HashMap<ThreadId, std::sync::Weak<AsyncMutex<()>>>>>,
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
@@ -436,6 +437,7 @@ impl Orchestrator {
             shell_stream,
             thread_stream,
             command_lock: Arc::new(AsyncMutex::new(())),
+            snapshot_prep_locks: Arc::new(StdMutex::new(HashMap::new())),
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
             workspace_backend: Arc::new(RwLock::new(None)),
             checkpoint_engine: Arc::new(RwLock::new(None)),
@@ -2572,7 +2574,13 @@ impl Orchestrator {
                     max_mode_pre_lock,
                     caller_session_id.as_deref(),
                 ) {
-                    let skips_prewarm = self
+                    let skips_prewarm = matches!(
+                        &command,
+                        OrchestrationCommand::DelegatedTaskCreate {
+                            from_snapshot: Some(_),
+                            ..
+                        }
+                    ) || self
                         .resolve_layerfs_parent_fork(&command)
                         .ok()
                         .flatten()
@@ -2594,6 +2602,79 @@ impl Orchestrator {
         } else {
             None
         };
+        let mut _snapshot_prep_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        let pre_prepared_snapshot = if let OrchestrationCommand::DelegatedTaskCreate {
+            command_id,
+            parent_thread_id,
+            child_thread_id,
+            isolation,
+            workspace_backend,
+            target_thread_id: None,
+            from_snapshot: Some(_),
+            ..
+        } = &command
+            && *isolation != Some(WorkspaceMode::Shared)
+            && *workspace_backend != Some(WorkspaceBackendKind::GitWorktree)
+            && let Some(backend) = self.workspace_backend()
+        {
+            let prep_lock = self.snapshot_prep_lock_for(child_thread_id);
+            _snapshot_prep_guard = Some(prep_lock.lock_owned().await);
+            if let Some(existing) = self.with_read_connection(|conn| {
+                if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
+                    verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
+                    return Ok(Some(existing));
+                }
+                Ok(None)
+            })? {
+                return Ok(existing);
+            }
+            match self.resolve_workspace_target(
+                &command,
+                pre_lock_fencing_origin,
+                max_mode_pre_lock,
+                caller_session_id.as_deref(),
+            ) {
+                Ok(Some((target_child_id, _root))) => {
+                    match self.resolve_layerfs_parent_fork(&command) {
+                        Ok(Some((parent_binding, at_commit, caller))) => {
+                            let created_fresh = backend.worktree_path_exists_for(
+                                WorkspaceBackendKind::Layerfs,
+                                &target_child_id,
+                            ) == Some(false);
+                            let result = backend
+                                .prepare_child_from_parent_for(
+                                    WorkspaceBackendKind::Layerfs,
+                                    &parent_binding,
+                                    &target_child_id,
+                                    at_commit.as_deref(),
+                                    &caller,
+                                    None,
+                                )
+                                .await
+                                .map(|ws| Some((ws, created_fresh)))
+                                .map_err(|err| {
+                                    (
+                                        parent_thread_id.to_string(),
+                                        format!("{}: failed to prepare worktree: {err}", err.code()),
+                                    )
+                                });
+                            Some(result)
+                        }
+                        Ok(None) => None,
+                        Err(err) => Some(Err((parent_thread_id.to_string(), err.to_string()))),
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pre_prepared_for_cleanup = pre_prepared_snapshot
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|opt| opt.as_ref())
+            .filter(|(ws, created_fresh)| *created_fresh && ws.mode == WorkspaceMode::Worktree)
+            .map(|(ws, _)| ws.clone());
         let _guard = self.command_lock.lock().await;
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
@@ -2675,6 +2756,7 @@ impl Orchestrator {
                 fencing_origin,
                 pr_base,
                 layerfs_prewarm,
+                pre_prepared_snapshot,
                 max_mode,
                 caller_session_id.as_deref(),
             )
@@ -2684,7 +2766,7 @@ impl Orchestrator {
             Ok(None) => (None, false),
             Err((aggregate_id, error)) => {
                 let command_type = command.command_type().to_owned();
-                let outcome = self.sink.commit_command_checked(
+                let res = self.sink.commit_command_checked(
                     &command_id,
                     |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
                     move |_| {
@@ -2695,8 +2777,12 @@ impl Orchestrator {
                             error,
                         })
                     },
-                )?;
-                return Ok(outcome.receipt);
+                );
+                drop(_guard);
+                if let Some(ws) = pre_prepared_for_cleanup {
+                    self.cleanup_unused_prepared_workspace(&ws).await;
+                }
+                return res.map(|outcome| outcome.receipt);
             }
         };
 
@@ -2706,7 +2792,7 @@ impl Orchestrator {
                 .filter(|ws| ws.mode == WorkspaceMode::Worktree)
                 .cloned()
         } else {
-            None
+            pre_prepared_for_cleanup
         };
         let prepared = prepared_workspace.is_some() && fencing_origin.is_none();
         let mut setup_owner = None;
@@ -2830,6 +2916,10 @@ impl Orchestrator {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&req_id);
                 }
+                drop(_guard);
+                if let Some(ws) = prepared_workspace_for_cleanup {
+                    self.cleanup_unused_prepared_workspace(&ws).await;
+                }
                 return Err(err);
             }
         };
@@ -2887,27 +2977,14 @@ impl Orchestrator {
             self.maybe_native_fork_at_turn(&source_tid, &new_tid, up_to_run_id.as_ref())
                 .await;
         }
-        if outcome.receipt.status == CommandReceiptStatus::Rejected
-            && worktree_created_fresh
+        let prepared_unused = outcome.receipt.status == CommandReceiptStatus::Rejected
+            || outcome.already_applied
+            || (outcome.receipt.status == CommandReceiptStatus::Accepted
+                && outcome.stored_events.is_empty());
+        if prepared_unused
             && let Some(ws) = prepared_workspace_for_cleanup
-            && ws.mode == WorkspaceMode::Worktree
-            && let Some(backend) = self.workspace_backend()
         {
-            let still_referenced = self
-                .with_read_connection(|conn| {
-                    let count: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1",
-                        [ws.root_path.as_str()],
-                        |row| row.get(0),
-                    )?;
-                    Ok(count > 0)
-                })
-                .unwrap_or(true);
-            if !still_referenced
-                && let Err(err) = backend.remove_worktree(&ws).await
-            {
-                tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up rejected worktree");
-            }
+            self.cleanup_unused_prepared_workspace(&ws).await;
         }
         if let (Some(owner), Some(setup)) = (setup_owner, self.worktree_setup()) {
             tokio::spawn(async move {
@@ -3007,6 +3084,13 @@ impl Orchestrator {
         command: &OrchestrationCommand,
         explicit: Option<WorkspaceBackendKind>,
     ) -> WorkspaceBackendKind {
+        if let OrchestrationCommand::DelegatedTaskCreate {
+            from_snapshot: Some(_),
+            ..
+        } = command
+        {
+            return explicit.unwrap_or(WorkspaceBackendKind::Layerfs);
+        }
         if let Some(kind) = explicit {
             return kind;
         }
@@ -3029,10 +3113,13 @@ impl Orchestrator {
             }
             | OrchestrationCommand::ThreadFork {
                 workspace_backend, ..
-            }
-            | OrchestrationCommand::DelegatedTaskCreate {
-                workspace_backend, ..
             } => *workspace_backend,
+            OrchestrationCommand::DelegatedTaskCreate {
+                workspace_backend,
+                from_snapshot,
+                ..
+            } => (*workspace_backend)
+                .or_else(|| from_snapshot.is_some().then_some(WorkspaceBackendKind::Layerfs)),
             _ => None,
         }
         .or_else(|| self.thread_fork_inherits_layerfs(command).then_some(WorkspaceBackendKind::Layerfs));
@@ -3129,13 +3216,21 @@ impl Orchestrator {
                 child_thread_id,
                 client_request_id,
                 isolation,
+                workspace_backend,
                 target_project_id,
                 target_thread_id,
+                from_snapshot,
                 ..
             } if effective_workspace_mode_for_backend(*isolation, explicit_backend)
                 == Some(WorkspaceMode::Worktree) =>
             {
                 if target_thread_id.is_some() {
+                    return Ok(None);
+                }
+                if from_snapshot.is_some()
+                    && (*isolation == Some(WorkspaceMode::Shared)
+                        || *workspace_backend == Some(WorkspaceBackendKind::GitWorktree))
+                {
                     return Ok(None);
                 }
                 let Some(root) = self.with_read_connection(|conn| {
@@ -3248,6 +3343,58 @@ impl Orchestrator {
                     child_thread_id,
                     target_project_id,
                     target_thread_id: None,
+                    isolation,
+                    workspace_backend,
+                    from_snapshot: Some(snapshot),
+                    ..
+                } => {
+                    if *isolation == Some(WorkspaceMode::Shared) {
+                        anyhow::bail!(
+                            "fromSnapshot requires isolated LayerFS workspace mode (cannot use isolation: 'shared')"
+                        );
+                    }
+                    if *workspace_backend == Some(WorkspaceBackendKind::GitWorktree) {
+                        anyhow::bail!(
+                            "fromSnapshot requires LayerFS workspace backend (cannot use workspaceBackend: 'git-worktree')"
+                        );
+                    }
+                    let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    let topic =
+                        ProjectionStore::get_topic_by_lead_thread_id(conn, parent_thread_id)?;
+                    let effective_project_id = if let Some(ref topic) = topic {
+                        resolve_topic_delegation_project(topic, target_project_id.as_ref())
+                            .map_err(anyhow::Error::msg)?
+                    } else {
+                        parent
+                            .project_id
+                            .clone()
+                            .or_else(|| target_project_id.clone())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "parent thread has no projectId; bind a project before delegating"
+                                )
+                            })?
+                    };
+                    resolve_from_snapshot_fork(
+                        conn,
+                        &parent,
+                        topic.as_ref(),
+                        child_thread_id,
+                        snapshot,
+                        &effective_project_id,
+                    )
+                    .map(Some)
+                    .map_err(anyhow::Error::msg)
+                }
+                OrchestrationCommand::DelegatedTaskCreate {
+                    parent_thread_id,
+                    child_thread_id,
+                    target_project_id,
+                    target_thread_id: None,
+                    from_snapshot: None,
                     ..
                 } => {
                     let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)? else {
@@ -3364,12 +3511,51 @@ impl Orchestrator {
         })
     }
 
+    fn snapshot_prep_lock_for(&self, child_thread_id: &ThreadId) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .snapshot_prep_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(child_thread_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        map.insert(child_thread_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn cleanup_unused_prepared_workspace(&self, ws: &WorkspaceBinding) {
+        let Some(backend) = self.workspace_backend() else {
+            return;
+        };
+        let handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str());
+        let still_referenced = self
+            .with_read_connection(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM threads
+                     WHERE json_extract(workspace_json, '$.rootPath') = ?1
+                        OR (?2 IS NOT NULL AND json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2)",
+                    rusqlite::params![ws.root_path.as_str(), handle],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .unwrap_or(true);
+        if !still_referenced
+            && let Err(err) = backend.remove_worktree(ws).await
+        {
+            tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up unused prepared worktree");
+        }
+    }
+
     async fn prepare_workspace_if_needed(
         &self,
         command: &OrchestrationCommand,
         fencing_origin: Option<&LinkOrigin>,
         pr_base: Option<(String, std::result::Result<String, cgear_contracts::WorkspaceBackendError>)>,
         layerfs_prewarm: Option<(String, std::result::Result<(), cgear_contracts::WorkspaceBackendError>)>,
+        pre_prepared_snapshot: Option<std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)>>,
         max_mode: RuntimeMode,
         caller_session_id: Option<&str>,
     ) -> std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)> {
@@ -3422,6 +3608,56 @@ impl Orchestrator {
                 _ => {}
             }
         }
+        if let OrchestrationCommand::DelegatedTaskCreate {
+            parent_thread_id,
+            isolation,
+            workspace_backend,
+            target_thread_id,
+            from_snapshot: Some(_),
+            ..
+        } = command
+        {
+            if target_thread_id.is_some() {
+                return Err((
+                    parent_thread_id.to_string(),
+                    "fromSnapshot requires a fresh Worker thread and cannot reuse targetThreadId"
+                        .to_owned(),
+                ));
+            }
+            if *isolation == Some(WorkspaceMode::Shared) {
+                return Err((
+                    parent_thread_id.to_string(),
+                    "fromSnapshot requires isolated LayerFS workspace mode (cannot use isolation: 'shared')"
+                        .to_owned(),
+                ));
+            }
+            if *workspace_backend == Some(WorkspaceBackendKind::GitWorktree) {
+                return Err((
+                    parent_thread_id.to_string(),
+                    "fromSnapshot requires LayerFS workspace backend (cannot use workspaceBackend: 'git-worktree')"
+                        .to_owned(),
+                ));
+            }
+            let orchestrator_mode = self
+                .with_read_connection(|conn| {
+                    Ok(SettingsStore::get_server_settings(conn)?.orchestrator_mode)
+                })
+                .map_err(|err| (parent_thread_id.to_string(), err.to_string()))?;
+            if orchestrator_mode != OrchestratorMode::V2 {
+                return Err((
+                    parent_thread_id.to_string(),
+                    "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)"
+                        .to_owned(),
+                ));
+            }
+            if self.workspace_backend().is_none() {
+                return Err((
+                    parent_thread_id.to_string(),
+                    "workspace_backend_unavailable: fromSnapshot requires LayerFS backend to be available on this host"
+                        .to_owned(),
+                ));
+            }
+        }
         let Some(backend) = self.workspace_backend() else {
             return Ok(None);
         };
@@ -3444,6 +3680,48 @@ impl Orchestrator {
         } else {
             None
         };
+        if let Some(pre_prepared) = pre_prepared_snapshot {
+            let (ws, created_fresh) = match pre_prepared {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let Some((parent_binding, at_commit, _caller)) = &parent_fork else {
+                return Err((
+                    receipt_aggregate_id,
+                    "fromSnapshot source changed before commit; retry delegation".to_owned(),
+                ));
+            };
+            let expected_branch = parent_binding
+                .layerfs
+                .as_ref()
+                .map(|m| m.branch.as_str());
+            let actual_meta = ws.layerfs.as_ref();
+            if actual_meta.and_then(|m| m.parent_branch.as_deref()) != expected_branch
+                || actual_meta.and_then(|m| m.base_layerfs_commit.as_deref())
+                    != at_commit.as_deref()
+            {
+                return Err((
+                    receipt_aggregate_id,
+                    "fromSnapshot source changed while preparing workspace; retry delegation"
+                        .to_owned(),
+                ));
+            }
+            return Ok(Some((ws, created_fresh)));
+        }
+        if matches!(
+            command,
+            OrchestrationCommand::DelegatedTaskCreate {
+                from_snapshot: Some(_),
+                ..
+            }
+        ) {
+            return Err((
+                receipt_aggregate_id,
+                "fromSnapshot workspace must be prepared outside command_lock; retry delegation"
+                    .to_owned(),
+            ));
+        }
         if parent_fork.is_none()
             && requested_backend == WorkspaceBackendKind::Layerfs
             && let Some((prewarm_root, Err(err))) = layerfs_prewarm
@@ -5006,6 +5284,7 @@ impl Orchestrator {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         };
 
         let mut _lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
@@ -5452,11 +5731,16 @@ impl Orchestrator {
             }
             let batch_tasks: Vec<DelegatedTaskRecord> =
                 batch_entries.iter().map(|(_, t)| t.clone()).collect();
+            let batch_snapshots = resolve_batch_snapshots(tx, &batch_tasks)?;
             let text = if batch_tasks.len() == 1 {
-                format_delegated_completion_wake(&batch_tasks[0])
+                format_delegated_completion_wake_with_snapshot(
+                    &batch_tasks[0],
+                    batch_snapshots.first().and_then(Option::as_ref),
+                )
             } else {
-                crate::wake_budget::format_delegated_completion_batch(
+                crate::wake_budget::format_delegated_completion_batch_with_snapshots(
                     &batch_tasks,
+                    &batch_snapshots,
                     crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
                 )
             };
@@ -7519,10 +7803,29 @@ fn cancel_pending_requests_for_thread(
 pub const DELEGATED_RESULT_INLINE_BYTES: usize = 16_000;
 
 pub fn format_delegated_completion_wake(task: &DelegatedTaskRecord) -> String {
-    crate::wake_budget::format_delegated_completion_batch(
+    format_delegated_completion_wake_with_snapshot(task, None)
+}
+
+pub fn format_delegated_completion_wake_with_snapshot(
+    task: &DelegatedTaskRecord,
+    snapshot: Option<&TaskWorkspaceSnapshot>,
+) -> String {
+    let snapshots = [snapshot.cloned()];
+    crate::wake_budget::format_delegated_completion_batch_with_snapshots(
         std::slice::from_ref(task),
+        &snapshots,
         DELEGATED_RESULT_INLINE_BYTES.min(crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES),
     )
+}
+
+fn resolve_batch_snapshots(
+    conn: &Connection,
+    tasks: &[DelegatedTaskRecord],
+) -> Result<Vec<Option<TaskWorkspaceSnapshot>>> {
+    tasks
+        .iter()
+        .map(|task| ProjectionStore::resolve_task_workspace_snapshot(conn, task))
+        .collect()
 }
 
 pub fn delegated_completion_text(task_id: &DelegatedTaskId) -> String {
@@ -8190,6 +8493,203 @@ fn validate_layerfs_workspace_request(
                 .to_owned(),
         ),
     }
+}
+
+fn resolve_thread_topic_id(conn: &Connection, thread: &ThreadShell) -> Result<Option<TopicId>> {
+    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(conn, &thread.id)? {
+        return Ok(Some(topic.id));
+    }
+    if let Some(ref topic_id) = thread.attached_topic_id {
+        return Ok(Some(topic_id.clone()));
+    }
+    if thread.lineage.root_thread_id != thread.id
+        && let Some(topic) =
+            ProjectionStore::get_topic_by_lead_thread_id(conn, &thread.lineage.root_thread_id)?
+    {
+        return Ok(Some(topic.id));
+    }
+    if let Some(ref parent_id) = thread.lineage.parent_thread_id {
+        if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)? {
+            return Ok(Some(topic.id));
+        }
+        if let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_id)?
+            && let Some(ref topic_id) = parent.attached_topic_id
+        {
+            return Ok(Some(topic_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_from_snapshot_fork(
+    conn: &Connection,
+    parent_thread: &ThreadShell,
+    topic_for_lead: Option<&TopicShell>,
+    child_thread_id: &ThreadId,
+    from_snapshot: &WorkspaceSnapshotRef,
+    effective_project_id: &ProjectId,
+) -> std::result::Result<(WorkspaceBinding, Option<String>, String), String> {
+    let settings = SettingsStore::get_server_settings(conn).map_err(|e| e.to_string())?;
+    if settings.orchestrator_mode != OrchestratorMode::V2 {
+        return Err(
+            "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)"
+                .to_owned(),
+        );
+    }
+    let source_thread_id_str = from_snapshot.thread_id.as_str().trim();
+    if source_thread_id_str.is_empty() {
+        return Err("fromSnapshot.threadId must be a non-empty string".to_owned());
+    }
+    let source_thread_id = ThreadId::new(source_thread_id_str);
+    let source = ProjectionStore::get_thread_shell(conn, &source_thread_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("fromSnapshot thread {source_thread_id} not found"))?;
+    let source_project_id = ProjectionStore::resolve_effective_project(conn, &source)
+        .map_err(|e| e.to_string())?
+        .map(|p| p.id)
+        .or_else(|| source.project_id.clone());
+    if source_project_id.as_ref() != Some(effective_project_id) {
+        return Err(format!(
+            "fromSnapshot thread {source_thread_id} belongs to a different project"
+        ));
+    }
+    let parent_topic_id = topic_for_lead
+        .map(|t| t.id.clone())
+        .or(resolve_thread_topic_id(conn, parent_thread).map_err(|e| e.to_string())?);
+    let source_topic_id = resolve_thread_topic_id(conn, &source).map_err(|e| e.to_string())?;
+    let same_scope = match (&parent_topic_id, &source_topic_id) {
+        (Some(p_tid), Some(s_tid)) => p_tid == s_tid,
+        (None, None) => source.lineage.root_thread_id == parent_thread.lineage.root_thread_id,
+        _ => false,
+    };
+    if !same_scope {
+        return Err(format!(
+            "fromSnapshot thread {source_thread_id} is outside the caller's Topic or lineage scope"
+        ));
+    }
+    let source_binding = source
+        .workspace
+        .as_ref()
+        .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+        .ok_or_else(|| {
+            format!("fromSnapshot thread {source_thread_id} is not bound to a LayerFS workspace")
+        })?;
+    let source_meta = source_binding.layerfs.as_ref().ok_or_else(|| {
+        format!("fromSnapshot thread {source_thread_id} is missing LayerFS metadata")
+    })?;
+    if source_meta.workspace_handle.trim().is_empty() || source_meta.branch.trim().is_empty() {
+        return Err(format!(
+            "fromSnapshot thread {source_thread_id} is missing a valid LayerFS workspace handle or branch"
+        ));
+    }
+    let req_cp_id = from_snapshot
+        .checkpoint_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_commit_id = from_snapshot
+        .layerfs_commit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let at_commit = if let Some(cp_id) = req_cp_id {
+        let cp_commit = ProjectionStore::get_thread_checkpoint_layerfs_commit(
+            conn,
+            cp_id,
+            &source_thread_id,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "fromSnapshot checkpointId `{cp_id}` has no LayerFS commit for thread {source_thread_id}"
+            )
+        })?;
+        if let Some(explicit_commit) = req_commit_id
+            && explicit_commit != cp_commit
+        {
+            return Err(format!(
+                "fromSnapshot checkpointId `{cp_id}` commit `{cp_commit}` does not match requested layerfsCommitId `{explicit_commit}`"
+            ));
+        }
+        cp_commit
+    } else if let Some(explicit_commit) = req_commit_id {
+        let in_checkpoints = ProjectionStore::thread_has_checkpoint_layerfs_commit(
+            conn,
+            &source_thread_id,
+            explicit_commit,
+        )
+        .map_err(|e| e.to_string())?;
+        let matches_last = source_meta
+            .last_commit_id
+            .as_deref()
+            .map(str::trim)
+            == Some(explicit_commit);
+        let matches_base = source_meta
+            .base_layerfs_commit
+            .as_deref()
+            .map(str::trim)
+            == Some(explicit_commit);
+        if !in_checkpoints && !matches_last && !matches_base {
+            return Err(format!(
+                "fromSnapshot layerfsCommitId `{explicit_commit}` is not recorded for thread {source_thread_id}"
+            ));
+        }
+        explicit_commit.to_owned()
+    } else {
+        if let Some(latest_run_id) =
+            ProjectionStore::get_latest_completed_run_id(conn, &source_thread_id)
+                .map_err(|e| e.to_string())?
+        {
+            if ProjectionStore::is_run_layerfs_capture_pending(
+                conn,
+                &source_thread_id,
+                &latest_run_id,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                return Err(
+                    "source thread's latest LayerFS snapshot is still being captured; retry shortly or specify an explicit checkpointId/layerfsCommitId"
+                        .to_owned(),
+                );
+            }
+            ProjectionStore::get_captured_run_layerfs_commit(
+                conn,
+                &source_thread_id,
+                &latest_run_id,
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "source thread's latest completed run has no captured LayerFS snapshot; specify an explicit checkpointId or layerfsCommitId to fork an earlier state"
+                    .to_owned()
+            })?
+        } else {
+            source_meta
+                .last_commit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    source_meta
+                        .base_layerfs_commit
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .ok_or_else(|| {
+                    format!("fromSnapshot thread {source_thread_id} has no recorded LayerFS commit")
+                })?
+        }
+    };
+    let child_seg = crate::projection::sanitize_layerfs_caller_segment(child_thread_id.as_str());
+    let caller = if let Some(ref topic_id) = parent_topic_id {
+        let topic_seg = crate::projection::sanitize_layerfs_caller_segment(topic_id.as_str());
+        format!("topic:{topic_seg}:worker:{child_seg}")
+    } else {
+        format!("thread:{child_seg}")
+    };
+    Ok((source_binding.clone(), Some(at_commit), caller))
 }
 
 fn timestamp_at_or_after(candidate: &IsoDateTime, baseline: &IsoDateTime) -> bool {
@@ -8991,14 +9491,17 @@ fn retain_owed_fallback(
         combined_completion_status(acc, task.status)
     });
     if owed.len() == 1 {
+        let snap = ProjectionStore::resolve_task_workspace_snapshot(tx, first)?;
         *title = first.title.clone();
         *sender_thread_id = Some(first.child_thread_id.clone());
-        *text = format_delegated_completion_wake(first);
+        *text = format_delegated_completion_wake_with_snapshot(first, snap.as_ref());
     } else {
+        let snapshots = resolve_batch_snapshots(tx, &owed)?;
         *title = format!("{} delegated tasks", owed.len());
         *sender_thread_id = None;
-        *text = crate::wake_budget::format_delegated_completion_batch(
+        *text = crate::wake_budget::format_delegated_completion_batch_with_snapshots(
             &owed,
+            &snapshots,
             crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
         );
     }
@@ -13535,6 +14038,7 @@ fn build_command(
             preset,
             acceptance,
             reviews_task_id,
+            from_snapshot,
         } => {
             if let Some(ref req_id) = client_request_id
                 && let Some(existing_task) = ProjectionStore::find_delegated_task_by_client_request(
@@ -13584,6 +14088,161 @@ fn build_command(
                                 "clientRequestId `{req_id}` already exists with workspaceBackend `{existing_backend:?}`, conflicting with requested `{requested_backend:?}`"
                             ),
                         });
+                    }
+                }
+                if let Some(ref snap) = from_snapshot {
+                    let existing_meta = existing_child
+                        .as_ref()
+                        .and_then(|t| t.workspace.as_ref())
+                        .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+                        .and_then(|w| w.layerfs.as_ref());
+                    let Some(existing_meta) = existing_meta else {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: parent_thread_id.to_string(),
+                            command_type,
+                            error: format!(
+                                "clientRequestId `{req_id}` already exists without a LayerFS snapshot workspace, conflicting with requested fromSnapshot"
+                            ),
+                        });
+                    };
+                    let parent_shell = ProjectionStore::get_thread_shell(tx, &parent_thread_id)?;
+                    let topic_for_parent =
+                        ProjectionStore::get_topic_by_lead_thread_id(tx, &parent_thread_id)?;
+                    let effective_pid = existing_child
+                        .as_ref()
+                        .and_then(|t| t.project_id.clone())
+                        .or_else(|| target_project_id.clone());
+                    if let (Some(parent_shell), Some(effective_pid)) = (parent_shell, effective_pid) {
+                        let explicit_cp_id = snap
+                            .checkpoint_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let explicit_commit_id = snap
+                            .layerfs_commit_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let has_explicit_ref =
+                            explicit_cp_id.is_some() || explicit_commit_id.is_some();
+                        if has_explicit_ref {
+                            match resolve_from_snapshot_fork(
+                                tx,
+                                &parent_shell,
+                                topic_for_parent.as_ref(),
+                                &existing_task.child_thread_id,
+                                snap,
+                                &effective_pid,
+                            ) {
+                                Ok((src_binding, at_commit, _)) => {
+                                    let src_branch = src_binding
+                                        .layerfs
+                                        .as_ref()
+                                        .map(|m| m.branch.as_str());
+                                    if existing_meta.parent_branch.as_deref() != src_branch
+                                        || existing_meta.base_layerfs_commit != at_commit
+                                    {
+                                        return Ok(CommandDecision::Reject {
+                                            aggregate_kind: AggregateKind::Thread,
+                                            aggregate_id: parent_thread_id.to_string(),
+                                            command_type,
+                                            error: format!(
+                                                "clientRequestId `{req_id}` already exists with a different fromSnapshot source"
+                                            ),
+                                        });
+                                    }
+                                }
+                                Err(error) => {
+                                    return Ok(CommandDecision::Reject {
+                                        aggregate_kind: AggregateKind::Thread,
+                                        aggregate_id: parent_thread_id.to_string(),
+                                        command_type,
+                                        error,
+                                    });
+                                }
+                            }
+                        } else {
+                            // Implicit latest-snapshot retry: validate v2/scope/source branch without
+                            // rejecting just because the source thread advanced to a newer commit.
+                            let settings = SettingsStore::get_server_settings(tx)?;
+                            if settings.orchestrator_mode != OrchestratorMode::V2 {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)"
+                                        .to_owned(),
+                                });
+                            }
+                            let source_thread_id = ThreadId::new(snap.thread_id.as_str().trim());
+                            let Some(source) =
+                                ProjectionStore::get_thread_shell(tx, &source_thread_id)?
+                            else {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!("fromSnapshot thread {source_thread_id} not found"),
+                                });
+                            };
+                            let source_project_id =
+                                ProjectionStore::resolve_effective_project(tx, &source)?
+                                    .map(|p| p.id)
+                                    .or_else(|| source.project_id.clone());
+                            if source_project_id.as_ref() != Some(&effective_pid) {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "fromSnapshot thread {source_thread_id} belongs to a different project"
+                                    ),
+                                });
+                            }
+                            let parent_topic_id = topic_for_parent
+                                .as_ref()
+                                .map(|t| t.id.clone())
+                                .or(resolve_thread_topic_id(tx, &parent_shell)?);
+                            let source_topic_id = resolve_thread_topic_id(tx, &source)?;
+                            let same_scope = match (&parent_topic_id, &source_topic_id) {
+                                (Some(p_tid), Some(s_tid)) => p_tid == s_tid,
+                                (None, None) => {
+                                    source.lineage.root_thread_id
+                                        == parent_shell.lineage.root_thread_id
+                                }
+                                _ => false,
+                            };
+                            if !same_scope {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "fromSnapshot thread {source_thread_id} is outside the caller's Topic or lineage scope"
+                                    ),
+                                });
+                            }
+                            let src_branch = source
+                                .workspace
+                                .as_ref()
+                                .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+                                .and_then(|w| w.layerfs.as_ref())
+                                .map(|m| m.branch.as_str())
+                                .filter(|s| !s.trim().is_empty());
+                            if src_branch.is_none()
+                                || existing_meta.parent_branch.as_deref() != src_branch
+                            {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "clientRequestId `{req_id}` already exists with a different fromSnapshot source"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
                 // Already created for this parent_run_id + client_request_id.
@@ -13766,6 +14425,15 @@ fn build_command(
             // Idle Worker follow-up: reuse an existing idle child thread while creating a brand-new
             // DelegatedTask + child_run so completion wakeups, approvals, and grants stay isolated.
             if let Some(existing_child_id) = target_thread_id {
+                if from_snapshot.is_some() {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: "fromSnapshot requires a fresh Worker thread and cannot reuse targetThreadId"
+                            .to_owned(),
+                    });
+                }
                 let Some(mut existing_child) =
                     ProjectionStore::get_thread_shell(tx, &existing_child_id)?
                 else {
@@ -14072,6 +14740,55 @@ fn build_command(
                     command_type,
                     error: format!("target project {resolved_project_id} not found"),
                 });
+            }
+            if let Some(ref snap) = from_snapshot {
+                if isolation == Some(WorkspaceMode::Shared) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: "fromSnapshot requires isolated LayerFS workspace mode (cannot use isolation: 'shared')"
+                            .to_owned(),
+                    });
+                }
+                if workspace_backend == Some(WorkspaceBackendKind::GitWorktree) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: "fromSnapshot requires LayerFS workspace backend (cannot use workspaceBackend: 'git-worktree')"
+                            .to_owned(),
+                    });
+                }
+                if let Err(error) = resolve_from_snapshot_fork(
+                    tx,
+                    &parent_thread,
+                    topic_for_lead.as_ref(),
+                    &child_thread_id,
+                    snap,
+                    &resolved_project_id,
+                ) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error,
+                    });
+                }
+                match prepared_workspace.as_ref() {
+                    Some(ws)
+                        if ws.backend == WorkspaceBackendKind::Layerfs
+                            && ws.mode == WorkspaceMode::Worktree => {}
+                    _ => {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: parent_thread_id.to_string(),
+                            command_type,
+                            error: "workspace_backend_unavailable: fromSnapshot requires LayerFS backend to be available on this host"
+                                .to_owned(),
+                        });
+                    }
+                }
             }
             if let Err(error) = validate_layerfs_workspace_request(
                 workspace_backend,
@@ -16414,11 +17131,16 @@ fn withdraw_waiting_completion(
             *title = format!("{} delegated tasks", remaining_tasks.len());
             *sender_thread_id = None;
         }
+        let remaining_snapshots = resolve_batch_snapshots(tx, &remaining_tasks)?;
         *text = if remaining_tasks.len() == 1 {
-            format_delegated_completion_wake(&remaining_tasks[0])
+            format_delegated_completion_wake_with_snapshot(
+                &remaining_tasks[0],
+                remaining_snapshots.first().and_then(Option::as_ref),
+            )
         } else {
-            crate::wake_budget::format_delegated_completion_batch(
+            crate::wake_budget::format_delegated_completion_batch_with_snapshots(
                 &remaining_tasks,
+                &remaining_snapshots,
                 crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
             )
         };
@@ -16487,8 +17209,10 @@ fn merge_waiting_completion(
     *title = format!("{} delegated tasks", task_ids.len());
     // No individual child authored the combined prompt.
     *sender_thread_id = None;
-    *text = crate::wake_budget::format_delegated_completion_batch(
+    let all_snapshots = resolve_batch_snapshots(tx, &all_tasks)?;
+    *text = crate::wake_budget::format_delegated_completion_batch_with_snapshots(
         &all_tasks,
+        &all_snapshots,
         crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
     );
     Ok(Some((run_id.clone(), item)))
@@ -17041,6 +17765,20 @@ fn find_ready_sibling_delegated_notifications(
         ) || !ProjectionStore::should_wake_for_result(tx, &task)?
         {
             continue;
+        }
+        if let Some(ref child_run_id) = task.child_run_id {
+            let child_is_layerfs = ProjectionStore::get_thread_shell(tx, &task.child_thread_id)?
+                .and_then(|t| t.workspace)
+                .is_some_and(|w| w.backend == WorkspaceBackendKind::Layerfs);
+            if child_is_layerfs
+                && ProjectionStore::is_run_layerfs_capture_pending(
+                    tx,
+                    &task.child_thread_id,
+                    child_run_id,
+                )?
+            {
+                continue;
+            }
         }
         out.push((entry, task));
     }

@@ -1656,6 +1656,7 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

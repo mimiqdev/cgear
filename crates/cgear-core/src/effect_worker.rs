@@ -4378,6 +4378,46 @@ async fn execute_effect(
             task_id,
             ..
         } => {
+            const MAX_SNAPSHOT_CAPTURE_DEFERRALS: u32 = 20;
+            let pending_snapshot_capture = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                match ProjectionStore::get_delegated_task(conn, task_id)? {
+                    Some(task) => match task.child_run_id.as_ref() {
+                        Some(child_run_id) => {
+                            let child_is_layerfs =
+                                ProjectionStore::get_thread_shell(conn, &task.child_thread_id)?
+                                    .and_then(|t| t.workspace)
+                                    .is_some_and(|w| {
+                                        w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs
+                                    });
+                            child_is_layerfs
+                                && ProjectionStore::is_run_layerfs_capture_pending(
+                                    conn,
+                                    &task.child_thread_id,
+                                    child_run_id,
+                                )?
+                        }
+                        None => false,
+                    },
+                    None => false,
+                }
+            };
+            if pending_snapshot_capture && stored.attempt_count < MAX_SNAPSHOT_CAPTURE_DEFERRALS {
+                let next = (chrono::Utc::now() + chrono::Duration::milliseconds(150))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    tx.execute(
+                        "UPDATE effect_outbox SET status = 'pending', available_at = ?1,
+                         updated_at = ?2, lease_owner = NULL, lease_expires_at = NULL
+                         WHERE effect_id = ?3 AND status = 'running' AND attempt_count = ?4",
+                        params![next, IsoDateTime::now().as_str(), stored.effect_id, stored.attempt_count],
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(EffectOutcome::AlreadySettled);
+            }
             let steerable_session_id = session_manager
                 .get_active(parent_thread_id)
                 .await

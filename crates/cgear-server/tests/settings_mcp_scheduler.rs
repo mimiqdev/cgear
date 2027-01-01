@@ -2272,3 +2272,573 @@ async fn put_settings_omitting_providers_preserves_map_and_explicit_empty_clears
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn put_settings_rejects_snapshot_orchestrator_mode_when_layerfs_unavailable() {
+    let dir = TempDir::new("cgear-orchestrator-v2-gate");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    // Point layerfs_bin at a nonexistent binary so this test is deterministic even on hosts with layerfs installed.
+    {
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings");
+        settings.layerfs_bin = Some("/nonexistent/cgear-missing-layerfs".to_owned());
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
+    }
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Orchestrator Gate Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    registry.set_instance_rebuilder(Arc::new(cgear_server::ConfiguredProviderRebuilder::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, get_body) = http_request(addr, "GET", "/api/settings", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/settings failed: {get_body}");
+    let parsed_get: Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(parsed_get["orchestratorMode"], "v1");
+
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({ "orchestratorMode": "v2" })),
+    )
+    .await;
+    assert_eq!(status, 400, "expected 400 when LayerFS unavailable, got {status}: {put_body}");
+    assert!(
+        put_body.contains("Orchestrator v2 requires LayerFS"),
+        "expected clear LayerFS requirement error, got: {put_body}"
+    );
+    let stored = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert_eq!(stored.orchestrator_mode, cgear_contracts::OrchestratorMode::V1);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_delegate_task_schema_and_task_status_snapshot_receipt() {
+    let dir = TempDir::new("cgear-mcp-orchestrator-v2");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "MCP Snapshot Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let mock_state = Arc::new(Mutex::new(MockState::default()));
+    registry.register(Arc::new(MockAdapter::new(mock_state)), "Mock", true);
+
+    let project_id = ProjectId::new("proj_mcp_v2");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "MCP v2".to_owned(),
+            workspace_root: repo.to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    let lead_id = ThreadId::new("thr_mcp_v2_lead");
+    let lead_run_id = RunId::new("run_mcp_v2_lead");
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("mock"),
+        model: "mock-model".to_owned(),
+        options: Default::default(),
+    };
+    orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            project_id: Some(project_id.clone()),
+            title: "Lead".to_owned(),
+            model_selection: model.clone(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(cgear_contracts::WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            run_id: lead_run_id.clone(),
+            text: "go".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+
+    let scope = cgear_server::mcp::McpRunScope {
+        parent_thread_id: lead_id.clone(),
+        parent_run_id: lead_run_id.clone(),
+        session_epoch: 1,
+        effective_runtime_mode: RuntimeMode::FullAccess,
+        active: true,
+    };
+    let svc = cgear_server::mcp::OrchestratorMcpService::new(
+        orchestrator.clone(),
+        registry.clone(),
+        scope,
+    );
+
+    // In v1: delegate_task omits `fromSnapshot` from schema and rejects it at runtime.
+    let v1_tools = svc.list_tools_for_mode(cgear_server::mcp::McpToolExposureMode::Full);
+    let v1_delegate = v1_tools
+        .iter()
+        .find(|t| t["name"] == "delegate_task")
+        .expect("delegate_task tool");
+    assert!(
+        v1_delegate["inputSchema"]["properties"].get("fromSnapshot").is_none(),
+        "v1 schema must not advertise fromSnapshot"
+    );
+    let err = svc
+        .call_tool(
+            "delegate_task",
+            &json!({
+                "task": "from snap",
+                "fromSnapshot": { "threadId": lead_id.as_str() }
+            }),
+        )
+        .await
+        .expect_err("v1 must reject fromSnapshot");
+    assert!(
+        err.message.contains("Orchestrator v2"),
+        "expected Orchestrator v2 error, got: {}",
+        err.message
+    );
+
+    // Create a delegated Worker with LayerFS binding + checkpoint commit and verify task_status emits workspaceSnapshot.
+    let worker_id = ThreadId::new("thr_mcp_v2_worker");
+    let worker_run_id = RunId::new("run_mcp_v2_worker");
+    let task_id = cgear_contracts::DelegatedTaskId::new("task_mcp_v2_worker");
+    orchestrator
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_id.clone(),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run_id.clone(),
+            child_thread_id: worker_id.clone(),
+            child_run_id: worker_run_id.clone(),
+            title: "LayerFS worker".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: model,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: None,
+        })
+        .await
+        .unwrap();
+    {
+        let db = orchestrator.db().lock().expect("db lock");
+        let worker_ws = cgear_contracts::WorkspaceBinding {
+            mode: cgear_contracts::WorkspaceMode::Worktree,
+            backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+            root_path: "/tmp/lfs-mcp-worker".to_owned(),
+            branch: Some("worker-git".to_owned()),
+            base_commit: Some("git-0".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/proj_mcp_v2".to_owned(),
+                branch: "worker-lfs-branch".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: "host:mcp-worker".to_owned(),
+                workspace_id: None,
+                caller: Some("thread:thr_mcp_v2_worker".to_owned()),
+                base_layerfs_commit: Some("lfs-base".to_owned()),
+                last_commit_id: Some("lfs-fallback".to_owned()),
+            }),
+        };
+        cgear_core::ProjectionStore::update_thread_workspace(db.connection(), &worker_id, &worker_ws)
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO checkpoints (id, thread_id, run_id, git_ref, status, layerfs_commit_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cp_mcp_worker_1",
+                    worker_id.as_str(),
+                    worker_run_id.as_str(),
+                    "refs/cgear/cp/mcp-worker-1",
+                    "captured",
+                    "lfs-mcp-c99",
+                    "2027-01-01T12:00:00.000Z"
+                ],
+            )
+            .unwrap();
+    }
+
+    let status_val = svc
+        .call_tool("task_status", &json!({ "taskId": task_id.as_str() }))
+        .await
+        .expect("task_status");
+    assert_eq!(status_val["workspaceSnapshot"]["layerfsCommitId"], "lfs-mcp-c99");
+    assert_eq!(status_val["workspaceSnapshot"]["workspaceHandle"], "host:mcp-worker");
+    assert_eq!(status_val["workspaceSnapshot"]["branch"], "worker-lfs-branch");
+
+    // In v2: delegate_task schema advertises `fromSnapshot`.
+    {
+        let db = orchestrator.db().lock().expect("db lock");
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+    let v2_tools = svc.list_tools_for_mode(cgear_server::mcp::McpToolExposureMode::Full);
+    let v2_delegate = v2_tools
+        .iter()
+        .find(|t| t["name"] == "delegate_task")
+        .expect("delegate_task tool");
+    assert!(
+        v2_delegate["inputSchema"]["properties"].get("fromSnapshot").is_some(),
+        "v2 schema must advertise fromSnapshot"
+    );
+}
+
+#[derive(Clone, Default)]
+struct TestSnapshotLayerfsBackend {
+    removed_handles: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl cgear_contracts::WorkspaceBackend for TestSnapshotLayerfsBackend {
+    fn kind(&self) -> cgear_contracts::WorkspaceBackendKind {
+        cgear_contracts::WorkspaceBackendKind::Layerfs
+    }
+
+    fn worktree_path_exists_for(
+        &self,
+        backend: cgear_contracts::WorkspaceBackendKind,
+        _thread_id: &ThreadId,
+    ) -> Option<bool> {
+        (backend == cgear_contracts::WorkspaceBackendKind::Layerfs).then_some(false)
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        _thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
+    ) -> Result<cgear_contracts::WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        unreachable!("fromSnapshot retry test must call prepare_child_from_parent_for")
+    }
+
+    async fn prepare_child_from_parent_for(
+        &self,
+        backend: cgear_contracts::WorkspaceBackendKind,
+        parent_binding: &cgear_contracts::WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        _new_branch: Option<&str>,
+    ) -> Result<cgear_contracts::WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        assert_eq!(backend, cgear_contracts::WorkspaceBackendKind::Layerfs);
+        let parent_meta = parent_binding.layerfs.as_ref().expect("parent layerfs meta");
+        Ok(cgear_contracts::WorkspaceBinding {
+            mode: cgear_contracts::WorkspaceMode::Worktree,
+            backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/lfs-mcp-idem/{child_thread_id}"),
+            branch: Some(format!("cgear/{child_thread_id}")),
+            base_commit: parent_binding.base_commit.clone(),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: parent_meta.store.clone(),
+                store_kind: parent_meta.store_kind,
+                project: parent_meta.project.clone(),
+                branch: format!("branch-{child_thread_id}"),
+                parent_branch: Some(parent_meta.branch.clone()),
+                workspace_handle: format!("host:{child_thread_id}"),
+                workspace_id: None,
+                caller: Some(caller.to_owned()),
+                base_layerfs_commit: at_commit.map(ToOwned::to_owned),
+                last_commit_id: at_commit.map(ToOwned::to_owned),
+            }),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        binding: &cgear_contracts::WorkspaceBinding,
+    ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+        if let Some(meta) = &binding.layerfs {
+            self.removed_handles
+                .lock()
+                .unwrap()
+                .push(meta.workspace_handle.clone());
+        }
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        _root_path: &str,
+    ) -> Result<cgear_contracts::WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+        Err(cgear_contracts::WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "inspect_workspace".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn mcp_delegate_task_from_snapshot_client_request_id_retry_returns_existing() {
+    let dir = TempDir::new("cgear-mcp-snap-idem");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "MCP Idempotency Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let backend = TestSnapshotLayerfsBackend::default();
+    orchestrator.set_workspace_backend(Arc::new(backend.clone()));
+    {
+        let db = orchestrator.db().lock().expect("db lock");
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+    let registry = ProviderRegistry::new();
+    let mock_state = Arc::new(Mutex::new(MockState::default()));
+    registry.register(Arc::new(MockAdapter::new(mock_state)), "Mock", true);
+
+    let project_id = ProjectId::new("proj_mcp_idem");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "MCP Idem".to_owned(),
+            workspace_root: repo.to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    let lead_id = ThreadId::new("thr_mcp_idem_lead");
+    let lead_run_id = RunId::new("run_mcp_idem_lead");
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("mock"),
+        model: "mock-model".to_owned(),
+        options: Default::default(),
+    };
+    orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            project_id: Some(project_id),
+            title: "Lead".to_owned(),
+            model_selection: model,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(cgear_contracts::WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            run_id: lead_run_id.clone(),
+            text: "go".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    let lead_ws = cgear_contracts::WorkspaceBinding {
+        mode: cgear_contracts::WorkspaceMode::Worktree,
+        backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+        root_path: "/tmp/lfs-mcp-idem/lead".to_owned(),
+        branch: Some("lead-git".to_owned()),
+        base_commit: Some("git-0".to_owned()),
+        repositories: Vec::new(),
+        layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+            project: "cgear/proj_mcp_idem".to_owned(),
+            branch: "lead-lfs-branch".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:mcp-idem-lead".to_owned(),
+            workspace_id: None,
+            caller: Some("thread:thr_mcp_idem_lead".to_owned()),
+            base_layerfs_commit: Some("lfs-base-0".to_owned()),
+            last_commit_id: Some("lfs-lead-c1".to_owned()),
+        }),
+    };
+    {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::ProjectionStore::update_thread_workspace(db.connection(), &lead_id, &lead_ws)
+            .unwrap();
+    }
+
+    let scope = cgear_server::mcp::McpRunScope {
+        parent_thread_id: lead_id.clone(),
+        parent_run_id: lead_run_id,
+        session_epoch: 1,
+        effective_runtime_mode: RuntimeMode::FullAccess,
+        active: true,
+    };
+    let svc = cgear_server::mcp::OrchestratorMcpService::new(
+        orchestrator,
+        registry,
+        scope,
+    );
+
+    let first = svc
+        .call_tool(
+            "delegate_task",
+            &json!({
+                "task": "first snapshot task",
+                "clientRequestId": "snap-idem-1",
+                "fromSnapshot": {
+                    "threadId": lead_id.as_str(),
+                    "layerfsCommitId": "lfs-lead-c1"
+                }
+            }),
+        )
+        .await
+        .expect("first delegate_task");
+    let retry = svc
+        .call_tool(
+            "delegate_task",
+            &json!({
+                "task": "first snapshot task",
+                "clientRequestId": "snap-idem-1",
+                "fromSnapshot": {
+                    "threadId": lead_id.as_str(),
+                    "layerfsCommitId": "lfs-lead-c1"
+                }
+            }),
+        )
+        .await
+        .expect("retry delegate_task with same clientRequestId and fromSnapshot");
+    assert_eq!(retry["taskId"], first["taskId"]);
+    assert_eq!(retry["childThreadId"], first["childThreadId"]);
+    assert!(
+        backend.removed_handles.lock().unwrap().is_empty(),
+        "sequential retry should skip duplicate workspace preparation via clientRequestId dedup"
+    );
+
+    // Retry with conflicting snapshot commit must still be rejected.
+    let err = svc
+        .call_tool(
+            "delegate_task",
+            &json!({
+                "task": "conflicting snapshot task",
+                "clientRequestId": "snap-idem-1",
+                "fromSnapshot": {
+                    "threadId": lead_id.as_str(),
+                    "layerfsCommitId": "lfs-base-0"
+                }
+            }),
+        )
+        .await
+        .expect_err("conflicting fromSnapshot commit must fail");
+    assert!(
+        err.message.contains("different fromSnapshot source"),
+        "expected snapshot conflict error, got: {}",
+        err.message
+    );
+}

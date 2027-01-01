@@ -2056,6 +2056,18 @@ export interface RuntimeRequest {
   resolvedAt: IsoDateTime | null;
 }
 
+export interface WorkspaceSnapshotRef {
+  threadId: ThreadId;
+  checkpointId?: string | null;
+  layerfsCommitId?: string | null;
+}
+
+export interface TaskWorkspaceSnapshot {
+  layerfsCommitId: string;
+  workspaceHandle: string;
+  branch?: string | null;
+}
+
 export interface DelegatedTaskRecord {
   taskId: DelegatedTaskId;
   parentThreadId: ThreadId;
@@ -2399,6 +2411,7 @@ export type OrchestrationCommand =
       contextPolicy?: ThreadContextPolicy;
       acceptance?: DelegatedAcceptancePolicy;
       reviewsTaskId?: DelegatedTaskId;
+      fromSnapshot?: WorkspaceSnapshotRef | null;
     }
   | {
       type: "delegatedTaskCancel";
@@ -3030,10 +3043,13 @@ export interface ProviderSettingsEntry {
   options?: ProviderSpecificOptions;
 }
 
+export type OrchestratorMode = "v1" | "v2";
+
 export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
   defaultWorkspaceBackend?: WorkspaceBackendKind;
+  orchestratorMode?: OrchestratorMode;
   autoTitleEnabled: boolean;
   keepAwakeWhileAgentsWork: boolean;
   continueThreadsAfterServerUpdate: boolean;

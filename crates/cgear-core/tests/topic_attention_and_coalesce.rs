@@ -186,6 +186,7 @@ async fn spawn_worker(
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .expect("spawn worker");
@@ -1075,6 +1076,7 @@ async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_qu
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .expect("deleg while paused");

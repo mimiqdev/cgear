@@ -246,6 +246,7 @@ async fn topic_archive_cascade_skips_running_workers_and_restores_only_cascaded_
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .unwrap()

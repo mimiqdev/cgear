@@ -178,6 +178,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         default_runtime_mode: RuntimeMode::Auto,
         default_workspace_mode: cgear_contracts::WorkspaceMode::Worktree,
         default_workspace_backend: cgear_contracts::WorkspaceBackendKind::GitWorktree,
+        orchestrator_mode: cgear_contracts::OrchestratorMode::V1,
         auto_title_enabled: false,
         keep_awake_while_agents_work: true,
         continue_threads_after_server_update: false,

@@ -5,6 +5,7 @@ import { Badge, Separator, Spinner } from "nsh-shadcn";
 import type {
   EnvironmentId,
   LayerfsProjectStatus,
+  OrchestratorMode,
   ProjectId,
   ProjectShell,
   ServerSettings,
@@ -14,6 +15,7 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import {
+  ORCHESTRATOR_MODE_OPTIONS,
   WORKSPACE_BACKEND_OPTIONS,
   formatLayerfsCapabilityStatus,
   formatLayerfsCompactSummary,
@@ -53,9 +55,11 @@ export interface LayerfsSettingsSectionProps {
   settingsLoading: boolean;
   showScopeBadge?: boolean;
   mixedBackend?: boolean;
+  mixedOrchestratorMode?: boolean;
   highlighted?: boolean;
   onTargetRef?: (id: SettingsTargetId, el: ViewRef | null) => void;
   onChangeDefaultBackend: (backend: WorkspaceBackendKind) => void;
+  onChangeOrchestratorMode?: (mode: OrchestratorMode) => void;
   onSaveLayerfsPaths: (patch: {
     layerfsBin: string | null;
     layerfsRoot: string | null;
@@ -246,6 +250,9 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
   const layerfsAvailable = computed(() => capabilityStatus().available);
   const selectedBackend = computed<WorkspaceBackendKind>(
     () => props.settingsBase.defaultWorkspaceBackend ?? "git-worktree",
+  );
+  const selectedOrchestratorMode = computed<OrchestratorMode>(
+    () => props.settingsBase.orchestratorMode ?? "v1",
   );
   const canRefreshProjects = computed(
     () =>
@@ -524,6 +531,43 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
             </View>
           }
         />
+
+        <If when={props.onChangeOrchestratorMode !== undefined}>
+          <SettingsRow
+            scope="environment"
+            showScopeBadge={props.showScopeBadge}
+            mixed={props.mixedOrchestratorMode}
+            testID="settings-orchestrator-mode-row"
+            title="Orchestrator mode"
+            description={
+              layerfsAvailable()
+                ? "Opt in to Orchestrator v2 to unlock LayerFS snapshot handoff (fromSnapshot) and snapshot receipts."
+                : "Requires LayerFS to be available on this host."
+            }
+            control={
+              <View class="flex-row items-center gap-1.5" testID="settings-orchestrator-mode-options">
+                <Each of={ORCHESTRATOR_MODE_OPTIONS} key={(opt) => opt.value}>
+                  {(opt) => {
+                    const isSelected = () => selectedOrchestratorMode() === opt().value;
+                    const isDisabled = () =>
+                      opt().value === "v2" &&
+                      (!layerfsAvailable() || props.isAllMachinesScope === true);
+                    return (
+                      <UiButton
+                        size="sm"
+                        variant={isSelected() ? "primary" : "secondary"}
+                        label={opt().title}
+                        disabled={isDisabled() || props.settingsLoading}
+                        onPress={() => props.onChangeOrchestratorMode?.(opt().value)}
+                        testID={`settings-orchestrator-mode-${opt().value}`}
+                      />
+                    );
+                  }}
+                </Each>
+              </View>
+            }
+          />
+        </If>
 
         <SettingsRow
           scope="environment"

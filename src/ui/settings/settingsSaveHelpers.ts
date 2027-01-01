@@ -6,6 +6,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
   defaultWorkspaceBackend: "git-worktree",
+  orchestratorMode: "v1",
   autoTitleEnabled: true,
   keepAwakeWhileAgentsWork: true,
   continueThreadsAfterServerUpdate: true,

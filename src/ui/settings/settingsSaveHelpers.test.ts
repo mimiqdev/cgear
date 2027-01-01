@@ -490,4 +490,46 @@ describe("settingsSaveHelpers", () => {
     expect(saveCalls).toBe(0);
     expect(epochs.epochOf(ENV_B)).toBe(0);
   });
+
+  test("saving orchestratorMode preserves unrelated settings and omits providers", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultWorkspaceBackend: "layerfs",
+        autoTitleEnabled: false,
+        customInstructions: "Keep this instruction.",
+        providers: {
+          pi: { driver: "pi", enabled: true, command: "/opt/pi" },
+        },
+      },
+    };
+    const calls: ServerSettings[] = [];
+
+    const saved = await enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry: {
+        saveServerSettings: async (_envId: EnvironmentId, settings: ServerSettings) => {
+          calls.push(settings);
+          return settings;
+        },
+      },
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: { orchestratorMode: "v2" },
+      onSaved: (next) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: next };
+      },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.orchestratorMode).toBe("v2");
+    expect(calls[0]?.defaultWorkspaceBackend).toBe("layerfs");
+    expect(calls[0]?.autoTitleEnabled).toBe(false);
+    expect(calls[0]?.customInstructions).toBe("Keep this instruction.");
+    expect("providers" in (calls[0] ?? {})).toBe(false);
+    expect(saved?.orchestratorMode).toBe("v2");
+  });
 });
