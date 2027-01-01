@@ -911,6 +911,7 @@ export class HttpE2eClientSession {
   ): Promise<{
     envelope: E2eSessionRequestEnvelope;
     decryptResponse(respEnvelope: unknown): Promise<E2eHttpResponse>;
+    release(): void;
   } | null> {
     if (!this.isUsable() || this.reqKey === null || this.respKey === null) {
       return null;
@@ -951,6 +952,7 @@ export class HttpE2eClientSession {
         seq,
         ciphertext: base64UrlEncode(ciphertext),
       },
+      release: releaseInFlight,
       decryptResponse: async (respEnvelope: unknown): Promise<E2eHttpResponse> => {
         try {
           if (typeof respEnvelope !== "object" || respEnvelope === null || Array.isArray(respEnvelope)) {

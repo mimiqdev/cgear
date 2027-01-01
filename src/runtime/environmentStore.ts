@@ -353,6 +353,8 @@ export class EnvironmentStore {
   private readonly terminalBufferSignals = new Map<TerminalId, Signal<TerminalBuffer | null>>();
   /** Buffered contiguous non-replace terminal frames coalesced per animation frame (~16ms). */
   private readonly pendingTerminalFrames = new Map<TerminalId, TerminalBuffer>();
+  /** Tracks unpublished delta bytes and entry count per terminal so coalescing never evicts unread bytes. */
+  private readonly pendingTerminalStats = new Map<TerminalId, { bytes: number; count: number }>();
   private terminalFlushHandle:
     | { kind: "raf"; id: number }
     | { kind: "timeout"; id: ReturnType<typeof setTimeout> }
@@ -510,6 +512,7 @@ export class EnvironmentStore {
   ): void {
     if (detail === null) {
       this.threadDetails.delete(threadId);
+      this.clearStreamingItemSignalsForThread(threadId);
     } else {
       this.threadDetails.set(threadId, detail);
     }
@@ -1858,7 +1861,7 @@ export class EnvironmentStore {
   }
 
   terminalReplayOptions(id: TerminalId): TerminalReplayOptions {
-    const buffer = this.getTerminalBuffer(id);
+    const buffer = this.pendingTerminalFrames.get(id) ?? this.getTerminalBuffer(id);
     return {
       maxHistoryBytes: TERMINAL_HISTORY_BYTES,
       ...(buffer?.sessionGeneration ? {
@@ -1992,21 +1995,43 @@ export class EnvironmentStore {
     frame: Extract<WsServerFrame, { type: "terminalOutput" }>,
     ownerThreadId?: ThreadId,
   ): boolean {
+    const terminalId = frame.terminalId;
+    const incomingBytes = terminalEncoder.encode(frame.data).length;
+    if (!frame.replace && this.pendingTerminalFrames.has(terminalId)) {
+      const pending = this.pendingTerminalFrames.get(terminalId)!;
+      const stats = this.pendingTerminalStats.get(terminalId) ?? { bytes: 0, count: 0 };
+      const wouldExceedRing =
+        incomingBytes > 0 &&
+        (stats.bytes + incomingBytes > TERMINAL_HISTORY_BYTES ||
+          stats.count + 1 > MAX_TERMINAL_DELTAS);
+      const isValidContinuation =
+        pending.sessionGeneration === frame.sessionGeneration &&
+        (frame.sequence <= pending.sequence || frame.sequence - pending.sequence === incomingBytes);
+      if (wouldExceedRing && isValidContinuation && frame.sequence > pending.sequence) {
+        this.flushPendingTerminalOutputs(terminalId);
+      }
+    }
     const existing =
-      this.pendingTerminalFrames.get(frame.terminalId) ??
-      untracked(this.terminalBuffers)[frame.terminalId];
+      this.pendingTerminalFrames.get(terminalId) ??
+      untracked(this.terminalBuffers)[terminalId];
     const next = this.computeNextTerminalBuffer(existing, frame, ownerThreadId);
     if (next === null) return false;
     if (next === "ignore") return true;
-    if (frame.replace) {
-      this.pendingTerminalFrames.delete(frame.terminalId);
+    if (frame.replace || incomingBytes > TERMINAL_HISTORY_BYTES) {
+      this.pendingTerminalFrames.delete(terminalId);
+      this.pendingTerminalStats.delete(terminalId);
       if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
       batch(() => {
-        this.publishTerminalBuffer(frame.terminalId, next);
+        this.publishTerminalBuffer(terminalId, next);
       });
       return true;
     }
-    this.pendingTerminalFrames.set(frame.terminalId, next);
+    const prevStats = this.pendingTerminalStats.get(terminalId) ?? { bytes: 0, count: 0 };
+    this.pendingTerminalFrames.set(terminalId, next);
+    this.pendingTerminalStats.set(terminalId, {
+      bytes: prevStats.bytes + incomingBytes,
+      count: prevStats.count + (incomingBytes > 0 ? 1 : 0),
+    });
     this.scheduleTerminalFlush();
     return true;
   }
@@ -2017,6 +2042,7 @@ export class EnvironmentStore {
       const pending = this.pendingTerminalFrames.get(targetTerminalId);
       if (pending === undefined) return;
       this.pendingTerminalFrames.delete(targetTerminalId);
+      this.pendingTerminalStats.delete(targetTerminalId);
       if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
       batch(() => {
         this.publishTerminalBuffer(targetTerminalId, pending);
@@ -2027,6 +2053,7 @@ export class EnvironmentStore {
     if (this.pendingTerminalFrames.size === 0) return;
     const entries = [...this.pendingTerminalFrames.entries()];
     this.pendingTerminalFrames.clear();
+    this.pendingTerminalStats.clear();
     batch(() => {
       const nextMap: Record<TerminalId, TerminalBuffer> = { ...untracked(this.terminalBuffers) };
       for (const [terminalId, buffer] of entries) {
@@ -2095,6 +2122,7 @@ export class EnvironmentStore {
     if (terminalId === undefined) {
       this.cancelTerminalFlush();
       this.pendingTerminalFrames.clear();
+      this.pendingTerminalStats.clear();
       batch(() => {
         if (Object.keys(untracked(this.terminalBuffers)).length > 0) {
           this.terminalBuffers.set({});
@@ -2106,6 +2134,7 @@ export class EnvironmentStore {
       return;
     }
     this.pendingTerminalFrames.delete(terminalId);
+    this.pendingTerminalStats.delete(terminalId);
     if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
     const current = untracked(this.terminalBuffers);
     if (!(terminalId in current) && !this.terminalBufferSignals.has(terminalId)) return;
@@ -2356,6 +2385,7 @@ export class EnvironmentStore {
     this.pendingTextDeltas.clear();
     this.cancelTerminalFlush();
     this.pendingTerminalFrames.clear();
+    this.pendingTerminalStats.clear();
     this.gitActions.clear();
     this.vcsBranchStreams.reset();
     this.vcsStatusStreams.reset();

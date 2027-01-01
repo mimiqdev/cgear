@@ -1208,13 +1208,12 @@ export function Timeline(props: TimelineProps) {
       runId !== null ? layerfsCommitByRun().get(runId) : undefined,
     );
 
-  // The queue owns unsent follow-up inputs. The active run starts in `queued`
-  // while its provider turn is starting, so keep the active run's user message
-  // visible immediately (matching ChatComposer's queued-run filter).
-  const items = computed(() => {
-    const runs = runsById();
-    const activeRunId = detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null;
-    return loadedItems().filter(item => {
+  const filterVisibleItems = (
+    list: readonly TurnItem[],
+    runs: ReadonlyMap<RunId, RunRecord>,
+    activeRunId: RunId | null,
+  ): TurnItem[] =>
+    list.filter((item) => {
       if (item.type !== "user_message" || item.runId === null) return true;
       const run = runs.get(item.runId);
       const unsent =
@@ -1222,6 +1221,14 @@ export function Timeline(props: TimelineProps) {
         (run?.status === "cancelled" && run.startedAt === null);
       return !unsent || isVisibleWhileRunQueued(item);
     });
+
+  // The queue owns unsent follow-up inputs. The active run starts in `queued`
+  // while its provider turn is starting, so keep the active run's user message
+  // visible immediately (matching ChatComposer's queued-run filter).
+  const items = computed(() => {
+    const runs = runsById();
+    const activeRunId = detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null;
+    return filterVisibleItems(loadedItems(), runs, activeRunId);
   });
 
   const lastAssistantIdByRun = computed(() => {
@@ -1273,7 +1280,11 @@ export function Timeline(props: TimelineProps) {
     const liveItems =
       props.remoteDetail !== undefined || id === null
         ? items()
-        : (store()?.getThreadDetail(id)?.items ?? items());
+        : filterVisibleItems(
+            store()?.getThreadDetail(id)?.items ?? items(),
+            runsById(),
+            detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null,
+          );
     return indexTurnItems(liveItems, {
       getItemText: (item) =>
         isImportContinuation(item) ? importLabel() : extractTurnItemSearchText(item),
@@ -4579,7 +4590,7 @@ function AssistantMessageRow(props: {
     }),
   );
   let lastPlanCommitAt = Date.now();
-  let lastPlanTextLength = untracked(revealedText).length;
+  let lastPlanText = untracked(revealedText);
   let lastPlanItemId: TurnItemId | null = untracked(() => props.item().id);
   let lastPlanMode = untracked(isPlanTurn);
   let lastPlanStreaming = untracked(streaming);
@@ -4599,7 +4610,7 @@ function AssistantMessageRow(props: {
     lastPlanItemId = itemId;
     lastPlanMode = isPlanMode;
     lastPlanStreaming = isStreaming;
-    lastPlanTextLength = text.length;
+    lastPlanText = text;
     lastPlanCommitAt = Date.now();
     planSegments.set(
       splitAssistantMessagePlanSegments(text, {
@@ -4617,7 +4628,7 @@ function AssistantMessageRow(props: {
       itemId === lastPlanItemId &&
       nextIsPlanMode === lastPlanMode &&
       nextStreaming === lastPlanStreaming &&
-      nextText.length === lastPlanTextLength
+      nextText === lastPlanText
     ) {
       return;
     }
@@ -4625,7 +4636,8 @@ function AssistantMessageRow(props: {
       !nextStreaming ||
       itemId !== lastPlanItemId ||
       nextIsPlanMode !== lastPlanMode ||
-      nextText.length < lastPlanTextLength
+      nextText.length < lastPlanText.length ||
+      !nextText.startsWith(lastPlanText)
     ) {
       clearPlanFlushTimer();
       commitPlanSegments(itemId, nextText, nextIsPlanMode, nextStreaming);

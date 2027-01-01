@@ -1078,4 +1078,23 @@ test("prepared AES-256-GCM key matches one-shot output, rejects tampering, and z
   expect(decrypted.body).toBe("ok");
   expect(reqKey.every((b) => b === 0)).toBe(true);
   expect(respKey.every((b) => b === 0)).toBe(true);
+
+  // Calling release() when an encrypted HTTP request fails before decryptResponse() also zeroes keys.
+  const failReqKey = new Uint8Array(32).fill(0x33);
+  const failRespKey = new Uint8Array(32).fill(0x55);
+  const failSession = new HttpE2eClientSession("sess-fail", failReqKey, failRespKey);
+  const failTx = await failSession.encryptRequest({
+    method: "GET",
+    path: "/api/fail",
+    headers: {},
+    body: "",
+    bodyEncoding: "utf8",
+  });
+  expect(failTx).not.toBeNull();
+  failSession.dispose();
+  expect(failReqKey.every((b) => b === 0)).toBe(false);
+  failTx!.release();
+  failTx!.release(); // idempotent
+  expect(failReqKey.every((b) => b === 0)).toBe(true);
+  expect(failRespKey.every((b) => b === 0)).toBe(true);
 });

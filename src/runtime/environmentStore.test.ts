@@ -1,5 +1,10 @@
 import { expect, test } from "nsh/test";
-import { computed, Storage } from "nsh";
+import { computed, effect, Storage } from "nsh";
+import {
+  EMPTY_TERMINAL_WRITE_CURSOR,
+  planTerminalWrite,
+  type TerminalWriteCursor,
+} from "../ui/terminalBufferSync";
 
 import type {
   EnvironmentDescriptor,
@@ -1477,21 +1482,48 @@ test("streaming textDelta isolates per-item signals and skips thread structure w
   expect(structureView()).toBe(201);
   expect(structureRuns).toBe(2);
   expect(store.getThreadDetailForStructure("tA")?.items[200]?.type).toBe("assistant_message");
+
+  // Clearing a thread detail removes cached streaming item signals too.
+  store.enqueueThreadMessage("tA", {
+    type: "textDelta",
+    seq: 3,
+    threadId: "tA",
+    runId: "r2",
+    itemId: "live-2",
+    delta: "cleanup-me",
+    isReasoning: false,
+  });
+  store.flushPendingTextDeltas();
+  expect(store.getStreamingItemText("tA", "live-2", "")).toBe("cleanup-me");
+  store.setThreadDetail("tA", null);
+  expect(store.getStreamingItemText("tA", "live-2", "cleared")).toBe("cleared");
 });
 
 test("terminal buffers and peer thread details isolate per-key signals and coalesce PTY bursts", () => {
   const store = new EnvironmentStore("env-1");
   let term1Runs = 0;
   let term2Runs = 0;
-  const term1View = computed(() => {
+  let term1Resets = 0;
+  let term1Rendered = "";
+  let term1Cursor: TerminalWriteCursor = EMPTY_TERMINAL_WRITE_CURSOR;
+  effect(() => {
+    const buffer = store.getTerminalBuffer("term-1");
     term1Runs += 1;
-    return store.getTerminalBuffer("term-1")?.sequence ?? 0;
+    if (buffer === null) return;
+    const plan = planTerminalWrite(term1Cursor, buffer);
+    if (plan.reset) {
+      term1Resets += 1;
+      term1Rendered = plan.data;
+    } else if (plan.data.length > 0) {
+      term1Rendered += plan.data;
+    }
+    term1Cursor = plan.nextCursor;
   });
   const term2View = computed(() => {
     term2Runs += 1;
     return store.getTerminalBuffer("term-2")?.sequence ?? 0;
   });
-  expect(term1View()).toBe(0);
+  expect(term1Runs).toBe(1);
   expect(term2View()).toBe(0);
 
   expect(
@@ -1504,15 +1536,20 @@ test("terminal buffers and peer thread details isolate per-key signals and coale
       replace: true,
     }),
   ).toBe(true);
-  expect(term1View()).toBe(4);
+  expect(term1Resets).toBe(1);
+  expect(term1Rendered).toBe("seed");
   expect(term2View()).toBe(0);
   expect(term1Runs).toBe(2);
   expect(term2Runs).toBe(1);
 
-  // Rapid contiguous PTY chunks past 256 KiB coalesce until flushed without waking term-2.
-  const chunk = "a".repeat(512);
+  // Rapid contiguous PTY chunks spanning 512 KiB auto-flush before evicting
+  // unpublished deltas, preserving 0 incremental resets and 100% of output.
   let seq = 4;
+  let expected = "seed";
   for (let i = 0; i < 1000; i += 1) {
+    const tag = String(i % 10);
+    const chunk = tag.repeat(512);
+    expected += chunk;
     seq += chunk.length;
     expect(
       store.enqueueTerminalOutput({
@@ -1525,7 +1562,9 @@ test("terminal buffers and peer thread details isolate per-key signals and coale
       }),
     ).toBe(true);
   }
-  expect(term1Runs).toBe(2);
+  // Auto-flush fired once when the first 256 KiB delta ring filled (not per chunk).
+  expect(term1Runs).toBe(3);
+  expect(store.terminalReplayOptions("term-1").afterSequence).toBe(seq);
 
   // Gap detection runs synchronously against the pending buffer before flush.
   expect(
@@ -1540,8 +1579,11 @@ test("terminal buffers and peer thread details isolate per-key signals and coale
   ).toBe(false);
 
   store.flushPendingTerminalOutputs();
-  expect(term1View()).toBe(seq);
-  expect(term1Runs).toBe(3);
+  expect(term1Cursor.sequence).toBe(seq);
+  expect(term1Runs).toBe(4);
+  expect(term1Resets).toBe(1); // Only the initial replace: true snapshot reset.
+  expect(term1Rendered.length).toBe(expected.length);
+  expect(term1Rendered).toBe(expected);
   expect(term2Runs).toBe(1);
 
   // Peer thread detail signals are isolated per (linkId, remoteThreadId).
