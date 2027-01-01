@@ -118,6 +118,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
       const gen = ++sectionGen;
       queueMicrotask(() => {
         if (gen !== sectionGen) return;
+        expandedIds.set({});
         actionError.set(null);
         actionSuccess.set(null);
         togglingIds.set({});
@@ -207,7 +208,9 @@ export function ProvidersSection(props: ProvidersSectionProps) {
     actionError.set(null);
     actionSuccess.set(null);
     const saved = await props.onSaveProviders((current) =>
-      buildProvidersMapForUpsert(current, row.instanceId, entry),
+      buildProvidersMapForUpsert(current, row.instanceId, entry, {
+        preserveEnabled: true,
+      }),
     );
     if (isStale(envId, gen)) return false;
     if (saved !== null) {
@@ -461,6 +464,8 @@ export function ProvidersSection(props: ProvidersSectionProps) {
                         <Separator class="bg-border/50" />
                       </If>
                       <ProviderCard
+                        environmentId={props.activeEnvironmentId}
+                        settingsLoaded={props.settingsLoaded !== false}
                         row={row()}
                         expanded={expandedIds()[row().instanceId] === true}
                         controlsDisabled={controlsDisabled()}

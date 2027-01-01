@@ -479,14 +479,42 @@ export function buildProviderSettingsEntry(
   return entry;
 }
 
+export interface ProviderCardDraftSyncState {
+  readonly environmentId: EnvironmentId | null;
+  readonly settingsLoaded: boolean;
+  readonly expanded: boolean;
+}
+
+/**
+ * Determines when an inline provider card draft must reset to avoid leaking
+ * secrets/edits across environments or letting an unloaded blank draft clobber
+ * the first loaded settings baseline.
+ */
+export function shouldResetProviderCardDraft(
+  prev: ProviderCardDraftSyncState | null,
+  next: ProviderCardDraftSyncState,
+): boolean {
+  if (prev === null) return true;
+  if (prev.environmentId !== next.environmentId) return true;
+  if (!prev.settingsLoaded && next.settingsLoaded) return true;
+  if (!prev.expanded && next.expanded) return true;
+  return false;
+}
+
 export function buildProvidersMapForUpsert(
   current: ProvidersConfigMap,
   instanceId: string,
   entry: ProviderSettingsEntry,
+  options?: { readonly preserveEnabled?: boolean },
 ): Record<string, ProviderSettingsEntry> {
+  const existing = current[instanceId];
+  const resolvedEntry: ProviderSettingsEntry =
+    options?.preserveEnabled && existing
+      ? { ...entry, enabled: existing.enabled }
+      : entry;
   return {
     ...current,
-    [instanceId]: entry,
+    [instanceId]: resolvedEntry,
   };
 }
 

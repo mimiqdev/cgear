@@ -189,11 +189,13 @@ export function SettingsSwitch(props: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   accessibilityLabel: string;
+  disabled?: boolean;
   testID?: string;
 }) {
   return (
     <Switch
       checked={props.checked}
+      disabled={props.disabled}
       onCheckedChange={({ checked }) => props.onChange(checked)}
       accessibilityLabel={props.accessibilityLabel}
       testID={props.testID}

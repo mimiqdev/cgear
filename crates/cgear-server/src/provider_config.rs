@@ -977,12 +977,18 @@ fn build_builtin_adapter_unprobed(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecSource {
+    Cli,
+    Persisted,
+}
+
 /// [`ProviderInstanceRebuilder`] backed by per-instance startup [`ProviderLaunchSpec`]s
 /// and a dedicated [`AcpRegistry`] providing a single revision lock across built-in and
 /// custom ACP providers.
 #[derive(Clone, Default)]
 pub struct ConfiguredProviderRebuilder {
-    specs: Arc<RwLock<HashMap<ProviderInstanceId, ProviderLaunchSpec>>>,
+    specs: Arc<RwLock<HashMap<ProviderInstanceId, (ProviderLaunchSpec, SpecSource)>>>,
     acp: AcpRegistry,
 }
 
@@ -1013,7 +1019,22 @@ impl ConfiguredProviderRebuilder {
             return;
         }
         let mut map = self.specs.write().expect("provider specs lock poisoned");
-        map.insert(spec.instance_id().clone(), spec);
+        map.insert(spec.instance_id().clone(), (spec, SpecSource::Cli));
+    }
+
+    /// Registers a persisted-only built-in spec (e.g. `claude` loaded from
+    /// `ServerSettings.providers` when `--claude-bin` was not supplied on the CLI).
+    pub fn register_persisted(&self, spec: ProviderLaunchSpec) {
+        if let ProviderLaunchSpec::Acp(acp_spec) = spec {
+            self.acp.register_persisted(acp_spec);
+            return;
+        }
+        let mut map = self.specs.write().expect("provider specs lock poisoned");
+        let id = spec.instance_id().clone();
+        if matches!(map.get(&id), Some((_, SpecSource::Cli))) {
+            return;
+        }
+        map.insert(id, (spec, SpecSource::Persisted));
     }
 
     /// Registers a startup CLI ACP spec whose `instance_id` takes precedence over persisted settings.
@@ -1036,7 +1057,7 @@ impl ConfiguredProviderRebuilder {
             return Some(ProviderLaunchSpec::Acp(acp_spec));
         }
         let map = self.specs.read().expect("provider specs lock poisoned");
-        map.get(instance_id).cloned()
+        map.get(instance_id).map(|(spec, _)| spec.clone())
     }
 
     pub fn remove(&self, instance_id: &ProviderInstanceId) -> Option<ProviderLaunchSpec> {
@@ -1044,7 +1065,7 @@ impl ConfiguredProviderRebuilder {
             return Some(ProviderLaunchSpec::Acp(acp_spec));
         }
         let mut map = self.specs.write().expect("provider specs lock poisoned");
-        map.remove(instance_id)
+        map.remove(instance_id).map(|(spec, _)| spec)
     }
 
     /// Reconciles persisted `ServerSettings.providers` (both built-ins and custom ACP entries).
@@ -1060,6 +1081,11 @@ impl ConfiguredProviderRebuilder {
 
     /// Reconciles persisted `ServerSettings.providers` under a single serialized revision lock.
     /// Returns `Ok(false)` when `snapshot_revision` is older than the latest applied revision.
+    ///
+    /// Built-in providers reconcile only their `enabled` state and `display_name` immediately;
+    /// their executable/args/env/options changes take effect only on explicit refresh
+    /// (`rebuild_instance`) so an unvalidated save never clobbers a working live adapter.
+    /// Persisted-only `claude` entries (no `--claude-bin`) are unregistered when deleted.
     pub fn rebuild_providers_for_revision(
         &self,
         registry: &ProviderRegistry,
@@ -1072,22 +1098,38 @@ impl ConfiguredProviderRebuilder {
             snapshot_revision,
             |applied_builtins| {
                 let mut specs = self.specs.write().expect("provider specs lock poisoned");
+                let mut changed_ids = Vec::new();
                 let claude_id = ProviderInstanceId::new(CLAUDE_INSTANCE_ID);
-                if let Some(claude_entry) = settings.providers.get(CLAUDE_INSTANCE_ID)
-                    && claude_entry.driver == ProviderDriverKind::ClaudeAgent
-                    && !specs.contains_key(&claude_id)
-                {
-                    specs.insert(
-                        claude_id.clone(),
-                        ProviderLaunchSpec::Claude(ClaudeLaunchSpec::from_startup(
-                            claude_id,
-                            None,
-                        )),
-                    );
+
+                match settings.providers.get(CLAUDE_INSTANCE_ID) {
+                    Some(claude_entry)
+                        if claude_entry.driver == ProviderDriverKind::ClaudeAgent =>
+                    {
+                        if !specs.contains_key(&claude_id) {
+                            specs.insert(
+                                claude_id.clone(),
+                                (
+                                    ProviderLaunchSpec::Claude(ClaudeLaunchSpec::from_startup(
+                                        claude_id.clone(),
+                                        None,
+                                    )),
+                                    SpecSource::Persisted,
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        if matches!(specs.get(&claude_id), Some((_, SpecSource::Persisted))) {
+                            specs.remove(&claude_id);
+                            applied_builtins.remove(&claude_id);
+                            registry.unregister(&claude_id);
+                            changed_ids.push(claude_id.clone());
+                        }
+                    }
+                    _ => {}
                 }
 
-                let mut changed_ids = Vec::new();
-                for (id, spec) in specs.iter() {
+                for (id, (spec, _source)) in specs.iter() {
                     let entry = settings.providers.get(id.as_str());
                     let desired_enabled = entry.map(|e| e.enabled).unwrap_or(true);
                     let desired_display = entry
@@ -1097,32 +1139,21 @@ impl ConfiguredProviderRebuilder {
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| builtin_default_display_name(id.as_str()).to_owned());
 
-                    let prev_entry = applied_builtins.get(id).cloned().flatten();
-                    let entry_changed = prev_entry.as_ref() != entry;
-                    let registry_matches = registry
-                        .get(id)
-                        .is_some_and(|cur| cur.enabled == desired_enabled && cur.display_name == desired_display);
-
-                    if !entry_changed && registry_matches {
-                        continue;
-                    }
-
-                    if !desired_enabled {
-                        let adapter = registry
-                            .get(id)
-                            .map(|cur| cur.adapter)
-                            .or_else(|| build_builtin_adapter_unprobed(spec, settings).ok());
-                        if let Some(adapter) = adapter {
-                            registry.register(adapter, desired_display, false);
+                    if let Some(cur) = registry.get(id) {
+                        if cur.enabled != desired_enabled || cur.display_name != desired_display {
+                            // Keep the existing validated adapter instance; launch-spec edits
+                            // only swap after explicit refresh validates & probes them.
+                            registry.register(cur.adapter, desired_display, desired_enabled);
                             applied_builtins.insert(id.clone(), entry.cloned());
                             changed_ids.push(id.clone());
                         }
                         continue;
                     }
 
+                    // Newly registered built-in (e.g. persisted-only `claude` added via Settings).
                     match build_builtin_adapter_unprobed(spec, settings) {
                         Ok(adapter) => {
-                            registry.register(adapter, desired_display, true);
+                            registry.register(adapter, desired_display, desired_enabled);
                             applied_builtins.insert(id.clone(), entry.cloned());
                             changed_ids.push(id.clone());
                         }
@@ -1130,7 +1161,7 @@ impl ConfiguredProviderRebuilder {
                             warn!(
                                 instance_id = %id,
                                 error = %err,
-                                "failed to apply updated built-in provider settings; keeping previous instance"
+                                "failed to register persisted built-in provider; skipping"
                             );
                         }
                     }
@@ -1496,5 +1527,113 @@ mod tests {
         assert_eq!(merged.get("PATH").map(String::as_str), Some("/startup/bin"));
         assert_eq!(merged.get("FOO").map(String::as_str), Some("bar"));
         assert!(!merged.contains_key("CGEAR_MCP_BEARER_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn saving_broken_builtin_command_preserves_live_adapter_until_refresh() {
+        let registry = ProviderRegistry::new();
+        let pi_id = ProviderInstanceId::new(PI_INSTANCE_ID);
+        let pi_spec = PiLaunchSpec::from_startup(
+            pi_id.clone(),
+            None,
+            std::env::temp_dir().join("cgear-pi-preserve-test-ext"),
+        );
+        let original_adapter: Arc<dyn ProviderAdapter> = Arc::new(PiProviderAdapter::new(
+            PiAdapterConfig::new(pi_id.clone()).with_binary_path("/working/pi"),
+        ));
+        registry.register(Arc::clone(&original_adapter), "Pi", true);
+
+        let rebuilder =
+            Arc::new(ConfiguredProviderRebuilder::new().with_spec(ProviderLaunchSpec::Pi(pi_spec)));
+        registry.set_instance_rebuilder(rebuilder.clone());
+
+        let mut broken_map = BTreeMap::new();
+        let mut pi_broken = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+        pi_broken.command = Some("/nonexistent/broken-pi".to_owned());
+        broken_map.insert(PI_INSTANCE_ID.to_owned(), pi_broken);
+        let broken_settings = ServerSettings {
+            providers: broken_map,
+            ..ServerSettings::default()
+        };
+
+        rebuilder
+            .rebuild_providers(&registry, &broken_settings)
+            .expect("sync should preserve existing live adapter without probing");
+
+        let after_save = registry.get(&pi_id).expect("pi still registered");
+        assert!(after_save.enabled);
+        assert!(
+            Arc::ptr_eq(&after_save.adapter, &original_adapter),
+            "PUT /api/settings must NOT swap out the live working built-in adapter"
+        );
+
+        // Explicit refresh fails validation and still preserves the original adapter.
+        let refresh_err = registry
+            .refresh_instance_with_settings(&pi_id, &broken_settings)
+            .await;
+        assert!(
+            matches!(refresh_err, Err(ProviderRefreshError::InvalidConfig { .. })),
+            "expected InvalidConfig on broken binary refresh, got: {refresh_err:?}"
+        );
+        let after_failed_refresh = registry.get(&pi_id).expect("pi still registered");
+        assert!(Arc::ptr_eq(&after_failed_refresh.adapter, &original_adapter));
+    }
+
+    #[test]
+    fn persisted_only_claude_unregisters_when_deleted_from_settings() {
+        let registry = ProviderRegistry::new();
+        let rebuilder = ConfiguredProviderRebuilder::new();
+        let claude_id = ProviderInstanceId::new(CLAUDE_INSTANCE_ID);
+
+        let mut providers = BTreeMap::new();
+        let mut claude_disabled = ProviderSettingsEntry::new(ProviderDriverKind::ClaudeAgent);
+        claude_disabled.enabled = false;
+        claude_disabled.command = Some("/nonexistent/claude".to_owned());
+        providers.insert(CLAUDE_INSTANCE_ID.to_owned(), claude_disabled);
+        let with_claude = ServerSettings {
+            providers,
+            ..ServerSettings::default()
+        };
+
+        rebuilder
+            .rebuild_providers(&registry, &with_claude)
+            .expect("register persisted disabled claude");
+        let registered = registry
+            .get(&claude_id)
+            .expect("persisted claude should be registered");
+        assert!(!registered.enabled);
+        assert!(rebuilder.manages_instance(&claude_id));
+
+        // Delete persisted-only claude from ServerSettings.providers -> must unregister.
+        rebuilder
+            .rebuild_providers(&registry, &ServerSettings::default())
+            .expect("unregister deleted persisted claude");
+        assert!(
+            registry.get(&claude_id).is_none(),
+            "persisted-only claude must be unregistered when deleted from settings"
+        );
+        assert!(!rebuilder.manages_instance(&claude_id));
+
+        // Conversely, a CLI --claude-bin instance stays registered when absent from settings.
+        let cli_spec = ProviderLaunchSpec::Claude(ClaudeLaunchSpec::from_startup(
+            claude_id.clone(),
+            Some("/usr/local/bin/claude".to_owned()),
+        ));
+        rebuilder.register(cli_spec);
+        registry.register(
+            Arc::new(ClaudeAdapter::new(
+                claude_id.clone(),
+                "/usr/local/bin/claude".to_owned(),
+            )),
+            "Claude",
+            true,
+        );
+        rebuilder
+            .rebuild_providers(&registry, &ServerSettings::default())
+            .expect("keep CLI claude");
+        assert!(
+            registry.get(&claude_id).expect("CLI claude remains registered").enabled,
+            "CLI --claude-bin instance must stay enabled when absent from persisted settings"
+        );
     }
 }

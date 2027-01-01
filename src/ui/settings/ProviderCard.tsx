@@ -1,7 +1,11 @@
 import { computed, effect, signal, Text, View } from "nsh";
 import { FieldDescription, FieldLabel, Separator, Spinner } from "nsh-shadcn";
 
-import type { ProviderInstanceDescriptor, ProviderSettingsEntry } from "../../contracts";
+import type {
+  EnvironmentId,
+  ProviderInstanceDescriptor,
+  ProviderSettingsEntry,
+} from "../../contracts";
 import { UiIcon, UiIconButton } from "../icons";
 import { describeError } from "../logic";
 import { UiBadge, UiButton } from "../primitives";
@@ -16,7 +20,9 @@ import {
   providerStatusDetail,
   providerStatusMeta,
   providerSupportsGeminiDir,
+  shouldResetProviderCardDraft,
   validateProviderDraft,
+  type ProviderCardDraftSyncState,
   type ProviderDraft,
   type ProviderEnvEditMode,
   type ProviderValidationErrors,
@@ -30,6 +36,8 @@ const ENV_MODE_OPTIONS: ReadonlyArray<{ value: ProviderEnvEditMode; label: strin
 ];
 
 export interface ProviderCardProps {
+  environmentId: EnvironmentId | null;
+  settingsLoaded: boolean;
   row: UnifiedProviderRow;
   expanded: boolean;
   controlsDisabled: boolean;
@@ -54,11 +62,21 @@ export function ProviderCard(props: ProviderCardProps) {
   const supportsGeminiDir = computed(() => providerSupportsGeminiDir(props.row.driver));
   const commandPreview = computed(() => formatProviderCommandPreview(props.row));
   const canRefresh = computed(() => props.row.live !== null && !props.refreshing);
+  const isCliOnlyCustom = computed(() => !props.row.isBuiltin && !props.row.isPersisted);
   const canDelete = computed(() => !props.row.isBuiltin && props.row.isPersisted);
 
+  let lastSyncState: ProviderCardDraftSyncState | null = null;
   let lastResetKey = "";
+  let draftGen = 0;
   effect(() => {
+    const syncState: ProviderCardDraftSyncState = {
+      environmentId: props.environmentId,
+      settingsLoaded: props.settingsLoaded,
+      expanded: props.expanded,
+    };
     const key = [
+      props.environmentId ?? "",
+      props.settingsLoaded ? "1" : "0",
       props.row.instanceId,
       props.expanded ? "1" : "0",
       props.row.config?.command ?? "",
@@ -69,16 +87,20 @@ export function ProviderCard(props: ProviderCardProps) {
       props.row.enabled ? "1" : "0",
     ].join("\u0002");
     if (key !== lastResetKey) {
-      const wasExpanded = lastResetKey.includes("\u00021\u0002");
-      const shouldResetDraft = props.expanded && !wasExpanded;
+      const shouldResetDraft = shouldResetProviderCardDraft(lastSyncState, syncState);
+      const envChanged = lastSyncState !== null && lastSyncState.environmentId !== syncState.environmentId;
       const nextRow = props.row;
+      lastSyncState = syncState;
       lastResetKey = key;
+      const gen = shouldResetDraft ? ++draftGen : draftGen;
       queueMicrotask(() => {
+        if (gen !== draftGen) return;
         if (shouldResetDraft) {
           draft.set(createProviderDraftFromRow(nextRow));
           validationErrors.set({});
           saveError.set(null);
           saveSuccess.set(null);
+          if (envChanged) saving.set(false);
         } else {
           draft.update((prev) => ({ ...prev, enabled: nextRow.enabled }));
         }
@@ -93,7 +115,7 @@ export function ProviderCard(props: ProviderCardProps) {
   };
 
   const handleSave = async () => {
-    if (props.controlsDisabled || saving()) return;
+    if (props.controlsDisabled || saving() || props.toggling || isCliOnlyCustom()) return;
     const current = draft();
     const checked = validateProviderDraft(current, {
       mode: "edit",
@@ -211,8 +233,9 @@ export function ProviderCard(props: ProviderCardProps) {
           />
           <SettingsSwitch
             checked={props.row.enabled}
+            disabled={props.controlsDisabled || props.toggling || isCliOnlyCustom()}
             onChange={(checked) => {
-              if (!props.controlsDisabled && !props.toggling) {
+              if (!props.controlsDisabled && !props.toggling && !isCliOnlyCustom()) {
                 props.onToggleEnabled(checked);
               }
             }}
@@ -236,6 +259,17 @@ export function ProviderCard(props: ProviderCardProps) {
           testID={`settings-provider-drawer-${props.row.instanceId}`}
         >
           <Separator class="bg-border/40 -mt-4 mb-1" />
+
+          <If
+            when={!isCliOnlyCustom()}
+            else={
+              <ToneAlert
+                tone="info"
+                message="Managed via --acp-agent CLI flag. Edit or remove it in the server launch arguments."
+              />
+            }
+          >
+            <View class="gap-4">
 
           <If when={!props.row.isBuiltin}>
             <View class="gap-1">
@@ -389,7 +423,7 @@ export function ProviderCard(props: ProviderCardProps) {
                   size="sm"
                   variant="ghost"
                   label="Delete"
-                  disabled={props.controlsDisabled || saving()}
+                  disabled={props.controlsDisabled || saving() || props.toggling}
                   leading={<UiIcon name="trash" class="size-3.5 shrink-0 tint-destructive" />}
                   onPress={props.onRequestDelete}
                   testID={`settings-provider-delete-${props.row.instanceId}`}
@@ -400,12 +434,14 @@ export function ProviderCard(props: ProviderCardProps) {
               size="sm"
               variant="primary"
               label={saving() ? "Saving…" : "Save"}
-              disabled={props.controlsDisabled || saving()}
+              disabled={props.controlsDisabled || saving() || props.toggling}
               leading={saving() ? <Spinner class="size-3.5" /> : undefined}
               onPress={() => void handleSave()}
               testID={`settings-provider-save-${props.row.instanceId}`}
             />
           </View>
+            </View>
+          </If>
         </View>
       </If>
     </View>

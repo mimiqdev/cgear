@@ -424,6 +424,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     registry.register(pi_adapter, "Pi", pi_enabled);
     registry.register(codex_adapter, "Codex", codex_enabled);
     registry.register(agy_adapter, "Antigravity", agy_enabled);
+    let mut claude_is_persisted = false;
     let claude_spec = if let Some(binary) = args.claude_bin.clone() {
         let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
         let claude_enabled = saved_settings
@@ -442,6 +443,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         // driver-branch-ok: startup adapter registration for persisted optional Claude entry.
         && claude_entry.driver == cgear_contracts::ProviderDriverKind::ClaudeAgent
     {
+        claude_is_persisted = true;
         let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
         let spec = cgear_server::ClaudeLaunchSpec::from_startup(instance_id.clone(), None);
         let (binary, extra_args, env) = cgear_server::provider_config::resolve_claude_config(&spec, &saved_settings)
@@ -519,7 +521,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
                 AntigravityLaunchSpec::from_startup(agy_instance_id, args.agy_bin, agy_override),
             ));
         if let Some(spec) = claude_spec {
-            rebuilder.register(ProviderLaunchSpec::Claude(spec));
+            if claude_is_persisted {
+                rebuilder.register_persisted(ProviderLaunchSpec::Claude(spec));
+            } else {
+                rebuilder.register(ProviderLaunchSpec::Claude(spec));
+            }
         }
         for spec in cli_acp_specs {
             rebuilder.register_cli_acp(spec);

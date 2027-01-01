@@ -18,6 +18,7 @@ import {
   hasValidationErrors,
   providerSupportsGeminiDir,
   resolveScopedProvidersState,
+  shouldResetProviderCardDraft,
   validateProviderDraft,
 } from "./providerSettingsHelpers";
 import {
@@ -332,5 +333,112 @@ describe("providerSettingsHelpers", () => {
     const afterDelete = buildProvidersMapForDelete(finalProviders, "acp-new");
     expect("acp-new" in afterDelete).toBe(false);
     expect(afterDelete.pi!.enabled).toBe(false);
+  });
+
+  test("shouldResetProviderCardDraft resets on env switch, first baseline load, and expand", () => {
+    // Initial mount always resets.
+    expect(
+      shouldResetProviderCardDraft(null, {
+        environmentId: ENV_A,
+        settingsLoaded: false,
+        expanded: false,
+      }),
+    ).toBe(true);
+
+    // Same env, still loaded, stays expanded -> preserve in-progress user draft.
+    expect(
+      shouldResetProviderCardDraft(
+        { environmentId: ENV_A, settingsLoaded: true, expanded: true },
+        { environmentId: ENV_A, settingsLoaded: true, expanded: true },
+      ),
+    ).toBe(false);
+
+    // Cross-environment switch -> must reset draft so Server A secrets never leak to Server B.
+    expect(
+      shouldResetProviderCardDraft(
+        { environmentId: ENV_A, settingsLoaded: true, expanded: true },
+        { environmentId: ENV_B, settingsLoaded: true, expanded: true },
+      ),
+    ).toBe(true);
+
+    // First valid baseline load (false -> true) -> must reset so blank draft never clobbers loaded settings.
+    expect(
+      shouldResetProviderCardDraft(
+        { environmentId: ENV_A, settingsLoaded: false, expanded: true },
+        { environmentId: ENV_A, settingsLoaded: true, expanded: true },
+      ),
+    ).toBe(true);
+
+    // Expanding a collapsed card -> resets draft from latest config.
+    expect(
+      shouldResetProviderCardDraft(
+        { environmentId: ENV_A, settingsLoaded: true, expanded: false },
+        { environmentId: ENV_A, settingsLoaded: true, expanded: true },
+      ),
+    ).toBe(true);
+  });
+
+  test("queued toggle(false) followed by card save(command) preserves enabled: false", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: {
+          pi: { driver: "pi", enabled: true, command: "/old/pi" },
+        },
+      },
+    };
+    const registry = {
+      saveServerSettings: async (_envId: EnvironmentId, settings: ServerSettings) => {
+        await Promise.resolve();
+        return settings;
+      },
+    };
+
+    const toggleSave = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: (baseline) => ({
+        providers: buildProvidersMapForToggle(
+          baseline.providers ?? {},
+          { instanceId: "pi", driver: "pi" },
+          false,
+        ),
+      }),
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      },
+    });
+
+    // Simulate card Save capturing stale enabled: true from before the toggle resolved.
+    const staleCardEntry: ProviderSettingsEntry = {
+      driver: "pi",
+      enabled: true,
+      command: "/new/pi",
+    };
+    const cardSave = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: (baseline) => ({
+        providers: buildProvidersMapForUpsert(baseline.providers ?? {}, "pi", staleCardEntry, {
+          preserveEnabled: true,
+        }),
+      }),
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      },
+    });
+
+    await Promise.all([toggleSave, cardSave]);
+    const finalPi = settingsByEnv[ENV_A]!.providers!.pi!;
+    expect(finalPi.enabled).toBe(false);
+    expect(finalPi.command).toBe("/new/pi");
   });
 });
