@@ -51,6 +51,8 @@ const CLIENT_INFO_NAME: &str = "c-gear";
 const CLIENT_INFO_VERSION: &str = "0.1.0";
 const ACP_PROTOCOL_VERSION: u64 = 1;
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+const CGEAR_MCP_URL_ENV: &str = "CGEAR_MCP_URL";
+const CGEAR_MCP_BEARER_TOKEN_ENV: &str = "CGEAR_MCP_BEARER_TOKEN";
 const ACP_MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const ACP_MAX_TEXT_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 const ACP_MAX_TOTAL_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
@@ -974,8 +976,37 @@ fn initialize_params() -> Value {
     })
 }
 
-fn build_mcp_servers(extra_servers: &[McpServerConfig]) -> Vec<Value> {
-    let mut servers = Vec::new();
+fn build_builtin_mcp_servers(env: &BTreeMap<String, String>) -> Vec<Value> {
+    let url = env
+        .get(CGEAR_MCP_URL_ENV)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let token = env
+        .get(CGEAR_MCP_BEARER_TOKEN_ENV)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+
+    match (url, token) {
+        (Some(url), Some(token)) => vec![json!({
+            "type": "http",
+            "name": "cgear",
+            "url": url,
+            "headers": [
+                {
+                    "name": "Authorization",
+                    "value": format!("Bearer {token}"),
+                }
+            ],
+        })],
+        _ => Vec::new(),
+    }
+}
+
+fn build_mcp_servers(
+    env: &BTreeMap<String, String>,
+    extra_servers: &[McpServerConfig],
+) -> Vec<Value> {
+    let mut servers = build_builtin_mcp_servers(env);
     for server in extra_servers {
         if !server.enabled {
             continue;
@@ -1422,6 +1453,14 @@ impl ProviderAdapter for AcpProviderAdapter {
             extract_origin_project_path(self.config.origin_project_path.as_deref(), &merged_env);
         let session_meta = build_session_meta(origin_project_path.as_deref());
 
+        let is_lead =
+            input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+        let mcp_servers = if is_lead {
+            build_builtin_mcp_servers(&merged_env)
+        } else {
+            build_mcp_servers(&merged_env, &input.extra_mcp_servers)
+        };
+
         let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
         let (conn, mut incoming_rx) = AcpRpcConnection::spawn(options)
             .await
@@ -1442,8 +1481,6 @@ impl ProviderAdapter for AcpProviderAdapter {
         };
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
         let lody = self.record_initialize_capabilities(&init_response);
-
-        let mcp_servers = build_mcp_servers(&input.extra_mcp_servers);
 
         let (native_session_id, session_response, disposition) = if let Some(requested_id) = input
             .native_thread_id

@@ -1829,3 +1829,108 @@ async fn lody_method_steer_rejects_applied_false() {
     adapter.close_session(&sid).await.expect("close session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+const BUILTIN_MCP_ECHO_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True}
+            }
+        }), flush=True)
+    elif method in ("session/new", "session/load"):
+        servers = params.get("mcpServers") or []
+        cgear = [s for s in servers if s.get("name") == "cgear"]
+        auth = ""
+        url = ""
+        if cgear:
+            url = cgear[0].get("url", "")
+            headers = cgear[0].get("headers") or []
+            for h in headers:
+                if h.get("name") == "Authorization":
+                    auth = h.get("value", "")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"{method}|{url}|{auth}"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
+    let (dir, script) = write_fake_acp_script("builtin-mcp", BUILTIN_MCP_ECHO_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-mcp"),
+        script.to_string_lossy(),
+    ));
+
+    let mut policy = runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto);
+    policy
+        .env
+        .insert("CGEAR_MCP_URL".to_owned(), "http://127.0.0.1:7319/mcp".to_owned());
+    policy
+        .env
+        .insert("CGEAR_MCP_BEARER_TOKEN".to_owned(), "tok-123".to_owned());
+
+    // session/new
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let sid1 = SessionId::new("sess_mcp_new");
+    let opened_new = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid1.clone(),
+                thread_id: ThreadId::new("thread_mcp_new"),
+                model_selection: model_selection("acp-mcp", "default"),
+                runtime_policy: policy.clone(),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx1,
+        )
+        .await
+        .expect("open session/new");
+    assert_eq!(
+        opened_new.native_thread_id,
+        "session/new|http://127.0.0.1:7319/mcp|Bearer tok-123"
+    );
+    adapter.close_session(&sid1).await.expect("close sid1");
+
+    // session/load
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let sid2 = SessionId::new("sess_mcp_load");
+    let opened_load = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid2.clone(),
+                thread_id: ThreadId::new("thread_mcp_load"),
+                model_selection: model_selection("acp-mcp", "default"),
+                runtime_policy: policy,
+                native_thread_id: Some("prev-sess".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx2,
+        )
+        .await
+        .expect("open session/load");
+    assert_eq!(
+        opened_load.native_thread_id,
+        "session/load|http://127.0.0.1:7319/mcp|Bearer tok-123"
+    );
+    adapter.close_session(&sid2).await.expect("close sid2");
+
+    let _ = fs::remove_dir_all(&dir);
+}

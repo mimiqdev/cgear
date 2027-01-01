@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -592,7 +591,7 @@ impl ClaudeLaunchSpec {
 }
 
 /// Startup launch specification for a generic ACP v1 (+ optional `_meta.lody` v1) instance.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
     pub instance_id: ProviderInstanceId,
     pub display_name: String,
@@ -1011,7 +1010,7 @@ pub struct ConfiguredProviderRebuilder {
     specs: Arc<RwLock<HashMap<ProviderInstanceId, ProviderLaunchSpec>>>,
     cli_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
     persisted_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
-    generation: Arc<AtomicU64>,
+    generations: Arc<RwLock<HashMap<ProviderInstanceId, u64>>>,
 }
 
 impl ConfiguredProviderRebuilder {
@@ -1019,12 +1018,22 @@ impl ConfiguredProviderRebuilder {
         Self::default()
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    pub fn generation(&self, instance_id: &ProviderInstanceId) -> u64 {
+        self.generations
+            .read()
+            .expect("provider generations lock poisoned")
+            .get(instance_id)
+            .copied()
+            .unwrap_or(0)
     }
 
-    fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+    fn bump_generation(&self, instance_id: &ProviderInstanceId) {
+        let mut gens = self
+            .generations
+            .write()
+            .expect("provider generations lock poisoned");
+        let entry = gens.entry(instance_id.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     pub fn register(&self, spec: ProviderLaunchSpec) {
@@ -1035,6 +1044,10 @@ impl ConfiguredProviderRebuilder {
     /// Registers a startup CLI ACP spec whose `instance_id` takes precedence over persisted settings.
     pub fn register_cli_acp(&self, spec: AcpLaunchSpec) {
         let id = spec.instance_id.clone();
+        let changed = !matches!(
+            self.get(&id),
+            Some(ProviderLaunchSpec::Acp(ref existing)) if existing == &spec
+        );
         self.register(ProviderLaunchSpec::Acp(spec));
         self.cli_acp_ids
             .write()
@@ -1044,7 +1057,9 @@ impl ConfiguredProviderRebuilder {
             .write()
             .expect("persisted acp ids lock poisoned")
             .remove(&id);
-        self.bump_generation();
+        if changed {
+            self.bump_generation(&id);
+        }
     }
 
     /// Registers a persisted ACP spec loaded from `ServerSettings.acp_agents` so later refreshes can update or remove it.
@@ -1058,12 +1073,18 @@ impl ConfiguredProviderRebuilder {
         {
             return;
         }
+        let changed = !matches!(
+            self.get(&id),
+            Some(ProviderLaunchSpec::Acp(ref existing)) if existing == &spec
+        );
         self.register(ProviderLaunchSpec::Acp(spec));
         self.persisted_acp_ids
             .write()
             .expect("persisted acp ids lock poisoned")
-            .insert(id);
-        self.bump_generation();
+            .insert(id.clone());
+        if changed {
+            self.bump_generation(&id);
+        }
     }
 
     pub fn with_spec(self, spec: ProviderLaunchSpec) -> Self {
@@ -1080,13 +1101,14 @@ impl ConfiguredProviderRebuilder {
         let mut map = self.specs.write().expect("provider specs lock poisoned");
         let removed = map.remove(instance_id);
         if removed.is_some() {
-            self.bump_generation();
+            self.bump_generation(instance_id);
         }
         removed
     }
 
     /// Reconciles persisted `ServerSettings.acp_agents` into both this rebuilder and `registry`.
     /// Startup CLI ACP specs always keep precedence over persisted entries.
+    /// Unchanged entries are left untouched so unrelated concurrent refreshes are not invalidated.
     pub fn rebuild_providers(
         &self,
         registry: &ProviderRegistry,
@@ -1137,10 +1159,21 @@ impl ConfiguredProviderRebuilder {
 
         let mut next_persisted_ids = HashSet::with_capacity(desired_persisted.len());
         for (id, (spec, enabled)) in desired_persisted {
-            let adapter = Arc::new(AcpProviderAdapter::new(spec.to_adapter_config()));
-            let display_name = spec.display_name.clone();
-            self.register(ProviderLaunchSpec::Acp(spec));
-            registry.register(adapter, display_name, enabled);
+            let spec_matches = matches!(
+                self.get(&id),
+                Some(ProviderLaunchSpec::Acp(ref existing)) if existing == &spec
+            );
+            let registry_matches = registry
+                .get(&id)
+                .is_some_and(|cur| cur.enabled == enabled && cur.display_name == spec.display_name);
+
+            if !(spec_matches && registry_matches) {
+                let adapter = Arc::new(AcpProviderAdapter::new(spec.to_adapter_config()));
+                let display_name = spec.display_name.clone();
+                self.register(ProviderLaunchSpec::Acp(spec));
+                registry.register(adapter, display_name, enabled);
+                self.bump_generation(&id);
+            }
             next_persisted_ids.insert(id);
         }
 
@@ -1148,7 +1181,6 @@ impl ConfiguredProviderRebuilder {
             .persisted_acp_ids
             .write()
             .expect("persisted acp ids lock poisoned") = next_persisted_ids;
-        self.bump_generation();
         Ok(())
     }
 }
@@ -1174,7 +1206,7 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
         settings: &ServerSettings,
     ) -> Result<RebuiltProviderInstance, ProviderRefreshError> {
         let instance_id = current.adapter.instance_id().clone();
-        let expected_generation = self.generation();
+        let expected_generation = self.generation(&instance_id);
         let spec = self.get(&instance_id).ok_or_else(|| {
             ProviderRefreshError::ReconfigureUnavailable {
                 instance_id: instance_id.clone(),
@@ -1330,7 +1362,7 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
             })?
         };
 
-        if self.generation() != expected_generation {
+        if self.generation(&instance_id) != expected_generation {
             return Err(ProviderRefreshError::ReconfigureUnavailable {
                 instance_id,
                 reason: "provider configuration changed during refresh; discarding stale rebuild"
@@ -1764,6 +1796,121 @@ for line in sys.stdin:
         assert!(
             !registry.get(&id).expect("entry still present").enabled,
             "stale refresh must NOT re-enable the concurrently disabled ACP instance"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unrelated_provider_refresh_survives_concurrent_acp_update() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgear-acp-unrelated-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("slow-acp.py");
+        let started = dir.join("started");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time, pathlib
+pathlib.Path({started:?}).write_text("1")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        time.sleep(0.2)
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":"s1"}}}}), flush=True)
+"#,
+            started = started.to_string_lossy()
+        );
+        std::fs::write(&script, body).expect("write script");
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let id_a = ProviderInstanceId::new("acp-a");
+        let id_b = ProviderInstanceId::new("acp-b");
+        let registry = ProviderRegistry::new();
+        let rebuilder = Arc::new(ConfiguredProviderRebuilder::new());
+        registry.set_instance_rebuilder(rebuilder.clone());
+
+        let initial_settings = ServerSettings {
+            acp_agents: vec![
+                AcpAgentConfig {
+                    instance_id: id_a.as_str().to_owned(),
+                    display_name: "ACP A".to_owned(),
+                    command: script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    instance_id: id_b.as_str().to_owned(),
+                    display_name: "ACP B".to_owned(),
+                    command: script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+            ],
+            ..ServerSettings::default()
+        };
+        rebuilder
+            .rebuild_providers(&registry, &initial_settings)
+            .expect("initial sync");
+
+        let reg_clone = registry.clone();
+        let id_a_clone = id_a.clone();
+        let settings_clone = initial_settings.clone();
+        let refresh_a = tokio::spawn(async move {
+            reg_clone
+                .refresh_instance_with_settings(&id_a_clone, &settings_clone)
+                .await
+        });
+
+        for _ in 0..50 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(started.exists(), "slow fake ACP A did not start");
+
+        // Update only ACP B while ACP A is unchanged and mid-refresh.
+        let update_b_settings = ServerSettings {
+            acp_agents: vec![
+                initial_settings.acp_agents[0].clone(),
+                AcpAgentConfig {
+                    instance_id: id_b.as_str().to_owned(),
+                    display_name: "ACP B".to_owned(),
+                    command: script.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: false,
+                },
+            ],
+            ..ServerSettings::default()
+        };
+        rebuilder
+            .rebuild_providers(&registry, &update_b_settings)
+            .expect("update B");
+
+        let res_a = refresh_a.await.expect("refresh A join");
+        assert!(
+            res_a.is_ok(),
+            "unrelated update to ACP B must NOT invalidate in-flight refresh of ACP A: {res_a:?}"
+        );
+        assert!(
+            !registry.get(&id_b).expect("ACP B present").enabled,
+            "ACP B should remain disabled"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
