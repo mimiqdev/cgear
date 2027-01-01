@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use cgear_contracts::LayerfsCapability;
 
-pub const MIN_LAYERFS_VERSION: (u64, u64, u64) = (2, 0, 1);
+pub const MIN_LAYERFS_VERSION: (u64, u64, u64) = (2, 0, 2);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Probe whether the current host can run `layerfs` (`>= 2.0.1`) in host mode.
+/// Probe whether the current host can run `layerfs` (`>= 2.0.2`) in host mode.
 /// Never fails hard or creates files/directories; returns a structured capability summary.
 pub fn probe_layerfs_capability(bin_override: Option<&str>) -> LayerfsCapability {
     let mount_route = platform_mount_route().map(str::to_owned);
@@ -590,26 +590,26 @@ mod tests {
 
     #[test]
     fn parses_semver_variants() {
-        assert_eq!(parse_layerfs_version("layerfs 2.0.1\n").as_deref(), Some("2.0.1"));
+        assert_eq!(parse_layerfs_version("layerfs 2.0.2\n").as_deref(), Some("2.0.2"));
         assert_eq!(parse_layerfs_version("v2.3.4 (abc123)").as_deref(), Some("2.3.4"));
         assert_eq!(
-            parse_layerfs_version("layerfs 2.0.1-rc.1").as_deref(),
-            Some("2.0.1-rc.1")
+            parse_layerfs_version("layerfs 2.0.2-rc.1").as_deref(),
+            Some("2.0.2-rc.1")
         );
         assert_eq!(
-            parse_layerfs_version("layerfs 2.0.1+build.42").as_deref(),
-            Some("2.0.1")
+            parse_layerfs_version("layerfs 2.0.2+build.42").as_deref(),
+            Some("2.0.2")
         );
-        assert_eq!(parse_layerfs_version("layerfs 2.0.1-"), None);
+        assert_eq!(parse_layerfs_version("layerfs 2.0.2-"), None);
         assert_eq!(parse_layerfs_version("no version here"), None);
     }
 
     #[test]
     fn validates_prerelease_semver_threshold() {
-        assert!(!is_supported_layerfs_version((2, 0, 0), false));
-        assert!(!is_supported_layerfs_version((2, 0, 1), true));
-        assert!(is_supported_layerfs_version((2, 0, 1), false));
-        assert!(is_supported_layerfs_version((2, 0, 2), true));
+        assert!(!is_supported_layerfs_version((2, 0, 1), false));
+        assert!(!is_supported_layerfs_version((2, 0, 2), true));
+        assert!(is_supported_layerfs_version((2, 0, 2), false));
+        assert!(is_supported_layerfs_version((2, 0, 3), true));
         assert!(is_supported_layerfs_version((2, 1, 0), false));
     }
 
@@ -636,14 +636,14 @@ mod tests {
     fn rejects_old_layerfs_version() {
         let dir = std::env::temp_dir().join(format!("cgear-lfs-probe-old-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.0'\n");
+        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.1'\n");
 
         let cap = probe_layerfs_capability(Some(bin.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(!cap.available);
-        assert_eq!(cap.version.as_deref(), Some("2.0.0"));
-        assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.1"));
+        assert_eq!(cap.version.as_deref(), Some("2.0.1"));
+        assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.2"));
     }
 
     #[cfg(unix)]
@@ -651,12 +651,12 @@ mod tests {
     fn probes_supported_version_and_checks_platform_route() {
         let dir = std::env::temp_dir().join(format!("cgear-lfs-probe-ok-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.1'\n");
+        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.2'\n");
 
         let cap = probe_layerfs_capability(Some(bin.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(cap.version.as_deref(), Some("2.0.1"));
+        assert_eq!(cap.version.as_deref(), Some("2.0.2"));
         assert_eq!(cap.mount_route.as_deref(), platform_mount_route());
         // On hosts with full prerequisites it's available; otherwise reason explains the missing OS prereq.
         if cap.available {
@@ -685,14 +685,14 @@ mod tests {
     fn rejects_prerelease_at_minimum_layerfs_version() {
         let dir = std::env::temp_dir().join(format!("cgear-lfs-probe-pre-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.1-rc.1'\n");
+        let bin = write_fake_layerfs(&dir, "#!/bin/sh\necho 'layerfs 2.0.2-rc.1'\n");
 
         let cap = probe_layerfs_capability(Some(bin.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(!cap.available);
-        assert_eq!(cap.version.as_deref(), Some("2.0.1-rc.1"));
-        assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.1"));
+        assert_eq!(cap.version.as_deref(), Some("2.0.2-rc.1"));
+        assert!(cap.reason.as_deref().unwrap_or("").contains("2.0.2"));
     }
 
     #[cfg(unix)]
@@ -703,7 +703,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let pid_file = dir.join("sleep.pid");
         let script = format!(
-            "#!/bin/sh\necho 'layerfs 2.0.1'\nsleep 10 &\necho $! > '{}'\nexit 0\n",
+            "#!/bin/sh\necho 'layerfs 2.0.2'\nsleep 10 &\necho $! > '{}'\nexit 0\n",
             pid_file.display()
         );
         let bin = write_fake_layerfs(&dir, &script);
