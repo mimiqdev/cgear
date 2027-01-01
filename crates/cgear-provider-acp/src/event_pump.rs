@@ -266,7 +266,7 @@ fn session_id_matches(handle: &Arc<AcpSessionHandle>, params: &Value) -> bool {
 
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
     match event {
-        AcpIncomingEvent::Notification { method, params } => match method.as_str() {
+        AcpIncomingEvent::Notification { method, params, .. } => match method.as_str() {
             "session/update" => {
                 if !session_id_matches(handle, &params) {
                     debug!("dropping session/update with mismatched sessionId");
@@ -385,7 +385,7 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 debug!(method, "ignoring unhandled ACP notification");
             }
         },
-        AcpIncomingEvent::Request { id, method, params } => {
+        AcpIncomingEvent::Request { id, method, params, .. } => {
             if method == "session/request_permission" {
                 if !session_id_matches(handle, &params) {
                     debug!("cancelling session/request_permission with mismatched sessionId");

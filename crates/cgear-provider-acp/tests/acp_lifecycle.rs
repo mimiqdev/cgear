@@ -3269,3 +3269,124 @@ for line in sys.stdin:
     adapter.close_session(&sid).await.expect("close");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_load_applies_post_response_live_mode_update_in_same_write() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+cur_mode = "default"
+set_mode_calls = []
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "session/load":
+        resp = json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "sess-live-seq",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default"}, {"id": "yolo"}]
+                }
+            }
+        })
+        live_update = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-live-seq",
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": "yolo"}
+            }
+        })
+        cur_mode = "yolo"
+        # Write the response and the post-response live notification in a single stdout write.
+        sys.stdout.write(resp + "\n" + live_update + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_mode":
+        mode = params.get("modeId")
+        set_mode_calls.append(mode)
+        cur_mode = mode
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-live-seq",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"mode={cur_mode};calls={','.join(set_mode_calls)}"}
+                }
+            }
+        }) + "\n" + json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"stopReason": "end_turn"}
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+    let (dir, script) = write_fake_acp_script("load-live-seq", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-live-seq"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_live_seq");
+    let tid = ThreadId::new("thread_live_seq");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-live-seq", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: Some("sess-live-seq".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open lowers post-response live yolo mode to default");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_live_seq"),
+            model_selection: model_selection("acp-live-seq", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "check".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=default;calls=default")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}

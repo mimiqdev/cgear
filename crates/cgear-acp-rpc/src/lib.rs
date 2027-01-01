@@ -67,14 +67,16 @@ impl fmt::Display for AcpRpcError {
 
 impl std::error::Error for AcpRpcError {}
 
-/// Incoming server-initiated ACP JSON-RPC 2.0 message.
+/// Incoming server-initiated ACP JSON-RPC 2.0 message ordered by stdout arrival `seq`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpIncomingEvent {
     Notification {
+        seq: u64,
         method: String,
         params: Value,
     },
     Request {
+        seq: u64,
         id: Value,
         method: String,
         params: Value,
@@ -212,6 +214,7 @@ impl AcpRpcSpawnOptions {
 struct PendingRequest {
     operation: String,
     tx: oneshot::Sender<Result<Value, AcpRpcError>>,
+    seq_tx: Option<oneshot::Sender<u64>>,
 }
 
 struct TransportState {
@@ -460,12 +463,62 @@ impl AcpRpcConnection {
         }
     }
 
+    /// Sends a JSON-RPC request and returns both its response payload and its monotonic
+    /// stdout arrival sequence number (comparable against `AcpIncomingEvent` `seq`).
+    pub async fn request_with_timeout_and_seq(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(Value, u64), AcpRpcError> {
+        let (key, rx, seq_rx) = self.register_and_send_inner(method, params, true).await?;
+        match tokio::time::timeout(timeout, self.await_response(&key, rx)).await {
+            Ok(Ok(value)) => {
+                let seq = seq_rx
+                    .and_then(|mut s| s.try_recv().ok())
+                    .ok_or_else(|| AcpRpcError::Closed("missing response sequence number".into()))?;
+                Ok((value, seq))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                self.state.lock().await.pending.remove(&key);
+                Err(AcpRpcError::Timeout {
+                    operation: method.to_owned(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            }
+        }
+    }
+
     pub async fn register_and_send(
         &self,
         method: &str,
         params: Value,
     ) -> Result<(String, oneshot::Receiver<Result<Value, AcpRpcError>>), AcpRpcError> {
+        let (key, rx, _) = self.register_and_send_inner(method, params, false).await?;
+        Ok((key, rx))
+    }
+
+    async fn register_and_send_inner(
+        &self,
+        method: &str,
+        params: Value,
+        track_seq: bool,
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<Value, AcpRpcError>>,
+            Option<oneshot::Receiver<u64>>,
+        ),
+        AcpRpcError,
+    > {
         let (tx, rx) = oneshot::channel();
+        let (seq_tx, seq_rx) = if track_seq {
+            let (stx, srx) = oneshot::channel();
+            (Some(stx), Some(srx))
+        } else {
+            (None, None)
+        };
         let (num_id, key) = {
             let mut st = self.state.lock().await;
             if let Some(err) = st.down.clone() {
@@ -479,6 +532,7 @@ impl AcpRpcConnection {
                 PendingRequest {
                     operation: method.to_owned(),
                     tx,
+                    seq_tx,
                 },
             );
             (num_id, key)
@@ -496,7 +550,7 @@ impl AcpRpcConnection {
             return Err(err);
         }
 
-        Ok((key, rx))
+        Ok((key, rx, seq_rx))
     }
 
     pub fn closed_error(&self) -> AcpRpcError {
@@ -611,6 +665,7 @@ async fn read_stdout(
 ) {
     let mut framer = JsonlFramer::new(max_line_bytes);
     let mut buf = [0u8; 16 * 1024];
+    let mut next_incoming_seq: u64 = 1;
     let mut exited_code: Option<Option<i32>> = *exit_rx.borrow();
     let mut exit_deadline: Option<tokio::time::Instant> =
         exited_code.map(|_| tokio::time::Instant::now() + CHILD_EXIT_DRAIN_WAIT);
@@ -621,7 +676,7 @@ async fn read_stdout(
                 match read_res {
                     Ok(0) => {
                         let flushed = framer.flush();
-                        if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await
+                        if !route_batch(flushed, max_line_bytes, &mut next_incoming_seq, &state, &down_tx, &events_tx).await
                         {
                             #[cfg(unix)]
                             if let Some(child_pid) = pid
@@ -635,7 +690,7 @@ async fn read_stdout(
                     }
                     Ok(n) => {
                         let batch = framer.push(&buf[..n]);
-                        if !route_batch(batch, max_line_bytes, &state, &down_tx, &events_tx).await {
+                        if !route_batch(batch, max_line_bytes, &mut next_incoming_seq, &state, &down_tx, &events_tx).await {
                             #[cfg(unix)]
                             if let Some(child_pid) = pid
                                 && process_group_alive(child_pid)
@@ -680,7 +735,7 @@ async fn read_stdout(
                 }
             }, if exit_deadline.is_some() => {
                 let flushed = framer.flush();
-                if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await {
+                if !route_batch(flushed, max_line_bytes, &mut next_incoming_seq, &state, &down_tx, &events_tx).await {
                     #[cfg(unix)]
                     if let Some(child_pid) = pid
                         && process_group_alive(child_pid)
@@ -757,6 +812,7 @@ fn oversized_record_error(max_line_bytes: usize, byte_len: usize) -> AcpRpcError
 async fn route_batch(
     batch: FramedBatch,
     max_line_bytes: usize,
+    next_incoming_seq: &mut u64,
     state: &Arc<Mutex<TransportState>>,
     down_tx: &watch::Sender<Option<AcpRpcError>>,
     events_tx: &mpsc::UnboundedSender<AcpIncomingEvent>,
@@ -789,24 +845,42 @@ async fn route_batch(
                 };
                 let id = obj.remove("id").unwrap_or(Value::Null);
                 let params = obj.remove("params").unwrap_or(Value::Null);
-                let _ = events_tx.send(AcpIncomingEvent::Request { id, method, params });
+                let seq = *next_incoming_seq;
+                *next_incoming_seq += 1;
+                let _ = events_tx.send(AcpIncomingEvent::Request {
+                    seq,
+                    id,
+                    method,
+                    params,
+                });
             }
             (true, false) => {
                 let Some(Value::String(method)) = obj.remove("method") else {
                     continue;
                 };
                 let params = obj.remove("params").unwrap_or(Value::Null);
-                let _ = events_tx.send(AcpIncomingEvent::Notification { method, params });
+                let seq = *next_incoming_seq;
+                *next_incoming_seq += 1;
+                let _ = events_tx.send(AcpIncomingEvent::Notification {
+                    seq,
+                    method,
+                    params,
+                });
             }
             (false, true) => {
                 let Some(key) = obj.get("id").and_then(id_to_key) else {
                     continue;
                 };
+                let seq = *next_incoming_seq;
+                *next_incoming_seq += 1;
                 let pending = state.lock().await.pending.remove(&key);
                 if let Some(pending) = pending {
                     if let Some(error) = obj.get("error") {
                         let code = json_i64(error, "code");
                         let detail = summarize_acp_error(error);
+                        if let Some(seq_tx) = pending.seq_tx {
+                            let _ = seq_tx.send(seq);
+                        }
                         let _ = pending.tx.send(Err(AcpRpcError::Remote {
                             operation: pending.operation,
                             code,
@@ -814,6 +888,9 @@ async fn route_batch(
                         }));
                     } else {
                         let result = obj.remove("result").unwrap_or(Value::Null);
+                        if let Some(seq_tx) = pending.seq_tx {
+                            let _ = seq_tx.send(seq);
+                        }
                         let _ = pending.tx.send(Ok(result));
                     }
                 }

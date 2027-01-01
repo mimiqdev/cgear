@@ -2143,7 +2143,7 @@ async fn run_event_pump(
 
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
     match event {
-        AcpIncomingEvent::Notification { method, params } => {
+        AcpIncomingEvent::Notification { method, params, .. } => {
             if method == "session/update" {
                 handle_session_update(handle, &params).await;
             } else if method == "usage_update" {
@@ -2175,7 +2175,7 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 debug!(method, "ignoring unhandled ACP notification");
             }
         }
-        AcpIncomingEvent::Request { id, method, params } => {
+        AcpIncomingEvent::Request { id, method, params, .. } => {
             if method == "session/request_permission" {
                 handle_permission_request(handle, id, &params).await;
             } else {
