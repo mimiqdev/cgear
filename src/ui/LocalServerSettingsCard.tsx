@@ -1,4 +1,4 @@
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -16,12 +16,22 @@ import {
   Separator,
   Spinner,
   Switch,
+  toast,
 } from "nsh-shadcn";
 
-import type { LocalBackendManager, LocalBackendStatus } from "../runtime/localBackendManager";
+import type {
+  LocalBackendLogEntry,
+  LocalBackendManager,
+  LocalBackendStatus,
+} from "../runtime/localBackendManager";
+import { copyTextWithResult } from "./clipboard";
 import type { Tone } from "./logic";
 import { UiIcon } from "./icons";
 import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
+
+export function formatLocalServerLogs(logs: readonly LocalBackendLogEntry[]): string {
+  return logs.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
+}
 
 function localServerStatusMeta(status: LocalBackendStatus): { label: string; tone: Tone } {
   switch (status) {
@@ -76,6 +86,21 @@ export interface LocalServerSettingsCardProps {
 export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
   const showLogs = signal(false);
   const busy = signal(false);
+  const copied = signal(false);
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const clearCopyTimer = () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    disposed = true;
+    clearCopyTimer();
+  });
 
   const statusMeta = computed(() => localServerStatusMeta(props.manager.status()));
   const status = computed(() => props.manager.status());
@@ -91,6 +116,25 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
     return pid !== null ? `PID ${pid}` : "—";
   });
   const logs = computed(() => props.manager.logs());
+
+  const copyLogs = async () => {
+    const entries = logs();
+    if (entries.length === 0) return;
+    const result = await copyTextWithResult(formatLocalServerLogs(entries));
+    if (disposed) return;
+    if (!result.ok) {
+      copied.set(false);
+      toast.error(result.error);
+      return;
+    }
+    copied.set(true);
+    toast.success("Logs copied");
+    clearCopyTimer();
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = null;
+      if (!disposed) copied.set(false);
+    }, 1800);
+  };
 
   const runAction = async (action: () => Promise<void>) => {
     busy.set(true);
@@ -198,14 +242,34 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
               <Text class="text-sm font-medium text-foreground">
                 {`Logs (${logs().length})`}
               </Text>
-              <UiButton
-                size="xs"
-                variant="ghost"
-                label="Clear"
-                disabled={logs().length === 0}
-                onPress={() => props.manager.clearLogs()}
-                testID="settings-local-server-clear-logs"
-              />
+              <View class="flex-row items-center gap-1">
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label={copied() ? "Copied" : "Copy"}
+                  leading={
+                    <UiIcon
+                      name={copied() ? "check" : "copy"}
+                      class="size-3 shrink-0 text-current"
+                    />
+                  }
+                  disabled={logs().length === 0}
+                  onPress={() => void copyLogs()}
+                  testID="settings-local-server-copy-logs"
+                />
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Clear"
+                  disabled={logs().length === 0}
+                  onPress={() => {
+                    clearCopyTimer();
+                    copied.set(false);
+                    props.manager.clearLogs();
+                  }}
+                  testID="settings-local-server-clear-logs"
+                />
+              </View>
             </View>
             <Scroll
               style={{ height: 180 }}
@@ -220,15 +284,12 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
                   </Text>
                 }
               >
-                <View class="gap-0.5">
-                  <Each of={logs()} key={(entry) => String(entry.seq)}>
-                    {(entry) => (
-                      <Text class="font-mono text-xs text-foreground select-text">
-                        {`[${entry().stream}] ${entry().text}`}
-                      </Text>
-                    )}
-                  </Each>
-                </View>
+                <Text
+                  class="font-mono text-xs text-foreground select-text"
+                  testID="settings-local-server-logs-text"
+                >
+                  {formatLocalServerLogs(logs())}
+                </Text>
               </If>
             </Scroll>
           </View>
