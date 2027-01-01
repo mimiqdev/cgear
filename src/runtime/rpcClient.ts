@@ -164,6 +164,8 @@ import type {
   TopicHandoffGrantScope,
   TopicHandoffId,
   TopicHandoffRecord,
+  DelegatedTaskId,
+  CandidateGroup,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -911,6 +913,18 @@ export async function listTopicsHttp(
   );
   if (Array.isArray(payload)) return payload;
   return Array.isArray(payload?.topics) ? payload.topics : [];
+}
+
+export async function promoteCandidateHttp(
+  baseUrl: string,
+  token: string,
+  groupId: string,
+  winnerTaskId: DelegatedTaskId,
+): Promise<CandidateGroup> {
+  return requestJson<CandidateGroup>(
+    joinUrl(baseUrl, `/api/candidate-groups/${encodeURIComponent(groupId)}/promote`),
+    { method: "POST", headers: authJsonHeaders(token), body: JSON.stringify({ winnerTaskId }) },
+  );
 }
 
 export async function getTopicDetailHttp(

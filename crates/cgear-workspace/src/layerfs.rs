@@ -2504,6 +2504,60 @@ impl WorkspaceBackend for LayerfsBackend {
             .map(|res| Some(res.commit))
     }
 
+    async fn candidate_diff_stats(
+        &self,
+        binding: &WorkspaceBinding,
+        base: &str,
+        commit: &str,
+        caller: &str,
+    ) -> Result<cgear_contracts::CandidateDiffStats, WorkspaceBackendError> {
+        let project = require_layerfs_meta(binding)?.project.clone();
+        let backend = self.clone();
+        let (base, commit, caller) = (base.to_owned(), commit.to_owned(), caller.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let mut stats = cgear_contracts::CandidateDiffStats::default();
+            let mut cursor = None::<String>;
+            loop {
+                let mut args = vec!["commit", "diff", &project, &commit, "--from", &base, "--with", "patch"];
+                if let Some(token) = cursor.as_deref() {
+                    args.extend(["--cursor", token]);
+                }
+                let page = backend.run_json_command(&args, &caller, backend.config.command_timeout, None)?;
+                for item in page["items"].as_array().ok_or_else(|| {
+                    WorkspaceBackendError::CommandFailed("LayerFS diff missing items".to_owned())
+                })? {
+                    let path = item["path"].as_str().unwrap_or_default();
+                    if matches!(item["type"].as_str(), Some("directory" | "dir"))
+                        || path == "/.git" || path.starts_with("/.git/")
+                    {
+                        continue;
+                    }
+                    stats.files_changed += 1;
+                    let Some(lines) = item["hunks"].as_array() else { continue };
+                    for (index, line) in lines.iter().enumerate() {
+                        // LayerFS includes a trailing split sentinel for newline-terminated files.
+                        if index + 1 == lines.len() && line["text"] == ""
+                            && matches!(item["change"].as_str(), Some("added" | "deleted"))
+                        {
+                            continue;
+                        }
+                        match line["op"].as_str() {
+                            Some("+") => stats.insertions += 1,
+                            Some("-") => stats.deletions += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                cursor = page["next_cursor"].as_str().map(str::to_owned);
+                if cursor.is_none() {
+                    return Ok(stats);
+                }
+            }
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
     async fn restore_workspace_snapshot(
         &self,
         binding: &WorkspaceBinding,

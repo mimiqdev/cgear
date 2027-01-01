@@ -776,6 +776,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["html", "render", "preview", "screenshot", "png", "visual"],
     },
     ToolSpec {
+        name: "delegate_candidates",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["arena", "candidate", "winner"],
+    },
+    ToolSpec {
+        name: "promote_candidate",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["arena", "candidate", "winner"],
+    },
+    ToolSpec {
         name: "cgear_topic_get",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -986,6 +1002,8 @@ const TOPIC_READ_TOOL_NAMES: &[&str] = &[
 ];
 
 const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
+    "delegate_candidates",
+    "promote_candidate",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_ask",
@@ -1017,6 +1035,8 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_task_accept",
     "tool_search",
     "tool_call",
+    "delegate_candidates",
+    "promote_candidate",
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
@@ -1091,6 +1111,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 struct ResolvedToolAccess {
+    orchestrator_v2: bool,
     instance_id: Option<ProviderInstanceId>,
     instance_status: InstanceToolStatus,
     is_subagent: bool,
@@ -1101,6 +1122,9 @@ struct ResolvedToolAccess {
 
 impl ResolvedToolAccess {
     fn unavailability_reason(&self, spec: &ToolSpec) -> Option<String> {
+        if !self.orchestrator_v2 && matches!(spec.name, "delegate_candidates" | "promote_candidate") {
+            return Some("Arena requires Orchestrator v2 with LayerFS enabled in Settings.".into());
+        }
         if spec.requires_mcp_instance {
             match self.instance_status {
                 InstanceToolStatus::Disabled => {
@@ -1293,6 +1317,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_thread_send_attachments",
     "html_preview",
     "html_render",
+    "delegate_candidates",
+    "promote_candidate",
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
@@ -1397,6 +1423,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_thread_send_attachments",
     "html_preview",
     "html_render",
+    "delegate_candidates",
+    "promote_candidate",
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
@@ -1827,6 +1855,7 @@ impl OrchestratorMcpService {
             None => InstanceToolStatus::Unregistered,
         };
         Ok(ResolvedToolAccess {
+            orchestrator_v2: self.is_orchestrator_v2_enabled(),
             instance_id,
             instance_status,
             is_subagent,
@@ -1868,7 +1897,7 @@ impl OrchestratorMcpService {
         let Ok(access) = self.resolve_tool_access() else {
             return definitions_for(&["orchestrator_capabilities"]);
         };
-        let orchestrator_v2 = self.is_orchestrator_v2_enabled();
+        let orchestrator_v2 = access.orchestrator_v2;
         all_tool_definitions()
             .into_iter()
             .filter(|tool| {
@@ -1958,6 +1987,8 @@ impl OrchestratorMcpService {
         match name {
             "orchestrator_capabilities" => self.capabilities_tool(args).await,
             // Boxed so these large futures do not enlarge every tool call's future.
+            "delegate_candidates" => Box::pin(self.delegate_candidates(args)).await,
+            "promote_candidate" => Box::pin(self.promote_candidate(args)).await,
             "delegate_task" => Box::pin(self.delegate_task(args)).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
@@ -6326,6 +6357,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(preview_tools::definitions());
     defs.extend(attachment_tools::definitions());
     defs.extend(html_tools::definitions());
+    defs.extend(arena::definitions());
     defs.extend(topic_tools::definitions());
     defs.extend(git_tools::definitions());
     defs.extend(file_tools::definitions());
@@ -7268,6 +7300,9 @@ mod secret_tools;
 
 #[path = "mcp/mcp_server_tools.rs"]
 mod mcp_server_tools;
+
+#[path = "mcp/arena.rs"]
+mod arena;
 
 #[path = "mcp/topic_tools.rs"]
 mod topic_tools;

@@ -88,6 +88,7 @@ When a user's request specifies deliverables or acceptance checks, Lead quotes t
 - **Cross-project routing**: `delegate_task` resolves `(environmentId, projectId)` from bound projects (auto-resolving the primary/sole project; rejecting ambiguous multi-repo dispatches) and creates worktrees/LayerFS branches in the target repository.
 - **Follow-up dispatch**: Re-engaging an idle Worker uses `delegate_task(targetThreadId)` to create a new `DelegatedTask` with its own grant, acceptance, and completion loop (at most one non-terminal task per `child_thread_id`).
 - **Worker Presets**: Stored per environment in `worker_presets` (managed in **Settings → Worker Presets**; read by agents via `orchestrator_capabilities.workerPresets`). `delegate_task(presetId)` fills omitted model/thinking, `interactionMode`, `isolation`, and `role`, narrows `runtimeMode` via `runtimeCeiling`, and forces `blind` when configured.
+- **Arena** is available to Topic Leads in v2. Compare 2–6 Workers with `delegate_candidates` and inspect `candidateGroups` via `cgear_topic_get`. Recommend one winner for the user to promote in Topic Overview. Only a group created with `promotionPolicy: "lead"` permits autonomous `promote_candidate`, subject to any configured check.
 - **Orchestrator v2 (`fromSnapshot`)**: When `ServerSettings.orchestrator_mode == "v2"` (LayerFS enabled), Lead can chain workers directly from a prior worker's `workspaceSnapshot` (`layerfsCommitId`). See [orchestration.md](t3/orchestration.md).
 
 ### 5.2 Orthogonal State, Pause Control, Reporting & `Needs You`

@@ -68,7 +68,7 @@ export interface TopicOverviewPageProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   topic: TopicShell;
-  onOpenWorkerThread?: (threadId: ThreadId) => void;
+  onOpenWorkerThread?: (threadId: ThreadId, changes?: boolean) => void;
   onBackToChat?: () => void;
   /** Opens the Lead thread at one of its messages. */
   onOpenLeadMessage?: (itemId: TurnItemId) => void;
@@ -497,13 +497,39 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       }
     }
 
-    const fetchKey = `${envId}:${topicId}:${rev}`;
+    const workerCount = store()?.threads().filter((t) => t.lineage.parentThreadId === liveTopic().leadThreadId && !t.archivedAt).length;
+    const fetchKey = `${envId}:${topicId}:${rev}:${workerCount}`;
     if (fetchKey === lastFetchedKey) {
       return;
     }
     lastFetchedKey = fetchKey;
     void refreshDetail(envId, topicId);
     void refreshUsage7d(envId, topicId);
+  });
+
+  const arenas = computed(() => detail()?.candidateGroups ?? []);
+  // Checkpoint capture and promotion can finish without a Topic revision change.
+  // Refresh only the comparison data while Overview is open.
+  effect(() => {
+    const groups = arenas();
+    if (activeTab() !== "overview" || !groups.some((g) => g.status === "running" || g.status === "ready")) return;
+    const delay = groups.some((g) => g.status === "running") ? 2500 : 15000;
+    const envId = props.environmentId;
+    const topicId = props.topic.id;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const latest = await props.registry.fetchTopicDetail(envId, topicId);
+        if (!cancelled) detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
+      } catch {
+        if (!cancelled) timer = setTimeout(poll, delay);
+      }
+    };
+    let timer = setTimeout(poll, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   });
 
   const handleStartEditBrief = () => {
@@ -1378,6 +1404,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         <Scroll class="flex-1 min-h-0 bg-background">
           <TopicOverviewSummaryTab
             themeStyle={() => props.registry.themeStyle()}
+            arenas={arenas}
+            onPromote={async (groupId, winner) => {
+              const envId = props.environmentId;
+              const group = await props.registry.promoteCandidate(envId, groupId, winner);
+              if (props.environmentId === envId && detail()?.topic.id === group.topicId) {
+                detail.update((d) => d && ({
+                  ...d,
+                  candidateGroups: arenas().map((g) => g.groupId === groupId ? group : g),
+                }));
+              }
+            }}
             wideLayout={overviewWideLayout}
             topic={liveTopic}
             leadWaiting={leadWaiting}

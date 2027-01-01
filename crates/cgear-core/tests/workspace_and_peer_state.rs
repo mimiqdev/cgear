@@ -2933,6 +2933,7 @@ struct SwitchPause {
 
 #[derive(Clone, Default)]
 struct RecordingChildForkBackend {
+    arena_root: Option<std::path::PathBuf>,
     pause: Option<Arc<SwitchPause>>,
     fail_switch: Arc<std::sync::atomic::AtomicBool>,
     prewarm_calls: Arc<Mutex<Vec<String>>>,
@@ -2941,8 +2942,30 @@ struct RecordingChildForkBackend {
     removed_handles: Arc<Mutex<Vec<String>>>,
 }
 
+#[path = "workspace_and_peer_state/arena.rs"]
+mod arena;
+
+impl RecordingChildForkBackend {
+    fn mount_path(&self, id: &ThreadId) -> String {
+        if let Some(root) = &self.arena_root {
+            let dir = root.join(id.as_str());
+            std::fs::create_dir(&dir).unwrap();
+            return dir.to_string_lossy().into_owned();
+        }
+        format!("/tmp/lfs-rec/{id}")
+    }
+}
+
 #[async_trait]
 impl WorkspaceBackend for RecordingChildForkBackend {
+    async fn candidate_diff_stats(
+        &self, ws: &WorkspaceBinding, base: &str, commit: &str, _: &str,
+    ) -> Result<cgear_contracts::CandidateDiffStats, WorkspaceBackendError> {
+        assert_eq!(ws.layerfs.as_ref().unwrap().base_layerfs_commit.as_deref(), Some(base));
+        assert!(commit.starts_with("snapshot-"));
+        Ok(cgear_contracts::CandidateDiffStats { files_changed: 2, insertions: 4, deletions: 1 })
+    }
+
     fn kind(&self) -> WorkspaceBackendKind {
         WorkspaceBackendKind::Layerfs
     }
@@ -2963,7 +2986,7 @@ impl WorkspaceBackend for RecordingChildForkBackend {
         Ok(WorkspaceBinding {
             mode: WorkspaceMode::Worktree,
             backend: WorkspaceBackendKind::Layerfs,
-            root_path: format!("/tmp/lfs-rec/{thread_id}"),
+            root_path: self.mount_path(thread_id),
             branch: Some(new_branch.unwrap_or("main").to_owned()),
             base_commit: Some("git-base-0".to_owned()),
             repositories: Vec::new(),
@@ -3001,7 +3024,7 @@ impl WorkspaceBackend for RecordingChildForkBackend {
         Ok(WorkspaceBinding {
             mode: WorkspaceMode::Worktree,
             backend: WorkspaceBackendKind::Layerfs,
-            root_path: format!("/tmp/lfs-rec/{child_thread_id}"),
+            root_path: self.mount_path(child_thread_id),
             branch: parent_binding.branch.clone(),
             base_commit: parent_binding.base_commit.clone(),
             repositories: Vec::new(),

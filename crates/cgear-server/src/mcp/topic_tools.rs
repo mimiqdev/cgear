@@ -389,6 +389,7 @@ impl OrchestratorMcpService {
 
         Ok(json!({
             "topic": detail.topic,
+            "candidateGroups": detail.candidate_groups,
             "briefMarkdown": detail.topic.brief_md,
             "projects": detail.topic.projects,
             "memorySummary": {

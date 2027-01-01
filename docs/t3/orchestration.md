@@ -28,13 +28,23 @@ See also: [Architecture](architecture.md) · [Topic + Lead Spec](../topic-lead.m
 - **Strict acceptor authority**: Only the configured `acceptor` can record `accepted | changes_requested | blocked` (Lead via `cgear_task_accept`, User via UI command, or a `contextPolicy: "blind"` reviewer task with `reviewsTaskId`). Decisions must match the current `childRunId` and evidence `revision`.
 - **Bounded rework & no-progress early stop**: Rework tasks (`reworkOfTaskId` or reusing `targetThreadId`) share a logical rework chain capped by the Topic's `max_auto_turns_per_human_turn` (default 3 when unset/0, monotonically non-increasing). Normalized evidence/failure fingerprints trigger early stop (`no_progress`) after 2 consecutive identical non-advancing attempts; both `no_progress` and `budget_exhausted` lock the chain to user adjudication and deduplicate to a single **Needs You** item.
 
-## 4. Orchestrator v2 Phase A (`#478`)
+## 4. Orchestrator v2
 
 Orchestrator v2 is capability-gated inside the single `Orchestrator` kernel via per-environment `ServerSettings.orchestrator_mode` (`"v1"` default | `"v2"`):
 
 - **LayerFS requirement (fail-closed)**: Enabling `"v2"` via `PUT /api/settings` requires a registered, probe-ready `LayerfsBackend` (returns `400` otherwise). At runtime, `v2` never falls back to Git worktrees.
 - **Snapshot visibility**: `task_status` includes `workspaceSnapshot: { layerfsCommitId, workspaceHandle, branch }` for LayerFS workers, and completion wakeup text inlines `layerfsCommitId`.
 - **Snapshot handoff (`fromSnapshot`)**: In `v2`, `delegate_task` dynamically exposes `fromSnapshot` in its MCP schema. The server validates same-project and same-Topic/lineage scope, resolves the target `layerfsCommitId` (from explicit checkpoint/commit or latest recorded snapshot), and mounts the new Worker directly at `--at <commit>` via `prepare_child_from_parent_for`.
+
+### Arena comparisons (#482)
+
+In v2 a Topic Lead calls `delegate_candidates` with 2–6 `candidates`. Supply a shared `task` or one per candidate. Each entry can set its own `task` (or `prompt`), `title`, `role` and `modelSelection`. The optional `fromSnapshot` follows the scope rules above. Otherwise the Lead’s LayerFS base or the project checkout supplies the common commit. Each Worker gets its own mount.
+
+The optional `verifyCommand` runs through `sh` in each mount after snapshot capture. It requires a full-access Worker grant. Use read-only checks. The runner records the exit code, pass/fail and up to 8 KiB of combined output, with a five-minute timeout. Topic and Lead thread details expose `candidateGroups`, including summaries and LayerFS diff counts. A group is ready after terminal results and checkpoint processing.
+
+- With the default `manual` policy the Lead recommends a winner. The user selects **Promote Winner** in Topic Overview, which calls `POST /api/candidate-groups/{id}/promote` with `winnerTaskId`. This explicit action can override a failed check.
+- With `promotionPolicy: "lead"` the Topic Lead can call `promote_candidate(groupId, winnerTaskId)`. A configured check must pass.
+- Promotion records the completed winner’s `workspaceSnapshot` and eliminates the other entries. Repeating the same choice is safe. A conflicting winner is rejected. Use the winner’s `threadId` and `layerfsCommitId` with `fromSnapshot`, hand off the workspace or export a Git branch. Promotion itself never merges Git changes.
 
 ## 5. MCP Tooling & Secrets
 

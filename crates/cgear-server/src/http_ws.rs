@@ -1179,6 +1179,28 @@ async fn get_topic_detail(
     }).await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromoteCandidateRequest {
+    winner_task_id: cgear_contracts::DelegatedTaskId,
+}
+
+async fn post_promote_candidate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<PromoteCandidateRequest>,
+) -> ApiResult<cgear_contracts::CandidateGroup> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden",
+            "Peer links cannot authorize human promotion.", false));
+    }
+    state.orchestrator.promote_candidate(
+        &id, &request.winner_task_id, cgear_core::orchestrator::arena::PromotionActor::Human,
+    ).await.map(Json).map_err(|err| ApiError::bad_request(err.to_string()))
+}
+
 async fn post_topic_starter_suggestions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2961,6 +2983,7 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/attachments/{id}", get(get_attachment))
         .route("/api/projects", get(get_projects))
         .route("/api/topics", get(get_topics))
+        .route("/api/candidate-groups/{id}/promote", post(post_promote_candidate))
         .route("/api/topics/{topic_id}", get(get_topic_detail))
         .route(
             "/api/topics/{topic_id}/usage",

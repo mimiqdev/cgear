@@ -42,6 +42,7 @@ use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscri
 use crate::thread_title;
 use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
+pub mod arena;
 mod checkpoint_restore;
 mod layerfs_lifecycle;
 mod tool_updates;
@@ -3004,24 +3005,7 @@ impl Orchestrator {
                     self.store_secret_answers_with_ttl(req_id, secret_json, SECRET_ANSWER_TTL);
                 }
                 if prepared && let CommandDecision::Commit(commit) = &decision {
-                    for event in &commit.events {
-                        if let OrchestrationEvent::ThreadCreated { thread } = &event.event
-                            && let Some(ws) = &thread.workspace
-                            && ws.mode == WorkspaceMode::Worktree
-                            && setup_authorized(tx, thread, max_mode)?
-                            && let Some(ref project_id) = thread.project_id
-                        {
-                            let settings = SettingsStore::get_project_scripts(tx, project_id)?;
-                            if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_worktree_create) {
-                                tx.execute(
-                                    "INSERT INTO worktree_setup(thread_id,attempt,settings_revision,worktree_path,status)
-                                     VALUES (?1,?2,?3,?4,'pending')",
-                                    [thread.id.as_str(), command_id.as_str(), &settings.revision, &ws.root_path],
-                                )?;
-                                setup_owner = Some(thread.id.clone());
-                            }
-                        }
-                    }
+                    setup_owner = register_worktree_setup(tx, commit, max_mode)?;
                 }
                 Ok(decision)
             },
@@ -3105,12 +3089,8 @@ impl Orchestrator {
         {
             self.cleanup_unused_prepared_workspace(&ws).await;
         }
-        if let (Some(owner), Some(setup)) = (setup_owner, self.worktree_setup()) {
-            tokio::spawn(async move {
-                if let Err(error) = setup.prepare(&owner).await {
-                    tracing::warn!(%owner, %error, "worktree setup failed");
-                }
-            });
+        if let Some(owner) = setup_owner {
+            self.start_worktree_setup(owner);
         }
         if !cleanup.is_empty() {
             if let Some(closer) = self.session_closer() {
@@ -3140,6 +3120,16 @@ impl Orchestrator {
             }
         }
         Ok(outcome.receipt)
+    }
+
+    fn start_worktree_setup(&self, owner: ThreadId) {
+        if let Some(setup) = self.worktree_setup() {
+            tokio::spawn(async move {
+                if let Err(error) = setup.prepare(&owner).await {
+                    tracing::warn!(%owner, %error, "worktree setup failed");
+                }
+            });
+        }
     }
 
     fn resolve_requested_workspace_backend(
@@ -18186,6 +18176,32 @@ fn plan_checkpoint_rewind(
     Ok(Some(cgear_contracts::ProviderCheckpointRewind {
         retry_unconfirmed, session_id: latest.session_id, thread_id: thread.id.clone(), native_thread_id: native, turns,
     }))
+}
+
+fn register_worktree_setup(
+    tx: &Transaction<'_>,
+    commit: &CommandCommit,
+    ceiling: RuntimeMode,
+) -> Result<Option<ThreadId>> {
+    for event in &commit.events {
+        if let OrchestrationEvent::ThreadCreated { thread } = &event.event
+            && let Some(ws) = &thread.workspace
+            && ws.mode == WorkspaceMode::Worktree
+            && setup_authorized(tx, thread, ceiling)?
+            && let Some(ref project_id) = thread.project_id
+        {
+            let settings = SettingsStore::get_project_scripts(tx, project_id)?;
+            if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_worktree_create) {
+                tx.execute(
+                    "INSERT INTO worktree_setup(thread_id,attempt,settings_revision,worktree_path,status)
+                     VALUES (?1,?2,?3,?4,'pending')",
+                    [thread.id.as_str(), commit.command_id.as_str(), &settings.revision, &ws.root_path],
+                )?;
+                return Ok(Some(thread.id.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub fn setup_authorized(conn: &Connection, thread: &ThreadShell, ceiling: RuntimeMode) -> Result<bool> {

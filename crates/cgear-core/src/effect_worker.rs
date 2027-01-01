@@ -4637,8 +4637,9 @@ async fn execute_effect(
                     record_checkpoint_evidence(orchestrator, engine.as_ref(), root, &cp.git_ref, tree_sha, run_id)
                         .await?;
                 }
-                if existing_layerfs_commit.is_none()
-                    && let Some((ws, caller)) = layerfs_commit_target
+                if let (Some(commit), Some((ws, caller))) = (&existing_layerfs_commit, &layerfs_commit_target) {
+                    orchestrator.capture_candidate(run_id, ws, commit, caller).await?;
+                } else if let Some((ws, caller)) = layerfs_commit_target
                 {
                     return commit_layerfs_checkpoint(
                         orchestrator,
@@ -4779,16 +4780,12 @@ async fn commit_layerfs_checkpoint(
     match backend.commit_workspace_state(ws, &message, caller).await {
         Ok(Some(commit_id)) => {
             let expected_handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.clone());
-            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-            db.transaction(|tx| -> Result<()> {
+            orchestrator.db().lock().expect("database mutex poisoned").transaction(|tx| {
                 ProjectionStore::record_checkpoint_layerfs_commit(
-                    tx,
-                    checkpoint_id,
-                    thread_id,
-                    expected_handle.as_deref(),
-                    &commit_id,
+                    tx, checkpoint_id, thread_id, expected_handle.as_deref(), &commit_id,
                 )
             })?;
+            orchestrator.capture_candidate(run_id, ws, &commit_id, caller).await?;
             Ok(EffectOutcome::Completed)
         }
         Ok(None) => Ok(EffectOutcome::Completed),

@@ -959,16 +959,6 @@ fn persist_layerfs_commit_if_unchanged(
     .map_err(|err| ApiError::internal(err.to_string()))
 }
 
-fn mount_work_pending(conn: &rusqlite::Connection, id: &ThreadId) -> anyhow::Result<bool> {
-    Ok(ProjectionStore::has_pending_layerfs_capture(conn, id)? || conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued','running')
-            UNION ALL SELECT 1 FROM checkpoints WHERE thread_id = ?1 AND status = 'pending'
-            UNION ALL SELECT 1 FROM pending_settle_scripts WHERE thread_id = ?1
-            UNION ALL SELECT 1 FROM worktree_setup WHERE thread_id = ?1 AND status IN ('pending','starting','waiting'))",
-        [id.as_str()], |row| row.get(0),
-    )?)
-}
-
 #[derive(Clone, Copy)]
 enum UnmountPolicy {
     Explicit,
@@ -1165,7 +1155,7 @@ fn validate_shared_handle_before_unmount(
             }
             if thread_has_active_run(t)
                 || t.pending_request_count > 0
-                || mount_work_pending(conn, &t.id).map_err(|err| ApiError::internal(err.to_string()))?
+                || ProjectionStore::mount_work_pending(conn, &t.id).map_err(|err| ApiError::internal(err.to_string()))?
             {
                 busy_reasons.push((
                     t.id.clone(),
@@ -1386,8 +1376,12 @@ pub(crate) async fn layerfs_lifecycle(state: AppState) {
 }
 
 pub async fn sweep_layerfs_workspaces(state: &AppState) -> anyhow::Result<usize> {
-    let minutes = SettingsStore::get_server_settings(state.db().connection())?
-        .layerfs_idle_unmount_minutes.unwrap_or(cgear_contracts::DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES);
+    let settings = SettingsStore::get_server_settings(state.db().connection())?;
+    if settings.orchestrator_mode == cgear_contracts::OrchestratorMode::V2 {
+        state.orchestrator.reap_eliminated_candidates(None).await?;
+    }
+    let minutes = settings.layerfs_idle_unmount_minutes
+        .unwrap_or(cgear_contracts::DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES);
     let report = unmount_idle(state, UnmountPolicy::Automatic(minutes)).await
         .map_err(|err| anyhow::anyhow!("{}", err.message()))?;
     for error in report.errors {
@@ -1412,7 +1406,7 @@ async fn unmount_idle(state: &AppState, policy: UnmountPolicy) -> Result<Unmount
                 || (matches!(policy, UnmountPolicy::Automatic(_))
                     && !cgear_core::orchestrator::owns_layerfs_workspace(&thread.id, ws))
                 || !policy.eligible(conn, &thread)?
-                || mount_work_pending(conn, &thread.id)?
+                || ProjectionStore::mount_work_pending(conn, &thread.id)?
             {
                 continue;
             }

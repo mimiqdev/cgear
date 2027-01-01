@@ -1599,6 +1599,7 @@ export interface TopicMemoryCandidate {
 }
 
 export interface TopicDetail {
+  candidateGroups?: CandidateGroup[];
   topic: TopicShell;
   memoryEntries: TopicMemoryEntry[];
   memoryCandidates?: TopicMemoryCandidate[];
@@ -2062,6 +2063,48 @@ export interface WorkspaceSnapshotRef {
   layerfsCommitId?: string | null;
 }
 
+export type CandidatePromotionPolicy = "manual" | "lead";
+export type CandidateGroupStatus = "running" | "ready" | "promoted" | "cancelled";
+
+export interface CandidateVerifyResult {
+  exitCode: number | null;
+  passed: boolean;
+  output: string;
+}
+
+export interface CandidateDiffStats {
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface CandidateEntry {
+  taskId: DelegatedTaskId;
+  threadId: ThreadId;
+  title: string;
+  role: string | null;
+  modelSelection: ModelSelection;
+  status: RunStatus;
+  summary: string | null;
+  diffStats: CandidateDiffStats | null;
+  verifyResult: CandidateVerifyResult | null;
+  workspaceSnapshot: TaskWorkspaceSnapshot | null;
+  eliminated: boolean;
+}
+
+export interface CandidateGroup {
+  groupId: string;
+  topicId: TopicId;
+  baseLayerfsCommitId: string;
+  promotionPolicy: CandidatePromotionPolicy;
+  verifyCommand: string | null;
+  status: CandidateGroupStatus;
+  entries: CandidateEntry[];
+  winnerTaskId: DelegatedTaskId | null;
+  workspaceSnapshot: TaskWorkspaceSnapshot | null;
+  createdAt: IsoDateTime;
+}
+
 export interface TaskWorkspaceSnapshot {
   layerfsCommitId: string;
   workspaceHandle: string;
@@ -2126,6 +2169,7 @@ export interface ThreadImportSource {
 }
 
 export interface ThreadDetail {
+  candidateGroups?: CandidateGroup[];
   thread: ThreadShell;
   importSource?: ThreadImportSource;
   runs: RunRecord[];

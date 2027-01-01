@@ -2484,6 +2484,33 @@ async fn layerfs_unmount_protects_all_threads_sharing_workspace_handle() {
 }
 
 #[cfg(target_os = "linux")]
+// LayerFS SQLite stores cannot live on tmpfs. Use a private home and
+// unmount every workspace (even after a failed assertion) before deleting it.
+struct Mounts(PathBuf);
+#[cfg(target_os = "linux")]
+impl Drop for Mounts {
+    fn drop(&mut self) {
+        let layerfs = |args: &[&str]| Command::new("layerfs")
+            .env("LAYERFS_ROOT", &self.0)
+            .args(args)
+            .args(["--caller", "system:cgear", "--json"])
+            .output().unwrap();
+        let list = layerfs(&["workspace", "list"]);
+        if let Ok(value) = serde_json::from_slice::<Value>(&list.stdout)
+            && let Some(items) = value["items"].as_array()
+        {
+            for handle in items.iter().filter_map(|item| item["workspace"].as_str()) {
+                layerfs(&["workspace", "unmount", handle]);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "layerfs_lifecycle_http/arena.rs"]
+mod arena;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires LayerFS 2.0.2, FUSE and a supported SQLite filesystem under ~/.cache"]
 async fn real_layerfs_same_thread_rollback() {
@@ -2492,26 +2519,6 @@ async fn real_layerfs_same_thread_rollback() {
     use std::fs;
     use std::time::Duration;
 
-    // LayerFS SQLite stores cannot live on tmpfs. Use a private home and
-    // unmount every workspace (even after a failed assertion) before deleting it.
-    struct Mounts(PathBuf);
-    impl Drop for Mounts {
-        fn drop(&mut self) {
-            let layerfs = |args: &[&str]| Command::new("layerfs")
-                .env("LAYERFS_ROOT", &self.0)
-                .args(args)
-                .args(["--caller", "system:cgear", "--json"])
-                .output().unwrap();
-            let list = layerfs(&["workspace", "list"]);
-            if let Ok(value) = serde_json::from_slice::<Value>(&list.stdout)
-                && let Some(items) = value["items"].as_array()
-            {
-                for handle in items.iter().filter_map(|item| item["workspace"].as_str()) {
-                    layerfs(&["workspace", "unmount", handle]);
-                }
-            }
-        }
-    }
     let temp = TempDir(PathBuf::from(std::env::var_os("HOME").unwrap())
         .join(".cache").join(format!("cgear-rollback-{}", uuid::Uuid::new_v4())));
     let repo = temp.path().join("repo");
