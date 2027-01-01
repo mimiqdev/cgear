@@ -406,7 +406,7 @@ impl ThreadLocks {
 
 #[derive(Default)]
 struct CommandLocks {
-    gate: tokio::sync::RwLock<()>,
+    gate: Arc<tokio::sync::RwLock<()>>,
     threads: ThreadLocks,
 }
 
@@ -420,7 +420,14 @@ enum CommandGuard<'a> {
     },
 }
 
+// A rollback can outlive the request that is recording its command receipt.
+type RollbackGuard = Arc<tokio::sync::OwnedRwLockWriteGuard<()>>;
+
 impl CommandLocks {
+    async fn reserve_rollback(&self) -> RollbackGuard {
+        Arc::new(self.gate.clone().write_owned().await)
+    }
+
     async fn thread(&self, id: &ThreadId) -> CommandGuard<'_> {
         // Queue on the thread first, so its backlog never holds up a global writer.
         CommandGuard::Thread {
@@ -2761,26 +2768,13 @@ impl Orchestrator {
             .and_then(|opt| opt.as_ref())
             .filter(|(ws, created_fresh)| *created_fresh && ws.mode == WorkspaceMode::Worktree)
             .map(|(ws, _)| ws.clone());
-        let _guard = self.command_lock.for_command(&command).await;
-        match &command {
-            OrchestrationCommand::RunInterrupt { thread_id, .. }
-            | OrchestrationCommand::ThreadForceStop { thread_id, .. }
-            | OrchestrationCommand::RunSendMessage { thread_id, restart_active: true, .. } => {
-                self.flush_tool_updates(Some(thread_id))?;
-            }
-            OrchestrationCommand::ThreadArchive { .. }
-            | OrchestrationCommand::ThreadDelete { .. }
-            | OrchestrationCommand::ProjectDelete { .. }
-            | OrchestrationCommand::TopicArchive { .. }
-            | OrchestrationCommand::DelegatedTaskCancel { .. } => self.flush_tool_updates(None)?,
-            _ => {}
-        }
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
             thread_id,
             run_id,
         } = command
         {
+            let guard = self.command_lock.reserve_rollback().await;
             if let Some(existing) = self.with_read_connection(|conn| {
                 if let Some(existing) = ProjectionStore::get_command_receipt(conn, &command_id)? {
                     verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
@@ -2817,7 +2811,7 @@ impl Orchestrator {
                     return Ok(outcome.receipt);
                 }
             }
-            match self.rollback_locked(&thread_id, &run_id, Some(&command_id)).await {
+            match self.rollback_locked(guard.clone(), &thread_id, &run_id, Some(&command_id)).await {
                 Ok(()) => {
                     return self
                         .with_read_connection(|conn| {
@@ -2845,6 +2839,20 @@ impl Orchestrator {
             }
         }
 
+        let _guard = self.command_lock.for_command(&command).await;
+        match &command {
+            OrchestrationCommand::RunInterrupt { thread_id, .. }
+            | OrchestrationCommand::ThreadForceStop { thread_id, .. }
+            | OrchestrationCommand::RunSendMessage { thread_id, restart_active: true, .. } => {
+                self.flush_tool_updates(Some(thread_id))?;
+            }
+            OrchestrationCommand::ThreadArchive { .. }
+            | OrchestrationCommand::ThreadDelete { .. }
+            | OrchestrationCommand::ProjectDelete { .. }
+            | OrchestrationCommand::TopicArchive { .. }
+            | OrchestrationCommand::DelegatedTaskCancel { .. } => self.flush_tool_updates(None)?,
+            _ => {}
+        }
         let max_mode = narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
         let command_id = command.command_id().clone();
         let fencing_origin = caller_link_origin.as_ref().filter(|o| o.fenced);
@@ -3936,12 +3944,13 @@ impl Orchestrator {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<()> {
-        let _guard = self.command_lock.global().await;
-        self.rollback_locked(thread_id, run_id, None).await
+        let guard = self.command_lock.reserve_rollback().await;
+        self.rollback_locked(guard, thread_id, run_id, None).await
     }
 
     async fn rollback_locked(
         &self,
+        guard: RollbackGuard,
         thread_id: &ThreadId,
         run_id: &RunId,
         command_id: Option<&CommandId>,
@@ -4004,6 +4013,30 @@ impl Orchestrator {
             Ok((plan, cp, rewind, pending))
         })?;
 
+        // The LayerFS CLI runs on a blocking worker and cannot be cancelled.
+        // Give its owner both locks through publication or failed-switch cleanup,
+        // even if the caller drops the JoinHandle when its request times out.
+        if matches!(plan, checkpoint_restore::CheckpointRestore::Layerfs { .. }) {
+            let orch = self.clone();
+            let command_id = command_id.cloned();
+            return tokio::spawn(async move {
+                let _guard = guard;
+                orch.apply_rollback(plan, checkpoint, rewind, pending, command_id.as_ref()).await
+            }).await?;
+        }
+        self.apply_rollback(plan, checkpoint, rewind, pending, command_id).await
+    }
+
+    async fn apply_rollback(
+        &self,
+        plan: checkpoint_restore::CheckpointRestore,
+        checkpoint: CheckpointRecord,
+        rewind: Option<cgear_contracts::ProviderCheckpointRewind>,
+        pending: Option<(String, bool)>,
+        command_id: Option<&CommandId>,
+    ) -> Result<()> {
+        let thread_id = &checkpoint.thread_id;
+        let run_id = &checkpoint.run_id;
         let _reservation = plan.prepare(self, &checkpoint).await?;
         if let Some(input) = &rewind && !matches!(pending, Some((_, true))) {
             let closer = self.session_closer().context("checkpoint rollback refused: no session manager")?;

@@ -3105,16 +3105,28 @@ async fn run_lane_loop(
                     warn!(%error, effect_id = %effect.effect_id, "failed to settle delegated delivery");
                 }
             } else {
-                let mut db = orch_exec.db().lock().expect("database mutex poisoned");
-                let _ = db.transaction(|tx| -> Result<()> {
-                    ProjectionStore::settle_outbox_effect(
-                        tx,
-                        &effect.effect_id,
-                        err_msg.is_none(),
-                        err_msg.as_deref(),
-                        &now,
-                    )
-                });
+                let settle = || {
+                    let mut db = orch_exec.db().lock().expect("database mutex poisoned");
+                    db.transaction(|tx| {
+                        ProjectionStore::settle_outbox_effect(
+                            tx, &effect.effect_id, err_msg.is_none(), err_msg.as_deref(), &now,
+                        )
+                    })
+                };
+                // A running capture gates the next LayerFS turn. Keep its lane
+                // reservation and retry only the SQLite write, never the capture.
+                let mut delay = WORKER_CLAIM_ERROR_BACKOFF;
+                while let Err(error) = settle() {
+                    warn!(%error, effect_id = %effect.effect_id, "failed to settle outbox effect");
+                    if !matches!(effect.effect, OutboxEffect::CaptureCheckpoint { .. }) {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                    if orch_exec.is_shutting_down() {
+                        break;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
             }
 
             {

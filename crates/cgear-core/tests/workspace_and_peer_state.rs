@@ -2925,8 +2925,15 @@ async fn turn_boundary_preserves_snapshot_after_queue_reordering() {
     worker.shutdown().await;
 }
 
+#[derive(Default)]
+struct SwitchPause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
 #[derive(Clone, Default)]
 struct RecordingChildForkBackend {
+    pause: Option<Arc<SwitchPause>>,
     fail_switch: Arc<std::sync::atomic::AtomicBool>,
     prewarm_calls: Arc<Mutex<Vec<String>>>,
     prepare_calls: Arc<Mutex<Vec<String>>>,
@@ -3031,6 +3038,10 @@ impl WorkspaceBackend for RecordingChildForkBackend {
         meta.workspace_handle.push_str("-restored");
         meta.base_layerfs_commit = Some(commit.to_owned());
         meta.last_commit_id = Some(format!("{commit}-restored"));
+        if let Some(pause) = &self.pause {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
+        }
         Ok(ws)
     }
 
@@ -3626,6 +3637,106 @@ async fn thread_fork_at_turn_uses_historical_layerfs_commit_and_truncates_histor
     assert_eq!(ProjectionStore::list_turn_items(db.connection(), &source_id).unwrap().len(), 4);
 }
 
+async fn create_layerfs_thread(orch: &Orchestrator) -> ThreadId {
+    let project = create_project(orch, "rollback", "/repo/rollback").await;
+    let thread = ThreadId::new("rollback-thread");
+    let mut create = shared_thread(project, thread.clone());
+    if let OrchestrationCommand::ThreadCreate { workspace_mode, workspace_backend, .. } = &mut create {
+        *workspace_mode = Some(WorkspaceMode::Worktree);
+        *workspace_backend = Some(WorkspaceBackendKind::Layerfs);
+    }
+    assert_eq!(orch.dispatch(create).await.unwrap().status, CommandReceiptStatus::Accepted);
+    thread
+}
+
+async fn wait_for_layerfs_capture(orch: &Orchestrator, thread: &ThreadId, run: &RunId) {
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_captured_run_layerfs_commit(db.connection(), thread, run).unwrap().is_some()
+            && !ProjectionStore::is_run_layerfs_capture_pending(db.connection(), thread, run).unwrap()
+    }).await;
+}
+
+#[tokio::test]
+async fn dropping_rollback_caller_keeps_mount_reserved_until_publication_and_cleanup() {
+    let orch = make_orchestrator();
+    let pause = Arc::new(SwitchPause::default());
+    let backend = RecordingChildForkBackend { pause: Some(pause.clone()), ..Default::default() };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let reservation = gate.clone();
+    orch.set_rollback_reservation(move |_| Ok(reservation.clone().try_write_owned()?));
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(RecordingProvider::new("pi-mock", true)), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let run = RunId::generate();
+    orch.dispatch(edit_file(thread.clone(), run.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &run).await;
+
+    // The HTTP handler goes away while the backend is switching the mount.
+    let mut request = Box::pin(orch.execute_checkpoint_rollback(&thread, &run));
+    tokio::select! {
+        result = &mut request => panic!("rollback returned before mount switch: {result:?}"),
+        _ = pause.entered.notified() => {}
+    }
+    drop(request);
+    assert!(gate.try_read().is_err(), "workspace writers must still be excluded");
+    let mut visit = Box::pin(orch.dispatch(OrchestrationCommand::ThreadVisit {
+        command_id: CommandId::generate(),
+        thread_id: thread.clone(),
+    }));
+    assert!(tokio::time::timeout(Duration::ZERO, &mut visit).await.is_err());
+    pause.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), visit).await.unwrap().unwrap();
+    assert!(gate.try_read().is_ok());
+    let detail = orch.get_thread_detail(&thread).unwrap().unwrap();
+    let meta = detail.thread.workspace.unwrap().layerfs.unwrap();
+    assert_eq!(meta.workspace_handle, format!("host:{thread}-restored"));
+    assert_eq!(meta.last_commit_id, Some(format!("snapshot-cgear: turn {run} checkpoint-restored")));
+    assert_eq!(detail.checkpoints[0].layerfs_commit_id, meta.last_commit_id);
+    assert_eq!(*backend.removed_handles.lock().unwrap(), vec![format!("host:{thread}")]);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_layerfs_capture_settlement_retries_without_repeating_capture_or_blocking_next_turn() {
+    let orch = make_orchestrator();
+    let backend = RecordingCommitBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(RecordingProvider::new("pi-mock", true)), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let first = RunId::generate();
+    let second = RunId::generate();
+    let sql = |stmt| orch.db().lock().unwrap().connection().execute_batch(stmt).unwrap();
+    sql("CREATE TEMP TRIGGER fail_capture_settlement BEFORE UPDATE OF status ON effect_outbox
+         WHEN OLD.effect_type = 'captureCheckpoint' AND OLD.status = 'running' AND NEW.status = 'succeeded'
+         BEGIN SELECT RAISE(ABORT, 'transient settlement failure'); END;");
+    orch.dispatch(edit_file(thread.clone(), first.clone())).await.unwrap();
+    // On this single-thread runtime the effect attempts settlement immediately
+    // after publishing its commit, before yielding to the retry timer.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_captured_run_layerfs_commit(db.connection(), &thread, &first).unwrap().is_some()
+    }).await;
+    sql("DROP TRIGGER fail_capture_settlement");
+    let status = || orch.db().lock().unwrap().connection().query_row(
+        "SELECT status FROM effect_outbox WHERE effect_type = 'captureCheckpoint'
+         AND json_extract(payload_json, '$.runId') = ?1",
+        [first.as_str()], |row| row.get::<_, String>(0),
+    ).unwrap();
+    assert_eq!(status(), "running");
+    orch.dispatch(edit_file(thread.clone(), second.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &second).await;
+    assert_eq!(status(), "succeeded");
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    worker.shutdown().await;
+}
+
 #[tokio::test]
 async fn layerfs_rollback_publishes_new_commit_for_repeated_restore_and_fork() {
     let orch = make_orchestrator();
@@ -3637,23 +3748,12 @@ async fn layerfs_rollback_publishes_new_commit_for_repeated_restore_and_fork() {
     let provider = RecordingProvider::new("pi-mock", true);
     registry.register(Arc::new(provider.clone()), "Mock Pi", true);
     let worker = EffectWorker::start(orch.clone(), registry);
-    let project = create_project(&orch, "rollback", "/repo/rollback").await;
-    let thread = ThreadId::new("rollback-thread");
+    let thread = create_layerfs_thread(&orch).await;
     let run = RunId::generate();
-    let mut create = shared_thread(project, thread.clone());
-    if let OrchestrationCommand::ThreadCreate { workspace_mode, workspace_backend, .. } = &mut create {
-        *workspace_mode = Some(WorkspaceMode::Worktree);
-        *workspace_backend = Some(WorkspaceBackendKind::Layerfs);
-    }
-    orch.dispatch(create).await.unwrap();
     let later = RunId::generate();
     for id in [&run, &later] {
         orch.dispatch(edit_file(thread.clone(), id.clone())).await.unwrap();
-        wait_until(Duration::from_secs(5), || {
-            let db = orch.db().lock().unwrap();
-            ProjectionStore::get_captured_run_layerfs_commit(db.connection(), &thread, id).unwrap().is_some()
-                && !ProjectionStore::is_run_layerfs_capture_pending(db.connection(), &thread, id).unwrap()
-        }).await;
+        wait_for_layerfs_capture(&orch, &thread, id).await;
     }
 
     // Native history rewinds once. A failed mount keeps the original binding and
