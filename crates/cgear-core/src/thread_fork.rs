@@ -289,10 +289,10 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
     };
 
     let effective_mode = narrow_runtime_mode(input.max_runtime_mode, source.runtime_mode);
-    let workspace = if input.side_chat {
-        source.workspace.clone()
-    } else if let Some(binding) = input.prepared_workspace {
+    let workspace = if let Some(binding) = input.prepared_workspace {
         Some(binding)
+    } else if input.side_chat {
+        source.workspace.clone()
     } else if let Some(mode) = input.workspace_mode {
         input.project_workspace_root.map(|root| WorkspaceBinding {
             mode,

@@ -24,11 +24,13 @@ export type LayerfsWorkspaceRegistry = Pick<
 
 export interface LayerfsWorkspaceBadgeProps {
   workspace: WorkspaceBinding | null | undefined;
+  label?: string;
   testID?: string;
 }
 
 export function LayerfsWorkspaceBadge(props: LayerfsWorkspaceBadgeProps) {
   const summary = computed(() => formatLayerfsWorkspaceSummary(props.workspace));
+  const badgeText = computed(() => props.label ?? "LayerFS");
   return (
     <If when={summary()}>
       {(info) => (
@@ -44,7 +46,7 @@ export function LayerfsWorkspaceBadge(props: LayerfsWorkspaceBadgeProps) {
               >
                 <UiIcon name="hardDrive" class="size-2.5 shrink-0 tint-sky-700 dark:tint-sky-300" />
                 <Text class="text-[10px] font-medium text-sky-700 dark:text-sky-300">
-                  LayerFS
+                  {badgeText()}
                 </Text>
               </Badge>
             </View>
@@ -194,6 +196,7 @@ export interface LayerfsWorkspaceActionsProps {
   environmentId: EnvironmentId | null;
   threadId: ThreadId | null;
   compact?: boolean;
+  hideBadge?: boolean;
   onRemounted?: (workspace: WorkspaceBinding) => void;
 }
 
@@ -318,7 +321,9 @@ export function LayerfsWorkspaceActions(props: LayerfsWorkspaceActionsProps) {
           testID="layerfs-workspace-actions"
         >
           <View class="flex-row flex-wrap items-center justify-between gap-1.5">
-            <LayerfsWorkspaceBadge workspace={props.workspace} />
+            <If when={!props.hideBadge}>
+              <LayerfsWorkspaceBadge workspace={props.workspace} />
+            </If>
             <If when={info().shortCommit !== null}>
               <Text
                 class="font-mono text-[11px] text-muted-foreground select-text"

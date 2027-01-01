@@ -3,6 +3,7 @@ import { describe, expect, test } from "nsh/test";
 import type { WorkspaceBinding } from "../contracts";
 import {
   buildForkThreadOptions,
+  buildSideChatForkOptions,
   classifyLayerfsMountError,
   defaultExportBranchName,
   formatLayerfsBytes,
@@ -12,10 +13,12 @@ import {
   formatLayerfsWorkspaceSummary,
   isLayerfsExportBranchConflictError,
   isLayerfsMountError,
+  isLayerfsSideChatSandbox,
   isLayerfsWorkspace,
   layerfsMountErrorBannerMeta,
   resolveForkTurnActionMeta,
   shortLayerfsCommit,
+  SIDE_CHAT_SANDBOX_BADGE_LABEL,
 } from "./layerfsWorkspaceLogic";
 
 const LAYERFS_WORKSPACE: WorkspaceBinding = {
@@ -298,5 +301,42 @@ describe("layerfsWorkspaceLogic", () => {
     expect(buildForkThreadOptions(undefined, "run-2")).toEqual({
       upToRunId: "run-2",
     });
+  });
+
+  test("builds Side-Chat sandbox fork options and detects isolated LayerFS sandboxes", () => {
+    expect(SIDE_CHAT_SANDBOX_BADGE_LABEL).toBe("Sandbox · LayerFS");
+    expect(buildSideChatForkOptions("shared")).toEqual({ sideChat: true });
+    expect(buildSideChatForkOptions("sandbox")).toEqual({
+      sideChat: true,
+      workspaceMode: "worktree",
+      workspaceBackend: "layerfs",
+    });
+
+    const parentLayerfs = { workspace: LAYERFS_WORKSPACE };
+    const sharedSideChat = { sideChat: true, workspace: LAYERFS_WORKSPACE };
+    const isolatedSideChat = {
+      sideChat: true,
+      workspace: {
+        ...LAYERFS_WORKSPACE,
+        layerfs: {
+          ...LAYERFS_WORKSPACE.layerfs!,
+          workspaceHandle: "ws-handle-sidechat-1",
+          parentBranch: LAYERFS_WORKSPACE.layerfs!.branch,
+        },
+      },
+    };
+    const regularLayerfs = { sideChat: false, workspace: LAYERFS_WORKSPACE };
+    const gitSideChat = { sideChat: true, workspace: GIT_WORKTREE_WORKSPACE };
+
+    // Shared side-chat inheriting parent's handle is NOT a sandbox.
+    expect(isLayerfsSideChatSandbox(sharedSideChat, parentLayerfs)).toBe(false);
+    // Distinct handle from LayerFS parent IS a sandbox.
+    expect(isLayerfsSideChatSandbox(isolatedSideChat, parentLayerfs)).toBe(true);
+    // LayerFS side-chat from non-LayerFS parent IS a sandbox.
+    expect(isLayerfsSideChatSandbox(isolatedSideChat, { workspace: GIT_WORKTREE_WORKSPACE })).toBe(true);
+    // Non-side-chat or git-worktree side-chat is NOT a sandbox.
+    expect(isLayerfsSideChatSandbox(regularLayerfs, null)).toBe(false);
+    expect(isLayerfsSideChatSandbox(gitSideChat, null)).toBe(false);
+    expect(isLayerfsSideChatSandbox(null, null)).toBe(false);
   });
 });

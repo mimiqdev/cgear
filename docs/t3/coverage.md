@@ -1,5 +1,11 @@
 # 移植差距与验收矩阵
 
+> **2027-01-01 Side-Chat 可选 COW 沙箱工作区模式（LayerFS，#470）**：
+>
+> **已实现**：（1）后端：`ThreadFork` 在 `side_chat: true` 且显式 `workspace_mode: Worktree` + `workspace_backend: Layerfs` 时准备独立 `workspace_handle` 的 LayerFS 隔离工作区（父线程为 LayerFS 时走 `resolve_layerfs_parent_fork`，否则预热项目并从基线分支）；默认 `workspace_mode: None` / `Shared` 保持 100% 既有共享行为，`side_chat: true` + `workspace_mode: None|Shared` + `workspace_backend: Layerfs` 继续 fail-closed 拒绝。（2）清理：`ThreadArchive` 保留沙箱工作区；`ThreadDelete` 仅对不与父线程共享 `root_path`/`workspace_handle` 且不再被任何线程引用的隔离 LayerFS Side-Chat 调用 `remove_worktree`。（3）UI：`layerfsWorkspaceLogic.ts` 新增 `buildSideChatForkOptions`、`isLayerfsSideChatSandbox`（对比父子 `workspaceHandle` 避免将共享父 LayerFS 工作区的普通 Side-Chat 误标为沙箱）与 `SIDE_CHAT_SANDBOX_BADGE_LABEL`；`useSideChat.ts` 支持可选 `sandbox`；`RightPanel.tsx` 在 LayerFS 可用且线程关联项目时展示 `New side chat (Sandbox · LayerFS)` 菜单项；`SubagentsTab.tsx` 的 `SideThreadPane` 为独立沙箱显示 `Sandbox · LayerFS` 徽章并复用 `LayerfsWorkspaceActions`（`compact` + `hideBadge`）提供一键 `Remount` 与 `Export Git Branch`。
+>
+> **验证**：`crates/cgear-core/tests/workspace_and_peer_state.rs`（`side_chat_default_inherits_parent_workspace_and_never_removes_parent_mount`、`side_chat_cow_sandbox_from_layerfs_parent_isolates_and_cleans_up_on_delete`、`side_chat_cow_sandbox_from_shared_parent_prepares_from_project_base`）、`src/ui/layerfsWorkspaceLogic.test.ts`、`nsh check`、`node scripts/check-repo.mjs` 与 `cargo check --offline --workspace --tests`。真实宿主机 `layerfs` 守护进程端到端 UI 实测仍待后续。
+
 > **2027-01-01 Timeline 按回合时间旅行分叉（`layerfs_commit_id`，关联 #471；注意任务指令编号误写为 #470）**：
 >
 > **已实现**：`CheckpointRecord` 新增可选 `layerfs_commit_id`（TS `layerfsCommitId`）并在 `list_checkpoints` / `list_recent_checkpoints` / `get_checkpoint` 查询中透出；`ProjectionStore::get_run_layerfs_commit` 按 `(thread_id, run_id)` 解析回合边界 LayerFS 快照提交。`Orchestrator` 的 `ThreadFork` 在源线程为 `Layerfs` 且 `side_chat: false` 时自动继承隔离后端（即使请求省略 `workspaceBackend`/`workspaceMode`），并按 `up_to_run_id` 精确传入对应回合的 `layerfs_commit_id`（无快照时回退至父线程 `last_commit_id`/`base_layerfs_commit`），同时截断新线程运行/消息至该回合并保持源线程与快照不变。Timeline `Fork from here` 按钮在存在 `layerfsCommitId` 时展示 LayerFS 快照提示与短提交徽章，并在请求中显式传入 `workspaceMode: "worktree"` 与 `workspaceBackend: "layerfs"`。
@@ -449,7 +455,7 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 | B 多模型与目标 | composer、thread-sidebar、milestones | 缺口 | 后台新建、同题多模型隔离、计划确认、目标进度与中途停止能追溯到各运行 |
 | B 上下文 | ContextHandoffService、BackgroundCompaction | 局部 会话续接与跨机文本已有，缺换模型预算和回读 | 长线程换 provider 时保留当前请求和关键结果，能回读省略内容，不复制私有推理 |
 | B 委派 | orchestrator、subagents、NotificationMailbox | 局部 受管工具 已接入共享与隔离委派，详见[编排审查](orchestration.md) | Pi 与 Codex 互派、隔离工作区、审批回送、级联停止、离线结果补投 |
-| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复；可选 LayerFS 后端（`>= 2.0.2`）、设置/徽章/Remount/Export UI（#432）及 Timeline 按回合 `layerfs_commit_id` 分叉（#471）已实现 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。可选 LayerFS fail-closed、导出走 Git 原生且支持按回合快照分叉（基准记录见 [layerfs-benchmark.md](layerfs-benchmark.md)） |
+| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复；可选 LayerFS 后端（`>= 2.0.2`）、设置/徽章/Remount/Export UI（#432）、Timeline 按回合 `layerfs_commit_id` 分叉（#471）与 Side-Chat 可选 COW 沙箱（#470）已实现 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。可选 LayerFS fail-closed、导出走 Git 原生、支持按回合快照分叉与隔离 Side-Chat 沙箱（基准记录见 [layerfs-benchmark.md](layerfs-benchmark.md)） |
 | C 文件 | filesystem、projects.searchContents、review | 原型 文件读写 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
 | C 终端 | terminal.attach、terminal-ghostty | 原型 PTY、面板 | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
 | C 变更 | vcs、review、diffs | 局部 ChangesPanel 已接入服务端审查，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |

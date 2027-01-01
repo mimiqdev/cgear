@@ -12,6 +12,7 @@ import type {
 import { CommandRejectedError, type ClientRegistry } from "../runtime";
 import type { AssistantCitation } from "./assistantCitations";
 import { describeError } from "./logic";
+import { buildSideChatForkOptions } from "./layerfsWorkspaceLogic";
 import {
   createUnconfirmedSideChatForks,
   isSideChatUnused,
@@ -34,11 +35,13 @@ export interface SideChatOpenInput {
   readonly turnKey?: string;
   readonly initialDraft?: string;
   readonly initialCitation?: AssistantCitation;
+  readonly sandbox?: boolean;
 }
 
 export interface SideChatDraftInput {
   readonly draft?: string;
   readonly citation?: AssistantCitation;
+  readonly sandbox?: boolean;
 }
 
 export interface CreateSideChatControllerOptions {
@@ -162,8 +165,8 @@ export function createSideChatController(
         commandId: forkCommandId,
         sourceThreadId: parentRef.threadId,
         newThreadId: targetThreadId,
-        title: "Side chat",
-        sideChat: true,
+        title: input.sandbox ? "Side chat (sandbox)" : "Side chat",
+        ...buildSideChatForkOptions(input.sandbox ? "sandbox" : "shared"),
       });
       if (forkReceipt.status !== "accepted") {
         unconfirmedForks.clear(parentRef, forkCommandId);
@@ -286,6 +289,7 @@ export function createSideChatController(
     begin({
       ...(input.draft !== undefined ? { initialDraft: input.draft } : {}),
       ...(input.citation !== undefined ? { initialCitation: input.citation } : {}),
+      ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
     });
 
   const closeUnusedSideChat = async (

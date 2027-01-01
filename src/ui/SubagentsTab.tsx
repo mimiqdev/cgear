@@ -42,6 +42,14 @@ import {
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { ProviderIcon } from "./ProviderIcon";
+import {
+  LayerfsWorkspaceActions,
+  LayerfsWorkspaceBadge,
+} from "./LayerfsWorkspaceActions";
+import {
+  isLayerfsSideChatSandbox,
+  SIDE_CHAT_SANDBOX_BADGE_LABEL,
+} from "./layerfsWorkspaceLogic";
 import { isSideChatUnused } from "./sideChat";
 import {
   buildSubagentContextKey,
@@ -944,6 +952,14 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       threadShell()?.sideChat === true ||
       (threadShell() === null && props.isSideChatHint === true),
   );
+  const parentThreadShell = computed(() => {
+    const parentId = threadShell()?.lineage.parentThreadId;
+    if (!parentId) return null;
+    return store()?.threads().find((entry) => entry.id === parentId) ?? null;
+  });
+  const isSandboxSideChat = computed(() =>
+    isLayerfsSideChatSandbox(threadShell(), parentThreadShell()),
+  );
   const sideChatTitle = computed(() => {
     const raw = threadShell()?.title?.trim();
     return raw !== undefined && raw !== "" ? raw : "Side chat";
@@ -1112,6 +1128,13 @@ export function SideThreadPane(props: SideThreadPaneProps) {
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
             {sideChatTitle()}
           </Text>
+          <If when={isSandboxSideChat()}>
+            <LayerfsWorkspaceBadge
+              workspace={threadShell()?.workspace}
+              label={SIDE_CHAT_SANDBOX_BADGE_LABEL}
+              testID="side-chat-sandbox-badge"
+            />
+          </If>
           <UiButton
             variant="secondary"
             size="xs"
@@ -1226,6 +1249,19 @@ export function SideThreadPane(props: SideThreadPaneProps) {
               testID="subagent-pane-close"
             />
           </If>
+        </View>
+      </If>
+
+      <If when={isSideChat() && isSandboxSideChat()}>
+        <View class="shrink-0 border-b border-border/60 px-3 py-1.5" testID="side-chat-sandbox-actions">
+          <LayerfsWorkspaceActions
+            workspace={threadShell()?.workspace}
+            registry={props.registry}
+            environmentId={environmentId()}
+            threadId={subagentId()}
+            compact
+            hideBadge
+          />
         </View>
       </If>
 

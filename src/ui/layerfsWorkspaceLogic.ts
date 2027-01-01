@@ -3,6 +3,7 @@ import type {
   LayerfsCompactResult,
   LayerfsProjectStatus,
   RunId,
+  ThreadShell,
   WorkspaceBackendKind,
   WorkspaceBinding,
   WorkspaceMode,
@@ -363,4 +364,40 @@ export function buildForkThreadOptions(
     };
   }
   return { upToRunId: runId };
+}
+
+export const SIDE_CHAT_SANDBOX_BADGE_LABEL = "Sandbox · LayerFS";
+
+export function buildSideChatForkOptions(mode: "shared" | "sandbox"): {
+  sideChat: true;
+  workspaceMode?: WorkspaceMode;
+  workspaceBackend?: WorkspaceBackendKind;
+} {
+  if (mode === "sandbox") {
+    return {
+      sideChat: true,
+      workspaceMode: "worktree",
+      workspaceBackend: "layerfs",
+    };
+  }
+  return { sideChat: true };
+}
+
+/**
+ * Returns true when `thread` is a Side-Chat running in its own isolated LayerFS
+ * COW Sandbox rather than sharing its parent thread's workspace.
+ */
+export function isLayerfsSideChatSandbox(
+  thread: Pick<ThreadShell, "sideChat" | "workspace"> | null | undefined,
+  parentThread?: Pick<ThreadShell, "workspace"> | null,
+): boolean {
+  if (thread?.sideChat !== true || !isLayerfsWorkspace(thread.workspace)) return false;
+  if (thread.workspace.mode !== "worktree") return false;
+  const childHandle = thread.workspace.layerfs?.workspaceHandle?.trim();
+  if (!childHandle) return false;
+  const parentHandle = isLayerfsWorkspace(parentThread?.workspace)
+    ? parentThread?.workspace.layerfs?.workspaceHandle?.trim()
+    : undefined;
+  if (parentHandle && parentHandle === childHandle) return false;
+  return true;
 }

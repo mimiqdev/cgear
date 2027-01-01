@@ -1888,7 +1888,7 @@ export function Workspace(props: WorkspaceProps) {
       onResetWidth={resetRightPanelWidth}
       jumpRequest={panelJump.current()}
       onJumpHandled={panelJump.handled}
-      onAddSideChat={() => void sideChatController.open()}
+      onAddSideChat={(options) => void sideChatController.open(options)}
       sideChatAvailable={sideChatAvailable()}
       sideChatDisabledReason={sideChatDisabledReason()}
       onAddSideChatToParent={handleAddSideChatToParent}
