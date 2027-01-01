@@ -153,6 +153,7 @@ import type {
   TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
+  WorkspaceBackendCapabilities,
   WorkspaceMode,
 } from "../contracts";
 import {
@@ -205,6 +206,16 @@ import {
   createMcpServer as createMcpServerHttp,
   createPairingInvite as createPairingInviteHttp,
   createProjectFromThread as createProjectFromThreadHttp,
+  exportThreadLayerfsGitBranch as exportThreadLayerfsGitBranchHttp,
+  fetchWorkspaceBackends as fetchWorkspaceBackendsHttp,
+  getThreadWorkspaceProvenance as getThreadWorkspaceProvenanceHttp,
+  refreshProjectLayerfsBase as refreshProjectLayerfsBaseHttp,
+  remountThreadWorkspace as remountThreadWorkspaceHttp,
+  type ExportThreadLayerfsGitBranchRequest,
+  type ExportThreadLayerfsGitBranchResponse,
+  type RefreshProjectLayerfsBaseResponse,
+  type RemountThreadWorkspaceResponse,
+  type ThreadWorkspaceProvenanceResponse,
   createScheduledTask as createScheduledTaskHttp,
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
@@ -3453,6 +3464,77 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       title,
+    );
+  }
+
+  async getWorkspaceBackends(
+    environmentId: EnvironmentId,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBackendCapabilities> {
+    const connection = this.requireConnection(environmentId);
+    return fetchWorkspaceBackendsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      signal,
+    );
+  }
+
+  async remountThreadWorkspace(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<RemountThreadWorkspaceResponse> {
+    const connection = this.requireConnection(environmentId);
+    const response = await remountThreadWorkspaceHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+    );
+    const store = this.getStore(environmentId);
+    if (store !== null) {
+      store.setThreadWorkspace(threadId, response.workspace);
+    }
+    return response;
+  }
+
+  async refreshProjectLayerfsBase(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ): Promise<RefreshProjectLayerfsBaseResponse> {
+    const connection = this.requireConnection(environmentId);
+    return refreshProjectLayerfsBaseHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+    );
+  }
+
+  async exportThreadLayerfsGitBranch(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ExportThreadLayerfsGitBranchRequest = {},
+  ): Promise<ExportThreadLayerfsGitBranchResponse> {
+    const connection = this.requireConnection(environmentId);
+    return exportThreadLayerfsGitBranchHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async getThreadWorkspaceProvenance(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<ThreadWorkspaceProvenanceResponse> {
+    const connection = this.requireConnection(environmentId);
+    return getThreadWorkspaceProvenanceHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+      signal,
     );
   }
 

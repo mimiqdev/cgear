@@ -123,6 +123,8 @@ import {
   type NonUserTimelineMessageMeta,
 } from "./logic";
 import { UsageLimitRecoveryBanner } from "./UsageLimitRecoveryBanner";
+import { LayerfsMountErrorBanner } from "./LayerfsWorkspaceActions";
+import { isLayerfsMountError, isLayerfsWorkspace } from "./layerfsWorkspaceLogic";
 import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
@@ -3012,17 +3014,32 @@ export function Timeline(props: TimelineProps) {
                 (thread()?.lastError ?? "") !== ""
               }
             >
-              <Alert
-                variant="destructive"
-                class="grid-cols-[1rem_1fr] gap-x-3 mb-4 border-red-500/25 bg-red-500/10 py-2"
+              <If
+                when={
+                  isLayerfsWorkspace(thread()?.workspace) &&
+                  isLayerfsMountError(thread()?.lastError)
+                }
+                else={
+                  <Alert
+                    variant="destructive"
+                    class="grid-cols-[1rem_1fr] gap-x-3 mb-4 border-red-500/25 bg-red-500/10 py-2"
+                  >
+                    <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
+                    <AlertDescription class="text-xs text-red-800 dark:text-red-200">
+                      <Text class="text-xs text-red-800 dark:text-red-200 select-text">
+                        {thread()?.lastError}
+                      </Text>
+                    </AlertDescription>
+                  </Alert>
+                }
               >
-                <UiIcon name="alertCircle" class="size-4 shrink-0 translate-y-0.5 text-current" />
-                <AlertDescription class="text-xs text-red-800 dark:text-red-200">
-                  <Text class="text-xs text-red-800 dark:text-red-200 select-text">
-                    {thread()?.lastError}
-                  </Text>
-                </AlertDescription>
-              </Alert>
+                <LayerfsMountErrorBanner
+                  error={thread()?.lastError}
+                  registry={props.registry}
+                  environmentId={actionEnvironmentId()}
+                  threadId={thread()?.id ?? null}
+                />
+              </If>
             </If>
           </View>
         )}

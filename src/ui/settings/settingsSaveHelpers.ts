@@ -5,6 +5,7 @@ import { describeError } from "../logic";
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
+  defaultWorkspaceBackend: "git-worktree",
   autoTitleEnabled: true,
   keepAwakeWhileAgentsWork: true,
   continueThreadsAfterServerUpdate: true,
@@ -14,6 +15,8 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   codexBin: null,
   agyBin: null,
   agyGeminiDir: null,
+  layerfsBin: null,
+  layerfsRoot: null,
   customInstructions: null,
   autoCompactThresholdTokens: null,
   autoCompactIdleMinutes: null,
@@ -177,6 +180,43 @@ export async function saveSettingsPatchOnEnvironment(params: {
   return params.registry.saveServerSettings(params.environmentId, {
     ...params.baseline,
     ...params.patch,
+  });
+}
+
+export function enqueueSingleEnvironmentSettingsSave(params: {
+  enqueue: (task: () => Promise<void>) => Promise<void>;
+  epochs: SettingsEpochTracker;
+  registry: Pick<ClientRegistry, "getServerSettings" | "saveServerSettings">;
+  environmentId: EnvironmentId;
+  getSettingsByEnv: () => Readonly<Record<string, ServerSettings | null>>;
+  getActiveBaseline: () => ServerSettings;
+  isSameEnvironment: () => boolean;
+  patch: Partial<ServerSettings>;
+  onSaved: (saved: ServerSettings) => void;
+}): Promise<ServerSettings | null> {
+  params.epochs.bumpEnv(params.environmentId);
+  return new Promise((resolve, reject) => {
+    void params.enqueue(async () => {
+      try {
+        const baseline = await resolveEnvironmentSettingsBaseline({
+          registry: params.registry,
+          environmentId: params.environmentId,
+          settingsByEnv: params.getSettingsByEnv(),
+          activeBaseline: params.getActiveBaseline(),
+          isActiveEnvironment: params.isSameEnvironment(),
+        });
+        const saved = await saveSettingsPatchOnEnvironment({
+          registry: params.registry,
+          environmentId: params.environmentId,
+          baseline,
+          patch: params.patch,
+        });
+        params.onSaved(saved);
+        resolve(saved);
+      } catch (error) {
+        reject(error);
+      }
+    });
   });
 }
 

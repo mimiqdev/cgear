@@ -5,6 +5,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   createSettingsEpochTracker,
   createSettingsWriteQueue,
+  enqueueSingleEnvironmentSettingsSave,
   loadSettingsAcrossMachines,
   resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
@@ -342,5 +343,60 @@ describe("settingsSaveHelpers", () => {
     expect(result.failedIds).toEqual([]);
     expect(result.succeededIds).toEqual([ENV_B]);
     expect(result.applied[ENV_B]!.piBin).toBe("/opt/pi");
+  });
+
+  test("sequential queued backend and LayerFS path saves preserve both fields", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS },
+    };
+    let activeBaseline: ServerSettings = { ...DEFAULT_SERVER_SETTINGS };
+    const calls: ServerSettings[] = [];
+
+    const registry = {
+      getServerSettings: async () => ({ ...activeBaseline }),
+      saveServerSettings: async (_envId: EnvironmentId, settings: ServerSettings) => {
+        calls.push(settings);
+        return settings;
+      },
+    };
+
+    const first = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      getActiveBaseline: () => activeBaseline,
+      isSameEnvironment: () => true,
+      patch: { defaultWorkspaceBackend: "layerfs" },
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+        activeBaseline = saved;
+      },
+    });
+
+    const second = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      getActiveBaseline: () => activeBaseline,
+      isSameEnvironment: () => true,
+      patch: { layerfsBin: "/opt/layerfs", layerfsRoot: "/data/lfs" },
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+        activeBaseline = saved;
+      },
+    });
+
+    const [savedFirst, savedSecond] = await Promise.all([first, second]);
+    expect(calls).toHaveLength(2);
+    expect(savedFirst?.defaultWorkspaceBackend).toBe("layerfs");
+    expect(savedSecond?.defaultWorkspaceBackend).toBe("layerfs");
+    expect(savedSecond?.layerfsBin).toBe("/opt/layerfs");
+    expect(savedSecond?.layerfsRoot).toBe("/data/lfs");
   });
 });

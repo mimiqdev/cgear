@@ -112,6 +112,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   createSettingsEpochTracker,
   createSettingsWriteQueue,
+  enqueueSingleEnvironmentSettingsSave,
   loadSettingsAcrossMachines,
   normalizeOptionalString,
   resolveEnvironmentSettingsBaseline,
@@ -1292,6 +1293,14 @@ export function SettingsPage(props: SettingsPageProps) {
     });
   };
 
+  const saveLayerfsPatch = (patch: Partial<ServerSettings>, msg: string) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || isAllMachinesEffective()) return Promise.resolve(null);
+    const gen = loadGeneration;
+    clearSavedPill();
+    return enqueueSingleEnvironmentSettingsSave({ enqueue: enqueueSettingsWrite, epochs: settingsEpochs, registry: props.registry, environmentId: envId, getSettingsByEnv: () => settingsByEnv(), getActiveBaseline: () => settingsBase(), isSameEnvironment: () => isSameEnvironment(gen, envId), patch, onSaved: (saved) => { recordSavedEnvironmentSettings(envId, saved); if (isSameEnvironment(gen, envId)) { settingsBase.set(saved); flashSavedPill(); toast.success(msg); } } });
+  };
+
   const renderSidebar = (fullWidth: boolean) => (
     <SettingsSidebarNav
       section={section()}
@@ -1428,6 +1437,12 @@ export function SettingsPage(props: SettingsPageProps) {
         <If when={section() === "general"}>
           <GeneralSection
             activeEnvironmentId={activeEnvironmentId()}
+            isAllMachinesScope={isAllMachinesEffective()}
+            registry={props.registry}
+            projects={projects()}
+            settingsBase={settingsBase()}
+            onChangeWorkspaceBackend={(defaultWorkspaceBackend) => { void saveLayerfsPatch({ defaultWorkspaceBackend }, "Default workspace backend saved").catch((e) => generalError.set(describeError(e))); }}
+            onSaveLayerfsPaths={(patch) => saveLayerfsPatch(patch, "LayerFS paths saved")}
             scopedProject={scopedProject()}
             settingsLoading={settingsLoading()}
             settingsError={settingsError()}
