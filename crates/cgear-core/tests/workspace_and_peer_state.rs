@@ -2934,6 +2934,7 @@ struct SwitchPause {
 #[derive(Clone, Default)]
 struct RecordingChildForkBackend {
     arena_root: Option<std::path::PathBuf>,
+    diff_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     pause: Option<Arc<SwitchPause>>,
     fail_switch: Arc<std::sync::atomic::AtomicBool>,
     prewarm_calls: Arc<Mutex<Vec<String>>>,
@@ -2963,6 +2964,10 @@ impl WorkspaceBackend for RecordingChildForkBackend {
     ) -> Result<cgear_contracts::CandidateDiffStats, WorkspaceBackendError> {
         assert_eq!(ws.layerfs.as_ref().unwrap().base_layerfs_commit.as_deref(), Some(base));
         assert!(commit.starts_with("snapshot-"));
+        if let Some((entered, resume)) = &self.diff_pause {
+            entered.notify_one();
+            drop(resume.acquire().await.unwrap());
+        }
         Ok(cgear_contracts::CandidateDiffStats { files_changed: 2, insertions: 4, deletions: 1 })
     }
 

@@ -23,12 +23,13 @@ pub struct DelegateCandidates {
     pub candidates: Vec<CandidateSpec>,
 }
 
-fn require_v2(conn: &Connection) -> Result<()> {
+fn require_v2(conn: &Connection) -> Result<cgear_contracts::ServerSettings> {
+    let settings = SettingsStore::get_server_settings(conn)?;
     anyhow::ensure!(
-        SettingsStore::get_server_settings(conn)?.orchestrator_mode == OrchestratorMode::V2,
+        settings.orchestrator_mode == OrchestratorMode::V2,
         "Arena requires Orchestrator v2 with LayerFS enabled in Settings"
     );
-    Ok(())
+    Ok(settings)
 }
 
 impl Orchestrator {

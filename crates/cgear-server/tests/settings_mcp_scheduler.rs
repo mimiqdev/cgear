@@ -2557,7 +2557,8 @@ async fn mcp_delegate_task_schema_and_task_status_snapshot_receipt() {
     assert_eq!(status_val["workspaceSnapshot"]["workspaceHandle"], "host:mcp-worker");
     assert_eq!(status_val["workspaceSnapshot"]["branch"], "worker-lfs-branch");
 
-    // In v2: delegate_task schema advertises `fromSnapshot`.
+    // In v2 with LayerFS: delegate_task schema advertises `fromSnapshot`.
+    orchestrator.set_workspace_backend(Arc::new(TestSnapshotLayerfsBackend::default()));
     {
         let db = orchestrator.db().lock().expect("db lock");
         let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();

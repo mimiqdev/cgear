@@ -21,21 +21,11 @@ fn request(policy: CandidatePromotionPolicy) -> DelegateCandidates {
     }
 }
 
-#[tokio::test]
-async fn candidate_groups_capture_promote_and_reap() {
-    let orch = make_orchestrator();
-    let topic = TopicId::generate();
+async fn create_arena(orch: &Orchestrator, topic: &TopicId) -> (ProjectId, ThreadId, RunId) {
     let lead = ThreadId::generate();
     let run = RunId::generate();
-    let root = std::env::temp_dir().join(topic.as_str());
-    std::fs::create_dir(&root).unwrap();
-    let backend = RecordingChildForkBackend {
-        arena_root: Some(root.clone()),
-        ..Default::default()
-    };
-    orch.set_workspace_backend(Arc::new(backend.clone()));
     orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
-    let project_id = create_project(&orch, "arena", "/repo/arena").await;
+    let project_id = create_project(orch, "arena", "/repo/arena").await;
     orch.dispatch(OrchestrationCommand::TopicCreate {
         command_id: CommandId::generate(),
         topic_id: topic.clone(),
@@ -57,9 +47,58 @@ async fn candidate_groups_capture_promote_and_reap() {
     })
     .await
     .unwrap();
-    orch.dispatch(edit_file(lead.clone(), run.clone()))
-        .await
-        .unwrap();
+    orch.set_session_active_check(|_| true);
+    orch.dispatch_with_session(
+        edit_file(lead.clone(), run.clone()),
+        RuntimeMode::FullAccess,
+        Some("arena-session".into()),
+    )
+    .await
+    .unwrap();
+    (project_id, lead, run)
+}
+
+fn set_mode(orch: &Orchestrator, mode: OrchestratorMode) {
+    let db = orch.db().lock().unwrap();
+    let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+    settings.orchestrator_mode = mode;
+    cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+}
+
+fn start_worker(orch: &Orchestrator) -> EffectWorker {
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(RecordingProvider::new("pi-mock", true)),
+        "Mock Pi",
+        true,
+    );
+    EffectWorker::start(orch.clone(), registry)
+}
+
+async fn wait_for_group_capture(orch: &Orchestrator, group: &cgear_contracts::CandidateGroup) {
+    for entry in &group.entries {
+        let run = orch
+            .get_delegated_task(&entry.task_id)
+            .unwrap()
+            .unwrap()
+            .child_run_id
+            .unwrap();
+        wait_for_layerfs_capture(orch, &entry.thread_id, &run).await;
+    }
+}
+
+#[tokio::test]
+async fn candidate_groups_capture_promote_and_reap() {
+    let orch = make_orchestrator();
+    let topic = TopicId::generate();
+    let root = std::env::temp_dir().join(topic.as_str());
+    std::fs::create_dir(&root).unwrap();
+    let backend = RecordingChildForkBackend {
+        arena_root: Some(root.clone()),
+        ..Default::default()
+    };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let (project_id, lead, run) = create_arena(&orch, &topic).await;
     let manual = CandidatePromotionPolicy::default();
     assert_eq!(manual, CandidatePromotionPolicy::Manual);
     assert!(
@@ -82,12 +121,7 @@ async fn candidate_groups_capture_promote_and_reap() {
         .contains("v2")
     );
     assert!(backend.prepare_calls.lock().unwrap().is_empty());
-    {
-        let db = orch.db().lock().unwrap();
-        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
-        settings.orchestrator_mode = OrchestratorMode::V2;
-        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
-    }
+    set_mode(&orch, OrchestratorMode::V2);
     let mut invalid = request(manual);
     invalid.candidates.pop();
     assert!(
@@ -137,23 +171,9 @@ async fn candidate_groups_capture_promote_and_reap() {
         )
         .unwrap();
     }
-    let registry = ProviderRegistry::new();
-    registry.register(
-        Arc::new(RecordingProvider::new("pi-mock", true)),
-        "Mock Pi",
-        true,
-    );
-    let worker = EffectWorker::start(orch.clone(), registry);
+    let worker = start_worker(&orch);
     for group in [&first, &second] {
-        for e in &group.entries {
-            let run = orch
-                .get_delegated_task(&e.task_id)
-                .unwrap()
-                .unwrap()
-                .child_run_id
-                .unwrap();
-            wait_for_layerfs_capture(&orch, &e.thread_id, &run).await;
-        }
+        wait_for_group_capture(&orch, group).await;
     }
     let detail = orch.get_topic_detail(&topic).unwrap().unwrap();
     assert_eq!(detail.candidate_groups.len(), 2);
@@ -273,6 +293,157 @@ async fn candidate_groups_capture_promote_and_reap() {
     };
     assert_eq!(get_workspace(shared), get_workspace(&alias));
     assert_eq!(get_workspace(&target), moved);
+    worker.shutdown().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn capture_keeps_receipts_and_rechecks_authority_after_diff() {
+    enum Change {
+        Revoke,
+        LowerCeiling,
+        DisableDuringDiff,
+        DisableBeforeCapture,
+    }
+    for change in [
+        Change::Revoke,
+        Change::LowerCeiling,
+        Change::DisableDuringDiff,
+        Change::DisableBeforeCapture,
+    ] {
+        let orch = make_orchestrator();
+        let topic = TopicId::generate();
+        let root = std::env::temp_dir().join(topic.as_str());
+        std::fs::create_dir(&root).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Semaphore::new(0));
+        orch.set_workspace_backend(Arc::new(RecordingChildForkBackend {
+            arena_root: Some(root.clone()),
+            diff_pause: Some((entered.clone(), resume.clone())),
+            ..Default::default()
+        }));
+        let (_, lead, run) = create_arena(&orch, &topic).await;
+        set_mode(&orch, OrchestratorMode::V2);
+        let mut req = request(CandidatePromotionPolicy::Lead);
+        req.verify_command = Some("touch check-ran".into());
+        let group = orch.delegate_candidates(&lead, &run, req).await.unwrap();
+        if matches!(change, Change::DisableBeforeCapture) {
+            set_mode(&orch, OrchestratorMode::V1);
+        }
+        let worker = start_worker(&orch);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        match change {
+            Change::Revoke => orch.set_session_active_check(|_| false),
+            Change::LowerCeiling => {
+                orch.db()
+                    .lock()
+                    .unwrap()
+                    .connection()
+                    .execute(
+                        "UPDATE topics SET worker_runtime_ceiling='approval-required' WHERE id=?1",
+                        [topic.as_str()],
+                    )
+                    .unwrap();
+            }
+            Change::DisableDuringDiff => set_mode(&orch, OrchestratorMode::V1),
+            Change::DisableBeforeCapture => {}
+        }
+        resume.add_permits(1);
+        wait_for_group_capture(&orch, &group).await;
+        set_mode(&orch, OrchestratorMode::V2);
+        let ready = orch
+            .get_topic_detail(&topic)
+            .unwrap()
+            .unwrap()
+            .candidate_groups
+            .remove(0);
+        assert_eq!(ready.status, CandidateGroupStatus::Ready);
+        for entry in &ready.entries {
+            assert!(
+                !root
+                    .join(entry.thread_id.as_str())
+                    .join("check-ran")
+                    .exists()
+            );
+            let result = entry.verify_result.as_ref().unwrap();
+            assert!(!result.passed);
+            assert_eq!(result.exit_code, None);
+            assert_eq!(entry.diff_stats.as_ref().unwrap().files_changed, 2);
+            assert!(
+                entry
+                    .workspace_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .layerfs_commit_id
+                    .starts_with("snapshot-")
+            );
+        }
+        let winner = &ready.entries[0].task_id;
+        assert!(
+            orch.promote_candidate(&ready.group_id, winner, PromotionActor::Lead(&lead))
+                .await
+                .is_err()
+        );
+        orch.promote_candidate(&ready.group_id, winner, PromotionActor::Human)
+            .await
+            .unwrap();
+        worker.shutdown().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn verification_isolates_environment_and_redacts_persisted_output() {
+    let orch = make_orchestrator();
+    let topic = TopicId::generate();
+    let root = std::env::temp_dir().join(topic.as_str());
+    std::fs::create_dir(&root).unwrap();
+    orch.set_workspace_backend(Arc::new(RecordingChildForkBackend {
+        arena_root: Some(root.clone()),
+        ..Default::default()
+    }));
+    let (_, lead, run) = create_arena(&orch, &topic).await;
+    {
+        let db = orch.db().lock().unwrap();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = OrchestratorMode::V2;
+        let mut provider = cgear_contracts::ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+        provider
+            .env
+            .insert("EXAMPLE_API_KEY".into(), "opaque-value".into());
+        provider.env.insert("DEBUG".into(), "1".into());
+        settings.providers.insert("pi-mock".into(), provider);
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+    let mut req = request(CandidatePromotionPolicy::Manual);
+    req.verify_command = Some(r#"
+        test -n "$PATH" && test -n "$CARGO_TARGET_DIR" || exit 1
+        if env | grep -Eq '^(CGEAR_|OPENAI_API_KEY=|EXAMPLE_API_KEY=|CARGO_PKG_NAME=)'; then exit 2; fi
+        echo 'ordinary output 1'
+        echo 'Authorization: Bearer example-one' >&2
+        echo 'OPENAI_API_KEY=example-two'
+        echo 'opaque-value'
+        sleep 30 &
+    "#.into());
+    let group = orch.delegate_candidates(&lead, &run, req).await.unwrap();
+    let worker = start_worker(&orch);
+    wait_for_group_capture(&orch, &group).await;
+    let ready = orch
+        .get_topic_detail(&topic)
+        .unwrap()
+        .unwrap()
+        .candidate_groups
+        .remove(0);
+    for entry in &ready.entries {
+        let result = entry.verify_result.as_ref().unwrap();
+        assert!(result.passed);
+        assert!(result.output.contains("ordinary output 1"));
+        assert!(result.output.contains("[REDACTED]"));
+        assert!(!result.output.contains("example-"));
+        assert!(!result.output.contains("opaque-value"));
+    }
     worker.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }

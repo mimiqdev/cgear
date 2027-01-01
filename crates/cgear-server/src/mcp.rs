@@ -1884,6 +1884,11 @@ impl OrchestratorMcpService {
     }
 
     fn is_orchestrator_v2_enabled(&self) -> bool {
+        if !self.orchestrator.workspace_backend().is_some_and(|backend| {
+            backend.has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+        }) {
+            return false;
+        }
         let Ok(db) = self.orchestrator.db().lock() else {
             return false;
         };
@@ -3130,7 +3135,7 @@ impl OrchestratorMcpService {
         };
         if from_snapshot.is_some() && !self.is_orchestrator_v2_enabled() {
             return Err(McpToolError::invalid(
-                "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)",
+                "fromSnapshot requires Orchestrator v2 with LayerFS enabled in Settings",
             ));
         }
 

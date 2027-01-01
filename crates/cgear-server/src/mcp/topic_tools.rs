@@ -387,9 +387,19 @@ impl OrchestratorMcpService {
             .filter(|e| e.status == TopicMemoryStatus::Superseded)
             .count();
 
+        let mut groups = json!(detail.candidate_groups);
+        if !matches!(access.role, ThreadToolRole::TopicLead { .. }) {
+            for group in groups.as_array_mut().unwrap() {
+                for entry in group["entries"].as_array_mut().unwrap() {
+                    if let Some(result) = entry["verifyResult"].as_object_mut() {
+                        result.remove("output");
+                    }
+                }
+            }
+        }
         Ok(json!({
             "topic": detail.topic,
-            "candidateGroups": detail.candidate_groups,
+            "candidateGroups": groups,
             "briefMarkdown": detail.topic.brief_md,
             "projects": detail.topic.projects,
             "memorySummary": {

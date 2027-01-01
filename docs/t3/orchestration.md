@@ -34,13 +34,17 @@ Orchestrator v2 is capability-gated inside the single `Orchestrator` kernel via 
 
 - **LayerFS requirement (fail-closed)**: Enabling `"v2"` via `PUT /api/settings` requires a registered, probe-ready `LayerfsBackend` (returns `400` otherwise). At runtime, `v2` never falls back to Git worktrees.
 - **Snapshot visibility**: `task_status` includes `workspaceSnapshot: { layerfsCommitId, workspaceHandle, branch }` for LayerFS workers, and completion wakeup text inlines `layerfsCommitId`.
-- **Snapshot handoff (`fromSnapshot`)**: In `v2`, `delegate_task` dynamically exposes `fromSnapshot` in its MCP schema. The server validates same-project and same-Topic/lineage scope, resolves the target `layerfsCommitId` (from explicit checkpoint/commit or latest recorded snapshot), and mounts the new Worker directly at `--at <commit>` via `prepare_child_from_parent_for`.
+- **Snapshot handoff (`fromSnapshot`)**: In `v2` with a registered LayerFS backend, `delegate_task` exposes `fromSnapshot` in its MCP schema. The server validates same-project and same-Topic/lineage scope, resolves the target `layerfsCommitId` (from explicit checkpoint/commit or latest recorded snapshot), and mounts the new Worker directly at `--at <commit>` via `prepare_child_from_parent_for`.
 
 ### Arena comparisons (#482)
 
-In v2 a Topic Lead calls `delegate_candidates` with 2–6 `candidates`. Supply a shared `task` or one per candidate. Each entry can set its own `task` (or `prompt`), `title`, `role` and `modelSelection`. The optional `fromSnapshot` follows the scope rules above. Otherwise the Lead’s LayerFS base or the project checkout supplies the common commit. Each Worker gets its own mount.
+MCP exposes Arena tools to Topic Leads in v2 when the host has a registered LayerFS backend. Call `delegate_candidates` with 2–6 `candidates`. Supply a shared `task` or one per candidate. Each entry can set its own `task` (or `prompt`), `title`, `role` and `modelSelection`. The optional `fromSnapshot` follows the scope rules above. Otherwise the Lead’s LayerFS base or the project checkout supplies the common commit. Each Worker gets its own mount.
 
-The optional `verifyCommand` runs through `sh` in each mount after snapshot capture. It requires a full-access Worker grant. Use read-only checks. The runner records the exit code, pass/fail and up to 8 KiB of combined output, with a five-minute timeout. Topic and Lead thread details expose `candidateGroups`, including summaries and LayerFS diff counts. A group is ready after terminal results and checkpoint processing.
+Capture saves each candidate’s LayerFS snapshot receipt and available diff counts even if v2 is disabled while Workers finish. A group is ready after terminal results and checkpoint processing.
+
+The optional `verifyCommand` runs through `sh` in each mount. Immediately before launch, the server rechecks v2, the granting session and the full-access Worker ceiling. A denied check records a failure without an exit code. The shell receives an allowlist of environment and build variables. Use read-only checks and keep secrets out of commands and logs.
+
+The runner allows five minutes and records pass/fail, the exit code and up to 8 KiB of combined output. It masks known environment secrets and common credential patterns before storage. The HTTP UI and the Topic Lead can read the stored output. In `cgear_topic_get`, other Topic Workers see only `passed` and `exitCode` for each check.
 
 - With the default `manual` policy the Lead recommends a winner. The user selects **Promote Winner** in Topic Overview, which calls `POST /api/candidate-groups/{id}/promote` with `winnerTaskId`. This explicit action can override a failed check.
 - With `promotionPolicy: "lead"` the Topic Lead can call `promote_candidate(groupId, winnerTaskId)`. A configured check must pass.

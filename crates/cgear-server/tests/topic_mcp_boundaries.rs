@@ -424,6 +424,28 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     .await;
     assert!(is_mcp_tool_error(&worker_mem_write), "Topic Worker memory write must be blocked");
 
+    // Both readers see the same candidate, but only the Lead sees its check log.
+    {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(conn).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(conn, &settings).unwrap();
+        conn.execute(
+            "INSERT INTO candidate_groups(group_id, topic_id, base_layerfs_commit_id,
+                 promotion_policy, verify_command, created_at) VALUES('arena', ?1, 'base', 'manual', 'check', ?2)",
+            [topic_id.as_str(), IsoDateTime::now().as_str()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO candidate_group_entries(group_id, position, task_id, workspace_handle, verify_result_json)
+             SELECT 'arena', 0, task_id, 'mount', ?1 FROM delegated_tasks WHERE child_thread_id=?2",
+            [json!({"passed": false, "exitCode": 17, "output": "private-check-log"}).to_string(),
+             worker_tid.to_string()],
+        ).unwrap();
+    }
+    let result_path = "/result/structuredContent/candidateGroups/0/entries/0/verifyResult";
+    let (_, lead_topic_get) = mcp_call(&app, &lead_token, "cgear_topic_get", json!({})).await;
+    assert_eq!(lead_topic_get.pointer(result_path).unwrap()["output"], "private-check-log");
     let (_, worker_topic_get) = mcp_call(
         &app,
         &worker_token,
@@ -432,6 +454,12 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     )
     .await;
     assert!(!is_mcp_tool_error(&worker_topic_get), "Topic Worker read cgear_topic_get should succeed: {worker_topic_get}");
+
+    assert_eq!(
+        worker_topic_get.pointer(result_path).unwrap(),
+        &json!({"passed": false, "exitCode": 17})
+    );
+    assert!(!worker_topic_get.to_string().contains("private-check-log"));
 
     // 4. Topic Worker CANNOT request_secret with delivery="inline".
     let (_, worker_inline_secret) = mcp_call(
