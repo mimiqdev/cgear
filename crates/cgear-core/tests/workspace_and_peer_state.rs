@@ -463,6 +463,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -905,6 +906,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+                from_snapshot: None,
             },
             RuntimeMode::Auto,
             Some(fenced_a.clone()),
@@ -1597,6 +1599,7 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             };
             let receipt = orch.dispatch(cmd.clone()).await.unwrap();
             assert_eq!(
@@ -1655,6 +1658,7 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .unwrap();
@@ -1685,6 +1689,7 @@ async fn explicit_layerfs_backend_fails_closed_without_falling_back_to_host_chec
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .unwrap();
@@ -1783,6 +1788,7 @@ async fn delegated_task_client_request_id_rejects_workspace_backend_mismatch() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1813,6 +1819,7 @@ async fn delegated_task_client_request_id_rejects_workspace_backend_mismatch() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1843,6 +1850,7 @@ async fn delegated_task_client_request_id_rejects_workspace_backend_mismatch() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -3059,6 +3067,7 @@ async fn delegated_worker_from_layerfs_lead_forks_from_parent_commit_with_caller
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .expect("delegate worker");
@@ -3168,6 +3177,7 @@ async fn delegated_worker_from_non_layerfs_lead_uses_prepare_worktree_for() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .expect("delegate worker");
@@ -4007,5 +4017,599 @@ async fn side_chat_deleting_handed_off_layerfs_workspace_never_removes_it() {
     assert!(
         backend.removed_handles.lock().unwrap().is_empty(),
         "deleting a side-chat with a handed-off LayerFS workspace must not call remove_worktree"
+    );
+}
+
+#[tokio::test]
+async fn from_snapshot_rejected_in_orchestrator_v1() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend));
+
+    let project_id = create_project(&orch, "proj_v1_snap", "/repo/v1-snap").await;
+    let lead_id = ThreadId::new("thr_v1_lead");
+    let lead_run_id = RunId::new("run_v1_lead");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        project_id: Some(project_id.clone()),
+        title: "Lead".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+        link_origin: None,
+        output_schema: None,
+    })
+    .await
+    .expect("create lead");
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        run_id: lead_run_id.clone(),
+        text: "start".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    })
+    .await
+    .expect("start lead run");
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_v1_snap"),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run_id,
+            child_thread_id: ThreadId::new("thr_v1_child"),
+            child_run_id: RunId::new("run_v1_child"),
+            title: "Snap child".to_owned(),
+            task: "Do work".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: lead_id,
+                checkpoint_id: None,
+                layerfs_commit_id: None,
+            }),
+        })
+        .await
+        .expect("dispatch v1 fromSnapshot");
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        receipt.error.as_deref().unwrap_or("").contains("Orchestrator v2"),
+        "expected v2 gate error, got: {:?}",
+        receipt.error
+    );
+}
+
+#[tokio::test]
+async fn from_snapshot_rejected_when_layerfs_backend_unavailable() {
+    let orch = make_orchestrator();
+    {
+        let db = orch.db().lock().unwrap();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+
+    let project_id = create_project(&orch, "proj_v2_nolfs", "/repo/v2-nolfs").await;
+    let lead_id = ThreadId::new("thr_v2_nolfs_lead");
+    let lead_run_id = RunId::new("run_v2_nolfs_lead");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        project_id: Some(project_id.clone()),
+        title: "Lead".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Shared),
+        workspace_backend: None,
+        link_origin: None,
+        output_schema: None,
+    })
+    .await
+    .expect("create lead");
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        run_id: lead_run_id.clone(),
+        text: "start".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    })
+    .await
+    .expect("start lead run");
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_v2_nolfs"),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run_id,
+            child_thread_id: ThreadId::new("thr_v2_nolfs_child"),
+            child_run_id: RunId::new("run_v2_nolfs_child"),
+            title: "Snap child".to_owned(),
+            task: "Do work".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: lead_id,
+                checkpoint_id: None,
+                layerfs_commit_id: None,
+            }),
+        })
+        .await
+        .expect("dispatch v2 without backend");
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        receipt
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("workspace_backend_unavailable"),
+        "expected fail-closed unavailable error, got: {:?}",
+        receipt.error
+    );
+}
+
+#[tokio::test]
+async fn from_snapshot_chains_worker_a_snapshot_into_worker_b_and_rejects_cross_scope() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    {
+        let db = orch.db().lock().unwrap();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+
+    let project_a = create_project(&orch, "proj_v2_a", "/repo/v2-a").await;
+    let project_b = create_project(&orch, "proj_v2_b", "/repo/v2-b").await;
+    let topic_a = cgear_contracts::TopicId::new("top_v2_a");
+    let lead_a = ThreadId::new("thr_lead_v2_a");
+    let lead_a_run = RunId::new("run_lead_v2_a");
+
+    orch.dispatch(OrchestrationCommand::TopicCreate {
+        command_id: CommandId::generate(),
+        topic_id: topic_a.clone(),
+        slug: topic_a.to_string(),
+        title: "Topic A".to_owned(),
+        brief_md: "chain".to_owned(),
+        lead_thread_id: lead_a.clone(),
+        provider_instance_id: ProviderInstanceId::new("pi-mock"),
+        model_selection: model_selection("pi-mock"),
+        lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+        strict_enforcement: false,
+        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+        max_auto_turns_per_human_turn: Some(15),
+        projects: vec![cgear_contracts::TopicProjectLinkInput {
+            project_id: project_a.clone(),
+            is_primary: true,
+            note: String::new(),
+        }],
+    })
+    .await
+    .expect("create topic A");
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_a.clone(),
+        run_id: lead_a_run.clone(),
+        text: "chain".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    })
+    .await
+    .expect("start lead A run");
+
+    let lead_a_binding = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: "/tmp/lfs-rec/thr_lead_v2_a".to_owned(),
+        branch: Some("lead-a-git".to_owned()),
+        base_commit: Some("git-a-0".to_owned()),
+        repositories: Vec::new(),
+        layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+            project: "cgear/proj_v2_a".to_owned(),
+            branch: "lead-a-branch".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:lead-a".to_owned(),
+            workspace_id: None,
+            caller: Some("topic:top_v2_a:lead:thr_lead_v2_a".to_owned()),
+            base_layerfs_commit: Some("lfs-base-a".to_owned()),
+            last_commit_id: Some("lfs-lead-a-c1".to_owned()),
+        }),
+    };
+    {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &lead_a, &lead_a_binding).unwrap();
+    }
+
+    // Delegate Worker A on LayerFS.
+    let worker_a_id = ThreadId::new("thr_worker_v2_a");
+    let worker_a_run = RunId::new("run_worker_v2_a");
+    let task_a_id = cgear_contracts::DelegatedTaskId::new("task_worker_v2_a");
+    let rec_a = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_a_id.clone(),
+            parent_thread_id: lead_a.clone(),
+            parent_run_id: lead_a_run.clone(),
+            child_thread_id: worker_a_id.clone(),
+            child_run_id: worker_a_run.clone(),
+            title: "Worker A".to_owned(),
+            task: "Build stage A".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("req-a".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: None,
+        })
+        .await
+        .expect("delegate worker A");
+    assert_eq!(rec_a.status, CommandReceiptStatus::Accepted, "{:?}", rec_a.error);
+
+    // Record a checkpoint with Worker A's LayerFS snapshot commit.
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO checkpoints (id, thread_id, run_id, git_ref, status, layerfs_commit_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cp_worker_a_1",
+                    worker_a_id.as_str(),
+                    worker_a_run.as_str(),
+                    "refs/cgear/cp/worker-a-1",
+                    "captured",
+                    "lfs-worker-a-c7",
+                    "2027-01-01T12:00:00.000Z"
+                ],
+            )
+            .unwrap();
+    }
+
+    // Verify snapshot receipt resolution and completion wake text.
+    let task_a = orch.get_delegated_task(&task_a_id).unwrap().expect("task A");
+    let snap_a = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::resolve_task_workspace_snapshot(db.connection(), &task_a)
+            .unwrap()
+            .expect("worker A workspace snapshot")
+    };
+    assert_eq!(snap_a.layerfs_commit_id, "lfs-worker-a-c7");
+    let wake_text =
+        cgear_core::orchestrator::format_delegated_completion_wake_with_snapshot(&task_a, Some(&snap_a));
+    assert!(
+        wake_text.contains("lfs-worker-a-c7"),
+        "expected completion wake to include layerfsCommitId, got: {wake_text}"
+    );
+
+    // Delegate Worker B directly from Worker A's snapshot commit.
+    backend.child_fork_calls.lock().unwrap().clear();
+    backend.prepare_calls.lock().unwrap().clear();
+    let worker_b_id = ThreadId::new("thr_worker_v2_b");
+    let rec_b = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_worker_v2_b"),
+            parent_thread_id: lead_a.clone(),
+            parent_run_id: lead_a_run.clone(),
+            child_thread_id: worker_b_id.clone(),
+            child_run_id: RunId::new("run_worker_v2_b"),
+            title: "Worker B".to_owned(),
+            task: "Continue from A".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("req-b".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: worker_a_id.clone(),
+                checkpoint_id: None,
+                layerfs_commit_id: Some("lfs-worker-a-c7".to_owned()),
+            }),
+        })
+        .await
+        .expect("delegate worker B fromSnapshot");
+    assert_eq!(rec_b.status, CommandReceiptStatus::Accepted, "{:?}", rec_b.error);
+
+    let child_forks = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(child_forks.len(), 1);
+    assert!(backend.prepare_calls.lock().unwrap().is_empty());
+    assert_eq!(child_forks[0].2.as_deref(), Some("lfs-worker-a-c7"));
+    assert_eq!(
+        child_forks[0].0.layerfs.as_ref().unwrap().branch,
+        snap_a.branch.as_deref().unwrap()
+    );
+
+    // Reject unrecorded layerfsCommitId.
+    let rec_bad_commit = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_bad_commit"),
+            parent_thread_id: lead_a.clone(),
+            parent_run_id: lead_a_run.clone(),
+            child_thread_id: ThreadId::new("thr_worker_bad_commit"),
+            child_run_id: RunId::new("run_worker_bad_commit"),
+            title: "Bad commit".to_owned(),
+            task: "Should fail".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: worker_a_id.clone(),
+                checkpoint_id: None,
+                layerfs_commit_id: Some("lfs-forged-commit".to_owned()),
+            }),
+        })
+        .await
+        .expect("dispatch forged commit");
+    assert_eq!(rec_bad_commit.status, CommandReceiptStatus::Rejected);
+
+    // Reject isolation: shared with fromSnapshot.
+    let rec_shared = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_shared_snap"),
+            parent_thread_id: lead_a.clone(),
+            parent_run_id: lead_a_run.clone(),
+            child_thread_id: ThreadId::new("thr_worker_shared_snap"),
+            child_run_id: RunId::new("run_worker_shared_snap"),
+            title: "Shared snap".to_owned(),
+            task: "Should fail".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: worker_a_id.clone(),
+                checkpoint_id: None,
+                layerfs_commit_id: None,
+            }),
+        })
+        .await
+        .expect("dispatch shared snap");
+    assert_eq!(rec_shared.status, CommandReceiptStatus::Rejected);
+
+    // Reject cross-Topic snapshot (same project, different Topic).
+    let topic_b = cgear_contracts::TopicId::new("top_v2_b");
+    let lead_b = ThreadId::new("thr_lead_v2_b");
+    orch.dispatch(OrchestrationCommand::TopicCreate {
+        command_id: CommandId::generate(),
+        topic_id: topic_b.clone(),
+        slug: topic_b.to_string(),
+        title: "Topic B".to_owned(),
+        brief_md: "other".to_owned(),
+        lead_thread_id: lead_b.clone(),
+        provider_instance_id: ProviderInstanceId::new("pi-mock"),
+        model_selection: model_selection("pi-mock"),
+        lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+        strict_enforcement: false,
+        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+        max_auto_turns_per_human_turn: Some(15),
+        projects: vec![cgear_contracts::TopicProjectLinkInput {
+            project_id: project_a.clone(),
+            is_primary: true,
+            note: String::new(),
+        }],
+    })
+    .await
+    .expect("create topic B");
+    {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &lead_b, &lead_a_binding).unwrap();
+    }
+    let rec_cross_topic = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_cross_topic"),
+            parent_thread_id: lead_a.clone(),
+            parent_run_id: lead_a_run.clone(),
+            child_thread_id: ThreadId::new("thr_worker_cross_topic"),
+            child_run_id: RunId::new("run_worker_cross_topic"),
+            title: "Cross topic".to_owned(),
+            task: "Should fail".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: lead_b,
+                checkpoint_id: None,
+                layerfs_commit_id: None,
+            }),
+        })
+        .await
+        .expect("dispatch cross topic");
+    assert_eq!(rec_cross_topic.status, CommandReceiptStatus::Rejected);
+    assert!(
+        rec_cross_topic
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Topic or lineage scope"),
+        "expected cross-topic rejection, got: {:?}",
+        rec_cross_topic.error
+    );
+
+    // Reject cross-project snapshot.
+    let other_proj_thread = ThreadId::new("thr_other_proj");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: other_proj_thread.clone(),
+        project_id: Some(project_b),
+        title: "Other project".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+        link_origin: None,
+        output_schema: None,
+    })
+    .await
+    .expect("create other project thread");
+    let rec_cross_project = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_cross_proj"),
+            parent_thread_id: lead_a,
+            parent_run_id: lead_a_run,
+            child_thread_id: ThreadId::new("thr_worker_cross_proj"),
+            child_run_id: RunId::new("run_worker_cross_proj"),
+            title: "Cross project".to_owned(),
+            task: "Should fail".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_a),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: other_proj_thread,
+                checkpoint_id: None,
+                layerfs_commit_id: None,
+            }),
+        })
+        .await
+        .expect("dispatch cross project");
+    assert_eq!(rec_cross_project.status, CommandReceiptStatus::Rejected);
+    assert!(
+        rec_cross_project
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("different project"),
+        "expected cross-project rejection, got: {:?}",
+        rec_cross_project.error
     );
 }

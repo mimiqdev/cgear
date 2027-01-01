@@ -848,6 +848,7 @@ impl InterruptedSummary {
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .unwrap();
@@ -1677,6 +1678,7 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .unwrap();
@@ -1926,6 +1928,7 @@ async fn task_context_get_preserves_correction_after_agent_noise_and_reports_ret
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1978,6 +1981,7 @@ async fn task_context_get_preserves_correction_after_agent_noise_and_reports_ret
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

@@ -8,9 +8,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
-    McpServerProbeResult, McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor,
-    ProviderInstanceId, RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings,
-    SessionId, ThreadId, TopicId, TopicUsageSummaryResponse, UsageSummaryResponse, WorkerPreset,
+    McpServerProbeResult, McpTransport, ModelSelection, OrchestratorMode, ProjectId,
+    ProviderInstanceDescriptor, ProviderInstanceId, RuntimeMode, ScheduledTaskRecord,
+    ScheduledThreadStrategy, ServerSettings, SessionId, ThreadId, TopicId,
+    TopicUsageSummaryResponse, UsageSummaryResponse, WorkerPreset, WorkspaceBackendKind,
     WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::effect_worker::ProviderRefreshError;
@@ -629,6 +630,69 @@ fn require_path_admin(
     Ok(())
 }
 
+fn merge_and_validate_settings_patch(
+    current: &ServerSettings,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ServerSettings, ApiError> {
+    let mut merged = serde_json::to_value(current).map_err(|err| storage_err(err.into()))?;
+    if let Value::Object(map) = &mut merged {
+        for (key, value) in obj {
+            if key == "providers" {
+                let Some(incoming_providers) = value.as_object() else {
+                    return Err(ApiError::bad_request(
+                        "`providers` must be a JSON object.",
+                    ));
+                };
+                let patched = provider_config::preserve_omitted_provider_env(
+                    incoming_providers,
+                    &current.providers,
+                )
+                .map_err(ApiError::bad_request)?;
+                map.insert(key.clone(), Value::Object(patched));
+                continue;
+            }
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    let mut next: ServerSettings = serde_json::from_value(merged)
+        .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
+    if (1..1000).contains(&next.automatic_git_fetch_interval) {
+        return Err(ApiError::bad_request(
+            "Git fetch interval must be zero or at least one second.",
+        ));
+    }
+    provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
+    Ok(next)
+}
+
+async fn ensure_layerfs_ready_for_orchestrator_v2(
+    state: &AppState,
+    layerfs_bin: Option<String>,
+) -> Result<(), ApiError> {
+    if !state
+        .workspace_router
+        .has_backend(WorkspaceBackendKind::Layerfs)
+    {
+        return Err(ApiError::bad_request(
+            "Orchestrator v2 requires LayerFS to be available on this host (LayerFS backend is not registered on this server).",
+        ));
+    }
+    let cap = tokio::task::spawn_blocking(move || {
+        cgear_workspace::probe_layerfs_capability(layerfs_bin.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    if !cap.available {
+        let reason = cap.reason.unwrap_or_else(|| {
+            "LayerFS binary or mount prerequisites are unavailable".to_owned()
+        });
+        return Err(ApiError::bad_request(format!(
+            "Orchestrator v2 requires LayerFS to be available on this host ({reason})."
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -641,35 +705,32 @@ pub(crate) async fn put_settings(
             "Settings body must be a JSON object.",
         ));
     };
+    let probe_bin = {
+        let db = state.db();
+        let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
+        let next = merge_and_validate_settings_patch(&current, obj)?;
+        if provider_config::provider_settings_changed(&current, &next) {
+            require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;
+            require_path_admin(&state, &headers, session.max_runtime_mode)?;
+        }
+        (next.orchestrator_mode == OrchestratorMode::V2).then(|| next.layerfs_bin)
+    };
+    if let Some(layerfs_bin) = probe_bin {
+        ensure_layerfs_ready_for_orchestrator_v2(&state, layerfs_bin).await?;
+    }
     let (current, next, providers_changed, save_rev) = {
         let db = state.db();
         let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
-        let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
-        if let Value::Object(map) = &mut merged {
-            for (key, value) in obj {
-                if key == "providers" {
-                    let Some(incoming_providers) = value.as_object() else {
-                        return Err(ApiError::bad_request(
-                            "`providers` must be a JSON object.",
-                        ));
-                    };
-                    let patched = provider_config::preserve_omitted_provider_env(
-                        incoming_providers,
-                        &current.providers,
-                    )
-                    .map_err(ApiError::bad_request)?;
-                    map.insert(key.clone(), Value::Object(patched));
-                    continue;
-                }
-                map.insert(key.clone(), value.clone());
-            }
+        let next = merge_and_validate_settings_patch(&current, obj)?;
+        if next.orchestrator_mode == OrchestratorMode::V2
+            && !state
+                .workspace_router
+                .has_backend(WorkspaceBackendKind::Layerfs)
+        {
+            return Err(ApiError::bad_request(
+                "Orchestrator v2 requires LayerFS to be available on this host (LayerFS backend is not registered on this server).",
+            ));
         }
-        let mut next: ServerSettings = serde_json::from_value(merged)
-            .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
-        if (1..1000).contains(&next.automatic_git_fetch_interval) {
-            return Err(ApiError::bad_request("Git fetch interval must be zero or at least one second."));
-        }
-        provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
         let providers_changed = current.providers != next.providers;
         if provider_config::provider_settings_changed(&current, &next) {
             require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;

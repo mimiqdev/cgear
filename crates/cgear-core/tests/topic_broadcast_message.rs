@@ -185,6 +185,7 @@ async fn setup_topic_with_workers(
                     preset: None,
                     acceptance: None,
                     reviews_task_id: None,
+                    from_snapshot: None,
                 })
                 .await
                 .unwrap()
@@ -488,6 +489,7 @@ async fn topic_broadcast_excludes_workers_from_unbound_projects() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()

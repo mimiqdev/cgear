@@ -1006,6 +1006,7 @@ async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1115,6 +1116,7 @@ async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

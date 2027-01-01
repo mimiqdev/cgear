@@ -5,6 +5,7 @@ import { Badge, Separator, Spinner } from "nsh-shadcn";
 
 import type {
   EnvironmentId,
+  OrchestratorMode,
   ProjectId,
   ProjectShell,
   RuntimeMode,
@@ -103,6 +104,7 @@ export interface GeneralSectionProps {
   onChangeRuntimeMode: (mode: RuntimeMode) => void;
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   onChangeWorkspaceBackend?: (backend: WorkspaceBackendKind) => void;
+  onChangeOrchestratorMode?: (mode: OrchestratorMode) => void;
   onSaveLayerfsPaths?: (patch: {
     layerfsBin: string | null;
     layerfsRoot: string | null;
@@ -373,7 +375,9 @@ export function GeneralSection(props: GeneralSectionProps) {
               settingsLoading={props.settingsLoading}
               showScopeBadge={props.scopedProject !== null}
               mixedBackend={hasMixedSettingKey(props.mixedSettingKeys, "defaultWorkspaceBackend")}
+              mixedOrchestratorMode={hasMixedSettingKey(props.mixedSettingKeys, "orchestratorMode")}
               onChangeDefaultBackend={props.onChangeWorkspaceBackend!}
+              onChangeOrchestratorMode={props.onChangeOrchestratorMode}
               onSaveLayerfsPaths={
                 props.onSaveLayerfsPaths ?? (async () => null)
               }

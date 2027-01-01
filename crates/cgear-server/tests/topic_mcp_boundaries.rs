@@ -220,6 +220,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -700,6 +701,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -729,6 +731,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -761,6 +764,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -803,6 +807,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1050,6 +1055,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -1078,6 +1084,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

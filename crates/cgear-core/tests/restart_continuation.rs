@@ -1477,6 +1477,7 @@ async fn setup_topic_worker_for_restart(
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             },
             session_mode,
             Some(session_id.to_owned()),

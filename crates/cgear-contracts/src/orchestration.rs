@@ -1812,6 +1812,27 @@ pub struct DelegatedTaskPreset {
     pub overrides: Vec<String>,
 }
 
+/// Reference to a source thread's LayerFS workspace snapshot for Orchestrator v2 handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshotRef {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layerfs_commit_id: Option<String>,
+}
+
+/// Snapshot receipt emitted for a delegated task that ran on a LayerFS workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskWorkspaceSnapshot {
+    pub layerfs_commit_id: String,
+    pub workspace_handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTaskRecord {
@@ -2277,6 +2298,9 @@ pub enum OrchestrationCommand {
         /// Makes this blind task the reviewer of another task's current result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviews_task_id: Option<DelegatedTaskId>,
+        /// Orchestrator v2 + LayerFS snapshot handoff source for the new Worker workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_snapshot: Option<WorkspaceSnapshotRef>,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {

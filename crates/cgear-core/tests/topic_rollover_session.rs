@@ -199,6 +199,7 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()

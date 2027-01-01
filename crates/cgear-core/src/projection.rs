@@ -1726,6 +1726,116 @@ impl ProjectionStore {
         .map(Option::flatten)
     }
 
+    pub fn get_thread_checkpoint_layerfs_commit(
+        conn: &Connection,
+        checkpoint_id: &str,
+        thread_id: &ThreadId,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints
+             WHERE id = ?1 AND thread_id = ?2
+               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''",
+            params![checkpoint_id, thread_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query thread checkpoint layerfs commit")
+    }
+
+    pub fn get_latest_thread_layerfs_commit(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints
+             WHERE thread_id = ?1
+               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query latest thread checkpoint layerfs commit")
+    }
+
+    pub fn thread_has_checkpoint_layerfs_commit(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        layerfs_commit_id: &str,
+    ) -> Result<bool> {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM checkpoints
+                 WHERE thread_id = ?1 AND layerfs_commit_id = ?2
+                 LIMIT 1",
+                params![thread_id.as_str(), layerfs_commit_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to check thread checkpoint layerfs commit")?;
+        Ok(found.is_some())
+    }
+
+    pub fn resolve_task_workspace_snapshot(
+        conn: &Connection,
+        task: &DelegatedTaskRecord,
+    ) -> Result<Option<cgear_contracts::TaskWorkspaceSnapshot>> {
+        let Some(thread) = Self::get_thread_shell(conn, &task.child_thread_id)? else {
+            return Ok(None);
+        };
+        let Some(ws) = thread
+            .workspace
+            .as_ref()
+            .filter(|w| w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs)
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = ws.layerfs.as_ref() else {
+            return Ok(None);
+        };
+        let workspace_handle = meta.workspace_handle.trim();
+        if workspace_handle.is_empty() {
+            return Ok(None);
+        }
+        let run_commit = match task.child_run_id.as_ref() {
+            Some(run_id) => Self::get_run_layerfs_commit(conn, &task.child_thread_id, run_id)?,
+            None => None,
+        };
+        let layerfs_commit_id = run_commit
+            .or_else(|| {
+                meta.last_commit_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                meta.base_layerfs_commit
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let Some(layerfs_commit_id) = layerfs_commit_id else {
+            return Ok(None);
+        };
+        let branch = (!meta.branch.trim().is_empty())
+            .then(|| meta.branch.trim().to_owned())
+            .or_else(|| {
+                meta.parent_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        Ok(Some(cgear_contracts::TaskWorkspaceSnapshot {
+            layerfs_commit_id,
+            workspace_handle: workspace_handle.to_owned(),
+            branch,
+        }))
+    }
+
     /// Record the paired LayerFS commit on the checkpoint and advance the thread's
     /// `workspace.layerfs.last_commit_id` in the same transaction when the handle still matches.
     pub fn record_checkpoint_layerfs_commit(

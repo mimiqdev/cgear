@@ -817,6 +817,7 @@ async fn handoff_target_lead_receives_bounded_grant_and_can_delegate_in_bound_pr
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();
@@ -860,6 +861,7 @@ async fn handoff_target_lead_receives_bounded_grant_and_can_delegate_in_bound_pr
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

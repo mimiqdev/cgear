@@ -138,6 +138,7 @@ impl Fixture {
                 acceptance: acceptance.map(Box::new),
                 reviews_task_id,
                 preset: None,
+                from_snapshot: None,
             })
             .await
             .expect("dispatch delegate");

@@ -1,4 +1,6 @@
-use cgear_contracts::{DelegatedAcceptanceState, DelegatedTaskRecord, RunStatus};
+use cgear_contracts::{
+    DelegatedAcceptanceState, DelegatedTaskRecord, RunStatus, TaskWorkspaceSnapshot,
+};
 
 /// Strict total byte budget for merged/rebuilt delegated completion notifications
 /// (including any omitted reference index and pagination footer).
@@ -67,12 +69,19 @@ fn status_label(status: RunStatus) -> &'static str {
     }
 }
 
-fn compact_ref_line(task: &DelegatedTaskRecord) -> String {
+fn compact_ref_line(
+    task: &DelegatedTaskRecord,
+    snapshot: Option<&TaskWorkspaceSnapshot>,
+) -> String {
+    let snap_part = snapshot
+        .map(|s| format!(" layerfsCommitId={}", s.layerfs_commit_id))
+        .unwrap_or_default();
     format!(
-        "- taskId={} threadId={} status={} title=\"{}\"",
+        "- taskId={} threadId={} status={}{} title=\"{}\"",
         task.task_id,
         task.child_thread_id,
         status_label(task.status),
+        snap_part,
         clip_ends_utf8(&task.title.replace('\n', " "), 80)
     )
 }
@@ -83,7 +92,11 @@ fn pagination_footer(remaining: usize) -> String {
     )
 }
 
-fn format_single_task_within(task: &DelegatedTaskRecord, max_bytes: usize) -> String {
+fn format_single_task_within(
+    task: &DelegatedTaskRecord,
+    snapshot: Option<&TaskWorkspaceSnapshot>,
+    max_bytes: usize,
+) -> String {
     // Delivery is not acceptance: say so whenever the task's policy still owes a decision.
     let status = match &task.acceptance {
         Some(a) if a.state == DelegatedAcceptanceState::Pending => format!(
@@ -92,15 +105,18 @@ fn format_single_task_within(task: &DelegatedTaskRecord, max_bytes: usize) -> St
         ),
         _ => status_label(task.status).to_owned(),
     };
+    let snap_suffix = snapshot
+        .map(|s| format!(", layerfsCommitId: {}", s.layerfs_commit_id))
+        .unwrap_or_default();
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
     let header = if title.is_empty() {
         format!(
-            "Delegated task [{status}] (taskId: {}, childThreadId: {})",
+            "Delegated task [{status}] (taskId: {}, childThreadId: {}{snap_suffix})",
             task.task_id, task.child_thread_id
         )
     } else {
         format!(
-            "Delegated task \"{}\" [{status}] (taskId: {}, childThreadId: {})",
+            "Delegated task \"{}\" [{status}] (taskId: {}, childThreadId: {}{snap_suffix})",
             clip_ends_utf8(&title, 120),
             task.task_id,
             task.child_thread_id,
@@ -147,11 +163,22 @@ pub fn format_delegated_completion_batch(
     tasks: &[DelegatedTaskRecord],
     max_bytes: usize,
 ) -> String {
+    format_delegated_completion_batch_with_snapshots(tasks, &[], max_bytes)
+}
+
+/// Formats one or more completed delegated tasks along with optional LayerFS snapshot
+/// receipts into a single Lead wake notification strictly bounded by `max_bytes`.
+pub fn format_delegated_completion_batch_with_snapshots(
+    tasks: &[DelegatedTaskRecord],
+    snapshots: &[Option<TaskWorkspaceSnapshot>],
+    max_bytes: usize,
+) -> String {
     if tasks.is_empty() || max_bytes == 0 {
         return String::new();
     }
+    let snapshot_at = |idx: usize| snapshots.get(idx).and_then(Option::as_ref);
     if tasks.len() == 1 {
-        return format_single_task_within(&tasks[0], max_bytes);
+        return format_single_task_within(&tasks[0], snapshot_at(0), max_bytes);
     }
 
     // Attempt detailed reports when the full cohort can fit with a meaningful per-task slice.
@@ -162,7 +189,8 @@ pub fn format_delegated_completion_batch(
         let per_task_budget = (max_bytes - total_seps) / tasks.len();
         let parts: Vec<String> = tasks
             .iter()
-            .map(|t| format_single_task_within(t, per_task_budget))
+            .enumerate()
+            .map(|(idx, t)| format_single_task_within(t, snapshot_at(idx), per_task_budget))
             .collect();
         let joined = parts.join(sep);
         if joined.len() <= max_bytes {
@@ -179,7 +207,7 @@ pub fn format_delegated_completion_batch(
 
     let mut out = intro;
     for (idx, task) in tasks.iter().enumerate() {
-        let line = compact_ref_line(task);
+        let line = compact_ref_line(task, snapshot_at(idx));
         let remaining_after = tasks.len() - idx - 1;
         let needed_footer = if remaining_after > 0 {
             pagination_footer(remaining_after).len()

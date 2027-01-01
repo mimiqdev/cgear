@@ -375,6 +375,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -427,6 +428,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -866,6 +868,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -960,6 +963,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -1215,6 +1219,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()
@@ -1302,6 +1307,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()

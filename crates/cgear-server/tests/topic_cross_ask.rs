@@ -1399,6 +1399,7 @@ async fn worker_completion_during_topic_ask_is_queued_not_steered() {
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap();

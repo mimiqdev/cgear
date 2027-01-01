@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cgear_contracts::{McpTransport, ServerSettings, WorkspaceBackendKind};
+use cgear_contracts::{McpTransport, OrchestratorMode, ServerSettings, WorkspaceBackendKind};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -590,6 +590,7 @@ fn check_settings(conn: &Connection) -> (DoctorCheck, Option<ServerSettings>) {
                     "defaultRuntimeMode": settings.default_runtime_mode,
                     "defaultWorkspaceMode": settings.default_workspace_mode,
                     "defaultWorkspaceBackend": settings.default_workspace_backend,
+                    "orchestratorMode": settings.orchestrator_mode,
                     "autoTitleEnabled": settings.auto_title_enabled,
                     "configuredProviderCount": settings.providers.len(),
                     "customAcpCount": custom_acp_count,
@@ -931,7 +932,12 @@ fn check_layerfs_backend(
         .filter(|v| !v.trim().is_empty());
     let default_is_layerfs = settings
         .is_some_and(|s| s.default_workspace_backend == WorkspaceBackendKind::Layerfs);
-    let configured = bin_override.is_some() || root_override.is_some() || default_is_layerfs;
+    let orchestrator_v2 =
+        settings.is_some_and(|s| s.orchestrator_mode == OrchestratorMode::V2);
+    let configured = bin_override.is_some()
+        || root_override.is_some()
+        || default_is_layerfs
+        || orchestrator_v2;
     let cap = cgear_workspace::probe_layerfs_capability(bin_override);
 
     let details = serde_json::json!({
@@ -939,6 +945,7 @@ fn check_layerfs_backend(
         "available": cap.available,
         "configured": configured,
         "defaultBackendSelected": default_is_layerfs,
+        "orchestratorV2Enabled": orchestrator_v2,
         "activeLayerfsThreads": active_layerfs_threads,
         "version": cap.version,
         "mountRoute": cap.mount_route,
@@ -959,18 +966,29 @@ fn check_layerfs_backend(
             details: Some(details),
         }
     } else if configured || active_layerfs_threads > 0 {
-        DoctorCheck {
-            id: "layerfs_backend".to_owned(),
-            status: CheckStatus::Warn,
-            message: format!(
+        let message = if orchestrator_v2 {
+            format!(
+                "layerfs unavailable while orchestratorMode=v2 ({}); configured={} activeThreads={active_layerfs_threads}",
+                cap.reason.as_deref().unwrap_or("unknown reason"),
+                configured
+            )
+        } else {
+            format!(
                 "layerfs unavailable ({}); configured={} activeThreads={active_layerfs_threads}",
                 cap.reason.as_deref().unwrap_or("unknown reason"),
                 configured
-            ),
-            remediation: Some(
-                "install layerfs >= 2.0.1 and satisfy host mount prerequisites, or switch defaultWorkspaceBackend back to git-worktree"
-                    .to_owned(),
-            ),
+            )
+        };
+        let remediation = if orchestrator_v2 {
+            "install layerfs >= 2.0.1 and satisfy host mount prerequisites, or switch orchestratorMode back to v1"
+        } else {
+            "install layerfs >= 2.0.1 and satisfy host mount prerequisites, or switch defaultWorkspaceBackend back to git-worktree"
+        };
+        DoctorCheck {
+            id: "layerfs_backend".to_owned(),
+            status: CheckStatus::Warn,
+            message,
+            remediation: Some(remediation.to_owned()),
             details: Some(details),
         }
     } else {

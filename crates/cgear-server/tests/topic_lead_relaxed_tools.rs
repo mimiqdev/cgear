@@ -706,6 +706,7 @@ async fn topic_lead_relaxed_tools_issue_preview_scheduler_file_inspection_and_is
             preset: None,
             acceptance: None,
             reviews_task_id: None,
+            from_snapshot: None,
         })
         .await
         .unwrap()

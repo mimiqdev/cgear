@@ -23,6 +23,15 @@ fn default_git_worktree_backend() -> WorkspaceBackendKind {
     WorkspaceBackendKind::GitWorktree
 }
 
+/// Global opt-in Orchestrator capability gate scoped per environment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrchestratorMode {
+    #[default]
+    V1,
+    V2,
+}
+
 fn default_git_fetch_interval() -> u64 {
     30_000
 }
@@ -94,6 +103,8 @@ pub struct ServerSettings {
     pub default_workspace_mode: WorkspaceMode,
     #[serde(default = "default_git_worktree_backend")]
     pub default_workspace_backend: WorkspaceBackendKind,
+    #[serde(default)]
+    pub orchestrator_mode: OrchestratorMode,
     #[serde(default = "default_auto_title_enabled")]
     pub auto_title_enabled: bool,
     /// Holds an OS sleep inhibitor while agents are working (default true, matching T3 Code).
@@ -129,6 +140,7 @@ impl Default for ServerSettings {
             default_runtime_mode: RuntimeMode::FullAccess,
             default_workspace_mode: WorkspaceMode::Shared,
             default_workspace_backend: WorkspaceBackendKind::GitWorktree,
+            orchestrator_mode: OrchestratorMode::V1,
             auto_title_enabled: true,
             keep_awake_while_agents_work: true,
             continue_threads_after_server_update: true,

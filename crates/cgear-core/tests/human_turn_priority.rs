@@ -215,6 +215,7 @@ impl Lead {
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             },
         )
         .await;

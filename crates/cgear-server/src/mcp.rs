@@ -1847,12 +1847,21 @@ impl OrchestratorMcpService {
         self.list_tools_for_mode(McpToolExposureMode::DeferredProxy)
     }
 
+    fn is_orchestrator_v2_enabled(&self) -> bool {
+        let Ok(db) = self.orchestrator.db().lock() else {
+            return false;
+        };
+        cgear_core::SettingsStore::get_server_settings(db.connection())
+            .is_ok_and(|s| s.orchestrator_mode == cgear_contracts::OrchestratorMode::V2)
+    }
+
     /// Returns MCP tool definitions for the requested exposure mode.
     /// `Full` exposes every enabled tool directly; `DeferredProxy` exposes only eager tools.
     pub fn list_tools_for_mode(&self, mode: McpToolExposureMode) -> Vec<Value> {
         let Ok(access) = self.resolve_tool_access() else {
             return definitions_for(&["orchestrator_capabilities"]);
         };
+        let orchestrator_v2 = self.is_orchestrator_v2_enabled();
         all_tool_definitions()
             .into_iter()
             .filter(|tool| {
@@ -1873,6 +1882,31 @@ impl OrchestratorMcpService {
                                 || eager_for_lead
                                 || eager_for_blind)
                     })
+            })
+            .map(|mut tool| {
+                if orchestrator_v2
+                    && tool.get("name").and_then(Value::as_str) == Some("delegate_task")
+                    && let Some(props) = tool
+                        .get_mut("inputSchema")
+                        .and_then(|s| s.get_mut("properties"))
+                        .and_then(Value::as_object_mut)
+                {
+                    props.insert(
+                        "fromSnapshot".to_owned(),
+                        json!({
+                            "type": "object",
+                            "description": "Orchestrator v2 + LayerFS only: mount the new Worker workspace directly from a same-project, same-Topic snapshot commit.",
+                            "properties": {
+                                "threadId": { "type": "string", "description": "Source thread id in the same project and Topic/lineage scope." },
+                                "checkpointId": { "type": "string", "description": "Optional checkpoint id belonging to threadId." },
+                                "layerfsCommitId": { "type": "string", "description": "Optional known LayerFS commit id recorded for threadId." }
+                            },
+                            "required": ["threadId"],
+                            "additionalProperties": false
+                        }),
+                    );
+                }
+                tool
             })
             .collect()
     }
@@ -3049,6 +3083,18 @@ impl OrchestratorMcpService {
         }
         let reviews_task_id =
             optional_str(args, &["reviewsTaskId", "reviews_task_id"])?.map(DelegatedTaskId::new);
+        let from_snapshot = match args.get("fromSnapshot").or_else(|| args.get("from_snapshot")) {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                serde_json::from_value::<cgear_contracts::WorkspaceSnapshotRef>(raw.clone())
+                    .map_err(|e| McpToolError::invalid(format!("Invalid fromSnapshot: {e}")))?,
+            ),
+        };
+        if from_snapshot.is_some() && !self.is_orchestrator_v2_enabled() {
+            return Err(McpToolError::invalid(
+                "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)",
+            ));
+        }
 
         let (parent_run_grant, is_topic_lead) = {
             let db = self
@@ -3135,6 +3181,11 @@ impl OrchestratorMcpService {
             })?;
 
         if let Some(target_env_or_link) = remote_target {
+            if from_snapshot.is_some() {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not support `fromSnapshot`; delegate locally.",
+                ));
+            }
             if context_policy == Some(cgear_contracts::ThreadContextPolicy::Blind) {
                 return Err(McpToolError::invalid(
                     "Cross-machine Peer delegation does not yet support `contextPolicy: \"blind\"`; run blind reviewers locally.",
@@ -3226,8 +3277,28 @@ impl OrchestratorMcpService {
                 .await;
         }
 
+        if let Some(ref snap) = from_snapshot {
+            if target_thread_id.is_some() {
+                return Err(McpToolError::invalid(
+                    "fromSnapshot requires a fresh Worker thread and cannot reuse `targetThreadId`.",
+                ));
+            }
+            if isolation == Some(WorkspaceMode::Shared) {
+                return Err(McpToolError::invalid(
+                    "fromSnapshot requires isolated LayerFS workspace mode (cannot use isolation: 'shared').",
+                ));
+            }
+            if snap.thread_id.as_str().trim().is_empty() {
+                return Err(McpToolError::invalid(
+                    "fromSnapshot.threadId must be a non-empty string.",
+                ));
+            }
+        }
+
         // Local delegation: check idempotency before dispatching so worktrees aren't duplicated.
-        if let Some(ref req_id) = client_request_id {
+        if from_snapshot.is_none()
+            && let Some(ref req_id) = client_request_id
+        {
             let existing = {
                 let db = self
                     .orchestrator
@@ -3296,6 +3367,7 @@ impl OrchestratorMcpService {
             preset: preset_application.map(|app| app.snapshot),
             acceptance: acceptance.map(Box::new),
             reviews_task_id,
+            from_snapshot,
         };
         let receipt = self
             .orchestrator
@@ -3679,19 +3751,27 @@ impl OrchestratorMcpService {
                     task = updated;
                 }
             }
-            let context = {
+            let (context, workspace_snapshot) = {
                 let db = self
                     .orchestrator
                     .db()
                     .lock()
                     .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                ProjectionStore::get_delegation_context(db.connection(), &task_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                let conn = db.connection();
+                let ctx = ProjectionStore::get_delegation_context(conn, &task_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+                let snap = ProjectionStore::resolve_task_workspace_snapshot(conn, &task)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+                (ctx, snap)
             };
             let mut value =
                 serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()))?;
             if let Some(context) = context {
                 value["delegationContext"] = topic_tools::delegation_context_index(&context);
+            }
+            if let Some(snapshot) = workspace_snapshot {
+                value["workspaceSnapshot"] = serde_json::to_value(&snapshot)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
             }
             return Ok(value);
         }
@@ -6870,6 +6950,7 @@ mod tests {
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .expect("create worker");
@@ -6900,6 +6981,7 @@ mod tests {
                 preset: None,
                 acceptance: None,
                 reviews_task_id: None,
+                from_snapshot: None,
             })
             .await
             .expect("create sibling worker");
