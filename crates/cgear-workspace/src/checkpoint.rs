@@ -378,19 +378,34 @@ fn copy_real_index_to(root: &Path, dest: &Path) -> bool {
             PathBuf::from(path)
         }
     };
-    let Ok(meta) = fs::metadata(&real_index) else {
+    let Ok(mut src) = fs::File::open(&real_index) else {
+        return false;
+    };
+    let Ok(meta) = src.metadata() else {
         return false;
     };
     if !meta.is_file() || meta.len() > MAX_FAST_INDEX_BYTES {
         return false;
     }
-    let Ok(bytes) = fs::read(&real_index) else {
+    let Ok(real_mtime) = meta.modified() else {
         return false;
     };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if src.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
     if index_bytes_have_skip_flags(&bytes) != Some(false) {
         return false;
     }
-    fs::write(dest, &bytes).is_ok()
+    let Ok(mut dst) = fs::File::create(dest) else {
+        return false;
+    };
+    if dst.write_all(&bytes).is_err() {
+        return false;
+    }
+    // Preserve the real index mtime so Git keeps its racy-git checks intact
+    // instead of trusting stale stat-cache entries against a fresh timestamp.
+    dst.set_modified(real_mtime).is_ok()
 }
 
 /// Capture the working tree into a throwaway index and run `action` against it.
@@ -1981,5 +1996,65 @@ mod tests {
         assert!(found_paths[..2_500].iter().all(|found| !found));
         assert!(found_paths[2_500]);
         assert!(found_commits.is_empty());
+    }
+
+    #[test]
+    fn copy_real_index_preserves_mtime_for_racy_git_same_length_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "cgear-racy-index-mtime-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        // Disable trustctime so ctime changes from set_modified() cannot mask a
+        // broken racy-git mtime check on the throwaway index.
+        git_ok(&root, &["config", "core.trustctime", "false"]);
+        let file_path = root.join("file.txt");
+        let racy_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        {
+            let mut file = fs::File::create(&file_path).unwrap();
+            file.write_all(b"aaaa\n").unwrap();
+            file.set_modified(racy_mtime).unwrap();
+        }
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        // Pin `.git/index` to the exact mtime recorded for `file.txt` so the
+        // real index is genuinely racy (matching same-tick commit + edit on CI),
+        // and strictly older than `now` across a whole-second boundary (so even
+        // Git builds comparing second-resolution index timestamps fail if
+        // `copy_real_index_to` gives the throwaway index a fresh mtime).
+        let index_path = root.join(".git/index");
+        fs::File::options()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_modified(racy_mtime)
+            .unwrap();
+        let index_mtime = fs::metadata(&index_path).unwrap().modified().unwrap();
+
+        // Replace with same-length content and pin its mtime to `.git/index`.
+        {
+            let mut file = fs::File::create(&file_path).unwrap();
+            file.write_all(b"bbbb\n").unwrap();
+            file.set_modified(index_mtime).unwrap();
+        }
+
+        let (git_ref, _) =
+            capture_checkpoint(&root, &ThreadId::new("t-racy"), &RunId::new("r-1")).unwrap();
+        let captured = git_ok(&root, &["show", &format!("{git_ref}:file.txt")]);
+        let tree_sha = working_tree_tree_sha(&root).unwrap();
+        let from_tree = git_ok(&root, &["show", &format!("{tree_sha}:file.txt")]);
+
+        // Also confirm rollback preserves the captured racy edit without
+        // preflight/pre-rewind tree mismatch.
+        fs::write(&file_path, "cccc\n").unwrap();
+        rollback_to_checkpoint(&root, &git_ref).unwrap();
+        let restored = fs::read_to_string(&file_path).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(captured, "bbbb");
+        assert_eq!(from_tree, "bbbb");
+        assert_eq!(restored, "bbbb\n");
     }
 }
