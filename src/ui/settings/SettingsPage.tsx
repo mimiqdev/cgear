@@ -327,14 +327,6 @@ export function SettingsPage(props: SettingsPageProps) {
   const generalSuccess = signal<string | null>(null);
   const instructionsSaving = signal(false);
 
-  const piBin = signal("");
-  const codexBin = signal("");
-  const agyBin = signal("");
-  const agyGeminiDir = signal("");
-  const pathsSaving = signal(false);
-  const pathsError = signal<string | null>(null);
-  const pathsSuccess = signal<string | null>(null);
-
   const scopedProjectId = signal<ProjectId | null>(props.initialProjectId ?? null);
   const openGeneration = signal(1);
   let cancelKeyRecording: (() => boolean) | null = null;
@@ -387,15 +379,12 @@ export function SettingsPage(props: SettingsPageProps) {
   const enqueueSettingsWrite = createSettingsWriteQueue();
   let generalSaveSeq = 0;
   let instructionsSaveSeq = 0;
-  let pathsSaveSeq = 0;
   let themeSeq = 0;
 
   const resetPendingSettingsSaves = () => {
     generalSaveSeq += 1;
     instructionsSaveSeq += 1;
-    pathsSaveSeq += 1;
     instructionsSaving.set(false);
-    pathsSaving.set(false);
   };
 
   const applySettingsToForm = (loaded: ServerSettings) => {
@@ -411,17 +400,11 @@ export function SettingsPage(props: SettingsPageProps) {
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
     autoCompactIdleMinutes.set(loaded.autoCompactIdleMinutes ?? null);
     customInstructions.set(loaded.customInstructions ?? "");
-    piBin.set(loaded.piBin ?? "");
-    codexBin.set(loaded.codexBin ?? "");
-    agyBin.set(loaded.agyBin ?? "");
-    agyGeminiDir.set(loaded.agyGeminiDir ?? "");
   };
 
   const resetFeedback = () => {
     generalError.set(null);
     generalSuccess.set(null);
-    pathsError.set(null);
-    pathsSuccess.set(null);
     providersError.set(null);
     providersSuccess.set(null);
     mcpError.set(null);
@@ -1225,62 +1208,6 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   };
 
-  const saveProviderPaths = () => {
-    const envId = activeEnvironmentId();
-    if (envId === null || pathsSaving()) return;
-    const gen = loadGeneration;
-    const seq = ++pathsSaveSeq;
-    const sameEnvironment = () => isSameEnvironment(gen, envId);
-    const patch: Partial<ServerSettings> = {
-      piBin: normalizeOptionalString(piBin()),
-      codexBin: normalizeOptionalString(codexBin()),
-      agyBin: normalizeOptionalString(agyBin()),
-      agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
-    };
-    settingsEpochs.bumpEnv(envId);
-    pathsSaving.set(true);
-    pathsError.set(null);
-    pathsSuccess.set(null);
-    clearSavedPill();
-    enqueueSettingsWrite(async () => {
-      try {
-        const baseline = await resolveEnvironmentSettingsBaseline({
-          registry: props.registry,
-          environmentId: envId,
-          settingsByEnv: settingsByEnv(),
-          activeBaseline: settingsBase(),
-          isActiveEnvironment: sameEnvironment(),
-        });
-        const saved = await saveSettingsPatchOnEnvironment({
-          registry: props.registry,
-          environmentId: envId,
-          baseline,
-          patch,
-        });
-        recordSavedEnvironmentSettings(envId, saved);
-        if (!sameEnvironment()) return;
-        settingsBase.set(saved);
-        if (seq === pathsSaveSeq) {
-          piBin.set(saved.piBin ?? "");
-          codexBin.set(saved.codexBin ?? "");
-          agyBin.set(saved.agyBin ?? "");
-          agyGeminiDir.set(saved.agyGeminiDir ?? "");
-          pathsSuccess.set("Provider paths saved.");
-          flashSavedPill();
-          toast.success("Provider paths saved");
-        }
-      } catch (error) {
-        if (seq === pathsSaveSeq && sameEnvironment()) {
-          pathsError.set(describeError(error));
-        }
-      } finally {
-        if (seq === pathsSaveSeq && sameEnvironment()) {
-          pathsSaving.set(false);
-        }
-      }
-    });
-  };
-
   const activeEnvSettings = computed(() => { const id = activeEnvironmentId(); return id !== null && !isAllMachinesEffective() ? (settingsByEnv()[id] ?? null) : null; });
   const saveSingleEnvPatch = (patch: Partial<ServerSettings> | ((b: ServerSettings) => Partial<ServerSettings>), msg: string) => {
     const envId = activeEnvironmentId();
@@ -1509,35 +1436,21 @@ export function SettingsPage(props: SettingsPageProps) {
             registry={props.registry}
             activeEnvironmentId={activeEnvironmentId()}
             isAllMachinesScope={isAllMachinesEffective()}
-            acpAgents={activeEnvSettings()?.acpAgents ?? []}
-            acpSettingsLoaded={activeEnvSettings() !== null}
+            providersConfig={activeEnvSettings()?.providers ?? {}}
+            settingsLoaded={activeEnvSettings() !== null}
             settingsError={settingsError()}
             onRetryLoadSettings={() => { const id = activeEnvironmentId(); if (id !== null) { resetPendingSettingsSaves(); void loadSettings(id, ++loadGeneration); } }}
-            onSaveAcpAgents={(update) => saveSingleEnvPatch((b) => ({ acpAgents: update(b.acpAgents ?? []) }), "ACP agents saved")}
+            onSaveProviders={(update) => saveSingleEnvPatch((b) => ({ providers: update(b.providers ?? {}) }), "Providers saved")}
             providers={providers()}
             providersRefreshingAll={providersRefreshingAll()}
             refreshingProviderId={refreshingProviderId()}
             providersError={providersError()}
             providersSuccess={providersSuccess()}
-            showScopeBadge={scopedProject() !== null}
-            piBin={piBin()}
-            codexBin={codexBin()}
-            agyBin={agyBin()}
-            agyGeminiDir={agyGeminiDir()}
-            pathsSaving={pathsSaving()}
-            pathsError={pathsError()}
-            pathsSuccess={pathsSuccess()}
             settingsLoading={settingsLoading()}
             highlightedTargetId={highlightedTargetId()}
             onTargetRef={registerTargetRef}
-            onControlRef={registerControlRef}
             onRefreshAll={() => void refreshAllProviders()}
             onRefreshProvider={(provider) => void refreshSingleProvider(provider)}
-            onChangePiBin={piBin.set}
-            onChangeCodexBin={codexBin.set}
-            onChangeAgyBin={agyBin.set}
-            onChangeAgyGeminiDir={agyGeminiDir.set}
-            onSavePaths={() => void saveProviderPaths()}
             onOpenPairing={props.onOpenPairing ? openPairingPlain : undefined}
           />
         </If>

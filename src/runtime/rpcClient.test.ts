@@ -265,10 +265,7 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
     continueThreadsAfterServerUpdate: true,
     allowPeerClientPairing: true,
     automaticGitFetchInterval: 30_000,
-    piBin: null,
-    codexBin: "/usr/bin/codex",
-    agyBin: null,
-    agyGeminiDir: null,
+    providers: { codex: { driver: "codex", enabled: true, command: "/usr/bin/codex" } },
     customInstructions: "Be concise.",
   };
   const stdioTransport = {

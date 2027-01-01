@@ -145,7 +145,34 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
     assert!(defaults.auto_title_enabled);
     assert!(defaults.keep_awake_while_agents_work);
     assert!(defaults.continue_threads_after_server_update);
-    assert!(defaults.pi_bin.is_none());
+    assert!(defaults.providers.is_empty());
+
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "pi".to_owned(),
+        cgear_contracts::ProviderSettingsEntry {
+            command: Some("/opt/pi".to_owned()),
+            ..cgear_contracts::ProviderSettingsEntry::new(cgear_contracts::ProviderDriverKind::Pi)
+        },
+    );
+    providers.insert(
+        "codex".to_owned(),
+        cgear_contracts::ProviderSettingsEntry {
+            command: Some("/opt/codex".to_owned()),
+            ..cgear_contracts::ProviderSettingsEntry::new(cgear_contracts::ProviderDriverKind::Codex)
+        },
+    );
+    providers.insert(
+        "antigravity".to_owned(),
+        cgear_contracts::ProviderSettingsEntry {
+            options: cgear_contracts::ProviderSpecificOptions {
+                gemini_dir: Some("/tmp/agy".to_owned()),
+            },
+            ..cgear_contracts::ProviderSettingsEntry::new(
+                cgear_contracts::ProviderDriverKind::Antigravity,
+            )
+        },
+    );
 
     let settings = ServerSettings {
         default_runtime_mode: RuntimeMode::Auto,
@@ -156,16 +183,12 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         continue_threads_after_server_update: false,
         allow_peer_client_pairing: false,
         automatic_git_fetch_interval: 0,
-        pi_bin: Some("/opt/pi".to_owned()),
-        codex_bin: Some("/opt/codex".to_owned()),
-        agy_bin: None,
-        agy_gemini_dir: Some("/tmp/agy".to_owned()),
+        providers,
         layerfs_bin: None,
         layerfs_root: None,
         custom_instructions: Some("Be concise.".to_owned()),
         auto_compact_threshold_tokens: None,
         auto_compact_idle_minutes: None,
-        acp_agents: Vec::new(),
     };
     SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
     assert_eq!(

@@ -3,7 +3,12 @@ use ProviderAdapterError as Error;
 use async_trait::async_trait;
 use cgear_contracts::*;
 use serde_json::{Value, json};
-use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -34,6 +39,8 @@ type Sessions = Arc<Mutex<HashMap<SessionId, Session>>>;
 pub struct ClaudeAdapter {
     instance: ProviderInstanceId,
     binary: String,
+    extra_args: Vec<String>,
+    extra_env: BTreeMap<String, String>,
     sessions: Sessions,
 }
 
@@ -68,14 +75,29 @@ impl ClaudeAdapter {
         Self {
             instance,
             binary,
+            extra_args: Vec::new(),
+            extra_env: BTreeMap::new(),
             sessions: Default::default(),
         }
     }
+
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Self {
+        self.extra_args = extra_args;
+        self
+    }
+
+    pub fn with_extra_env(mut self, extra_env: BTreeMap<String, String>) -> Self {
+        self.extra_env = extra_env;
+        self
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.binary);
-        cmd.kill_on_drop(true)
-            .stderr(Stdio::null())
-            .env_remove("CGEAR_MCP_BEARER_TOKEN")
+        cmd.kill_on_drop(true).stderr(Stdio::null());
+        if !self.extra_env.is_empty() {
+            cmd.envs(&self.extra_env);
+        }
+        cmd.env_remove("CGEAR_MCP_BEARER_TOKEN")
             .env_remove("CGEAR_MCP_URL");
         #[cfg(unix)]
         cmd.process_group(0);
@@ -93,6 +115,9 @@ impl ClaudeAdapter {
             "--setting-sources",
             "user",
         ]);
+        if !self.extra_args.is_empty() {
+            cmd.args(&self.extra_args);
+        }
         cmd
     }
     fn launch(&self, session: &Session, input: &ProviderStartTurnInput) -> Result<Child, Error> {

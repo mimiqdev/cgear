@@ -52,7 +52,7 @@ describe("settingsSaveHelpers", () => {
     const calls: Array<{ envId: EnvironmentId; settings: ServerSettings }> = [];
     const baselineA: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      piBin: "/opt/pi-a",
+      providers: { pi: { driver: "pi", enabled: true, command: "/opt/pi-a" } },
       customInstructions: "old-a",
     };
 
@@ -70,7 +70,7 @@ describe("settingsSaveHelpers", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.envId).toBe(ENV_A);
-    expect(saved.piBin).toBe("/opt/pi-a");
+    expect(saved.providers?.pi?.command).toBe("/opt/pi-a");
     expect(saved.customInstructions).toBe("snapshot-a");
   });
 
@@ -85,7 +85,10 @@ describe("settingsSaveHelpers", () => {
       },
       targets: [ENV_A, ENV_B],
       baselineByEnv: {
-        [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, codexBin: "/usr/local/bin/codex" },
+        [ENV_A]: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providers: { codex: { driver: "codex", enabled: true, command: "/usr/local/bin/codex" } },
+        },
       },
       patch: { customInstructions: "shared" },
     });
@@ -93,7 +96,7 @@ describe("settingsSaveHelpers", () => {
     expect(result.total).toBe(2);
     expect(result.savedByEnv).toHaveLength(1);
     expect(result.savedByEnv[0]!.targetId).toBe(ENV_A);
-    expect(result.savedByEnv[0]!.saved.codexBin).toBe("/usr/local/bin/codex");
+    expect(result.savedByEnv[0]!.saved.providers?.codex?.command).toBe("/usr/local/bin/codex");
     expect(result.savedByEnv[0]!.saved.customInstructions).toBe("shared");
     expect(result.failures).toHaveLength(1);
   });
@@ -203,12 +206,12 @@ describe("settingsSaveHelpers", () => {
     const savedA: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
       autoTitleEnabled: false,
-      piBin: "/opt/pi-a",
+      providers: { pi: { driver: "pi", enabled: true, command: "/opt/pi-a" } },
     };
     const activeB: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
       autoTitleEnabled: true,
-      piBin: "/opt/pi-b",
+      providers: { pi: { driver: "pi", enabled: true, command: "/opt/pi-b" } },
     };
 
     const resolved = await resolveEnvironmentSettingsBaseline({
@@ -336,13 +339,16 @@ describe("settingsSaveHelpers", () => {
     // ENV_A gets saved while the read is in flight.
     epochs.bumpEnv(ENV_A);
     rejectA(new Error("timeout"));
-    resolveB({ ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/pi" });
+    resolveB({
+      ...DEFAULT_SERVER_SETTINGS,
+      providers: { pi: { driver: "pi", enabled: true, command: "/opt/pi" } },
+    });
 
     const result = await bulkReadPromise;
     expect(result.staleIds).toEqual([ENV_A]);
     expect(result.failedIds).toEqual([]);
     expect(result.succeededIds).toEqual([ENV_B]);
-    expect(result.applied[ENV_B]!.piBin).toBe("/opt/pi");
+    expect(result.applied[ENV_B]!.providers?.pi?.command).toBe("/opt/pi");
   });
 
   test("sequential queued backend and LayerFS path saves preserve both fields", async () => {
@@ -396,7 +402,10 @@ describe("settingsSaveHelpers", () => {
     const enqueue = createSettingsWriteQueue();
     const epochs = createSettingsEpochTracker();
     const settingsByEnv: Record<string, ServerSettings | null> = {
-      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-a/pi" },
+      [ENV_A]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: { pi: { driver: "pi", enabled: true, command: "/opt/env-a/pi" } },
+      },
     };
     let saveCalls = 0;
 
@@ -428,8 +437,14 @@ describe("settingsSaveHelpers", () => {
     const enqueue = createSettingsWriteQueue();
     const epochs = createSettingsEpochTracker();
     const settingsByEnv: Record<string, ServerSettings | null> = {
-      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-a/pi" },
-      [ENV_B]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-b/pi" },
+      [ENV_A]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: { pi: { driver: "pi", enabled: true, command: "/opt/env-a/pi" } },
+      },
+      [ENV_B]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: { pi: { driver: "pi", enabled: true, command: "/opt/env-b/pi" } },
+      },
     };
     let saveCalls = 0;
 

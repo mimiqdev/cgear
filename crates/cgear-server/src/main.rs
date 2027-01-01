@@ -90,7 +90,7 @@ struct ServeArgs {
     /// Register the optional Claude Code driver with this executable.
     #[arg(long)]
     claude_bin: Option<String>,
-    /// Register an optional generic ACP agent (`id[\\:display_name]=command` or JSON `AcpAgentConfig`; repeatable).
+    /// Register an optional generic ACP agent (`id[\\:display_name]=command` or JSON with `instanceId`; repeatable).
     #[arg(long = "acp-agent")]
     acp_agents: Vec<String>,
     /// Optional Antigravity `--gemini-dir` profile directory (also read from `CGEAR_AGY_GEMINI_DIR`).
@@ -397,36 +397,87 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     }
     let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
 
-    let registry = ProviderRegistry::new();
-    registry.register(pi_adapter, "Pi", true);
-    registry.register(codex_adapter, "Codex", true);
-    registry.register(agy_adapter, "Antigravity", true);
-    let claude_spec = args.claude_bin.clone().map(|binary| {
-        let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
-        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id.clone(), binary.clone());
-        registry.register(Arc::new(adapter), "Claude", true);
-        cgear_server::ClaudeLaunchSpec::from_startup(instance_id, Some(binary))
-    });
-
-    let mut cli_acp_agents = Vec::with_capacity(args.acp_agents.len());
-    for raw in &args.acp_agents {
-        let cfg = cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
-        cli_acp_agents.push(cfg);
-    }
-    cgear_server::validate_acp_agent_configs(&cli_acp_agents)
-        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-    let cli_acp_ids: std::collections::HashSet<String> = cli_acp_agents
-        .iter()
-        .map(|cfg| cfg.instance_id.trim().to_owned())
-        .collect();
-
     let saved_settings = {
         let db = orchestrator.db().lock().expect("database mutex poisoned");
         cgear_core::SettingsStore::get_server_settings(db.connection())?
     };
+    let allow_persisted_provider_overrides =
+        args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess;
+
+    let pi_enabled = saved_settings
+        .providers
+        .get("pi")
+        .map(|e| e.enabled)
+        .unwrap_or(true);
+    let codex_enabled = saved_settings
+        .providers
+        .get("codex")
+        .map(|e| e.enabled)
+        .unwrap_or(true);
+    let agy_enabled = saved_settings
+        .providers
+        .get("antigravity")
+        .map(|e| e.enabled)
+        .unwrap_or(true);
+
+    let registry = ProviderRegistry::new();
+    registry.register(pi_adapter, "Pi", pi_enabled);
+    registry.register(codex_adapter, "Codex", codex_enabled);
+    registry.register(agy_adapter, "Antigravity", agy_enabled);
+    let claude_spec = if let Some(binary) = args.claude_bin.clone() {
+        let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
+        let claude_enabled = saved_settings
+            .providers
+            .get(cgear_server::CLAUDE_INSTANCE_ID)
+            .map(|e| e.enabled)
+            .unwrap_or(true);
+        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id.clone(), binary.clone());
+        registry.register(Arc::new(adapter), "Claude", claude_enabled);
+        Some(cgear_server::ClaudeLaunchSpec::from_startup(
+            instance_id,
+            Some(binary),
+        ))
+    } else if allow_persisted_provider_overrides
+        && let Some(claude_entry) = saved_settings.providers.get(cgear_server::CLAUDE_INSTANCE_ID)
+        // driver-branch-ok: startup adapter registration for persisted optional Claude entry.
+        && claude_entry.driver == cgear_contracts::ProviderDriverKind::ClaudeAgent
+    {
+        let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
+        let spec = cgear_server::ClaudeLaunchSpec::from_startup(instance_id.clone(), None);
+        let (binary, extra_args, env) = cgear_server::provider_config::resolve_claude_config(&spec, &saved_settings)
+            .unwrap_or_else(|_| ("claude".to_owned(), Vec::new(), std::collections::BTreeMap::new()));
+        let display_name = claude_entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Claude")
+            .to_owned();
+        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id, binary)
+            .with_extra_args(extra_args)
+            .with_extra_env(env);
+        registry.register(Arc::new(adapter), display_name, claude_entry.enabled);
+        Some(spec)
+    } else {
+        None
+    };
+
+    let mut cli_acp_agents = std::collections::BTreeMap::new();
+    for raw in &args.acp_agents {
+        let (id, entry) =
+            cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        cli_acp_agents.insert(id, entry);
+    }
+    cgear_server::validate_acp_agent_configs(&cli_acp_agents)
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let cli_acp_ids: std::collections::HashSet<String> = cli_acp_agents
+        .keys()
+        .map(|id| id.trim().to_owned())
+        .collect();
+
     let (merged_acp_agents, acp_warnings) = cgear_server::resolve_startup_acp_agents(
         &cli_acp_agents,
-        &saved_settings.acp_agents,
+        &saved_settings.providers,
         args.allow_provider_path_refresh,
         args.max_permission,
     );
@@ -436,11 +487,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
 
     let mut cli_acp_specs = Vec::new();
     let mut persisted_acp_specs = Vec::new();
-    for cfg in &merged_acp_agents {
-        let spec = cgear_server::AcpLaunchSpec::from_config(cfg)
+    for (id, entry) in &merged_acp_agents {
+        let spec = cgear_server::AcpLaunchSpec::from_entry(id, entry)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let adapter = cgear_provider_acp::AcpProviderAdapter::new(spec.to_adapter_config());
-        registry.register(Arc::new(adapter), spec.display_name.clone(), cfg.enabled);
+        registry.register(Arc::new(adapter), spec.display_name.clone(), entry.enabled);
         if cli_acp_ids.contains(spec.instance_id.as_str()) {
             cli_acp_specs.push(spec);
         } else {
@@ -449,7 +500,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     }
 
     // Never execute a previously stored path just because the host restarted.
-    if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {
+    if allow_persisted_provider_overrides {
         use cgear_server::{
             AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
             ProviderLaunchSpec,

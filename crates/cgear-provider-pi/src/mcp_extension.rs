@@ -172,6 +172,7 @@ pub fn build_pi_rpc_launch(
     env.remove(CGEAR_DEVELOPER_INSTRUCTIONS_ENV);
     env.remove(CGEAR_LEAD_MODE_ENV);
     env.remove(CGEAR_PI_EXTENSION_PATH_ENV);
+    env.remove(CGEAR_RUNTIME_MODE_ENV);
 
     if let Some(ext) = ext_str {
         env.insert(CGEAR_PI_EXTENSION_PATH_ENV.to_owned(), ext);

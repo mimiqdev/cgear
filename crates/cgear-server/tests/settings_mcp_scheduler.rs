@@ -447,7 +447,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(defaults["defaultRuntimeMode"], "full-access");
     assert_eq!(defaults["defaultWorkspaceMode"], "shared");
     assert_eq!(defaults["autoTitleEnabled"], true);
-    assert!(defaults["piBin"].is_null());
+    assert!(defaults.get("providers").is_none());
 
     let (status, body) = http_request(
         addr,
@@ -456,7 +456,13 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
         Some(&admin_token),
         Some(&json!({
             "autoTitleEnabled": false,
-            "piBin": "/custom/pi",
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": "/custom/pi"
+                }
+            },
             "customInstructions": "Stay concise."
         })),
     )
@@ -464,7 +470,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(status, 200, "PUT /api/settings failed: {body}");
     let updated: Value = serde_json::from_str(&body).expect("updated settings json");
     assert_eq!(updated["autoTitleEnabled"], false);
-    assert_eq!(updated["piBin"], "/custom/pi");
+    assert_eq!(updated["providers"]["pi"]["command"], "/custom/pi");
     assert_eq!(updated["customInstructions"], "Stay concise.");
     assert_eq!(updated["defaultRuntimeMode"], "full-access");
     assert_eq!(updated["defaultWorkspaceMode"], "shared");
@@ -473,7 +479,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(status, 200);
     let fetched: Value = serde_json::from_str(&body).expect("fetched settings json");
     assert_eq!(fetched["autoTitleEnabled"], false);
-    assert_eq!(fetched["piBin"], "/custom/pi");
+    assert_eq!(fetched["providers"]["pi"]["command"], "/custom/pi");
 
     // --- MCP servers ---
     let (status, body) = http_request(
@@ -1521,27 +1527,34 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         .unwrap()
         .to_owned();
 
-    // Admin saves an ACP agent with secret env via PUT /api/settings.
+    // Admin saves both a built-in provider (`pi`) and a custom ACP agent with secret env via PUT /api/settings.
     let (status, put_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "env": { "ACP_API_KEY": "super-secret-xyz" },
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "env": { "PI_API_KEY": "builtin-secret-abc" }
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "env": { "ACP_API_KEY": "super-secret-xyz" },
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
     assert_eq!(status, 200, "PUT /api/settings failed: {put_body}");
     assert!(
-        !put_body.contains("super-secret-xyz"),
+        !put_body.contains("super-secret-xyz") && !put_body.contains("builtin-secret-abc"),
         "PUT /api/settings leaked env secret: {put_body}"
     );
     assert!(
@@ -1549,7 +1562,7 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "PUT /api/settings must sync persisted ACP agent into registry"
     );
 
-    // AccessRead-only token must never see env secrets, and `env` must be omitted from JSON.
+    // AccessRead-only token must never see env secrets, and `env` must be omitted from JSON for ALL providers.
     let (status, ro_body) = http_request(
         addr,
         "GET",
@@ -1560,13 +1573,17 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     .await;
     assert_eq!(status, 200, "GET /api/settings failed: {ro_body}");
     assert!(
-        !ro_body.contains("super-secret-xyz"),
+        !ro_body.contains("super-secret-xyz") && !ro_body.contains("builtin-secret-abc"),
         "GET /api/settings leaked env secret to AccessRead token: {ro_body}"
     );
     let ro_json: Value = serde_json::from_str(&ro_body).unwrap();
     assert!(
-        ro_json["acpAgents"][0].get("env").is_none(),
+        ro_json["providers"]["acp-secret"].get("env").is_none(),
         "redacted ACP `env` must be omitted from GET /api/settings: {ro_body}"
+    );
+    assert!(
+        ro_json["providers"]["pi"].get("env").is_none(),
+        "redacted built-in `env` must be omitted from GET /api/settings: {ro_body}"
     );
 
     // Admin GET /api/settings also redacts and omits env secrets.
@@ -1579,9 +1596,10 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     )
     .await;
     assert_eq!(status, 200);
-    assert!(!admin_body.contains("super-secret-xyz"));
+    assert!(!admin_body.contains("super-secret-xyz") && !admin_body.contains("builtin-secret-abc"));
     let mut roundtrip_settings: Value = serde_json::from_str(&admin_body).unwrap();
-    assert!(roundtrip_settings["acpAgents"][0].get("env").is_none());
+    assert!(roundtrip_settings["providers"]["acp-secret"].get("env").is_none());
+    assert!(roundtrip_settings["providers"]["pi"].get("env").is_none());
 
     // Round-tripping the exact GET /api/settings payload with an unrelated change preserves stored secrets.
     roundtrip_settings["autoTitleEnabled"] = json!(false);
@@ -1600,25 +1618,36 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     };
     assert_eq!(stored_rt.auto_title_enabled, false);
     assert_eq!(
-        stored_rt.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        stored_rt.providers["acp-secret"].env.get("ACP_API_KEY").map(String::as_str),
         Some("super-secret-xyz"),
         "spreading GET /api/settings back into PUT /api/settings must preserve stored ACP env secrets"
     );
+    assert_eq!(
+        stored_rt.providers["pi"].env.get("PI_API_KEY").map(String::as_str),
+        Some("builtin-secret-abc"),
+        "spreading GET /api/settings back into PUT /api/settings must preserve stored built-in env secrets"
+    );
 
-    // Updating displayName with `env` omitted preserves the stored secret.
+    // Updating displayName/enabled with `env` omitted preserves stored secrets.
     let (status, update_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP v2",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": false
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP v2",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
@@ -1628,8 +1657,12 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
     };
     assert_eq!(
-        stored.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        stored.providers["acp-secret"].env.get("ACP_API_KEY").map(String::as_str),
         Some("super-secret-xyz")
+    );
+    assert_eq!(
+        stored.providers["pi"].env.get("PI_API_KEY").map(String::as_str),
+        Some("builtin-secret-abc")
     );
     assert_eq!(
         registry
@@ -1639,21 +1672,28 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "Secret ACP v2"
     );
 
-    // Explicit `env: {}` clears the secret.
+    // Explicit `env: {}` clears the secret for both built-in and custom ACP entries.
     let (status, clear_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP v2",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "env": {},
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "env": {}
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP v2",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "env": {},
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
@@ -1662,7 +1702,8 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         let db = orchestrator.db().lock().expect("db lock");
         cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
     };
-    assert!(stored_after.acp_agents[0].env.is_empty());
+    assert!(stored_after.providers["acp-secret"].env.is_empty());
+    assert!(stored_after.providers["pi"].env.is_empty());
 
     server_handle.abort();
 }
