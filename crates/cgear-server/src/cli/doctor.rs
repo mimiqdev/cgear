@@ -296,6 +296,11 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
     }
 
     checks.push(check_providers(loaded_settings.as_ref()));
+    if let Some(settings) = loaded_settings.as_ref()
+        && !settings.acp_agents.is_empty()
+    {
+        checks.push(check_acp_agents(&settings.acp_agents));
+    }
     checks.push(check_layerfs_backend(
         loaded_settings.as_ref(),
         active_layerfs_threads,
@@ -1051,6 +1056,90 @@ fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
     }
 }
 
+fn check_acp_agents(agents: &[cgear_contracts::AcpAgentConfig]) -> DoctorCheck {
+    let total = agents.len();
+    let mut enabled_count = 0usize;
+    let mut disabled_count = 0usize;
+    let mut found_enabled = 0usize;
+    let mut missing_enabled = Vec::new();
+    let mut items = Vec::with_capacity(total);
+
+    for agent in agents {
+        let cmd = agent.command.trim();
+        let resolved = (!cmd.is_empty())
+            .then(|| resolve_executable(cmd))
+            .flatten();
+        let found = resolved.is_some();
+
+        if agent.enabled {
+            enabled_count += 1;
+            if found {
+                found_enabled += 1;
+            } else {
+                missing_enabled.push(agent.instance_id.as_str());
+            }
+        } else {
+            disabled_count += 1;
+        }
+
+        // Never emit `env` keys or values in doctor output.
+        let mut entry = serde_json::Map::new();
+        entry.insert("instanceId".to_owned(), serde_json::json!(agent.instance_id));
+        entry.insert("displayName".to_owned(), serde_json::json!(agent.display_name));
+        entry.insert("command".to_owned(), serde_json::json!(agent.command));
+        entry.insert("enabled".to_owned(), serde_json::json!(agent.enabled));
+        entry.insert("found".to_owned(), serde_json::json!(found));
+        if let Some(ref path) = resolved {
+            entry.insert(
+                "resolvedPath".to_owned(),
+                serde_json::json!(path.display().to_string()),
+            );
+        }
+        items.push(serde_json::Value::Object(entry));
+    }
+
+    let details = serde_json::json!({
+        "total": total,
+        "enabled": enabled_count,
+        "disabled": disabled_count,
+        "missingEnabled": missing_enabled.len(),
+        "envRedacted": true,
+        "acpAgents": items,
+    });
+
+    if missing_enabled.is_empty() {
+        let message = if enabled_count == 0 {
+            format!("0 enabled ACP agent(s) ({disabled_count} disabled; env secrets redacted)")
+        } else {
+            format!(
+                "{found_enabled}/{enabled_count} enabled ACP agent CLI binaries found ({total} configured; env secrets redacted)"
+            )
+        };
+        DoctorCheck {
+            id: "acp_agents".to_owned(),
+            status: CheckStatus::Ok,
+            message,
+            remediation: None,
+            details: Some(details),
+        }
+    } else {
+        DoctorCheck {
+            id: "acp_agents".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "{} enabled ACP agent CLI binary(s) not found: {}",
+                missing_enabled.len(),
+                missing_enabled.join(", ")
+            ),
+            remediation: Some(
+                "install missing ACP agent binaries or update their command paths in Settings → Providers"
+                    .to_owned(),
+            ),
+            details: Some(details),
+        }
+    }
+}
+
 fn resolve_executable(bin: &str) -> Option<PathBuf> {
     let candidate = Path::new(bin);
     if bin.contains(std::path::MAIN_SEPARATOR) || bin.contains('/') {
@@ -1148,5 +1237,64 @@ mod tests {
         if details["available"] == false {
             assert_eq!(check.status, CheckStatus::Warn);
         }
+    }
+
+    #[test]
+    fn acp_agents_check_reports_availability_and_redacts_env() {
+        use std::collections::BTreeMap;
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert("ACP_API_KEY".to_owned(), "super-secret-doctor-token".to_owned());
+
+        let existing_exe = std::env::current_exe().expect("current exe");
+        let agents = vec![
+            cgear_contracts::AcpAgentConfig {
+                instance_id: "acp-ok".to_owned(),
+                display_name: "Working ACP".to_owned(),
+                command: existing_exe.display().to_string(),
+                args: vec!["--acp".to_owned()],
+                env: secret_env.clone(),
+                default_model: Some("m-1".to_owned()),
+                enabled: true,
+            },
+            cgear_contracts::AcpAgentConfig {
+                instance_id: "acp-disabled-missing".to_owned(),
+                display_name: "Disabled Missing ACP".to_owned(),
+                command: "/nonexistent/disabled-acp-bin".to_owned(),
+                args: Vec::new(),
+                env: secret_env,
+                default_model: None,
+                enabled: false,
+            },
+        ];
+
+        let ok_check = check_acp_agents(&agents);
+        assert_eq!(ok_check.status, CheckStatus::Ok);
+        let rendered = serde_json::to_string(&ok_check).expect("serialize check");
+        assert!(!rendered.contains("super-secret-doctor-token"));
+        assert!(!rendered.contains("ACP_API_KEY"));
+        let details = ok_check.details.expect("details");
+        assert_eq!(details["total"], 2);
+        assert_eq!(details["enabled"], 1);
+        assert_eq!(details["disabled"], 1);
+        assert_eq!(details["acpAgents"][0]["found"], true);
+        assert_eq!(details["acpAgents"][0]["resolvedPath"], existing_exe.display().to_string());
+        assert_eq!(details["acpAgents"][1]["found"], false);
+        assert!(details["acpAgents"][1].get("resolvedPath").is_none());
+
+        let mut with_missing_enabled = agents;
+        with_missing_enabled.push(cgear_contracts::AcpAgentConfig {
+            instance_id: "acp-missing".to_owned(),
+            display_name: "Missing Enabled ACP".to_owned(),
+            command: "/nonexistent/enabled-acp-bin".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            enabled: true,
+        });
+        let warn_check = check_acp_agents(&with_missing_enabled);
+        assert_eq!(warn_check.status, CheckStatus::Warn);
+        assert!(warn_check.message.contains("acp-missing"));
+        assert!(!warn_check.message.contains("acp-disabled-missing"));
     }
 }

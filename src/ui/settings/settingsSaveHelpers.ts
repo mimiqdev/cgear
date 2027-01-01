@@ -189,12 +189,19 @@ export function enqueueSingleEnvironmentSettingsSave(params: {
   registry: Pick<ClientRegistry, "saveServerSettings">;
   environmentId: EnvironmentId;
   getSettingsByEnv: () => Readonly<Record<string, ServerSettings | null>>;
-  patch: Partial<ServerSettings>;
+  getLoadError?: () => string | null;
+  patch: Partial<ServerSettings> | ((baseline: ServerSettings) => Partial<ServerSettings>);
   onSaved: (saved: ServerSettings) => void;
 }): Promise<ServerSettings | null> {
   return new Promise((resolve, reject) => {
     void params.enqueue(async () => {
       try {
+        const loadError = params.getLoadError?.() ?? null;
+        if (loadError !== null) {
+          throw new Error(
+            `Settings for this machine failed to load (${loadError}). Reload settings before saving.`,
+          );
+        }
         const baseline = params.getSettingsByEnv()[params.environmentId];
         if (!baseline) {
           throw new Error(
@@ -202,11 +209,13 @@ export function enqueueSingleEnvironmentSettingsSave(params: {
           );
         }
         params.epochs.bumpEnv(params.environmentId);
+        const resolvedPatch =
+          typeof params.patch === "function" ? params.patch(baseline) : params.patch;
         const saved = await saveSettingsPatchOnEnvironment({
           registry: params.registry,
           environmentId: params.environmentId,
           baseline,
-          patch: params.patch,
+          patch: resolvedPatch,
         });
         params.onSaved(saved);
         resolve(saved);

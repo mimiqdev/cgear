@@ -227,6 +227,8 @@ export default function ServerDirectoryBrowserFixture() {
           onChangeAgyBin={() => undefined}
           onChangeAgyGeminiDir={agyGeminiDir.set}
           onSavePaths={() => undefined}
+          acpAgents={[]}
+          onSaveAcpAgents={async () => null}
         />
       </If>
     </View>
