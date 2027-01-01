@@ -1549,7 +1549,7 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "PUT /api/settings must sync persisted ACP agent into registry"
     );
 
-    // AccessRead-only token must never see env secrets.
+    // AccessRead-only token must never see env secrets, and `env` must be omitted from JSON.
     let (status, ro_body) = http_request(
         addr,
         "GET",
@@ -1564,9 +1564,12 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "GET /api/settings leaked env secret to AccessRead token: {ro_body}"
     );
     let ro_json: Value = serde_json::from_str(&ro_body).unwrap();
-    assert_eq!(ro_json["acpAgents"][0]["env"], json!({}));
+    assert!(
+        ro_json["acpAgents"][0].get("env").is_none(),
+        "redacted ACP `env` must be omitted from GET /api/settings: {ro_body}"
+    );
 
-    // Admin GET /api/settings also redacts env secrets.
+    // Admin GET /api/settings also redacts and omits env secrets.
     let (status, admin_body) = http_request(
         addr,
         "GET",
@@ -1577,6 +1580,30 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     .await;
     assert_eq!(status, 200);
     assert!(!admin_body.contains("super-secret-xyz"));
+    let mut roundtrip_settings: Value = serde_json::from_str(&admin_body).unwrap();
+    assert!(roundtrip_settings["acpAgents"][0].get("env").is_none());
+
+    // Round-tripping the exact GET /api/settings payload with an unrelated change preserves stored secrets.
+    roundtrip_settings["autoTitleEnabled"] = json!(false);
+    let (status, rt_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&roundtrip_settings),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT round-trip GET settings failed: {rt_body}");
+    let stored_rt = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert_eq!(stored_rt.auto_title_enabled, false);
+    assert_eq!(
+        stored_rt.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        Some("super-secret-xyz"),
+        "spreading GET /api/settings back into PUT /api/settings must preserve stored ACP env secrets"
+    );
 
     // Updating displayName with `env` omitted preserves the stored secret.
     let (status, update_body) = http_request(

@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgear_contracts::{
     AcpAgentConfig, ProviderAdapter, ProviderDriverKind, ProviderInstanceDescriptor,
-    ProviderInstanceId, ProviderStatus, ServerSettings,
+    ProviderInstanceId, ProviderStatus, RuntimeMode, ServerSettings,
 };
 use cgear_core::effect_worker::{
     ProviderInstanceRebuilder, ProviderRefreshError, ProviderRegistry, RebuiltProviderInstance,
@@ -252,6 +252,37 @@ pub fn merge_acp_agent_configs(
     }
 
     (merged, warnings)
+}
+
+/// Resolves startup ACP agents obeying the host-controlled executable path policy.
+/// CLI `--acp-agent` specs are operator-supplied and always load; persisted
+/// `ServerSettings.acp_agents` only load when `allow_provider_path_refresh` is enabled
+/// AND `host_max_runtime_mode == RuntimeMode::FullAccess`.
+pub fn resolve_startup_acp_agents(
+    cli_agents: &[AcpAgentConfig],
+    persisted_agents: &[AcpAgentConfig],
+    allow_provider_path_refresh: bool,
+    host_max_runtime_mode: RuntimeMode,
+) -> (Vec<AcpAgentConfig>, Vec<String>) {
+    if allow_provider_path_refresh && host_max_runtime_mode == RuntimeMode::FullAccess {
+        merge_acp_agent_configs(cli_agents, persisted_agents)
+    } else {
+        let warnings = if !persisted_agents.is_empty() {
+            vec![format!(
+                "skipping {} persisted ServerSettings.acp_agents entry(s) because --allow-provider-path-refresh with --max-permission full-access is not enabled",
+                persisted_agents.len()
+            )]
+        } else {
+            Vec::new()
+        };
+        merge_acp_agent_configs(cli_agents, &[])
+            .0
+            .into_iter()
+            .fold((Vec::new(), warnings), |(mut acc, w), cfg| {
+                acc.push(cfg);
+                (acc, w)
+            })
+    }
 }
 
 /// Validates a single optional path setting against NUL bytes, control characters,
@@ -1569,5 +1600,46 @@ mod tests {
         assert!(registry.get(&ProviderInstanceId::new("acp-saved-2")).is_none());
         assert!(!rebuilder.manages_instance(&ProviderInstanceId::new("acp-saved-2")));
         assert!(registry.get(&ProviderInstanceId::new("acp-cli")).is_some());
+    }
+
+    #[test]
+    fn startup_persisted_acp_agents_require_refresh_flag_and_full_access() {
+        let cli = vec![AcpAgentConfig {
+            instance_id: "acp-cli".to_owned(),
+            display_name: "CLI ACP".to_owned(),
+            command: "/usr/bin/cli-acp".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            enabled: true,
+        }];
+        let persisted = vec![AcpAgentConfig {
+            instance_id: "acp-persisted".to_owned(),
+            display_name: "Persisted ACP".to_owned(),
+            command: "/usr/bin/persisted-acp".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            enabled: true,
+        }];
+
+        let (no_flag, warnings) =
+            resolve_startup_acp_agents(&cli, &persisted, false, RuntimeMode::FullAccess);
+        assert_eq!(no_flag.len(), 1);
+        assert_eq!(no_flag[0].instance_id, "acp-cli");
+        assert!(!warnings.is_empty());
+
+        let (restricted, warnings) =
+            resolve_startup_acp_agents(&cli, &persisted, true, RuntimeMode::Auto);
+        assert_eq!(restricted.len(), 1);
+        assert_eq!(restricted[0].instance_id, "acp-cli");
+        assert!(!warnings.is_empty());
+
+        let (allowed, warnings) =
+            resolve_startup_acp_agents(&cli, &persisted, true, RuntimeMode::FullAccess);
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.iter().any(|a| a.instance_id == "acp-cli"));
+        assert!(allowed.iter().any(|a| a.instance_id == "acp-persisted"));
+        assert!(warnings.is_empty());
     }
 }

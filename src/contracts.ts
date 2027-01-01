@@ -3019,7 +3019,7 @@ export interface AcpAgentConfig {
   displayName: string;
   command: string;
   args: string[];
-  env: Record<string, string>;
+  env?: Record<string, string>;
   defaultModel?: string | null;
   enabled: boolean;
 }

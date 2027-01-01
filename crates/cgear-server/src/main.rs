@@ -424,8 +424,12 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         let db = orchestrator.db().lock().expect("database mutex poisoned");
         cgear_core::SettingsStore::get_server_settings(db.connection())?
     };
-    let (merged_acp_agents, acp_warnings) =
-        cgear_server::merge_acp_agent_configs(&cli_acp_agents, &saved_settings.acp_agents);
+    let (merged_acp_agents, acp_warnings) = cgear_server::resolve_startup_acp_agents(
+        &cli_acp_agents,
+        &saved_settings.acp_agents,
+        args.allow_provider_path_refresh,
+        args.max_permission,
+    );
     for warning in acp_warnings {
         tracing::warn!("{warning}");
     }

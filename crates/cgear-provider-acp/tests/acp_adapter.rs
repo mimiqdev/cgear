@@ -1388,3 +1388,313 @@ async fn child_exit_with_grandchild_holding_stdout_fails_prompt_promptly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+const IMAGE_CAPABLE_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+image_cap = os.environ.get("FAKE_IMAGE_CAP", "1") == "1"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": image_cap, "embeddedContext": True}
+                }
+            }
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "img-sess"}
+        }), flush=True)
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        images = [b for b in blocks if b.get("type") == "image"]
+        summary = f"images={len(images)}:{images[0]['mimeType']}:{images[0]['data']}" if images else "images=0"
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": summary}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn prompt_attachments_forward_images_and_reject_when_unsupported() {
+    use cgear_contracts::orchestration::ChatAttachment;
+
+    let sample_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let make_image = || ChatAttachment {
+        id: "att_1".to_owned(),
+        name: "dot.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        data_base64: Some(format!("data:image/png;base64,{sample_b64}")),
+        file_path: None,
+        size_bytes: None,
+    };
+
+    // Case (a): promptCapabilities.image == true forwards the image block.
+    let (dir_ok, script_ok) = write_fake_acp_script("img-ok", IMAGE_CAPABLE_FAKE_ACP);
+    let mut env_ok = BTreeMap::new();
+    env_ok.insert("FAKE_IMAGE_CAP".to_owned(), "1".to_owned());
+    let adapter_ok = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-img-ok"), script_ok.to_string_lossy())
+            .with_env(env_ok),
+    );
+    let (tx_ok, mut rx_ok) = mpsc::unbounded_channel();
+    let sid_ok = SessionId::new("sess_img_ok");
+    let tid_ok = ThreadId::new("thread_img_ok");
+    adapter_ok
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid_ok.clone(),
+                thread_id: tid_ok.clone(),
+                model_selection: model_selection("acp-img-ok", "default"),
+                runtime_policy: runtime_policy(&dir_ok.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx_ok,
+        )
+        .await
+        .expect("open image-capable session");
+
+    adapter_ok
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid_ok.clone(),
+            thread_id: tid_ok,
+            run_id: RunId::new("run_img_ok"),
+            model_selection: model_selection("acp-img-ok", "default"),
+            runtime_policy: runtime_policy(&dir_ok.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "describe image".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![make_image()],
+        })
+        .await
+        .expect("start turn with image attachment");
+
+    let expected = format!("images=1:image/png:{sample_b64}");
+    recv_until(&mut rx_ok, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == &expected)
+    })
+    .await;
+    recv_until(&mut rx_ok, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+    adapter_ok.close_session(&sid_ok).await.expect("close ok session");
+    let _ = fs::remove_dir_all(&dir_ok);
+
+    // Case (b): promptCapabilities.image == false rejects explicitly without starting a turn.
+    let (dir_no, script_no) = write_fake_acp_script("img-no", IMAGE_CAPABLE_FAKE_ACP);
+    let mut env_no = BTreeMap::new();
+    env_no.insert("FAKE_IMAGE_CAP".to_owned(), "0".to_owned());
+    let adapter_no = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-img-no"), script_no.to_string_lossy())
+            .with_env(env_no),
+    );
+    let (tx_no, _rx_no) = mpsc::unbounded_channel();
+    let sid_no = SessionId::new("sess_img_no");
+    let tid_no = ThreadId::new("thread_img_no");
+    adapter_no
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid_no.clone(),
+                thread_id: tid_no.clone(),
+                model_selection: model_selection("acp-img-no", "default"),
+                runtime_policy: runtime_policy(&dir_no.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx_no,
+        )
+        .await
+        .expect("open non-image session");
+
+    let err = adapter_no
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid_no.clone(),
+            thread_id: tid_no,
+            run_id: RunId::new("run_img_no"),
+            model_selection: model_selection("acp-img-no", "default"),
+            runtime_policy: runtime_policy(&dir_no.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "describe image".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![make_image()],
+        })
+        .await
+        .expect_err("unsupported image attachment must return explicit error");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref msg) if msg.contains("image")),
+        "unexpected error: {err:?}"
+    );
+    adapter_no.close_session(&sid_no).await.expect("close no session");
+    let _ = fs::remove_dir_all(&dir_no);
+}
+
+const MODEL_SWITCH_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+model_history = []
+current_model = "model-a"
+
+def config_options():
+    return [{
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": current_model,
+        "options": [
+            {"value": "model-a", "name": "Model A"},
+            {"value": "model-b", "name": "Model B"}
+        ]
+    }]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "ms-sess", "configOptions": config_options()}
+        }), flush=True)
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            current_model = params.get("value")
+            model_history.append(current_model)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"configOptions": config_options()}
+        }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"active={current_model};history={','.join(model_history)}"
+                    }
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn switching_back_to_acp_default_restores_initial_model() {
+    let (dir, script) = write_fake_acp_script("model-switch", MODEL_SWITCH_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-ms"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_ms");
+    let tid = ThreadId::new("thread_ms");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-ms", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open model-switch session");
+
+    for (idx, (model, expected)) in [
+        ("default", "active=model-a;history="),
+        ("model-b", "active=model-b;history=model-b"),
+        ("acp-default", "active=model-a;history=model-b,model-a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                run_id: RunId::new(format!("run_ms_{idx}")),
+                model_selection: model_selection("acp-ms", model),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                message: ProviderTurnMessage {
+                    text: "ping".to_owned(),
+                    sender_thread_id: None,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                },
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("start turn");
+
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == expected)
+        })
+        .await;
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            matches!(ev, ProviderEvent::TurnSettled { .. })
+        })
+        .await;
+    }
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

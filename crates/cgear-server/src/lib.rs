@@ -60,7 +60,7 @@ pub use pr_watcher::{
 pub use provider_config::{
     AcpLaunchSpec, AntigravityLaunchSpec, CLAUDE_INSTANCE_ID, ClaudeLaunchSpec, CodexLaunchSpec,
     ConfiguredProviderRebuilder, PiLaunchSpec, ProviderLaunchSpec, merge_acp_agent_configs,
-    parse_acp_agent_arg, validate_acp_agent_configs,
+    parse_acp_agent_arg, resolve_startup_acp_agents, validate_acp_agent_configs,
 };
 pub use resource_telemetry::{
     MAX_HISTORY_SAMPLES, ResourceTelemetrySampler, ResourceTelemetryStore, SAMPLE_INTERVAL,
