@@ -93,6 +93,8 @@ Packaging the Web UI requires `rustup target add wasm32-unknown-unknown` and LLV
 
 ### Run locally
 
+The examples assume Cargo's default `target/` directory. In a LayerFS agent session, C-Gear sets `CARGO_BUILD_TARGET_DIR` outside the mount so Cargo outputs stay out of snapshots. Use the resulting `release/cgear` binary there. An explicit `CARGO_TARGET_DIR` takes precedence. For a separate terminal inside a LayerFS mount, set `CARGO_TARGET_DIR` to an external directory before building.
+
 ```sh
 ./target/release/cgear serve
 # Optional: point to a custom Web UI bundle directory

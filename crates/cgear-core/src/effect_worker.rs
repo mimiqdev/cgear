@@ -3378,6 +3378,15 @@ async fn execute_effect(
                     if let Err(err) = ready {
                         anyhow::bail!("{}: {err}", err.code());
                     }
+                    // Cargo prioritizes an explicit CARGO_TARGET_DIR (including provider
+                    // settings) over this build.target-dir default.
+                    if std::env::var_os("CARGO_BUILD_TARGET_DIR").is_none() {
+                        env.entry("CARGO_BUILD_TARGET_DIR".to_owned()).or_insert_with(|| {
+                            layerfs_cargo_target_dir(&ws.root_path, run.runtime_mode)
+                                .to_string_lossy()
+                                .into_owned()
+                        });
+                    }
                 }
 
                 let cwd = if is_full_lead {
@@ -4689,6 +4698,21 @@ async fn execute_effect(
     }
 }
 
+// LayerFS 2.0.2 commits even gitignored files. Keep each mount's Cargo cache
+// outside its snapshot and use the writable temp area for sandboxed runs.
+fn layerfs_cargo_target_dir(root: &str, mode: RuntimeMode) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let key = hex::encode(&Sha256::digest(root)[..16]);
+    if mode == RuntimeMode::FullAccess {
+        std::path::Path::new(root)
+            .with_file_name(".cargo-targets")
+            .join(key)
+    } else {
+        std::env::temp_dir().join(format!("cgear-cargo-{key}"))
+    }
+}
+
 const LAYERFS_CHECKPOINT_MAX_ATTEMPTS: u32 = 4;
 
 fn is_transient_layerfs_commit_error(err: &cgear_contracts::WorkspaceBackendError) -> bool {
@@ -5184,6 +5208,18 @@ fn maybe_schedule_usage_limit_retry_with_rate_limits(
 mod tests {
     use super::*;
     use cgear_contracts::SessionOpenDisposition;
+
+    #[test]
+    fn layerfs_cargo_cache_is_stable_per_mount_and_outside_the_snapshot() {
+        let root = "/data/layerfs-mounts/worker";
+        for mode in [RuntimeMode::FullAccess, RuntimeMode::Auto] {
+            let target = layerfs_cargo_target_dir(root, mode);
+            assert!(!target.starts_with(root));
+            assert_eq!(target, layerfs_cargo_target_dir(root, mode));
+            assert_ne!(target, layerfs_cargo_target_dir("/data/layerfs-mounts/peer", mode));
+        }
+        assert!(layerfs_cargo_target_dir(root, RuntimeMode::Auto).starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn providers_without_compaction_signal_use_turn_count_fallback_refresh() {

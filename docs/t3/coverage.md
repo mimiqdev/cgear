@@ -1,5 +1,9 @@
 # 移植差距与验收矩阵
 
+> **2027-01-01 LayerFS 回合衔接与 Cargo 缓存（#490，C-Gear 自有功能）**
+>
+> 假 CLI 覆盖 `busy → ready`、身份变更、超时、损坏和卸载。Provider 测试核对 LayerFS 与 Git 工作树的环境差异和 Claude 子进程透传。隔离的 Linux FUSE 实测使用 LayerFS 2.0.2 和 Cargo 1.99.1，提交中观察到 `activity=committing` 和 `op.phase=publish`。在 `.lww` 引用 `.gitignore` 的情况下，仍能从分支读回 `target/` 下提交的文件。将 Cargo 输出移到挂载外并验证显式覆盖后，工作区返回 `changes=[]`，提交返回 `unchanged=true`。未对生产 Store 做清理或耗时基准测试。
+
 > **2027-01-01 Orchestrator v2 Phase A：`orchestratorMode` 门控与 `fromSnapshot` 快照接力（#478，Part of #472）**：
 >
 > **已实现**：（1）契约：`crates/cgear-contracts`（`settings.rs`/`orchestration.rs`）与 `src/contracts.ts` 新增 `OrchestratorMode`（`"v1" | "v2"`，默认 `"v1"`）、`ServerSettings.orchestrator_mode`、`WorkspaceSnapshotRef`、`TaskWorkspaceSnapshot` 与 `DelegatedTaskCreate.from_snapshot`。（2）服务端门控与诊断：`PUT /api/settings` 在 `orchestratorMode == "v2"` 时校验 LayerFS 后端已注册且宿主探测就绪（否则 `400` 拒绝）；`cgear doctor` 的 `settings_config` 输出 `orchestratorMode`，`layerfs_backend` 在 `orchestratorMode=v2` 且 LayerFS 不可用时发出 `warn`。（3）内核与 MCP：`task_status` 对 LayerFS Worker 返回 `workspaceSnapshot`，单/多任务完成唤醒文本附带 `layerfsCommitId`；`delegate_task` 仅在 `v2` 动态 schema 暴露 `fromSnapshot`，运行时 fail-closed 拦截 `v1`、缺少 LayerFS 后端、`isolation: "shared"`、`workspaceBackend: "git-worktree"`、`targetThreadId`、跨项目、跨 Topic/lineage 与未记录提交，通过 `prepare_child_from_parent_for` 挂载新 Worker 并对 `clientRequestId` 做冲突校验。（4）Settings UI：`LayerfsSettingsSection.tsx` 新增每环境 `Orchestrator mode` 控制（LayerFS 不可用或 All Machines 下禁用 `v2`），经 `enqueueSingleEnvironmentSettingsSave` 保存。

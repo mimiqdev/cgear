@@ -70,6 +70,7 @@ fn test_capabilities() -> ProviderCapabilities {
 struct RecordingProviderState {
     senders: HashMap<SessionId, UnboundedSender<ProviderEvent>>,
     opened_cwds: Vec<Option<String>>,
+    opened_cargo_targets: Vec<Option<String>>,
     started_cwds: Vec<Option<String>>,
     started_runs: Vec<(ThreadId, RunId)>,
     auto_settle: bool,
@@ -123,6 +124,8 @@ impl ProviderAdapter for RecordingProvider {
     ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         let mut st = self.state.lock().unwrap();
         st.opened_cwds.push(input.runtime_policy.cwd.clone());
+        st.opened_cargo_targets
+            .push(input.runtime_policy.env.get("CARGO_BUILD_TARGET_DIR").cloned());
         st.senders.insert(input.session_id.clone(), events);
         Ok(cgear_contracts::ProviderOpenSessionOutput::created(format!("native_{}", input.thread_id)))
     }
@@ -2280,7 +2283,7 @@ async fn turn_boundary_commits_layerfs_workspace_with_caller_and_skips_git_workt
 
     let provider = RecordingProvider::new("pi-mock", true);
     let registry = ProviderRegistry::new();
-    registry.register(Arc::new(provider), "Mock Pi", true);
+    registry.register(Arc::new(provider.clone()), "Mock Pi", true);
     let worker = EffectWorker::start(orch.clone(), registry);
 
     let project_id = create_project(&orch, "proj_turn_lfs", "/repo/turn-lfs").await;
@@ -2378,6 +2381,16 @@ async fn turn_boundary_commits_layerfs_workspace_with_caller_and_skips_git_workt
         1,
         "GitWorktree thread must not trigger commit_workspace_state"
     );
+
+    let targets = provider.state.lock().unwrap().opened_cargo_targets.clone();
+    assert_eq!(targets.len(), 2);
+    if std::env::var_os("CARGO_BUILD_TARGET_DIR").is_none() {
+        let cache = std::path::Path::new(targets[0].as_ref().unwrap());
+        assert!(cache.is_absolute() && !cache.starts_with(&commits[0].0));
+    } else {
+        assert_eq!(targets[0], None, "inherit the host build target");
+    }
+    assert_eq!(targets[1], None, "leave Git worktree builds alone");
 
     worker.shutdown().await;
 }

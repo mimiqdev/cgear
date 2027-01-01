@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cgear_contracts::{
@@ -56,6 +56,8 @@ pub struct LayerfsBackendConfig {
     pub store_kind: LayerfsStoreKind,
     pub command_timeout: Duration,
     pub init_timeout: Duration,
+    pub busy_timeout: Duration,
+    pub busy_poll_interval: Duration,
 }
 
 impl LayerfsBackendConfig {
@@ -72,6 +74,8 @@ impl LayerfsBackendConfig {
             store_kind: LayerfsStoreKind::Sqlite,
             command_timeout: DEFAULT_LAYERFS_COMMAND_TIMEOUT,
             init_timeout: DEFAULT_LAYERFS_INIT_TIMEOUT,
+            busy_timeout: Duration::from_secs(30),
+            busy_poll_interval: Duration::from_millis(250),
         }
     }
 }
@@ -131,7 +135,7 @@ pub struct LayerfsCommitResult {
     pub parent: Option<String>,
 }
 
-/// Explicit runtime health classification distinguishing normal idle exit, broken mounts, and capacity limits.
+/// Live workspace state reported by LayerFS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerfsWorkspaceHealth {
     Ready {
@@ -140,6 +144,11 @@ pub enum LayerfsWorkspaceHealth {
         branch_head: Option<String>,
         branch_moved: bool,
         changes_count: usize,
+    },
+    /// A mounted workspace is performing an operation, e.g. a turn-boundary commit.
+    Busy {
+        activity: Option<String>,
+        op: Option<serde_json::Value>,
     },
     /// Normal idle state (e.g. 60s idle daemon exit or workspace currently unmounted).
     IdleOrUnmounted {
@@ -334,6 +343,10 @@ pub fn classify_workspace_status(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_ascii_lowercase());
             match state.as_deref() {
+                Some("busy") => LayerfsWorkspaceHealth::Busy {
+                    activity: value.get("activity").and_then(|v| v.as_str()).map(str::to_owned),
+                    op: value.get("op").cloned(),
+                },
                 Some("broken") => LayerfsWorkspaceHealth::Broken {
                     reason: value
                         .get("reason")
@@ -590,6 +603,16 @@ impl LayerfsBackend {
         root_path: &str,
         caller: &str,
     ) -> LayerfsWorkspaceHealth {
+        self.probe_workspace_health(meta, root_path, caller, self.config.command_timeout)
+    }
+
+    fn probe_workspace_health(
+        &self,
+        meta: &LayerfsBindingMeta,
+        root_path: &str,
+        caller: &str,
+        timeout: Duration,
+    ) -> LayerfsWorkspaceHealth {
         if let Err(err) = self.ensure_supported_store_kind() {
             return LayerfsWorkspaceHealth::IdleOrUnmounted {
                 reason: err.to_string(),
@@ -609,7 +632,7 @@ impl LayerfsBackend {
         let res = self.run_json_command(
             &["workspace", "status", &meta.workspace_handle],
             caller,
-            self.config.command_timeout,
+            timeout,
             Some(root_path),
         );
         classify_workspace_status(&res)
@@ -1351,6 +1374,13 @@ impl LayerfsBackend {
 
         let mount_str = mount_path.to_string_lossy().into_owned();
         match self.check_workspace_health(meta, &binding.root_path, &caller) {
+            LayerfsWorkspaceHealth::Busy { .. } => {
+                return Err(WorkspaceBackendError::MountUnavailable {
+                    path: binding.root_path.clone(),
+                    reason: "cannot remount a busy LayerFS workspace".to_owned(),
+                    remediation: Some("retry after the active operation completes".to_owned()),
+                });
+            }
             LayerfsWorkspaceHealth::Ready {
                 commit,
                 branch_head,
@@ -2170,13 +2200,43 @@ impl WorkspaceBackend for LayerfsBackend {
 
     fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceBackendError> {
         let meta = require_layerfs_meta(binding)?;
-        let caller = meta
-            .caller
-            .clone()
-            .unwrap_or_else(|| "system:cgear".to_owned());
-        match self.check_workspace_health(meta, &binding.root_path, &caller) {
+        let caller = meta.caller.as_deref().unwrap_or("system:cgear");
+        // The prior turn may still be committing. Only retry the read-only status probe.
+        let deadline = Instant::now() + self.config.busy_timeout;
+        let probe = |remaining: Duration| {
+            self.probe_workspace_health(
+                meta,
+                &binding.root_path,
+                caller,
+                remaining.min(self.config.command_timeout),
+            )
+        };
+        let mut health = probe(self.config.busy_timeout);
+        while matches!(health, LayerfsWorkspaceHealth::Busy { .. }) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(self.config.busy_poll_interval.min(remaining));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            health = probe(remaining);
+        }
+        match health {
+            LayerfsWorkspaceHealth::Busy { activity, op } => {
+                Err(WorkspaceBackendError::MountUnavailable {
+                    path: binding.root_path.clone(),
+                    reason: format!(
+                        "timed out after {:?} waiting for busy LayerFS workspace {} (activity: {}, op: {})",
+                        self.config.busy_timeout,
+                        meta.workspace_handle,
+                        activity.as_deref().unwrap_or("unknown"),
+                        op.unwrap_or_default(),
+                    ),
+                    remediation: Some("retry after the active operation completes".to_owned()),
+                })
+            }
             LayerfsWorkspaceHealth::Ready { .. } => {
-                self.verify_live_workspace_binding(meta, &binding.root_path, &caller)
+                self.verify_live_workspace_binding(meta, &binding.root_path, caller)
             }
             LayerfsWorkspaceHealth::IdleOrUnmounted {
                 reason,
@@ -3858,11 +3918,8 @@ else:
     }
 
     #[cfg(unix)]
-    #[test]
-    fn fake_cli_ensure_ready_rejects_mismatched_identity_missing_state_and_truncated_history() {
-        let base = std::env::temp_dir().join(format!("cgear-lfs-id-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&base).unwrap();
-        let binding = WorkspaceBinding {
+    fn status_test_binding(base: &Path) -> WorkspaceBinding {
+        WorkspaceBinding {
             mode: WorkspaceMode::Worktree,
             backend: WorkspaceBackendKind::Layerfs,
             root_path: base.join("expected-mount").to_string_lossy().into_owned(),
@@ -3881,7 +3938,88 @@ else:
                 base_layerfs_commit: None,
                 last_commit_id: None,
             }),
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_ensure_ready_waits_only_while_busy_and_checks_identity() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-busy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let binding = status_test_binding(&base);
+        let bin = write_script(
+            &base,
+            "layerfs-busy",
+            r#"#!/bin/sh
+set -eu
+cd "$LAYERFS_ROOT"
+echo "$2" >> calls
+case "$1 $2" in
+  "workspace status")
+    if [ ! -e polled ]; then
+      touch polled
+      echo '{"state":"busy","activity":"committing","op":{"name":"commit","phase":"publish"}}'
+    else
+      cat next
+    fi ;;
+  "workspace list")
+    printf '{"items":[{"workspace":"host:ws-1","path":"%s/expected-mount","project":"cgear/p1","branch":"thread-b1","id":"%s"}]}\n' "$PWD" "$(cat id)" ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let mut config = LayerfsBackendConfig::new(bin, &base, &base);
+        config.busy_poll_interval = Duration::from_millis(5);
+        config.busy_timeout = Duration::from_secs(2);
+        let backend = LayerfsBackend::new(config.clone());
+        for (state, id, expected) in [
+            ("ready", "id-1", Ok(())),
+            ("ready", "wrong-id", Err("workspace_mount_unavailable")),
+            ("broken", "id-1", Err("workspace_mount_broken")),
+            ("unmounted", "id-1", Err("workspace_mount_unavailable")),
+        ] {
+            fs::write(base.join("next"), serde_json::json!({"state": state}).to_string()).unwrap();
+            fs::write(base.join("id"), id).unwrap();
+            let result = backend.ensure_ready(&binding).map_err(|err| err.code());
+            assert_eq!(result, expected, "state={state}, id={id}");
+            let calls = fs::read_to_string(base.join("calls")).unwrap();
+            let expected_calls = if state == "ready" {
+                "status\nstatus\nlist\n"
+            } else {
+                "status\nstatus\n"
+            };
+            assert_eq!(calls, expected_calls);
+            fs::remove_file(base.join("calls")).unwrap();
+            fs::remove_file(base.join("polled")).unwrap();
+        }
+
+        // The deadline must also bound the sleep when less than one poll interval remains.
+        config.busy_timeout = Duration::from_millis(150);
+        config.busy_poll_interval = Duration::from_secs(3);
+        let backend = LayerfsBackend::new(config);
+        let started = Instant::now();
+        let err = backend.ensure_ready(&binding).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.code(), "workspace_mount_unavailable");
+        for detail in ["timed out", "busy", "committing", "publish"] {
+            assert!(err.to_string().contains(detail), "{err}");
+        }
+        assert_eq!(fs::read_to_string(base.join("calls")).unwrap(), "status\n");
+
+        // Recovery must never unmount or replace the active workspace.
+        fs::write(base.join("next"), r#"{"state":"busy"}"#).unwrap();
+        let err = backend.remount_workspace_blocking(&binding, "thread:t1").unwrap_err();
+        assert!(err.to_string().contains("busy"));
+        assert_eq!(fs::read_to_string(base.join("calls")).unwrap(), "status\nstatus\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_ensure_ready_rejects_mismatched_identity_missing_state_and_truncated_history() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-id-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let binding = status_test_binding(&base);
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         for (case, expected_code) in [

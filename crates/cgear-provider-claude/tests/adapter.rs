@@ -347,6 +347,7 @@ async fn mcp_control_checks_inner_errors_and_keeps_credentials_out_of_argv() {
 import sys,json,os
 assert "fixture-key" not in str(sys.argv)
 assert "CGEAR_MCP_BEARER_TOKEN" not in os.environ
+assert os.environ["CARGO_BUILD_TARGET_DIR"] == "/tmp/test-workspace-build"
 for kind in ("initialize","mcp_set_servers"):
     frame=json.loads(input())
     req=frame["request"]
@@ -363,6 +364,10 @@ print(json.dumps({"type":"result","subtype":"success","result":"ok"}),flush=True
     for fail in [true, false] {
         let mut lab = Lab::new(fake).await;
         let mut turn = lab.turn("private prompt");
+        turn.runtime_policy.env.insert(
+            "CARGO_BUILD_TARGET_DIR".into(),
+            "/tmp/test-workspace-build".into(),
+        );
         turn.runtime_policy.env.insert(
             "CGEAR_MCP_URL".into(),
             if fail {
