@@ -1796,6 +1796,61 @@ impl ProjectionStore {
         .context("failed to query captured run checkpoint layerfs commit")
     }
 
+    pub fn is_run_layerfs_capture_pending(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<bool> {
+        let pending_checkpoint: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM checkpoints
+                 WHERE thread_id = ?1 AND run_id = ?2 AND status = 'pending'
+                 LIMIT 1",
+                params![thread_id.as_str(), run_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to check pending checkpoint status")?;
+        if pending_checkpoint.is_some() {
+            return Ok(true);
+        }
+        let pending_effect: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM effect_outbox
+                 WHERE thread_id = ?1
+                   AND effect_type = 'captureCheckpoint'
+                   AND status IN ('pending', 'running')
+                   AND json_extract(payload_json, '$.runId') = ?2
+                 LIMIT 1",
+                params![thread_id.as_str(), run_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to check pending captureCheckpoint outbox effect")?;
+        Ok(pending_effect.is_some())
+    }
+
+    pub fn is_latest_completed_run_layerfs_capture_pending(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<bool> {
+        let latest_run_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM runs
+                 WHERE thread_id = ?1 AND status = 'completed'
+                 ORDER BY ordinal DESC, rowid DESC
+                 LIMIT 1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to query latest completed run")?;
+        match latest_run_id {
+            Some(rid) => Self::is_run_layerfs_capture_pending(conn, thread_id, &RunId::new(rid)),
+            None => Ok(false),
+        }
+    }
+
     pub fn resolve_task_workspace_snapshot(
         conn: &Connection,
         task: &DelegatedTaskRecord,

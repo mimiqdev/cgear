@@ -2759,7 +2759,7 @@ impl Orchestrator {
             Ok(None) => (None, false),
             Err((aggregate_id, error)) => {
                 let command_type = command.command_type().to_owned();
-                let outcome = self.sink.commit_command_checked(
+                let res = self.sink.commit_command_checked(
                     &command_id,
                     |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
                     move |_| {
@@ -2770,12 +2770,12 @@ impl Orchestrator {
                             error,
                         })
                     },
-                )?;
+                );
                 drop(_guard);
                 if let Some(ws) = pre_prepared_for_cleanup {
                     self.cleanup_unused_prepared_workspace(&ws).await;
                 }
-                return Ok(outcome.receipt);
+                return res.map(|outcome| outcome.receipt);
             }
         };
 
@@ -8602,6 +8602,17 @@ fn resolve_from_snapshot_fork(
         }
         explicit_commit.to_owned()
     } else {
+        if ProjectionStore::is_latest_completed_run_layerfs_capture_pending(
+            conn,
+            &source_thread_id,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            return Err(
+                "source thread's latest LayerFS snapshot is still being captured; retry shortly or specify an explicit checkpointId/layerfsCommitId"
+                    .to_owned(),
+            );
+        }
         ProjectionStore::get_latest_thread_layerfs_commit(conn, &source_thread_id)
             .map_err(|e| e.to_string())?
             .or_else(|| {
@@ -14056,38 +14067,132 @@ fn build_command(
                         .and_then(|t| t.project_id.clone())
                         .or_else(|| target_project_id.clone());
                     if let (Some(parent_shell), Some(effective_pid)) = (parent_shell, effective_pid) {
-                        match resolve_from_snapshot_fork(
-                            tx,
-                            &parent_shell,
-                            topic_for_parent.as_ref(),
-                            &existing_task.child_thread_id,
-                            snap,
-                            &effective_pid,
-                        ) {
-                            Ok((src_binding, at_commit, _)) => {
-                                let src_branch = src_binding
-                                    .layerfs
-                                    .as_ref()
-                                    .map(|m| m.branch.as_str());
-                                if existing_meta.parent_branch.as_deref() != src_branch
-                                    || existing_meta.base_layerfs_commit != at_commit
-                                {
+                        let explicit_cp_id = snap
+                            .checkpoint_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let explicit_commit_id = snap
+                            .layerfs_commit_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let has_explicit_ref =
+                            explicit_cp_id.is_some() || explicit_commit_id.is_some();
+                        if has_explicit_ref {
+                            match resolve_from_snapshot_fork(
+                                tx,
+                                &parent_shell,
+                                topic_for_parent.as_ref(),
+                                &existing_task.child_thread_id,
+                                snap,
+                                &effective_pid,
+                            ) {
+                                Ok((src_binding, at_commit, _)) => {
+                                    let src_branch = src_binding
+                                        .layerfs
+                                        .as_ref()
+                                        .map(|m| m.branch.as_str());
+                                    if existing_meta.parent_branch.as_deref() != src_branch
+                                        || existing_meta.base_layerfs_commit != at_commit
+                                    {
+                                        return Ok(CommandDecision::Reject {
+                                            aggregate_kind: AggregateKind::Thread,
+                                            aggregate_id: parent_thread_id.to_string(),
+                                            command_type,
+                                            error: format!(
+                                                "clientRequestId `{req_id}` already exists with a different fromSnapshot source"
+                                            ),
+                                        });
+                                    }
+                                }
+                                Err(error) => {
                                     return Ok(CommandDecision::Reject {
                                         aggregate_kind: AggregateKind::Thread,
                                         aggregate_id: parent_thread_id.to_string(),
                                         command_type,
-                                        error: format!(
-                                            "clientRequestId `{req_id}` already exists with a different fromSnapshot source"
-                                        ),
+                                        error,
                                     });
                                 }
                             }
-                            Err(error) => {
+                        } else {
+                            // Implicit latest-snapshot retry: validate v2/scope/source branch without
+                            // rejecting just because the source thread advanced to a newer commit.
+                            let settings = SettingsStore::get_server_settings(tx)?;
+                            if settings.orchestrator_mode != OrchestratorMode::V2 {
                                 return Ok(CommandDecision::Reject {
                                     aggregate_kind: AggregateKind::Thread,
                                     aggregate_id: parent_thread_id.to_string(),
                                     command_type,
-                                    error,
+                                    error: "fromSnapshot requires Orchestrator v2 (enable orchestratorMode: 'v2' in Settings)"
+                                        .to_owned(),
+                                });
+                            }
+                            let source_thread_id = ThreadId::new(snap.thread_id.as_str().trim());
+                            let Some(source) =
+                                ProjectionStore::get_thread_shell(tx, &source_thread_id)?
+                            else {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!("fromSnapshot thread {source_thread_id} not found"),
+                                });
+                            };
+                            let source_project_id =
+                                ProjectionStore::resolve_effective_project(tx, &source)?
+                                    .map(|p| p.id)
+                                    .or_else(|| source.project_id.clone());
+                            if source_project_id.as_ref() != Some(&effective_pid) {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "fromSnapshot thread {source_thread_id} belongs to a different project"
+                                    ),
+                                });
+                            }
+                            let parent_topic_id = topic_for_parent
+                                .as_ref()
+                                .map(|t| t.id.clone())
+                                .or(resolve_thread_topic_id(tx, &parent_shell)?);
+                            let source_topic_id = resolve_thread_topic_id(tx, &source)?;
+                            let same_scope = match (&parent_topic_id, &source_topic_id) {
+                                (Some(p_tid), Some(s_tid)) => p_tid == s_tid,
+                                (None, None) => {
+                                    source.lineage.root_thread_id
+                                        == parent_shell.lineage.root_thread_id
+                                }
+                                _ => false,
+                            };
+                            if !same_scope {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "fromSnapshot thread {source_thread_id} is outside the caller's Topic or lineage scope"
+                                    ),
+                                });
+                            }
+                            let src_branch = source
+                                .workspace
+                                .as_ref()
+                                .filter(|w| w.backend == WorkspaceBackendKind::Layerfs)
+                                .and_then(|w| w.layerfs.as_ref())
+                                .map(|m| m.branch.as_str())
+                                .filter(|s| !s.trim().is_empty());
+                            if src_branch.is_none()
+                                || existing_meta.parent_branch.as_deref() != src_branch
+                            {
+                                return Ok(CommandDecision::Reject {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    aggregate_id: parent_thread_id.to_string(),
+                                    command_type,
+                                    error: format!(
+                                        "clientRequestId `{req_id}` already exists with a different fromSnapshot source"
+                                    ),
                                 });
                             }
                         }
