@@ -1053,20 +1053,15 @@ mod replay_tests {
             )
             .expect("run_script_if")
             .expect("session created");
-        let (_, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
+        let (snapshot, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
         let (burst_frames, burst_bytes) = rt.block_on(async {
-            let mut pre = String::new();
-            loop {
+            let mut pre = snapshot.data;
+            while !pre.contains("READY") {
                 match tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .expect("ready timeout")
                 {
-                    Ok(PtyEvent::Output { data, .. }) => {
-                        pre.push_str(&data);
-                        if pre.contains("READY") {
-                            break;
-                        }
-                    }
+                    Ok(PtyEvent::Output { data, .. }) => pre.push_str(&data),
                     Ok(_) => {}
                     Err(err) => panic!("unexpected error waiting for READY: {err}"),
                 }
@@ -1153,20 +1148,15 @@ mod replay_tests {
             .expect("run_script_if")
             .expect("session created");
         let session = manager.get_session(&info.id).expect("session lookup");
-        let (_, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
+        let (snapshot, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
         rt.block_on(async {
-            let mut seen = String::new();
-            loop {
+            let mut seen = snapshot.data;
+            while !seen.contains("WAITING") {
                 match tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .expect("waiting marker timeout")
                 {
-                    Ok(PtyEvent::Output { data, .. }) => {
-                        seen.push_str(&data);
-                        if seen.contains("WAITING") {
-                            break;
-                        }
-                    }
+                    Ok(PtyEvent::Output { data, .. }) => seen.push_str(&data),
                     Ok(_) => {}
                     Err(err) => panic!("unexpected error waiting for WAITING: {err}"),
                 }

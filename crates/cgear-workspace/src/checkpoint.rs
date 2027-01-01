@@ -2163,20 +2163,37 @@ mod tests {
         let nested_git = root.join("nested/.git");
         fs::create_dir_all(nested_git.join("objects")).unwrap();
         fs::create_dir_all(nested_git.join("refs")).unwrap();
-        fs::write(nested_git.join("HEAD"), "not a valid head\n").unwrap();
-
-        assert!(
-            matches!(
-                fast_refs::discover_layout(&root.join("nested")),
-                fast_refs::FastLookup::Fallback
-            ),
-            "discover_layout must fall back on malformed HEAD"
-        );
-        let err = checkpoint_repositories(&root).unwrap_err().to_string();
+        // `discover_layout` must fall back to Git on every invalid symbolic/detached HEAD.
+        for bad_head in [
+            "not a valid head\n",
+            "ref: invalid\n",
+            "ref: HEAD\n",
+            "ref: refs/\n",
+            "ref: refs/heads/bad..name\n",
+            "ref: refs/heads/bad@{0}\n",
+            "ref: refs/heads/bad.lock\n",
+            "ref: refs/heads/bad name\n",
+            "ref: refs/heads/bad.\n",
+        ] {
+            fs::write(nested_git.join("HEAD"), bad_head).unwrap();
+            assert!(
+                matches!(
+                    fast_refs::discover_layout(&root.join("nested")),
+                    fast_refs::FastLookup::Fallback
+                ),
+                "discover_layout must fall back on malformed HEAD: {bad_head:?}"
+            );
+        }
+        // For HEADs rejected by Git's `validate_headref()`, Git ignores the nested `.git`
+        // directory and resolves to the outer repo, triggering duplicate-checkout protection.
+        for rejected_head in ["not a valid head\n", "ref: invalid\n", "ref: HEAD\n"] {
+            fs::write(nested_git.join("HEAD"), rejected_head).unwrap();
+            let err = checkpoint_repositories(&root).unwrap_err().to_string();
+            assert!(
+                err.contains("shares checkpoint refs with another checkout"),
+                "unexpected error for {rejected_head:?}: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
-        assert!(
-            err.contains("shares checkpoint refs with another checkout"),
-            "unexpected error: {err}"
-        );
     }
 }

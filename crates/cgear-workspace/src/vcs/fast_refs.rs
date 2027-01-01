@@ -107,13 +107,37 @@ fn is_hex_oid(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_symbolic_head_ref(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("refs/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || !is_safe_ref_name(target)
+        || target.contains("@{")
+        || target.contains("..")
+        || target.ends_with('.')
+    {
+        return false;
+    }
+    if target.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7f
+            || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        return false;
+    }
+    !rest
+        .split('/')
+        .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+}
+
 fn has_valid_head_file(head_path: &Path) -> bool {
     let Some(content) = read_small_text(head_path, MAX_REF_FILE_BYTES) else {
         return false;
     };
     let trimmed = trim_eol(&content);
     if let Some(target) = trimmed.strip_prefix("ref: ") {
-        is_safe_ref_name(target)
+        is_valid_symbolic_head_ref(target)
     } else {
         is_hex_oid(trimmed)
     }
