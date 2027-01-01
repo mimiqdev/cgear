@@ -58,8 +58,8 @@ pub use pr_watcher::{
     PrWatcherRunner, WatchPullRequestOutcome, evaluate_pull_request_watch,
 };
 pub use provider_config::{
-    AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
-    ProviderLaunchSpec,
+    AntigravityLaunchSpec, CLAUDE_INSTANCE_ID, ClaudeLaunchSpec, CodexLaunchSpec,
+    ConfiguredProviderRebuilder, PiLaunchSpec, ProviderLaunchSpec,
 };
 pub use resource_telemetry::{
     MAX_HISTORY_SAMPLES, ResourceTelemetrySampler, ResourceTelemetryStore, SAMPLE_INTERVAL,

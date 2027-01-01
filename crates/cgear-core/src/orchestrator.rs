@@ -3092,7 +3092,17 @@ impl Orchestrator {
                 .filter(|p| !p.trim().is_empty())
                 .or_else(|| project.map(|p| p.workspace_root))
                 .with_context(|| format!("no workspace root path for thread {thread_id}"))?;
-            let rewind = plan_checkpoint_rewind(conn, &thread, target, &runs, pending.is_some())?;
+            let supports_checkpoint_rewind = self
+                .session_closer()
+                .is_some_and(|closer| closer.supports_checkpoint_rewind(&thread.provider_instance_id));
+            let rewind = plan_checkpoint_rewind(
+                conn,
+                &thread,
+                target,
+                &runs,
+                pending.is_some(),
+                supports_checkpoint_rewind,
+            )?;
             Ok((root_path, cp, rewind, pending))
         })?;
 
@@ -16788,6 +16798,7 @@ fn plan_checkpoint_rewind(
     target: &RunRecord,
     runs: &[RunRecord],
     retry_unconfirmed: bool,
+    supports_checkpoint_rewind: bool,
 ) -> Result<Option<cgear_contracts::ProviderCheckpointRewind>> {
     // Queue reordering changes delivery order without changing runs.ordinal.
     // Compare the durable dispatch positions before deciding a restore is file-only.
@@ -16830,14 +16841,16 @@ fn plan_checkpoint_rewind(
     let latest = ProjectionStore::get_latest_provider_session(conn, &thread.id)?
         .context("checkpoint rollback refused: no provider session")?;
     let native = latest.native_thread_id.context("checkpoint rollback refused: missing native thread")?;
-    anyhow::ensure!(latest.driver == cgear_contracts::ProviderDriverKind::Codex
-        && latest.provider_instance_id == thread.provider_instance_id,
-        "checkpoint rollback refused: unsupported or changed provider");
+    let latest_driver = crate::projection::enum_to_str(&latest.driver)?;
+    anyhow::ensure!(
+        supports_checkpoint_rewind && latest.provider_instance_id == thread.provider_instance_id,
+        "checkpoint rollback refused: unsupported or changed provider"
+    );
     let mut turns = Vec::new();
     for run in affected {
         let (turn_id, _, native_id, driver, instance, _) = bindings.get(run.id.as_str())
             .context("checkpoint rollback refused: missing provider turn binding")?;
-        anyhow::ensure!(native_id.as_ref() == Some(&native) && driver == "codex"
+        anyhow::ensure!(native_id.as_ref() == Some(&native) && driver == &latest_driver
             && instance == latest.provider_instance_id.as_str()
             && run.provider_instance_id == latest.provider_instance_id,
             "checkpoint rollback refused: provider thread changed");

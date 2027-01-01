@@ -57,7 +57,35 @@ pub fn antigravity_capabilities_for_version(version: Option<&str>) -> ProviderCa
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
         lead_enforcement: LeadEnforcementLevel::Advisory,
+        emits_compaction_signal: false,
+        supports_checkpoint_rewind: false,
+        session_activity: false,
+        structured_usage: false,
+        rate_limits: false,
+        subagent_events: false,
+        native_fork_at_turn: false,
+        source: Some(cgear_contracts::ProviderCapabilitiesSource::Static),
     }
+}
+
+/// Applies an ACP `initialize` response onto Antigravity's capability declaration.
+/// Preserves existing runtime behavior while marking capabilities as handshake-negotiated
+/// when the agent reports `agentCapabilities`.
+pub fn antigravity_capabilities_from_initialize(
+    init_response: &Value,
+    fallback_version: Option<&str>,
+) -> ProviderCapabilities {
+    let detected = init_response
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_version);
+    let mut caps = antigravity_capabilities_for_version(detected);
+    if init_response.get("agentCapabilities").is_some() {
+        caps.source = Some(cgear_contracts::ProviderCapabilitiesSource::Negotiated);
+    }
+    caps
 }
 
 /// Maps c-gear's `RuntimeMode` to the logical Antigravity permission mode.

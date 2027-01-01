@@ -20,6 +20,7 @@ use cgear_core::effect_worker::{
     ProviderInstanceRebuilder, ProviderRefreshError, RebuiltProviderInstance, RegisteredProvider,
 };
 use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
+use cgear_provider_claude::ClaudeAdapter;
 use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
 use cgear_provider_pi::{PiAdapterConfig, PiMcpConfig, PiProviderAdapter};
 use tracing::warn;
@@ -27,6 +28,7 @@ use tracing::warn;
 pub const PI_INSTANCE_ID: &str = "pi";
 pub const CODEX_INSTANCE_ID: &str = "codex";
 pub const ANTIGRAVITY_INSTANCE_ID: &str = "antigravity";
+pub const CLAUDE_INSTANCE_ID: &str = "claude";
 
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const AGY_GEMINI_DIR_ENV: &str = "CGEAR_AGY_GEMINI_DIR";
@@ -337,12 +339,54 @@ impl AntigravityLaunchSpec {
     }
 }
 
+/// Startup launch specification for a Claude Code provider instance.
+#[derive(Debug, Clone)]
+pub struct ClaudeLaunchSpec {
+    pub instance_id: ProviderInstanceId,
+    /// Explicit CLI override (e.g. `--claude-bin`).
+    pub launch_binary_override: Option<String>,
+    pub default_binary: String,
+    pub env: BTreeMap<String, String>,
+    pub probe_timeout: Duration,
+}
+
+impl ClaudeLaunchSpec {
+    pub fn from_startup(
+        instance_id: ProviderInstanceId,
+        launch_binary_override: Option<String>,
+    ) -> Self {
+        Self {
+            instance_id,
+            launch_binary_override,
+            default_binary: "claude".to_owned(),
+            env: BTreeMap::new(),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    pub fn with_default_binary(mut self, binary: impl Into<String>) -> Self {
+        self.default_binary = binary.into();
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+}
+
 /// Typed per-instance launch configuration retained for safe explicit refreshes.
 #[derive(Debug, Clone)]
 pub enum ProviderLaunchSpec {
     Pi(PiLaunchSpec),
     Codex(CodexLaunchSpec),
     Antigravity(AntigravityLaunchSpec),
+    Claude(ClaudeLaunchSpec),
 }
 
 impl ProviderLaunchSpec {
@@ -351,6 +395,7 @@ impl ProviderLaunchSpec {
             Self::Pi(spec) => &spec.instance_id,
             Self::Codex(spec) => &spec.instance_id,
             Self::Antigravity(spec) => &spec.instance_id,
+            Self::Claude(spec) => &spec.instance_id,
         }
     }
 
@@ -359,6 +404,7 @@ impl ProviderLaunchSpec {
             Self::Pi(_) => ProviderDriverKind::Pi,
             Self::Codex(_) => ProviderDriverKind::Codex,
             Self::Antigravity(_) => ProviderDriverKind::Antigravity,
+            Self::Claude(_) => ProviderDriverKind::ClaudeAgent,
         }
     }
 }
@@ -788,6 +834,28 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
                 };
                 (Arc::new(AntigravityProviderAdapter::new(config)), status)
             }
+            ProviderLaunchSpec::Claude(claude_spec) => {
+                let binary_path = resolve_binary_path(
+                    &claude_spec.instance_id,
+                    "claudeBin",
+                    claude_spec.launch_binary_override.as_ref(),
+                    None,
+                    &claude_spec.default_binary,
+                    false,
+                )?;
+                let status = if !current.enabled {
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    }
+                } else {
+                    validate_binary_candidate(&instance_id, &binary_path, &claude_spec.env)?;
+                    ProviderStatus::Ready
+                };
+                (
+                    Arc::new(ClaudeAdapter::new(claude_spec.instance_id, binary_path)),
+                    status,
+                )
+            }
         };
 
         let models = if !current.enabled {
@@ -848,5 +916,40 @@ mod tests {
             }
             other => panic!("expected non-Ready status when agy is missing, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn claude_launch_spec_participates_in_rebuilder() {
+        let instance_id = ProviderInstanceId::new(CLAUDE_INSTANCE_ID);
+        let spec = ProviderLaunchSpec::Claude(ClaudeLaunchSpec::from_startup(
+            instance_id.clone(),
+            Some("/nonexistent/path/to/claude-cli".to_owned()),
+        ));
+        assert_eq!(spec.instance_id(), &instance_id);
+        assert_eq!(spec.driver(), ProviderDriverKind::ClaudeAgent);
+
+        let rebuilder = ConfiguredProviderRebuilder::new().with_spec(spec);
+        assert!(rebuilder.manages_instance(&instance_id));
+
+        let current = RegisteredProvider {
+            adapter: Arc::new(ClaudeAdapter::new(
+                instance_id.clone(),
+                "/nonexistent/path/to/claude-cli".to_owned(),
+            )),
+            display_name: "Claude".to_owned(),
+            enabled: false,
+        };
+        let rebuilt = rebuilder
+            .rebuild_instance(&current, &ServerSettings::default())
+            .await
+            .expect("disabled Claude rebuild should succeed without probing binary");
+        assert_eq!(rebuilt.adapter.driver(), ProviderDriverKind::ClaudeAgent);
+        assert_eq!(rebuilt.adapter.instance_id(), &instance_id);
+        assert!(rebuilt.descriptor.capabilities.emits_compaction_signal);
+        assert!(!rebuilt.descriptor.capabilities.supports_checkpoint_rewind);
+        assert!(matches!(
+            rebuilt.descriptor.status,
+            ProviderStatus::Unavailable { .. }
+        ));
     }
 }
