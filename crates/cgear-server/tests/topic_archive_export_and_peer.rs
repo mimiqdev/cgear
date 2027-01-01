@@ -626,6 +626,60 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
     assert_eq!(scratch_resp.status(), StatusCode::BAD_REQUEST);
 }
 
+async fn next_attention(
+    shell: &mut tokio::sync::broadcast::Receiver<
+        std::sync::Arc<cgear_contracts::ShellStreamMessage>,
+    >,
+) -> (u64, Vec<cgear_contracts::PendingAttentionItem>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = shell.recv().await.unwrap();
+            if let cgear_contracts::ShellStreamMessage::AttentionUpdated { seq, items } =
+                frame.as_ref()
+            {
+                return (*seq, items.clone());
+            }
+        }
+    })
+    .await
+    .expect("missing live attention snapshot")
+}
+
+// ReadPool ends its deferred read transaction with ROLLBACK. Pause exactly
+// there to reproduce the overlap without depending on the size of the DB.
+fn pause_local_attention_refresh(
+    orch: &Orchestrator,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let (ready, paused) = channel();
+    let (resume, wait) = channel();
+    let mut once = Some(ready);
+    orch.with_read_connection(|conn| {
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Transaction {
+                operation: TransactionOperation::Rollback,
+            } = ctx.action
+                && let Some(ready) = once.take()
+            {
+                ready.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            }
+            Authorization::Allow
+        }));
+        Ok(())
+    })
+    .unwrap();
+    let local = orch.clone();
+    let refresh = std::thread::spawn(move || local.publish_attention_snapshot());
+    paused
+        .recv_timeout(Duration::from_secs(5))
+        .expect("local WAL read");
+    (resume, refresh)
+}
+
 #[tokio::test]
 async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_to_loopback_peer() {
     let tmp = TestTempDir::new();
@@ -673,7 +727,7 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
     });
 
     // 2. Spin up Local server with a Topic Lead and paired PeerLink.
-    let local_db = Database::open_in_memory().expect("local db");
+    let local_db = Database::open(tmp.path().join("local.db")).expect("local db");
     let local_orch = Orchestrator::new(local_db, OrchestratorConfig::default());
     local_orch.set_topic_cwd_root(tmp.path().join("topic-scratch"));
     let local_registry = ProviderRegistry::new();
@@ -851,6 +905,7 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
             .status,
         CommandReceiptStatus::Accepted
     );
+    let mut initial_shell = local_orch.hub().subscribe_shell_raw();
     let (_, ok_remote) = mcp_call(
         &local_app,
         &lead_token,
@@ -945,6 +1000,12 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
     );
 
     // 2e. P1-2: Remote RuntimeRequestOpened enters both remote and local Needs You under source Topic.
+    // Finish the relay's initial sync before deliberately overlapping the next one.
+    assert!(next_attention(&mut initial_shell).await.1.is_empty());
+    // Hold a local refresh after it read the old WAL snapshot but before it can
+    // publish. The peer may commit meanwhile, without advancing the event cursor.
+    let mut shell = local_orch.hub().subscribe_shell_raw();
+    let (resume, refresh) = pause_local_attention_refresh(&local_orch);
     remote_orch
         .ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
             thread_id: remote_tid.clone(),
@@ -984,6 +1045,13 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
     })
     .await
     .expect("remote attention was not pushed");
+    resume.send(()).unwrap();
+    refresh.join().unwrap();
+    let (seq, before) = next_attention(&mut shell).await;
+    assert!(before.is_empty(), "local refresh must publish first");
+    let (peer_seq, after) = next_attention(&mut shell).await;
+    assert_eq!(peer_seq, seq);
+    assert!(after.iter().any(|item| item.request_id == "req_remote_cmd_1"));
     let (_, status_res) = mcp_call(
         &local_app,
         &lead_token,
