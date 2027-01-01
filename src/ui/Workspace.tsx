@@ -2236,7 +2236,7 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 environmentId={activeTopicInfo()!.environmentId}
                 topic={activeTopicInfo()!.topic}
-                onOpenWorkerThread={(tid) => {
+                onOpenWorkerThread={(tid, changes) => {
                   const info = activeTopicInfo();
                   if (info !== null) {
                     const worker = registry
@@ -2250,6 +2250,7 @@ export function Workspace(props: WorkspaceProps) {
                         projectId: worker.projectId,
                         threadId: tid,
                       });
+                      if (changes) openChangesInInspector();
                       return;
                     }
                   }

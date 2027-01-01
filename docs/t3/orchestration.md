@@ -28,13 +28,27 @@ See also: [Architecture](architecture.md) · [Topic + Lead Spec](../topic-lead.m
 - **Strict acceptor authority**: Only the configured `acceptor` can record `accepted | changes_requested | blocked` (Lead via `cgear_task_accept`, User via UI command, or a `contextPolicy: "blind"` reviewer task with `reviewsTaskId`). Decisions must match the current `childRunId` and evidence `revision`.
 - **Bounded rework & no-progress early stop**: Rework tasks (`reworkOfTaskId` or reusing `targetThreadId`) share a logical rework chain capped by the Topic's `max_auto_turns_per_human_turn` (default 3 when unset/0, monotonically non-increasing). Normalized evidence/failure fingerprints trigger early stop (`no_progress`) after 2 consecutive identical non-advancing attempts; both `no_progress` and `budget_exhausted` lock the chain to user adjudication and deduplicate to a single **Needs You** item.
 
-## 4. Orchestrator v2 Phase A (`#478`)
+## 4. Orchestrator v2
 
 Orchestrator v2 is capability-gated inside the single `Orchestrator` kernel via per-environment `ServerSettings.orchestrator_mode` (`"v1"` default | `"v2"`):
 
 - **LayerFS requirement (fail-closed)**: Enabling `"v2"` via `PUT /api/settings` requires a registered, probe-ready `LayerfsBackend` (returns `400` otherwise). At runtime, `v2` never falls back to Git worktrees.
 - **Snapshot visibility**: `task_status` includes `workspaceSnapshot: { layerfsCommitId, workspaceHandle, branch }` for LayerFS workers, and completion wakeup text inlines `layerfsCommitId`.
-- **Snapshot handoff (`fromSnapshot`)**: In `v2`, `delegate_task` dynamically exposes `fromSnapshot` in its MCP schema. The server validates same-project and same-Topic/lineage scope, resolves the target `layerfsCommitId` (from explicit checkpoint/commit or latest recorded snapshot), and mounts the new Worker directly at `--at <commit>` via `prepare_child_from_parent_for`.
+- **Snapshot handoff (`fromSnapshot`)**: In `v2` with a registered LayerFS backend, `delegate_task` exposes `fromSnapshot` in its MCP schema. The server validates same-project and same-Topic/lineage scope, resolves the target `layerfsCommitId` (from explicit checkpoint/commit or latest recorded snapshot), and mounts the new Worker directly at `--at <commit>` via `prepare_child_from_parent_for`.
+
+### Arena comparisons (#482)
+
+MCP exposes Arena tools to Topic Leads in v2 when the host has a registered LayerFS backend. Call `delegate_candidates` with 2–6 `candidates`. Supply a shared `task` or one per candidate. Each entry can set its own `task` (or `prompt`), `title`, `role` and `modelSelection`. The optional `fromSnapshot` follows the scope rules above. Otherwise the Lead’s LayerFS base or the project checkout supplies the common commit. Each Worker gets its own mount.
+
+Capture saves each candidate’s LayerFS snapshot receipt and available diff counts even if v2 is disabled while Workers finish. A group is ready after terminal results and checkpoint processing.
+
+The optional `verifyCommand` runs through `sh` in each mount. Immediately before launch, the server rechecks v2, the granting session and the full-access Worker ceiling. A denied check records a failure without an exit code. The shell receives an allowlist of environment and build variables. Use read-only checks and keep secrets out of commands and logs.
+
+The runner allows five minutes and records pass/fail, the exit code and up to 8 KiB of combined output. It masks known environment secrets and common credential patterns before storage. The HTTP UI and the Topic Lead can read the stored output. In `cgear_topic_get`, other Topic Workers see only `passed` and `exitCode` for each check.
+
+- With the default `manual` policy the Lead recommends a winner. The user selects **Promote Winner** in Topic Overview, which calls `POST /api/candidate-groups/{id}/promote` with `winnerTaskId`. This explicit action can override a failed check.
+- With `promotionPolicy: "lead"` the Topic Lead can call `promote_candidate(groupId, winnerTaskId)`. A configured check must pass.
+- Promotion records the completed winner’s `workspaceSnapshot` and eliminates the other entries. Repeating the same choice is safe. A conflicting winner is rejected. Use the winner’s `threadId` and `layerfsCommitId` with `fromSnapshot`, hand off the workspace or export a Git branch. Promotion itself never merges Git changes.
 
 ## 5. MCP Tooling & Secrets
 

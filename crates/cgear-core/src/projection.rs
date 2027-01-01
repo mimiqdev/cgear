@@ -1662,6 +1662,7 @@ impl ProjectionStore {
             }),
         ).optional()?;
         Ok(Some(cgear_contracts::ThreadDetail {
+            candidate_groups: Self::candidate_groups(conn, thread_id)?,
             thread,
             import_source,
             runs,
@@ -4074,6 +4075,7 @@ impl ProjectionStore {
         let memory_entries = Self::list_topic_memory_entries(conn, topic_id, true)?;
         let memory_candidates = Self::list_topic_memory_candidates(conn, topic_id, true)?;
         Ok(Some(TopicDetail {
+            candidate_groups: Self::candidate_groups(conn, &topic.lead_thread_id)?,
             topic,
             memory_entries,
             memory_candidates,

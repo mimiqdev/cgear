@@ -107,25 +107,18 @@ impl Orchestrator {
         if !owns_layerfs_workspace(owner, ws) {
             return Ok(false);
         }
-        let _mount = self.lock_layerfs_mount(&ws.root_path).await;
+        let mount = self.lock_layerfs_mount(&ws.root_path).await;
+        self.reap_locked_layerfs_workspace(ws, &mount).await
+    }
+
+    pub(super) async fn reap_locked_layerfs_workspace(
+        &self,
+        ws: &WorkspaceBinding,
+        _mount: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool> {
         let meta = ws.layerfs.as_ref().unwrap();
-        let referenced: bool = self.with_read_connection(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1
-                 OR json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2
-                 OR (json_extract(workspace_json, '$.layerfs.project') = ?3
-                 AND json_extract(workspace_json, '$.layerfs.branch') = ?4))",
-                rusqlite::params![ws.root_path, meta.workspace_handle, meta.project, meta.branch],
-                |row| row.get(0),
-            )?)
-        })?;
-        if referenced
-            || self
-                .layerfs_terminal_check
-                .read()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|busy| busy(&ws.root_path))
+        if self.with_read_connection(|conn| Self::layerfs_referenced(conn, ws, None))?
+            || self.layerfs_terminal_busy(ws)
         {
             return Ok(false);
         }
@@ -149,5 +142,47 @@ impl Orchestrator {
             }
         }).await?;
         Ok(true)
+    }
+}
+
+impl ProjectionStore {
+    pub fn mount_work_pending(conn: &rusqlite::Connection, id: &ThreadId) -> anyhow::Result<bool> {
+        if Self::has_pending_layerfs_capture(conn, id)? {
+            return Ok(true);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued','running')
+                UNION ALL SELECT 1 FROM checkpoints WHERE thread_id = ?1 AND status = 'pending'
+                UNION ALL SELECT 1 FROM pending_settle_scripts WHERE thread_id = ?1
+                UNION ALL SELECT 1 FROM worktree_setup WHERE thread_id = ?1 AND status IN ('pending','starting','waiting'))",
+            [id.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+impl Orchestrator {
+    pub(super) fn layerfs_terminal_busy(&self, ws: &WorkspaceBinding) -> bool {
+        self.layerfs_terminal_check
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|busy| busy(&ws.root_path))
+    }
+
+    pub(super) fn layerfs_referenced(
+        conn: &Connection,
+        ws: &WorkspaceBinding,
+        except: Option<&ThreadId>,
+    ) -> Result<bool> {
+        let meta = ws.layerfs.as_ref().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id IS NOT ?5 AND (json_extract(workspace_json, '$.rootPath') = ?1
+             OR json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2
+             OR (json_extract(workspace_json, '$.layerfs.project') = ?3
+             AND json_extract(workspace_json, '$.layerfs.branch') = ?4)))",
+            params![ws.root_path,meta.workspace_handle,meta.project,meta.branch,except.map(ThreadId::as_str)],
+            |row| row.get(0),
+        )?)
     }
 }

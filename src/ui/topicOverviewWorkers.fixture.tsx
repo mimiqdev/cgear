@@ -2,6 +2,7 @@ import { mount, signal, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
+  CandidateGroup,
   DelegatedTaskRecord,
   EnvironmentId,
   ProjectId,
@@ -271,9 +272,46 @@ export default function TopicOverviewWorkersFixture() {
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_ID);
 
+  const arena: CandidateGroup = {
+    groupId: "race",
+    topicId: TOPIC.id,
+    createdAt: TOPIC.createdAt,
+    promotionPolicy: "manual",
+    baseLayerfsCommitId: "base123",
+    status: "ready",
+    verifyCommand: "test -e pass",
+    winnerTaskId: null,
+    workspaceSnapshot: null,
+    entries: TASKS.slice(0, 2).map((task, i) => ({
+      taskId: task.taskId,
+      threadId: task.childThreadId,
+      modelSelection: { ...task.modelSelection, model: i === 0 ? "Alpha" : "Beta" },
+      title: i === 0 ? "Small patch" : "Refactor",
+      role: null,
+      summary: i === 0 ? "Keeps dependencies stable" : "Replaces the parser",
+      status: "completed",
+      workspaceSnapshot: { layerfsCommitId: `commit${i}`, workspaceHandle: `host:${i}` },
+      verifyResult: { exitCode: i, passed: i === 0, output: "test output" },
+      diffStats: { filesChanged: 2, insertions: 23, deletions: 4 },
+      eliminated: false,
+    })),
+  };
   const topicDetail: TopicDetail = {
     topic: TOPIC,
     memoryEntries: [],
+    candidateGroups: [arena],
+  };
+  registry.promoteCandidate = async (envId, groupId, winnerTaskId) => {
+    record(`promote:${envId}:${groupId}:${winnerTaskId}`);
+    const promoted: CandidateGroup = {
+      ...arena,
+      status: "promoted",
+      winnerTaskId,
+      workspaceSnapshot: arena.entries.find((e) => e.taskId === winnerTaskId)!.workspaceSnapshot,
+      entries: arena.entries.map((e) => ({ ...e, eliminated: e.taskId !== winnerTaskId })),
+    };
+    topicDetail.candidateGroups = [promoted];
+    return promoted;
   };
   registry.fetchTopicDetail = async () => topicDetail;
   registry.fetchTopicUsageSummary = async (_envId, topicId, query) => ({

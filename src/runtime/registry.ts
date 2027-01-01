@@ -140,6 +140,7 @@ import type {
   TopicHandoffGrantScope,
   TopicHandoffId,
   TopicHandoffRecord,
+  CandidateGroup,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -364,6 +365,7 @@ import {
   listTopicsHttp,
   exportTopicMarkdownHttp,
   fetchTopicStarterSuggestionsHttp,
+  promoteCandidateHttp,
   getTopicDetailHttp,
   listTopicMemoryHistoryHttp,
   listTopicAsksHttp,
@@ -5397,6 +5399,28 @@ export class ClientRegistry {
     );
     connection.store.reconcileTopics(topics);
     return connection.store.topics();
+  }
+
+  async promoteCandidate(
+    environmentId: EnvironmentId,
+    groupId: string,
+    winnerTaskId: DelegatedTaskId,
+  ): Promise<CandidateGroup> {
+    const connection = this.requireConnection(environmentId);
+    const group = await promoteCandidateHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      groupId,
+      winnerTaskId,
+    );
+    const detail = connection.store.getTopicDetail(group.topicId);
+    if (detail?.candidateGroups) {
+      connection.store.setTopicDetail({
+        ...detail,
+        candidateGroups: detail.candidateGroups.map((g) => g.groupId === groupId ? group : g),
+      });
+    }
+    return group;
   }
 
   async fetchTopicDetail(environmentId: EnvironmentId, topicId: TopicId): Promise<TopicDetail> {

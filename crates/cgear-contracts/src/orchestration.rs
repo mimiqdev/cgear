@@ -1098,6 +1098,8 @@ pub struct TopicMemoryCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicDetail {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_groups: Vec<CandidateGroup>,
     pub topic: TopicShell,
     #[serde(default)]
     pub memory_entries: Vec<TopicMemoryEntry>,
@@ -1823,6 +1825,70 @@ pub struct WorkspaceSnapshotRef {
     pub layerfs_commit_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidatePromotionPolicy {
+    #[default]
+    Manual,
+    Lead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateGroupStatus {
+    Running,
+    Ready,
+    Promoted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateVerifyResult {
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateDiffStats {
+    pub files_changed: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateEntry {
+    pub task_id: DelegatedTaskId,
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub role: Option<String>,
+    pub model_selection: ModelSelection,
+    pub status: RunStatus,
+    pub summary: Option<String>,
+    pub diff_stats: Option<CandidateDiffStats>,
+    pub verify_result: Option<CandidateVerifyResult>,
+    pub workspace_snapshot: Option<TaskWorkspaceSnapshot>,
+    pub eliminated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateGroup {
+    pub group_id: String,
+    pub topic_id: TopicId,
+    pub base_layerfs_commit_id: String,
+    pub promotion_policy: CandidatePromotionPolicy,
+    pub verify_command: Option<String>,
+    pub status: CandidateGroupStatus,
+    pub entries: Vec<CandidateEntry>,
+    pub winner_task_id: Option<DelegatedTaskId>,
+    pub workspace_snapshot: Option<TaskWorkspaceSnapshot>,
+    pub created_at: IsoDateTime,
+}
+
 /// Snapshot receipt emitted for a delegated task that ran on a LayerFS workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1904,6 +1970,8 @@ pub struct ThreadImportSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDetail {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_groups: Vec<CandidateGroup>,
     pub thread: ThreadShell,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import_source: Option<ThreadImportSource>,

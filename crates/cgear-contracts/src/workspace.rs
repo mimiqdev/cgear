@@ -335,6 +335,10 @@ pub struct ReviewFastForward {
 pub trait WorkspaceBackend: Send + Sync {
     fn kind(&self) -> WorkspaceBackendKind;
 
+    fn has_backend(&self, kind: WorkspaceBackendKind) -> bool {
+        self.kind() == kind
+    }
+
     /// Fail-closed check verifying that an existing binding is mounted/present and usable.
     fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceBackendError> {
         if binding.backend != self.kind() {
@@ -525,6 +529,20 @@ pub trait WorkspaceBackend: Send + Sync {
         _caller: &str,
     ) -> Result<Option<String>, WorkspaceBackendError> {
         Ok(None)
+    }
+
+    /// Compare immutable LayerFS commits, including untracked files outside Git.
+    async fn candidate_diff_stats(
+        &self,
+        _binding: &WorkspaceBinding,
+        _base: &str,
+        _commit: &str,
+        _caller: &str,
+    ) -> Result<crate::CandidateDiffStats, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "candidate_diff_stats".to_owned(),
+        })
     }
 
     /// Switch an isolated mount to an exact snapshot and commit the restored state.

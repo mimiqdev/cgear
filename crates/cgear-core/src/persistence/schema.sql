@@ -264,6 +264,32 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS candidate_groups (
+    group_id TEXT PRIMARY KEY,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    base_layerfs_commit_id TEXT NOT NULL,
+    promotion_policy TEXT NOT NULL CHECK (promotion_policy IN ('manual','lead')),
+    verify_command TEXT,
+    winner_task_id TEXT,
+    workspace_snapshot_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_groups_topic ON candidate_groups(topic_id, created_at DESC);
+
+-- The group and all delegated tasks commit in the same event-sink transaction.
+CREATE TABLE IF NOT EXISTS candidate_group_entries (
+    group_id TEXT NOT NULL REFERENCES candidate_groups(group_id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    task_id TEXT NOT NULL UNIQUE REFERENCES delegated_tasks(task_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    workspace_handle TEXT NOT NULL,
+    diff_stats_json TEXT,
+    verify_result_json TEXT,
+    snapshot_json TEXT,
+    eliminated INTEGER NOT NULL DEFAULT 0,
+    retiring_workspace_json TEXT,
+    PRIMARY KEY (group_id, position)
+);
+
 -- Server-assembled user intent and Topic constraints for one delegated Topic task
 -- (`DelegationContextRecord`). Rebuilt when the task's run starts; `stale` marks
 -- requirements that changed while the task was still active.

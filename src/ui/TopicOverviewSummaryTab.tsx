@@ -9,6 +9,8 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  CandidateGroup,
+  DelegatedTaskId,
   DelegatedAcceptanceState,
   DelegatedTaskRecord,
   ModelSelection,
@@ -26,6 +28,7 @@ import type {
 } from "../contracts";
 import type { ThemeStyle } from "../runtime";
 import { cgearChamferStyle, statusMarkStyle } from "./cgearTheme";
+import { TopicArena } from "./TopicArena";
 import { DelegatedResultCard } from "./DelegatedResultCard";
 import { HoverView, UiIcon, UiIconButton } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
@@ -74,7 +77,9 @@ export interface TopicOverviewSummaryTabProps {
     task: DelegatedTaskRecord,
     state: Exclude<DelegatedAcceptanceState, "pending">,
   ) => void;
-  onOpenWorkerThread?: (threadId: ThreadId) => void;
+  arenas: Accessor<readonly CandidateGroup[]>;
+  onPromote: (groupId: string, winner: DelegatedTaskId) => Promise<void>;
+  onOpenWorkerThread?: (threadId: ThreadId, changes?: boolean) => void;
   onOpenLeadMessage?: (itemId: TurnItemId) => void;
   onBackToChat?: () => void;
   onJumpToWorkers: () => void;
@@ -985,6 +990,11 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
       testID="topic-overview-summary-tab"
       class="mx-auto w-full max-w-5xl px-6 py-6"
     >
+      <Each of={props.arenas()} key={(group) => group.groupId}>
+        {(group) => (
+          <TopicArena group={group()} onPromote={props.onPromote} onInspect={props.onOpenWorkerThread} />
+        )}
+      </Each>
       <If
         when={props.wideLayout()}
         else={

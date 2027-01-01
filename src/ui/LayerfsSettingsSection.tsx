@@ -551,7 +551,7 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
             title="Orchestrator mode"
             description={
               layerfsAvailable()
-                ? "Opt in to Orchestrator v2 to unlock LayerFS snapshot handoff (fromSnapshot) and snapshot receipts."
+                ? "Enable LayerFS snapshot handoff (fromSnapshot) and Arena comparisons in Topic Overview."
                 : "Requires LayerFS to be available on this host."
             }
             control={

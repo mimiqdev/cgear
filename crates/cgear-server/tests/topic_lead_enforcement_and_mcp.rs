@@ -647,6 +647,30 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         assert!(eager_tools.contains(&expected.to_owned()), "missing eager tool {expected}: {eager_tools:?}");
     }
 
+    for name in ["delegate_candidates", "promote_candidate"] {
+        assert!(!eager_tools.iter().any(|n| n == name));
+        assert!(svc.call_tool(name, &json!({})).await.unwrap_err().message.contains("v2"));
+        let search = svc.call_tool("tool_search", &json!({"query": name})).await.unwrap();
+        assert!(!search.to_string().contains(name));
+    }
+    {
+        let db = orch.db().lock().unwrap();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+    for name in ["delegate_candidates", "promote_candidate"] {
+        assert!(!svc.list_tools().iter().any(|tool| tool["name"] == name));
+        assert!(svc.call_tool(name, &json!({})).await.unwrap_err().message.contains("LayerFS"));
+    }
+    let config = cgear_workspace::LayerfsBackendConfig::new("layerfs", dir.path(), dir.path());
+    orch.set_workspace_backend(Arc::new(cgear_workspace::LayerfsBackend::new(config)));
+    for name in ["delegate_candidates", "promote_candidate"] {
+        assert!(svc.list_tools().iter().any(|tool| tool["name"] == name));
+    }
+    let invalid = svc.call_tool("delegate_candidates", &json!({"candidates":[{}]})).await.unwrap_err();
+    assert!(invalid.message.contains("2–6"));
+
     // 2. cgear_topic_get & memory upsert/get/list/supersede work
     let got = svc.call_tool("cgear_topic_get", &json!({})).await.expect("topic_get");
     assert_eq!(got["briefMarkdown"], "Brief for MCP");

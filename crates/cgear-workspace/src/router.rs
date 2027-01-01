@@ -73,6 +73,10 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
         self.default_backend
     }
 
+    fn has_backend(&self, kind: WorkspaceBackendKind) -> bool {
+        WorkspaceBackendRouter::has_backend(self, kind)
+    }
+
     fn ensure_ready(&self, binding: &WorkspaceBinding) -> Result<(), WorkspaceBackendError> {
         self.for_kind(binding.backend)?.ensure_ready(binding)
     }
@@ -234,6 +238,18 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
     ) -> Result<Option<String>, WorkspaceBackendError> {
         self.for_kind(binding.backend)?
             .commit_workspace_state(binding, message, caller)
+            .await
+    }
+
+    async fn candidate_diff_stats(
+        &self,
+        binding: &WorkspaceBinding,
+        base: &str,
+        commit: &str,
+        caller: &str,
+    ) -> Result<cgear_contracts::CandidateDiffStats, WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .candidate_diff_stats(binding, base, commit, caller)
             .await
     }
 
