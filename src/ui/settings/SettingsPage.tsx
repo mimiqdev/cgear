@@ -1298,7 +1298,7 @@ export function SettingsPage(props: SettingsPageProps) {
     if (envId === null || isAllMachinesEffective()) return Promise.resolve(null);
     const gen = loadGeneration;
     clearSavedPill();
-    return enqueueSingleEnvironmentSettingsSave({ enqueue: enqueueSettingsWrite, epochs: settingsEpochs, registry: props.registry, environmentId: envId, getSettingsByEnv: () => settingsByEnv(), getActiveBaseline: () => settingsBase(), isSameEnvironment: () => isSameEnvironment(gen, envId), patch, onSaved: (saved) => { recordSavedEnvironmentSettings(envId, saved); if (isSameEnvironment(gen, envId)) { settingsBase.set(saved); flashSavedPill(); toast.success(msg); } } });
+    return enqueueSingleEnvironmentSettingsSave({ enqueue: enqueueSettingsWrite, epochs: settingsEpochs, registry: props.registry, environmentId: envId, getSettingsByEnv: () => settingsByEnv(), patch, onSaved: (saved) => { recordSavedEnvironmentSettings(envId, saved); if (isSameEnvironment(gen, envId)) { settingsBase.set(saved); flashSavedPill(); toast.success(msg); } } });
   };
 
   const renderSidebar = (fullWidth: boolean) => (

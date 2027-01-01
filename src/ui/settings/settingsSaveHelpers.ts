@@ -186,25 +186,22 @@ export async function saveSettingsPatchOnEnvironment(params: {
 export function enqueueSingleEnvironmentSettingsSave(params: {
   enqueue: (task: () => Promise<void>) => Promise<void>;
   epochs: SettingsEpochTracker;
-  registry: Pick<ClientRegistry, "getServerSettings" | "saveServerSettings">;
+  registry: Pick<ClientRegistry, "saveServerSettings">;
   environmentId: EnvironmentId;
   getSettingsByEnv: () => Readonly<Record<string, ServerSettings | null>>;
-  getActiveBaseline: () => ServerSettings;
-  isSameEnvironment: () => boolean;
   patch: Partial<ServerSettings>;
   onSaved: (saved: ServerSettings) => void;
 }): Promise<ServerSettings | null> {
-  params.epochs.bumpEnv(params.environmentId);
   return new Promise((resolve, reject) => {
     void params.enqueue(async () => {
       try {
-        const baseline = await resolveEnvironmentSettingsBaseline({
-          registry: params.registry,
-          environmentId: params.environmentId,
-          settingsByEnv: params.getSettingsByEnv(),
-          activeBaseline: params.getActiveBaseline(),
-          isActiveEnvironment: params.isSameEnvironment(),
-        });
+        const baseline = params.getSettingsByEnv()[params.environmentId];
+        if (!baseline) {
+          throw new Error(
+            "Settings for this machine are not loaded yet. Reload settings before saving.",
+          );
+        }
+        params.epochs.bumpEnv(params.environmentId);
         const saved = await saveSettingsPatchOnEnvironment({
           registry: params.registry,
           environmentId: params.environmentId,

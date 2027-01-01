@@ -106,7 +106,7 @@
 
 ### 可选 LayerFS 工作区后端（#432，定位 B）
 
-2027-01-01 对接 `origin/main` `742d6c81`（Phase 1–3B 后端 + Phase 4A UI/文档）。**职责边界**：Git 仍为持久交付与 PR 权威；`cgear-server` 负责线程、权限与编排；`WorkspaceBackendRouter`（`crates/cgear-workspace/src/router.rs`）默认注册 `GitWorktreeBackend`，并按 `probe_layerfs_capability`（探测要求 `>= 2.0.2`，与 PR #449 `MIN_LAYERFS_VERSION = (2, 0, 2)` 一致；卸载调用不带 `--discard`/`--force` 的 `workspace unmount`）在宿主机就绪时可选注册 `LayerfsBackend`（`crates/cgear-workspace/src/layerfs.rs`）。挂载失败或后端未注册时一律 fail-closed（返回 `workspace_mount_unavailable` / `workspace_mount_broken` / `workspace_capacity_exceeded` / `workspace_backend_unavailable`），绝不静默回退到宿主机检出。
+2027-01-01 对接 `origin/main` `5abe058a`（Phase 1–3B 后端 + PR #449 + Phase 4A UI/文档）。**职责边界**：Git 仍为持久交付与 PR 权威；`cgear-server` 负责线程、权限与编排；`WorkspaceBackendRouter`（`crates/cgear-workspace/src/router.rs`）默认注册 `GitWorktreeBackend`，并按 `probe_layerfs_capability`（探测要求 `>= 2.0.2`，与 PR #449 `MIN_LAYERFS_VERSION = (2, 0, 2)` 一致；卸载调用不带 `--discard`/`--force` 的 `workspace unmount`）在宿主机就绪时可选注册 `LayerfsBackend`（`crates/cgear-workspace/src/layerfs.rs`）。挂载失败或后端未注册时一律 fail-closed（返回 `workspace_mount_unavailable` / `workspace_mount_broken` / `workspace_capacity_exceeded` / `workspace_backend_unavailable`），绝不静默回退到宿主机检出。
 
 - **递归分支与来源追踪**：项目基线（clean `main`，保留 `target/`/`node_modules/` 等忽略缓存）→ Topic/Lead 分支 → Worker/子代理分支在 `--at <parent_layerfs_commit>` 处递归 fork。每次 LayerFS CLI 调用都传入 `--caller <actor>`（`topic:<tid>:lead:<thid>` / `worker` / `thread` / `system:cgear`），仅用于审计与 `file history --traversal provenance`，绝不用于鉴权。
 - **冲突与 `.git/` 红线**：`/.lww` 规则严格限定为忽略与构建产物（`%include .gitignore`、`/.git/index`），绝不覆盖源码；绝不在包含 `.git/` 的分支间执行 `layerfs branch merge`，所有代码导出与合并均走 Git 原生链路（`POST /api/threads/{id}/workspace/export-git-branch` 通过 `git fetch` 导出到宿主仓库分支）。
