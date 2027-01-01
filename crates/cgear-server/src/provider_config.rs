@@ -6,19 +6,20 @@
 //! [`cgear_core::ProviderRegistry`] swaps the single instance entry, so failures preserve the
 //! existing working instance and leave other instances and active sessions untouched.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    ProviderAdapter, ProviderDriverKind, ProviderInstanceDescriptor, ProviderInstanceId,
-    ProviderStatus, ServerSettings,
+    AcpAgentConfig, ProviderAdapter, ProviderDriverKind, ProviderInstanceDescriptor,
+    ProviderInstanceId, ProviderStatus, ServerSettings,
 };
 use cgear_core::effect_worker::{
     ProviderInstanceRebuilder, ProviderRefreshError, RebuiltProviderInstance, RegisteredProvider,
 };
+use cgear_provider_acp::{AcpAdapterConfig, AcpProviderAdapter};
 use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
 use cgear_provider_claude::ClaudeAdapter;
 use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
@@ -57,6 +58,7 @@ pub fn provider_settings_changed(current: &ServerSettings, next: &ServerSettings
         || current.agy_gemini_dir != next.agy_gemini_dir
         || current.layerfs_bin != next.layerfs_bin
         || current.layerfs_root != next.layerfs_root
+        || current.acp_agents != next.acp_agents
 }
 
 /// Validates and trims optional provider executable and profile directory fields on save.
@@ -72,7 +74,144 @@ pub fn sanitize_server_settings_paths(settings: &mut ServerSettings) -> Result<(
         normalize_optional_setting_path("layerfsBin", settings.layerfs_bin.take(), true)?;
     settings.layerfs_root =
         normalize_optional_setting_path("layerfsRoot", settings.layerfs_root.take(), false)?;
+    validate_acp_agent_configs(&settings.acp_agents)?;
+    for agent in &mut settings.acp_agents {
+        agent.instance_id = agent.instance_id.trim().to_owned();
+        agent.display_name = agent.display_name.trim().to_owned();
+        agent.command = agent.command.trim().to_owned();
+        agent.default_model = agent
+            .default_model
+            .take()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+    }
     Ok(())
+}
+
+/// Validates an ACP instance ID for safety and uniqueness against built-in provider IDs.
+pub fn validate_acp_instance_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err("ACP agent `instanceId` must not be empty.".to_owned());
+    }
+    if id.len() > 64 {
+        return Err(format!(
+            "ACP agent `instanceId` `{id}` must be at most 64 characters."
+        ));
+    }
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return Err("ACP agent `instanceId` must not be empty.".to_owned());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "ACP agent `instanceId` `{id}` must start with an ASCII letter or digit."
+        ));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!(
+            "ACP agent `instanceId` `{id}` may only contain ASCII letters, digits, `-`, and `_`."
+        ));
+    }
+    if matches!(
+        id,
+        PI_INSTANCE_ID | CODEX_INSTANCE_ID | ANTIGRAVITY_INSTANCE_ID | CLAUDE_INSTANCE_ID
+    ) {
+        return Err(format!(
+            "ACP agent `instanceId` `{id}` collides with a built-in provider instance ID."
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+/// Validates a list of [`AcpAgentConfig`] entries for safe IDs, commands, env keys, and uniqueness.
+pub fn validate_acp_agent_configs(agents: &[AcpAgentConfig]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for agent in agents {
+        let id = validate_acp_instance_id(&agent.instance_id)?;
+        if !seen.insert(id.clone()) {
+            return Err(format!("Duplicate ACP agent `instanceId` `{id}`."));
+        }
+        if agent.display_name.trim().is_empty() {
+            return Err(format!(
+                "ACP agent `{id}` must specify a non-empty `displayName`."
+            ));
+        }
+        if agent.display_name.chars().any(char::is_control) {
+            return Err(format!(
+                "ACP agent `{id}` `displayName` must not contain control characters."
+            ));
+        }
+        let command = normalize_optional_setting_path(
+            &format!("acpAgents[{id}].command"),
+            Some(agent.command.clone()),
+            true,
+        )?;
+        if command.is_none() {
+            return Err(format!(
+                "ACP agent `{id}` must specify a non-empty `command`."
+            ));
+        }
+        for arg in &agent.args {
+            if arg.contains('\0') {
+                return Err(format!(
+                    "ACP agent `{id}` args must not contain NUL bytes."
+                ));
+            }
+        }
+        for (key, value) in &agent.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(format!(
+                    "ACP agent `{id}` has invalid environment variable key `{key}`."
+                ));
+            }
+            if value.contains('\0') {
+                return Err(format!(
+                    "ACP agent `{id}` env `{key}` must not contain NUL bytes."
+                ));
+            }
+        }
+        if let Some(model) = &agent.default_model
+            && model.contains('\0')
+        {
+            return Err(format!(
+                "ACP agent `{id}` `defaultModel` must not contain NUL bytes."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses a CLI `--acp-agent` argument as either JSON (`AcpAgentConfig`) or `id=command` / `id:display_name=command`.
+pub fn parse_acp_agent_arg(raw: &str) -> Result<AcpAgentConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let cfg: AcpAgentConfig = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid --acp-agent JSON: {err}"))?;
+        validate_acp_agent_configs(std::slice::from_ref(&cfg))?;
+        return Ok(cfg);
+    }
+    let Some((lhs, command)) = trimmed.split_once('=') else {
+        return Err(
+            "invalid --acp-agent spec; expected JSON object or `instance_id[\\:display_name]=command`"
+                .to_owned(),
+        );
+    };
+    let (id, display_name) = match lhs.split_once(':') {
+        Some((id, name)) if !name.trim().is_empty() => (id.trim(), name.trim()),
+        _ => (lhs.trim(), lhs.trim()),
+    };
+    let cfg = AcpAgentConfig {
+        instance_id: id.to_owned(),
+        display_name: display_name.to_owned(),
+        command: command.trim().to_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        default_model: None,
+        enabled: true,
+    };
+    validate_acp_agent_configs(std::slice::from_ref(&cfg))?;
+    Ok(cfg)
 }
 
 /// Validates a single optional path setting against NUL bytes, control characters,
@@ -380,6 +519,96 @@ impl ClaudeLaunchSpec {
     }
 }
 
+/// Startup launch specification for a generic ACP v1 (+ optional `_meta.lody` v1) instance.
+#[derive(Debug, Clone)]
+pub struct AcpLaunchSpec {
+    pub instance_id: ProviderInstanceId,
+    pub display_name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub default_model: Option<String>,
+    pub request_timeout: Duration,
+    pub probe_timeout: Duration,
+}
+
+impl AcpLaunchSpec {
+    pub fn from_config(config: &AcpAgentConfig) -> Result<Self, ProviderRefreshError> {
+        validate_acp_agent_configs(std::slice::from_ref(config)).map_err(|reason| {
+            ProviderRefreshError::InvalidConfig {
+                instance_id: ProviderInstanceId::new(config.instance_id.trim()),
+                reason,
+            }
+        })?;
+        Ok(Self {
+            instance_id: ProviderInstanceId::new(config.instance_id.trim()),
+            display_name: config.display_name.trim().to_owned(),
+            command: config.command.trim().to_owned(),
+            args: config.args.clone(),
+            env: config.env.clone(),
+            default_model: config
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            request_timeout: cgear_provider_acp::DEFAULT_REQUEST_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        })
+    }
+
+    pub fn from_startup(
+        instance_id: ProviderInstanceId,
+        display_name: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Self {
+        Self {
+            instance_id,
+            display_name: display_name.into(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            request_timeout: cgear_provider_acp::DEFAULT_REQUEST_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_default_model(mut self, model: Option<String>) -> Self {
+        self.default_model = model;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
+    pub fn to_adapter_config(&self) -> AcpAdapterConfig {
+        AcpAdapterConfig::new(self.instance_id.clone(), self.command.clone())
+            .with_display_name(self.display_name.clone())
+            .with_args(self.args.clone())
+            .with_env(self.env.clone())
+            .with_default_model(self.default_model.clone())
+            .with_request_timeout(self.request_timeout)
+    }
+}
+
 /// Typed per-instance launch configuration retained for safe explicit refreshes.
 #[derive(Debug, Clone)]
 pub enum ProviderLaunchSpec {
@@ -387,6 +616,7 @@ pub enum ProviderLaunchSpec {
     Codex(CodexLaunchSpec),
     Antigravity(AntigravityLaunchSpec),
     Claude(ClaudeLaunchSpec),
+    Acp(AcpLaunchSpec),
 }
 
 impl ProviderLaunchSpec {
@@ -396,6 +626,7 @@ impl ProviderLaunchSpec {
             Self::Codex(spec) => &spec.instance_id,
             Self::Antigravity(spec) => &spec.instance_id,
             Self::Claude(spec) => &spec.instance_id,
+            Self::Acp(spec) => &spec.instance_id,
         }
     }
 
@@ -405,6 +636,7 @@ impl ProviderLaunchSpec {
             Self::Codex(_) => ProviderDriverKind::Codex,
             Self::Antigravity(_) => ProviderDriverKind::Antigravity,
             Self::Claude(_) => ProviderDriverKind::ClaudeAgent,
+            Self::Acp(_) => ProviderDriverKind::Acp,
         }
     }
 }
@@ -856,6 +1088,38 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
                     status,
                 )
             }
+            ProviderLaunchSpec::Acp(acp_spec) => {
+                let command = normalize_optional_setting_path(
+                    "acpCommand",
+                    Some(acp_spec.command.clone()),
+                    true,
+                )
+                .map_err(|reason| ProviderRefreshError::InvalidConfig {
+                    instance_id: instance_id.clone(),
+                    reason,
+                })?
+                .ok_or_else(|| ProviderRefreshError::InvalidConfig {
+                    instance_id: instance_id.clone(),
+                    reason: "ACP command must not be empty.".to_owned(),
+                })?;
+                let status = if !current.enabled {
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    }
+                } else {
+                    validate_binary_candidate(&instance_id, &command, &acp_spec.env)?;
+                    let probed = cgear_provider_acp::probe_status_with_timeout(
+                        &command,
+                        &acp_spec.env,
+                        acp_spec.probe_timeout,
+                    )
+                    .await;
+                    ensure_probe_ready(&instance_id, probed)?
+                };
+                let mut config = acp_spec.to_adapter_config();
+                config.command = command;
+                (Arc::new(AcpProviderAdapter::new(config)), status)
+            }
         };
 
         let models = if !current.enabled {
@@ -951,5 +1215,109 @@ mod tests {
             rebuilt.descriptor.status,
             ProviderStatus::Unavailable { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn multiple_acp_instances_rebuild_independently() {
+        let omp_id = ProviderInstanceId::new("acp-omp");
+        let kimi_id = ProviderInstanceId::new("acp-kimi");
+
+        let omp_spec = ProviderLaunchSpec::Acp(AcpLaunchSpec::from_startup(
+            omp_id.clone(),
+            "OMP ACP",
+            "/nonexistent/path/to/omp-acp",
+        ));
+        let kimi_spec = ProviderLaunchSpec::Acp(
+            AcpLaunchSpec::from_startup(
+                kimi_id.clone(),
+                "Kimi ACP",
+                "/nonexistent/path/to/kimi-acp",
+            )
+            .with_default_model(Some("kimi-k2".to_owned())),
+        );
+
+        assert_eq!(omp_spec.driver(), ProviderDriverKind::Acp);
+        assert_eq!(kimi_spec.driver(), ProviderDriverKind::Acp);
+
+        let rebuilder = ConfiguredProviderRebuilder::new()
+            .with_spec(omp_spec)
+            .with_spec(kimi_spec);
+        assert!(rebuilder.manages_instance(&omp_id));
+        assert!(rebuilder.manages_instance(&kimi_id));
+
+        let settings = ServerSettings::default();
+        for (id, display, cmd) in [
+            (&omp_id, "OMP ACP", "/nonexistent/path/to/omp-acp"),
+            (&kimi_id, "Kimi ACP", "/nonexistent/path/to/kimi-acp"),
+        ] {
+            let current = RegisteredProvider {
+                adapter: Arc::new(AcpProviderAdapter::new(
+                    AcpAdapterConfig::new(id.clone(), cmd).with_display_name(display),
+                )),
+                display_name: display.to_owned(),
+                enabled: false,
+            };
+            let rebuilt = rebuilder
+                .rebuild_instance(&current, &settings)
+                .await
+                .expect("disabled ACP rebuild should succeed");
+            assert_eq!(rebuilt.adapter.driver(), ProviderDriverKind::Acp);
+            assert_eq!(rebuilt.adapter.instance_id(), id);
+            assert_eq!(rebuilt.display_name, display);
+            assert!(matches!(
+                rebuilt.descriptor.status,
+                ProviderStatus::Unavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn acp_config_validation_rejects_builtin_collisions_and_duplicates() {
+        for reserved in [
+            PI_INSTANCE_ID,
+            CODEX_INSTANCE_ID,
+            ANTIGRAVITY_INSTANCE_ID,
+            CLAUDE_INSTANCE_ID,
+        ] {
+            assert!(validate_acp_instance_id(reserved).is_err());
+        }
+        assert!(validate_acp_instance_id("").is_err());
+        assert!(validate_acp_instance_id("-bad").is_err());
+        assert!(validate_acp_instance_id("bad id").is_err());
+        assert_eq!(validate_acp_instance_id("acp-omp").unwrap(), "acp-omp");
+
+        let dup = vec![
+            AcpAgentConfig {
+                instance_id: "acp-omp".to_owned(),
+                display_name: "OMP".to_owned(),
+                command: "omp-acp".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                enabled: true,
+            },
+            AcpAgentConfig {
+                instance_id: "acp-omp".to_owned(),
+                display_name: "OMP 2".to_owned(),
+                command: "omp-acp".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                enabled: true,
+            },
+        ];
+        assert!(validate_acp_agent_configs(&dup).is_err());
+
+        let parsed_compact = parse_acp_agent_arg("acp-kimi:Kimi=/usr/bin/kimi-acp").unwrap();
+        assert_eq!(parsed_compact.instance_id, "acp-kimi");
+        assert_eq!(parsed_compact.display_name, "Kimi");
+        assert_eq!(parsed_compact.command, "/usr/bin/kimi-acp");
+
+        let parsed_json = parse_acp_agent_arg(
+            r#"{"instanceId":"acp-omp","displayName":"OMP","command":"/usr/bin/omp-acp","args":["--acp"]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_json.instance_id, "acp-omp");
+        assert_eq!(parsed_json.args, vec!["--acp"]);
     }
 }

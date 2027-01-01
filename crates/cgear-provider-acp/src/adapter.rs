@@ -1,0 +1,2102 @@
+//! Generic ACP v1 (+ optional `_meta.lody` v1) `ProviderAdapter` implementation.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cgear_contracts::adapter::{
+    LeadGatingPolicy, NativeForkAtTurnRequest, NativeForkAtTurnResult, ProviderAdapter,
+    ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
+    ProviderOpenSessionOutput, ProviderRateLimitWindow, ProviderRespondRequestInput,
+    ProviderStartTurnInput, ProviderSteerTurnInput, SessionActivityState, SessionOpenDisposition,
+};
+use cgear_contracts::ids::{
+    IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
+};
+use cgear_contracts::orchestration::{
+    ApprovalDecision, RuntimeRequestKind, TokenUsage, ToolCallStatus,
+};
+use cgear_contracts::permissions::RuntimeMode;
+use cgear_contracts::provider::{
+    ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo,
+    ProviderOptionValue, ProviderStatus,
+};
+use cgear_contracts::settings::{McpServerConfig, McpTransport};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tracing::debug;
+
+use crate::capabilities::{
+    LodyCapabilities, LodySteeringTransport, acp_capabilities_from_initialize,
+    base_acp_capabilities,
+};
+use crate::protocol::{
+    ACP_DEFAULT_MODEL, PermissionDisposition, default_model_catalog, extract_compaction_reason,
+    extract_model_catalog, extract_origin_project_path, find_mode_config_option_id,
+    find_model_config_option_id, find_thinking_config_option, option_id_for_kind,
+    parse_available_modes, parse_lody_activity_update, parse_lody_rate_limits_update,
+    parse_lody_subagent_event, parse_lody_usage_update, parse_usage, permission_disposition,
+    permission_response_for_decision,
+};
+use crate::rpc::{
+    AcpIncomingEvent, AcpRpcConnection, AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT,
+    json_i32, json_str,
+};
+
+const CLIENT_INFO_NAME: &str = "c-gear";
+const CLIENT_INFO_VERSION: &str = "0.1.0";
+const ACP_PROTOCOL_VERSION: u64 = 1;
+const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct AcpAdapterConfig {
+    pub instance_id: ProviderInstanceId,
+    pub display_name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub default_model: Option<String>,
+    pub origin_project_path: Option<String>,
+    pub request_timeout: Duration,
+}
+
+impl AcpAdapterConfig {
+    pub fn new(instance_id: ProviderInstanceId, command: impl Into<String>) -> Self {
+        let display_name = instance_id.as_str().to_owned();
+        Self {
+            instance_id,
+            display_name,
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            origin_project_path: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = name.into();
+        self
+    }
+
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_default_model(mut self, model: Option<String>) -> Self {
+        self.default_model = model;
+        self
+    }
+
+    pub fn with_origin_project_path(mut self, path: Option<String>) -> Self {
+        self.origin_project_path = path;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+}
+
+/// Probes whether the configured ACP command exists and is executable.
+pub async fn probe_status_with_timeout(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    _timeout: Duration,
+) -> ProviderStatus {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return ProviderStatus::Error {
+            message: "ACP command path is empty".to_owned(),
+        };
+    }
+    if trimmed.chars().any(std::path::is_separator) {
+        let path = Path::new(trimmed);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        return ProviderStatus::Error {
+                            message: format!("ACP command `{trimmed}` is not executable"),
+                        };
+                    }
+                }
+                ProviderStatus::Ready
+            }
+            Ok(_) => ProviderStatus::Error {
+                message: format!("ACP command `{trimmed}` is not a regular file"),
+            },
+            Err(err) => ProviderStatus::Error {
+                message: format!("ACP command `{trimmed}` is not accessible: {err}"),
+            },
+        }
+    } else {
+        let path_var = env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(paths) = path_var {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(trimmed);
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.is_file()
+                {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if meta.permissions().mode() & 0o111 == 0 {
+                            continue;
+                        }
+                    }
+                    return ProviderStatus::Ready;
+                }
+            }
+        }
+        ProviderStatus::Error {
+            message: format!("ACP command `{trimmed}` was not found on PATH"),
+        }
+    }
+}
+
+struct OpenToolCall {
+    item_id: TurnItemId,
+    kind: String,
+    output: Option<Value>,
+    exit_code: Option<i32>,
+}
+
+struct PendingPermissionRequest {
+    native_id: Value,
+    options: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Message,
+    Reasoning,
+}
+
+struct ActiveTurnState {
+    thread_id: ThreadId,
+    run_id: RunId,
+    interrupted: bool,
+    in_flight_prompts: usize,
+    pending_failure: Option<(String, Option<String>)>,
+    current_stream: Option<(StreamKind, TurnItemId)>,
+    plan_item_id: Option<TurnItemId>,
+    open_tools: HashMap<String, OpenToolCall>,
+    usage: Option<TokenUsage>,
+    prompt_usage: Option<TokenUsage>,
+}
+
+impl ActiveTurnState {
+    fn new(thread_id: ThreadId, run_id: RunId) -> Self {
+        Self {
+            thread_id,
+            run_id,
+            interrupted: false,
+            in_flight_prompts: 1,
+            pending_failure: None,
+            current_stream: None,
+            plan_item_id: None,
+            open_tools: HashMap::new(),
+            usage: None,
+            prompt_usage: None,
+        }
+    }
+
+    fn stream_item_id(&mut self, kind: StreamKind) -> TurnItemId {
+        if let Some((current, id)) = &self.current_stream
+            && *current == kind
+        {
+            return id.clone();
+        }
+        let id = TurnItemId::generate();
+        self.current_stream = Some((kind, id.clone()));
+        id
+    }
+
+    fn break_stream(&mut self) {
+        self.current_stream = None;
+    }
+}
+
+struct SessionState {
+    session_id: SessionId,
+    thread_id: ThreadId,
+    native_session_id: String,
+    runtime_mode: RuntimeMode,
+    lead_gating: Option<LeadGatingPolicy>,
+    available_modes: Vec<String>,
+    current_mode: Option<String>,
+    config_options: Vec<Value>,
+    applied_model: Option<String>,
+    applied_thought_level: Option<String>,
+    pending_developer_instructions: Option<String>,
+    lody: LodyCapabilities,
+    active_turn: Option<ActiveTurnState>,
+    pending_requests: HashMap<RequestId, PendingPermissionRequest>,
+    closed_emitted: bool,
+}
+
+struct AcpSessionHandle {
+    instance_id: ProviderInstanceId,
+    conn: Arc<AcpRpcConnection>,
+    state: Arc<Mutex<SessionState>>,
+    events: mpsc::UnboundedSender<ProviderEvent>,
+    flush_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    cached_rate_limits: Arc<RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
+}
+
+impl AcpSessionHandle {
+    async fn flush_event_pump(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.flush_tx.send(tx).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    async fn settle_active_turn(
+        &self,
+        expected_run_id: Option<&RunId>,
+        failure: Option<String>,
+        code: Option<String>,
+        cancel_pending_on_wire: bool,
+    ) {
+        let (to_emit, cancel_ids) = {
+            let mut st = self.state.lock().await;
+            let matches = match (&st.active_turn, expected_run_id) {
+                (Some(turn), Some(run_id)) => &turn.run_id == run_id,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !matches {
+                return;
+            }
+            let Some(mut turn) = st.active_turn.take() else {
+                return;
+            };
+            let now = IsoDateTime::now();
+            let interrupted = turn.interrupted;
+            let tool_status = if interrupted {
+                ToolCallStatus::Cancelled
+            } else if failure.is_some() {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+
+            let mut out = Vec::new();
+            for (_, open) in turn.open_tools.drain() {
+                out.push(ProviderEvent::ToolCallCompleted {
+                    thread_id: turn.thread_id.clone(),
+                    run_id: turn.run_id.clone(),
+                    item_id: open.item_id,
+                    output: open.output,
+                    exit_code: open.exit_code,
+                    status: tool_status,
+                    completed_at: now.clone(),
+                });
+            }
+
+            if let Some(plan_id) = turn.plan_item_id.take() {
+                out.push(ProviderEvent::ToolCallCompleted {
+                    thread_id: turn.thread_id.clone(),
+                    run_id: turn.run_id.clone(),
+                    item_id: plan_id,
+                    output: None,
+                    exit_code: None,
+                    status: tool_status,
+                    completed_at: now.clone(),
+                });
+            }
+
+            let cancel_ids: Vec<Value> = st
+                .pending_requests
+                .drain()
+                .map(|(_, req)| req.native_id)
+                .collect();
+
+            if let Some(message) = failure
+                && !interrupted
+            {
+                out.push(ProviderEvent::TurnFailed {
+                    thread_id: turn.thread_id,
+                    run_id: turn.run_id,
+                    native_turn_id: None,
+                    message,
+                    code,
+                    retryable: false,
+                    failed_at: now,
+                });
+            } else {
+                let latest_context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
+                let usage = match turn.prompt_usage.take() {
+                    Some(mut prompt_usage) => {
+                        if latest_context_tokens.is_some() {
+                            prompt_usage.context_tokens = latest_context_tokens;
+                        }
+                        Some(prompt_usage)
+                    }
+                    None => turn.usage.take(),
+                };
+                out.push(ProviderEvent::TurnSettled {
+                    thread_id: turn.thread_id,
+                    run_id: turn.run_id,
+                    native_turn_id: None,
+                    summary: if interrupted {
+                        Some("Interrupted".to_owned())
+                    } else {
+                        None
+                    },
+                    usage,
+                    completed_at: now,
+                });
+            }
+
+            (out, cancel_ids)
+        };
+
+        if cancel_pending_on_wire {
+            for native_id in cancel_ids {
+                let _ = self
+                    .conn
+                    .respond(native_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                    .await;
+            }
+        }
+
+        for event in to_emit {
+            let _ = self.events.send(event);
+        }
+    }
+
+    async fn emit_session_closed_once(&self, reason: Option<String>) {
+        let events = {
+            let mut st = self.state.lock().await;
+            if st.closed_emitted {
+                return;
+            }
+            st.closed_emitted = true;
+            let mut out = Vec::with_capacity(2);
+            if st.lody.session_activity {
+                out.push(ProviderEvent::SessionActivityChanged {
+                    session_id: st.session_id.clone(),
+                    thread_id: st.thread_id.clone(),
+                    state: SessionActivityState::Idle,
+                    background_task_count: 0,
+                });
+            }
+            out.push(ProviderEvent::SessionClosed {
+                session_id: st.session_id.clone(),
+                thread_id: st.thread_id.clone(),
+                reason,
+                closed_at: IsoDateTime::now(),
+            });
+            out
+        };
+        for event in events {
+            let _ = self.events.send(event);
+        }
+    }
+}
+
+fn add_token_usage(existing: Option<TokenUsage>, next: TokenUsage) -> TokenUsage {
+    match existing {
+        None => next,
+        Some(prev) => prev.accumulate(next),
+    }
+}
+
+fn record_usage_update(turn: &mut ActiveTurnState, mut usage: TokenUsage) {
+    if usage.context_tokens.is_none() {
+        usage.context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
+    }
+    turn.usage = Some(usage);
+}
+
+fn spawn_prompt_completion(
+    prompt_handle: Arc<AcpSessionHandle>,
+    run_id: RunId,
+    key: String,
+    rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
+) {
+    tokio::spawn(async move {
+        let result = prompt_handle.conn.await_response(&key, rx).await;
+        prompt_handle.flush_event_pump().await;
+
+        let settle_args = {
+            let mut st = prompt_handle.state.lock().await;
+            let Some(turn) = st.active_turn.as_mut() else {
+                return;
+            };
+            if turn.run_id != run_id {
+                return;
+            }
+            turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
+            let mut settle_now = false;
+            match result {
+                Ok(resp) => {
+                    let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
+                    if let Some(usage) = parse_usage(&resp) {
+                        turn.prompt_usage = Some(add_token_usage(turn.prompt_usage.take(), usage));
+                    }
+                    if stop_reason == "cancelled" {
+                        turn.interrupted = true;
+                        settle_now = true;
+                    }
+                }
+                Err(err) => {
+                    if !turn.interrupted {
+                        let code = match &err {
+                            AcpRpcError::Remote { code, .. } => code.map(|c| c.to_string()),
+                            _ => None,
+                        };
+                        turn.pending_failure
+                            .get_or_insert_with(|| (err.to_string(), code));
+                    }
+                }
+            }
+
+            if turn.in_flight_prompts == 0 || settle_now {
+                if turn.interrupted {
+                    Some((None, None))
+                } else if let Some((message, code)) = turn.pending_failure.take() {
+                    Some((Some(message), code))
+                } else {
+                    Some((None, None))
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((failure, code)) = settle_args {
+            prompt_handle
+                .settle_active_turn(Some(&run_id), failure, code, true)
+                .await;
+        }
+    });
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false,
+            },
+            "terminal": false,
+        },
+        "clientInfo": {
+            "name": CLIENT_INFO_NAME,
+            "version": CLIENT_INFO_VERSION,
+        },
+    })
+}
+
+fn build_mcp_servers(extra_servers: &[McpServerConfig]) -> Vec<Value> {
+    let mut servers = Vec::new();
+    for server in extra_servers {
+        if !server.enabled {
+            continue;
+        }
+        let name = server.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = match &server.transport {
+            McpTransport::Http { url, headers } => {
+                let header_entries: Vec<Value> = headers
+                    .iter()
+                    .map(|(key, value)| json!({ "name": key, "value": value }))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "name": name,
+                    "url": url,
+                    "headers": header_entries,
+                })
+            }
+            McpTransport::Stdio { command, args, env } => {
+                let env_entries: Vec<Value> = env
+                    .iter()
+                    .map(|(key, value)| json!({ "name": key, "value": value }))
+                    .collect();
+                json!({
+                    "name": name,
+                    "command": command,
+                    "args": args,
+                    "env": env_entries,
+                })
+            }
+        };
+        servers.push(entry);
+    }
+    servers
+}
+
+fn build_session_meta(origin_project_path: Option<&str>) -> Option<Value> {
+    let path = origin_project_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(json!({
+        "lody": {
+            "worktreeProject": {
+                "originProjectPath": path,
+            }
+        }
+    }))
+}
+
+fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Option<String> {
+    let candidates: &[&str] = match mode {
+        RuntimeMode::FullAccess => &["yolo", "bypass", "full-access", "default"],
+        RuntimeMode::AutoAcceptEdits => &["auto_edit", "acceptEdits", "default"],
+        RuntimeMode::Auto => &["auto", "default"],
+        RuntimeMode::ApprovalRequired => &["default", "ask", "manual"],
+    };
+    candidates
+        .iter()
+        .find(|cand| available_modes.iter().any(|m| m == **cand))
+        .map(|s| (*s).to_owned())
+}
+
+pub struct AcpProviderAdapter {
+    config: AcpAdapterConfig,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>,
+    negotiated_capabilities: Arc<RwLock<Option<ProviderCapabilities>>>,
+    negotiated_lody: Arc<RwLock<LodyCapabilities>>,
+    cached_rate_limits: Arc<RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
+}
+
+impl AcpProviderAdapter {
+    pub fn new(config: AcpAdapterConfig) -> Self {
+        Self {
+            config,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            negotiated_capabilities: Arc::new(RwLock::new(None)),
+            negotiated_lody: Arc::new(RwLock::new(LodyCapabilities::default())),
+            cached_rate_limits: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn config(&self) -> &AcpAdapterConfig {
+        &self.config
+    }
+
+    pub fn negotiated_lody(&self) -> LodyCapabilities {
+        self.negotiated_lody
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    fn record_initialize_capabilities(&self, init_response: &Value) -> LodyCapabilities {
+        let (caps, lody) = acp_capabilities_from_initialize(init_response);
+        if let Ok(mut guard) = self.negotiated_capabilities.write() {
+            *guard = Some(caps);
+        }
+        if let Ok(mut guard) = self.negotiated_lody.write() {
+            *guard = lody;
+        }
+        lody
+    }
+
+    fn merged_env(&self, extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut env = self.config.env.clone();
+        for (k, v) in extra {
+            env.insert(k.clone(), v.clone());
+        }
+        env
+    }
+
+    fn spawn_options(
+        &self,
+        cwd: Option<PathBuf>,
+        env: BTreeMap<String, String>,
+    ) -> AcpRpcSpawnOptions {
+        let mut opts = AcpRpcSpawnOptions::new(&self.config.command, self.config.args.clone());
+        opts.cwd = cwd;
+        opts.env = env;
+        opts
+    }
+
+    async fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<AcpSessionHandle>, ProviderAdapterError> {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                ProviderAdapterError::SessionClosed(format!(
+                    "ACP session `{session_id}` is not open"
+                ))
+            })
+    }
+
+    async fn apply_mode(
+        &self,
+        handle: &Arc<AcpSessionHandle>,
+        runtime_mode: RuntimeMode,
+    ) -> Result<(), ProviderAdapterError> {
+        let (native_session_id, available_modes, current_mode, mode_config_id) = {
+            let st = handle.state.lock().await;
+            (
+                st.native_session_id.clone(),
+                st.available_modes.clone(),
+                st.current_mode.clone(),
+                find_mode_config_option_id(&st.config_options),
+            )
+        };
+
+        let Some(target) = runtime_mode_to_acp_mode(runtime_mode, &available_modes) else {
+            handle.state.lock().await.runtime_mode = runtime_mode;
+            return Ok(());
+        };
+
+        if current_mode.as_deref() == Some(target.as_str()) {
+            handle.state.lock().await.runtime_mode = runtime_mode;
+            return Ok(());
+        }
+
+        let response = if let Some(config_id) = mode_config_id {
+            handle
+                .conn
+                .request_with_timeout(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": native_session_id,
+                        "configId": config_id,
+                        "value": target,
+                    }),
+                    self.config.request_timeout,
+                )
+                .await
+        } else {
+            handle
+                .conn
+                .request_with_timeout(
+                    "session/set_mode",
+                    json!({
+                        "sessionId": native_session_id,
+                        "modeId": target,
+                    }),
+                    self.config.request_timeout,
+                )
+                .await
+        };
+
+        match response {
+            Ok(resp) => {
+                let mut st = handle.state.lock().await;
+                st.runtime_mode = runtime_mode;
+                st.current_mode = Some(target);
+                if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                    st.config_options = opts.clone();
+                }
+                Ok(())
+            }
+            Err(err) => Err(ProviderAdapterError::SessionOpenFailed(format!(
+                "failed to set session mode `{target}`: {err}"
+            ))),
+        }
+    }
+
+    async fn apply_model_selection(
+        &self,
+        handle: &Arc<AcpSessionHandle>,
+        selection: &ModelSelection,
+    ) -> Result<(), ProviderAdapterError> {
+        let (native_session_id, model_config_id, thinking_config_id, applied_model, applied_thought) = {
+            let st = handle.state.lock().await;
+            (
+                st.native_session_id.clone(),
+                find_model_config_option_id(&st.config_options),
+                find_thinking_config_option(&st.config_options).map(|(id, _)| id),
+                st.applied_model.clone(),
+                st.applied_thought_level.clone(),
+            )
+        };
+
+        let raw_model = selection.model.trim();
+        let explicit_model = !raw_model.is_empty()
+            && raw_model != ACP_DEFAULT_MODEL
+            && raw_model != "default";
+
+        if explicit_model && applied_model.as_deref() != Some(raw_model) {
+            let result = if let Some(config_id) = model_config_id {
+                handle
+                    .conn
+                    .request_with_timeout(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": native_session_id,
+                            "configId": config_id,
+                            "value": raw_model,
+                        }),
+                        self.config.request_timeout,
+                    )
+                    .await
+            } else {
+                handle
+                    .conn
+                    .request_with_timeout(
+                        "session/set_model",
+                        json!({
+                            "sessionId": native_session_id,
+                            "modelId": raw_model,
+                        }),
+                        self.config.request_timeout,
+                    )
+                    .await
+            };
+
+            match result {
+                Ok(resp) => {
+                    let mut st = handle.state.lock().await;
+                    st.applied_model = Some(raw_model.to_owned());
+                    if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                        st.config_options = opts.clone();
+                    }
+                }
+                Err(err) => {
+                    return Err(ProviderAdapterError::TurnStartFailed(format!(
+                        "failed to select ACP model `{raw_model}`: {err}"
+                    )));
+                }
+            }
+        }
+
+        let requested_thought = selection.options.iter().find_map(|opt| {
+            if opt.id == "thought_level" || opt.id == "thinking" {
+                match &opt.value {
+                    ProviderOptionValue::String(s) if !s.trim().is_empty() => {
+                        Some(s.trim().to_owned())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+
+        if let Some(level) = requested_thought
+            && applied_thought.as_deref() != Some(level.as_str())
+        {
+            let config_id = thinking_config_id.unwrap_or_else(|| "thought_level".to_owned());
+            let resp = handle
+                .conn
+                .request_with_timeout(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": native_session_id,
+                        "configId": config_id,
+                        "value": level,
+                    }),
+                    self.config.request_timeout,
+                )
+                .await;
+
+            match resp {
+                Ok(value) => {
+                    let mut st = handle.state.lock().await;
+                    st.applied_thought_level = Some(level);
+                    if let Some(opts) = value.get("configOptions").and_then(Value::as_array) {
+                        st.config_options = opts.clone();
+                    }
+                }
+                Err(err) => {
+                    debug!(error = %err, "ignoring unsupported thought_level config option");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn find_session_for_fork(
+        &self,
+        req: &NativeForkAtTurnRequest,
+    ) -> Option<Arc<AcpSessionHandle>> {
+        let map = self.sessions.lock().await;
+        if let Some(ref sid) = req.source_session_id
+            && let Some(handle) = map.get(sid)
+        {
+            return Some(Arc::clone(handle));
+        }
+        for handle in map.values() {
+            if let Ok(st) = handle.state.try_lock()
+                && st.native_session_id == req.source_native_thread_id
+            {
+                return Some(Arc::clone(handle));
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for AcpProviderAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.config.instance_id
+    }
+
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Acp
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        if let Ok(guard) = self.negotiated_capabilities.read()
+            && let Some(caps) = guard.as_ref()
+        {
+            return caps.clone();
+        }
+        base_acp_capabilities()
+    }
+
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        let probe_cwd = std::env::temp_dir();
+        let options = self.spawn_options(Some(probe_cwd.clone()), self.config.env.clone());
+        let (conn, _rx) = AcpRpcConnection::spawn(options)
+            .await
+            .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+
+        let result = async {
+            let init_resp = conn
+                .request_with_timeout("initialize", initialize_params(), LIST_MODELS_TIMEOUT)
+                .await?;
+            self.record_initialize_capabilities(&init_resp);
+            let session_resp = conn
+                .request_with_timeout(
+                    "session/new",
+                    json!({
+                        "cwd": probe_cwd.to_string_lossy(),
+                        "mcpServers": [],
+                    }),
+                    LIST_MODELS_TIMEOUT,
+                )
+                .await?;
+            Ok::<Value, AcpRpcError>(session_resp)
+        }
+        .await;
+
+        conn.terminate().await;
+
+        match result {
+            Ok(session_resp) => {
+                let catalog =
+                    extract_model_catalog(&session_resp, self.config.default_model.as_deref());
+                if catalog.is_empty() {
+                    Ok(default_model_catalog(self.config.default_model.as_deref()))
+                } else {
+                    Ok(catalog)
+                }
+            }
+            Err(err) => {
+                debug!(error = %err, "falling back to default ACP model catalog");
+                Ok(default_model_catalog(self.config.default_model.as_deref()))
+            }
+        }
+    }
+
+    async fn open_session(
+        &self,
+        input: ProviderOpenSessionInput,
+        events: mpsc::UnboundedSender<ProviderEvent>,
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        let merged_env = self.merged_env(&input.runtime_policy.env);
+        let cwd_str = input.runtime_policy.cwd.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_owned())
+        });
+
+        let origin_project_path =
+            extract_origin_project_path(self.config.origin_project_path.as_deref(), &merged_env);
+        let session_meta = build_session_meta(origin_project_path.as_deref());
+
+        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
+        let (conn, incoming_rx) = AcpRpcConnection::spawn(options)
+            .await
+            .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+        let conn = Arc::new(conn);
+
+        let init_response = match conn
+            .request_with_timeout("initialize", initialize_params(), self.config.request_timeout)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                conn.terminate().await;
+                return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                    "initialize failed: {err}"
+                )));
+            }
+        };
+        let lody = self.record_initialize_capabilities(&init_response);
+
+        let mcp_servers = build_mcp_servers(&input.extra_mcp_servers);
+
+        let (native_session_id, session_response, disposition) = if let Some(requested_id) = input
+            .native_thread_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let mut load_params = json!({
+                "sessionId": requested_id,
+                "cwd": cwd_str,
+                "mcpServers": mcp_servers,
+            });
+            if let Some(meta) = &session_meta {
+                load_params["_meta"] = meta.clone();
+            }
+            match conn
+                .request_with_timeout("session/load", load_params, self.config.request_timeout)
+                .await
+            {
+                Ok(resp) => {
+                    let sid = json_str(&resp, "sessionId")
+                        .unwrap_or(requested_id)
+                        .to_owned();
+                    (sid, resp, SessionOpenDisposition::Resumed)
+                }
+                Err(AcpRpcError::Remote {
+                    code: Some(-32002 | -32601),
+                    ..
+                }) => {
+                    let mut new_params = json!({
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers,
+                    });
+                    if let Some(meta) = &session_meta {
+                        new_params["_meta"] = meta.clone();
+                    }
+                    match conn
+                        .request_with_timeout(
+                            "session/new",
+                            new_params,
+                            self.config.request_timeout,
+                        )
+                        .await
+                    {
+                        Ok(resp) => match json_str(&resp, "sessionId").map(ToOwned::to_owned) {
+                            Some(sid) => (sid, resp, SessionOpenDisposition::Created),
+                            None => {
+                                conn.terminate().await;
+                                return Err(ProviderAdapterError::SessionOpenFailed(
+                                    "session/new response missing sessionId".into(),
+                                ));
+                            }
+                        },
+                        Err(new_err) => {
+                            conn.terminate().await;
+                            return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                                "session/new failed: {new_err}"
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "session/load failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            let mut new_params = json!({
+                "cwd": cwd_str,
+                "mcpServers": mcp_servers,
+            });
+            if let Some(meta) = &session_meta {
+                new_params["_meta"] = meta.clone();
+            }
+            match conn
+                .request_with_timeout("session/new", new_params, self.config.request_timeout)
+                .await
+            {
+                Ok(resp) => match json_str(&resp, "sessionId").map(ToOwned::to_owned) {
+                    Some(sid) => (sid, resp, SessionOpenDisposition::Created),
+                    None => {
+                        conn.terminate().await;
+                        return Err(ProviderAdapterError::SessionOpenFailed(
+                            "session/new response missing sessionId".into(),
+                        ));
+                    }
+                },
+                Err(err) => {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "session/new failed: {err}"
+                    )));
+                }
+            }
+        };
+
+        let available_modes = parse_available_modes(&session_response);
+        let current_mode = session_response
+            .get("modes")
+            .and_then(|m| json_str(m, "currentModeId"))
+            .map(ToOwned::to_owned);
+        let config_options = session_response
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let initial_model = find_model_config_option_id(&config_options)
+            .and_then(|id| {
+                config_options.iter().find_map(|opt| {
+                    if json_str(opt, "id") == Some(id.as_str()) {
+                        json_str(opt, "currentValue").map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
+                session_response
+                    .get("models")
+                    .and_then(|m| json_str(m, "currentModelId"))
+                    .map(ToOwned::to_owned)
+            });
+
+        let pending_developer_instructions = if disposition == SessionOpenDisposition::Created {
+            input
+                .developer_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
+        let (flush_tx, flush_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(SessionState {
+            session_id: input.session_id.clone(),
+            thread_id: input.thread_id.clone(),
+            native_session_id: native_session_id.clone(),
+            runtime_mode: input.runtime_policy.runtime_mode,
+            lead_gating: input.runtime_policy.lead_gating,
+            available_modes,
+            current_mode,
+            config_options,
+            applied_model: initial_model,
+            applied_thought_level: None,
+            pending_developer_instructions,
+            lody,
+            active_turn: None,
+            pending_requests: HashMap::new(),
+            closed_emitted: false,
+        }));
+
+        let handle = Arc::new(AcpSessionHandle {
+            instance_id: self.config.instance_id.clone(),
+            conn: Arc::clone(&conn),
+            state,
+            events,
+            flush_tx,
+            cached_rate_limits: Arc::clone(&self.cached_rate_limits),
+        });
+
+        let pump_handle = Arc::clone(&handle);
+        tokio::spawn(async move {
+            run_event_pump(pump_handle, incoming_rx, flush_rx).await;
+        });
+
+        if let Err(err) = self
+            .apply_mode(&handle, input.runtime_policy.runtime_mode)
+            .await
+        {
+            conn.terminate().await;
+            return Err(err);
+        }
+
+        let previous = self
+            .sessions
+            .lock()
+            .await
+            .insert(input.session_id, Arc::clone(&handle));
+        if let Some(prev) = previous {
+            prev.conn.terminate().await;
+        }
+
+        Ok(ProviderOpenSessionOutput {
+            native_thread_id: native_session_id,
+            disposition,
+        })
+    }
+
+    async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        let handle = self.get_session(&input.session_id).await?;
+
+        {
+            let st = handle.state.lock().await;
+            if st.active_turn.is_some() {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "a turn is already active on this ACP session".into(),
+                ));
+            }
+        }
+
+        self.apply_mode(&handle, input.runtime_policy.runtime_mode)
+            .await
+            .map_err(|err| ProviderAdapterError::TurnStartFailed(err.to_string()))?;
+        self.apply_model_selection(&handle, &input.model_selection)
+            .await?;
+
+        let (native_session_id, pending_instructions) = {
+            let mut st = handle.state.lock().await;
+            if st.active_turn.is_some() {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "a turn is already active on this ACP session".into(),
+                ));
+            }
+            let prev = st.pending_developer_instructions.take();
+            st.active_turn = Some(ActiveTurnState::new(
+                input.thread_id.clone(),
+                input.run_id.clone(),
+            ));
+            (st.native_session_id.clone(), prev)
+        };
+
+        let effective_text = match pending_instructions.as_deref() {
+            Some(instructions) if instructions.starts_with("<cgear_instructions>") => {
+                format!("{instructions}\n\n{}", input.message.text)
+            }
+            Some(instructions) => {
+                format!(
+                    "<cgear_instructions>\n{instructions}\n</cgear_instructions>\n\n{}",
+                    input.message.text
+                )
+            }
+            None => input.message.text.clone(),
+        };
+
+        let prompt_params = json!({
+            "sessionId": native_session_id,
+            "prompt": [
+                {
+                    "type": "text",
+                    "text": effective_text,
+                }
+            ],
+        });
+
+        let (key, rx) = match handle
+            .conn
+            .register_and_send("session/prompt", prompt_params)
+            .await
+        {
+            Ok(registered) => registered,
+            Err(err) => {
+                let mut st = handle.state.lock().await;
+                if st
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|t| t.run_id == input.run_id)
+                {
+                    st.active_turn = None;
+                }
+                st.pending_developer_instructions = pending_instructions;
+                return Err(ProviderAdapterError::TurnStartFailed(err.to_string()));
+            }
+        };
+
+        let _ = handle.events.send(ProviderEvent::TurnStarted {
+            thread_id: input.thread_id,
+            run_id: input.run_id.clone(),
+            native_turn_id: None,
+            started_at: IsoDateTime::now(),
+        });
+
+        spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
+        Ok(())
+    }
+
+    async fn steer_turn(&self, input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        let handle = self.get_session(&input.session_id).await?;
+        let (native_session_id, steering) = {
+            let st = handle.state.lock().await;
+            let Some(turn) = st.active_turn.as_ref() else {
+                return Err(ProviderAdapterError::SteerFailed(
+                    "no active ACP turn to steer".into(),
+                ));
+            };
+            if turn.run_id != input.run_id {
+                return Err(ProviderAdapterError::SteerFailed(format!(
+                    "run `{}` is not the active turn",
+                    input.run_id
+                )));
+            }
+            if turn.interrupted {
+                return Err(ProviderAdapterError::SteerFailed(
+                    "active ACP turn is already being interrupted".into(),
+                ));
+            }
+            (st.native_session_id.clone(), st.lody.steering)
+        };
+
+        let Some(steering) = steering else {
+            return Err(ProviderAdapterError::Unsupported(
+                "ACP agent did not negotiate _meta.lody.steering v1".into(),
+            ));
+        };
+
+        match steering.transport {
+            LodySteeringTransport::Method => {
+                handle
+                    .conn
+                    .request_with_timeout(
+                        "_lody/session/steer",
+                        json!({
+                            "sessionId": native_session_id,
+                            "runId": input.run_id.as_str(),
+                            "text": input.message.text,
+                            "prompt": [
+                                {
+                                    "type": "text",
+                                    "text": input.message.text,
+                                }
+                            ],
+                        }),
+                        self.config.request_timeout,
+                    )
+                    .await
+                    .map_err(|err| ProviderAdapterError::SteerFailed(err.to_string()))?;
+                Ok(())
+            }
+            LodySteeringTransport::PromptMeta => {
+                {
+                    let mut st = handle.state.lock().await;
+                    let Some(turn) = st.active_turn.as_mut() else {
+                        return Err(ProviderAdapterError::SteerFailed(
+                            "no active ACP turn to steer".into(),
+                        ));
+                    };
+                    if turn.run_id != input.run_id {
+                        return Err(ProviderAdapterError::SteerFailed(format!(
+                            "run `{}` is not the active turn",
+                            input.run_id
+                        )));
+                    }
+                    if turn.interrupted {
+                        return Err(ProviderAdapterError::SteerFailed(
+                            "active ACP turn is already being interrupted".into(),
+                        ));
+                    }
+                    turn.in_flight_prompts += 1;
+                }
+
+                let prompt_params = json!({
+                    "sessionId": native_session_id,
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": input.message.text,
+                        }
+                    ],
+                    "_meta": {
+                        "lody": {
+                            "steer": true,
+                        }
+                    },
+                });
+
+                let (key, rx) = match handle
+                    .conn
+                    .register_and_send("session/prompt", prompt_params)
+                    .await
+                {
+                    Ok(registered) => registered,
+                    Err(err) => {
+                        let settle = {
+                            let mut st = handle.state.lock().await;
+                            if let Some(turn) = st.active_turn.as_mut()
+                                && turn.run_id == input.run_id
+                            {
+                                turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
+                                turn.in_flight_prompts == 0
+                            } else {
+                                false
+                            }
+                        };
+                        if settle {
+                            handle
+                                .settle_active_turn(Some(&input.run_id), None, None, true)
+                                .await;
+                        }
+                        return Err(ProviderAdapterError::SteerFailed(err.to_string()));
+                    }
+                };
+
+                spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
+                Ok(())
+            }
+        }
+    }
+
+    async fn interrupt_turn(
+        &self,
+        input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        let handle = self.get_session(&input.session_id).await?;
+        let (native_session_id, cancel_ids) = {
+            let mut st = handle.state.lock().await;
+            if let Some(turn) = st.active_turn.as_mut()
+                && turn.run_id == input.run_id
+            {
+                turn.interrupted = true;
+            }
+            let cancel_ids: Vec<Value> = st
+                .pending_requests
+                .drain()
+                .map(|(_, req)| req.native_id)
+                .collect();
+            (st.native_session_id.clone(), cancel_ids)
+        };
+
+        for native_id in cancel_ids {
+            let _ = handle
+                .conn
+                .respond(native_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                .await;
+        }
+
+        handle
+            .conn
+            .notify(
+                "session/cancel",
+                json!({
+                    "sessionId": native_session_id,
+                }),
+            )
+            .await
+            .map_err(|err| ProviderAdapterError::InterruptFailed(err.to_string()))
+    }
+
+    async fn respond_to_request(
+        &self,
+        input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        let handle = self.get_session(&input.session_id).await?;
+        let pending = handle
+            .state
+            .lock()
+            .await
+            .pending_requests
+            .remove(&input.request_id)
+            .ok_or_else(|| {
+                ProviderAdapterError::RequestResponseFailed(format!(
+                    "no pending request `{}` found for session `{}`",
+                    input.request_id, input.session_id
+                ))
+            })?;
+
+        let decision = input.decision.unwrap_or(ApprovalDecision::Cancel);
+        let response_body = permission_response_for_decision(&pending.options, decision);
+
+        handle
+            .conn
+            .respond(pending.native_id, response_body)
+            .await
+            .map_err(|err| ProviderAdapterError::RequestResponseFailed(err.to_string()))
+    }
+
+    async fn query_rate_limits(
+        &self,
+    ) -> Result<Option<Vec<ProviderRateLimitWindow>>, ProviderAdapterError> {
+        if !self.negotiated_lody().rate_limits {
+            return Ok(None);
+        }
+        Ok(self.cached_rate_limits.read().ok().and_then(|g| g.clone()))
+    }
+
+    async fn native_fork_at_turn(
+        &self,
+        req: NativeForkAtTurnRequest,
+    ) -> Result<NativeForkAtTurnResult, ProviderAdapterError> {
+        let cwd_str = req.runtime_policy.cwd.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_owned())
+        });
+
+        let mut params = json!({
+            "sessionId": req.source_native_thread_id,
+            "cwd": cwd_str,
+        });
+        if let Some(ref up_to_turn) = req.up_to_native_turn_id {
+            params["upToTurnId"] = json!(up_to_turn);
+            params["_meta"] = json!({
+                "lody": {
+                    "forkAtTurn": {
+                        "upToTurnId": up_to_turn,
+                    }
+                }
+            });
+        } else if let Some(ref up_to_run) = req.up_to_run_id {
+            params["_meta"] = json!({
+                "lody": {
+                    "forkAtTurn": {
+                        "upToRunId": up_to_run.as_str(),
+                    }
+                }
+            });
+        }
+
+        if let Some(handle) = self.find_session_for_fork(&req).await {
+            let supports_fork = handle.state.lock().await.lody.fork_at_turn;
+            if !supports_fork {
+                return Err(ProviderAdapterError::Unsupported(
+                    "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
+                ));
+            }
+            let resp = handle
+                .conn
+                .request_with_timeout("session/fork", params, self.config.request_timeout)
+                .await
+                .map_err(|err| ProviderAdapterError::Protocol(format!("session/fork failed: {err}")))?;
+            let native_thread_id = json_str(&resp, "sessionId")
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    ProviderAdapterError::Protocol(
+                        "session/fork response missing sessionId".into(),
+                    )
+                })?;
+            return Ok(NativeForkAtTurnResult { native_thread_id });
+        }
+
+        if !self.negotiated_lody().fork_at_turn {
+            return Err(ProviderAdapterError::Unsupported(
+                "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
+            ));
+        }
+
+        let merged_env = self.merged_env(&req.runtime_policy.env);
+        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
+        let (conn, _rx) = AcpRpcConnection::spawn(options)
+            .await
+            .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+        let result = async {
+            let init_resp = conn
+                .request_with_timeout("initialize", initialize_params(), self.config.request_timeout)
+                .await
+                .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+            let lody = self.record_initialize_capabilities(&init_resp);
+            if !lody.fork_at_turn {
+                return Err(ProviderAdapterError::Unsupported(
+                    "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
+                ));
+            }
+            let resp = conn
+                .request_with_timeout("session/fork", params, self.config.request_timeout)
+                .await
+                .map_err(|err| {
+                    ProviderAdapterError::Protocol(format!("session/fork failed: {err}"))
+                })?;
+            json_str(&resp, "sessionId")
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    ProviderAdapterError::Protocol(
+                        "session/fork response missing sessionId".into(),
+                    )
+                })
+        }
+        .await;
+        conn.terminate().await;
+        result.map(|native_thread_id| NativeForkAtTurnResult { native_thread_id })
+    }
+
+    async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        let handle = self.sessions.lock().await.remove(session_id);
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+
+        handle
+            .settle_active_turn(None, Some("Session closed".into()), None, true)
+            .await;
+        handle.conn.terminate().await;
+        handle
+            .emit_session_closed_once(Some("closed by client".into()))
+            .await;
+        Ok(())
+    }
+}
+
+async fn run_event_pump(
+    handle: Arc<AcpSessionHandle>,
+    mut incoming_rx: mpsc::UnboundedReceiver<AcpIncomingEvent>,
+    mut flush_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            maybe_event = incoming_rx.recv() => {
+                match maybe_event {
+                    Some(event) => handle_incoming_event(&handle, event).await,
+                    None => break,
+                }
+            }
+            maybe_flush = flush_rx.recv() => {
+                if let Some(ack) = maybe_flush {
+                    while let Ok(event) = incoming_rx.try_recv() {
+                        handle_incoming_event(&handle, event).await;
+                    }
+                    let _ = ack.send(());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    handle
+        .settle_active_turn(None, Some("ACP process exited".into()), None, false)
+        .await;
+    handle
+        .emit_session_closed_once(Some("process exited".into()))
+        .await;
+}
+
+async fn emit_compaction_if_negotiated(handle: &Arc<AcpSessionHandle>, payload: &Value) {
+    let Some(reason) = extract_compaction_reason(payload) else {
+        return;
+    };
+    let event = {
+        let st = handle.state.lock().await;
+        if !st.lody.compaction {
+            return;
+        }
+        ProviderEvent::ContextCompacted {
+            session_id: st.session_id.clone(),
+            thread_id: st.thread_id.clone(),
+            run_id: st.active_turn.as_ref().map(|t| t.run_id.clone()),
+            reason,
+            compacted_at: IsoDateTime::now(),
+        }
+    };
+    let _ = handle.events.send(event);
+}
+
+async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
+    match event {
+        AcpIncomingEvent::Notification { method, params } => match method.as_str() {
+            "session/update" => {
+                handle_session_update(handle, &params).await;
+                emit_compaction_if_negotiated(handle, &params).await;
+            }
+            "usage_update" => {
+                let update = params.get("update").unwrap_or(&params);
+                if let Some(usage) = parse_usage(update) {
+                    let event = {
+                        let mut st = handle.state.lock().await;
+                        let session_id = st.session_id.clone();
+                        if let Some(turn) = st.active_turn.as_mut() {
+                            record_usage_update(turn, usage);
+                            turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
+                                session_id,
+                                thread_id: turn.thread_id.clone(),
+                                run_id: Some(turn.run_id.clone()),
+                                usage: recorded,
+                                model_usage: None,
+                                delta: None,
+                                scope_id: None,
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ev) = event {
+                        let _ = handle.events.send(ev);
+                    }
+                }
+            }
+            "_lody/session/activity_update" => {
+                let event = {
+                    let st = handle.state.lock().await;
+                    if !st.lody.session_activity {
+                        return;
+                    }
+                    parse_lody_activity_update(
+                        st.session_id.clone(),
+                        st.thread_id.clone(),
+                        &params,
+                    )
+                };
+                if let Some(ev) = event {
+                    let _ = handle.events.send(ev);
+                }
+            }
+            "_lody/session/usage_update" => {
+                let event = {
+                    let mut st = handle.state.lock().await;
+                    if !st.lody.usage {
+                        return;
+                    }
+                    let session_id = st.session_id.clone();
+                    let thread_id = st.thread_id.clone();
+                    let active_run_id = st.active_turn.as_ref().map(|t| t.run_id.clone());
+                    let ev = parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
+                    if let Some(ProviderEvent::UsageUpdated { usage, .. }) = ev.as_ref()
+                        && let Some(turn) = st.active_turn.as_mut()
+                    {
+                        record_usage_update(turn, *usage);
+                    }
+                    ev
+                };
+                if let Some(ev) = event {
+                    let _ = handle.events.send(ev);
+                }
+            }
+            "_lody/rate_limits/update" => {
+                let allowed = handle.state.lock().await.lody.rate_limits;
+                if !allowed {
+                    return;
+                }
+                if let Some((windows, ev)) =
+                    parse_lody_rate_limits_update(handle.instance_id.clone(), &params)
+                {
+                    if let Ok(mut guard) = handle.cached_rate_limits.write() {
+                        *guard = Some(windows);
+                    }
+                    let _ = handle.events.send(ev);
+                }
+            }
+            "_lody/subagents/event" => {
+                let event = {
+                    let st = handle.state.lock().await;
+                    if !st.lody.subagent_events {
+                        return;
+                    }
+                    parse_lody_subagent_event(
+                        st.session_id.clone(),
+                        st.thread_id.clone(),
+                        &params,
+                    )
+                };
+                if let Some(ev) = event {
+                    let _ = handle.events.send(ev);
+                }
+            }
+            _ => {
+                emit_compaction_if_negotiated(handle, &params).await;
+                debug!(method, "ignoring unhandled ACP notification");
+            }
+        },
+        AcpIncomingEvent::Request { id, method, params } => {
+            if method == "session/request_permission" {
+                handle_permission_request(handle, id, &params).await;
+            } else {
+                let _ = handle
+                    .conn
+                    .respond_error(id, -32601, &format!("Method not implemented: {method}"))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn handle_permission_request(
+    handle: &Arc<AcpSessionHandle>,
+    native_id: Value,
+    params: &Value,
+) {
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+
+    let (runtime_mode, lead_gating, active_ids) = {
+        let st = handle.state.lock().await;
+        let ids = st
+            .active_turn
+            .as_ref()
+            .map(|t| (t.thread_id.clone(), t.run_id.clone()));
+        (st.runtime_mode, st.lead_gating, ids)
+    };
+
+    match permission_disposition(runtime_mode, lead_gating, params) {
+        PermissionDisposition::Allow => {
+            if let Some(opt_id) = option_id_for_kind(&options, "allow_once")
+                .or_else(|| option_id_for_kind(&options, "allow_always"))
+            {
+                let _ = handle
+                    .conn
+                    .respond(
+                        native_id,
+                        json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }),
+                    )
+                    .await;
+                return;
+            }
+        }
+        PermissionDisposition::Deny => {
+            let body = permission_response_for_decision(&options, ApprovalDecision::Decline);
+            let _ = handle.conn.respond(native_id, body).await;
+            return;
+        }
+        PermissionDisposition::Ask => {}
+    }
+
+    let Some((thread_id, run_id)) = active_ids else {
+        let _ = handle
+            .conn
+            .respond(native_id, json!({ "outcome": { "outcome": "cancelled" } }))
+            .await;
+        return;
+    };
+
+    let request_id = RequestId::generate();
+    let native_request_id = match &native_id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+
+    let tc_kind = params
+        .get("subject")
+        .and_then(|s| json_str(s, "type"))
+        .and_then(|t| if t == "command" { Some("execute") } else { None })
+        .or_else(|| json_str(tool_call, "kind"))
+        .unwrap_or("other");
+    let kind = match tc_kind {
+        "execute" => RuntimeRequestKind::Command,
+        "read" | "search" => RuntimeRequestKind::FileRead,
+        "edit" | "delete" | "move" => RuntimeRequestKind::FileChange,
+        _ => RuntimeRequestKind::Permission,
+    };
+
+    let prompt = params
+        .get("subject")
+        .and_then(|s| json_str(s, "command"))
+        .or_else(|| json_str(tool_call, "title"))
+        .map(ToOwned::to_owned);
+    let tool_name = json_str(tool_call, "title")
+        .or_else(|| json_str(tool_call, "kind"))
+        .map(ToOwned::to_owned);
+    let input = tool_call.get("rawInput").cloned();
+
+    handle.state.lock().await.pending_requests.insert(
+        request_id.clone(),
+        PendingPermissionRequest { native_id, options },
+    );
+
+    let _ = handle.events.send(ProviderEvent::RuntimeRequestOpened {
+        thread_id,
+        run_id,
+        request_id,
+        native_request_id: Some(native_request_id),
+        kind,
+        prompt,
+        reason: None,
+        tool_name,
+        input,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    });
+}
+
+fn extract_chunk_text(update: &Value) -> Option<String> {
+    let content = update.get("content")?;
+    if let Some(text) = json_str(content, "text") {
+        return Some(text.to_owned());
+    }
+    content.as_str().map(ToOwned::to_owned)
+}
+
+fn parse_tool_status(status: Option<&str>, kind: &str, exit_code: Option<i32>) -> ToolCallStatus {
+    match status {
+        Some("pending") => ToolCallStatus::Pending,
+        Some("in_progress") => ToolCallStatus::InProgress,
+        Some("completed") => {
+            if kind == "execute" && matches!(exit_code, Some(code) if code != 0) {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            }
+        }
+        Some("failed") => ToolCallStatus::Failed,
+        Some("cancelled") | Some("canceled") => ToolCallStatus::Cancelled,
+        Some("declined") => ToolCallStatus::Declined,
+        _ => ToolCallStatus::InProgress,
+    }
+}
+
+fn is_terminal_tool_status(status: ToolCallStatus) -> bool {
+    matches!(
+        status,
+        ToolCallStatus::Completed
+            | ToolCallStatus::Failed
+            | ToolCallStatus::Cancelled
+            | ToolCallStatus::Declined
+    )
+}
+
+fn extract_exit_code(update: &Value) -> Option<i32> {
+    let raw_output = update.get("rawOutput")?;
+    json_i32(raw_output, "exitCode").or_else(|| json_i32(raw_output, "exit_code"))
+}
+
+fn extract_tool_output(update: &Value) -> Option<Value> {
+    if let Some(raw) = update.get("rawOutput")
+        && !raw.is_null()
+    {
+        return Some(raw.clone());
+    }
+    if let Some(content) = update.get("content")
+        && !content.is_null()
+    {
+        return Some(content.clone());
+    }
+    None
+}
+
+async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let Some(kind) = json_str(update, "sessionUpdate") else {
+        return;
+    };
+
+    match kind {
+        "usage_update" => {
+            let parsed_usage = parse_usage(update);
+            let event = {
+                let mut st = handle.state.lock().await;
+                let session_id = st.session_id.clone();
+                if let Some(turn) = st.active_turn.as_mut() {
+                    parsed_usage.and_then(|usage| {
+                        record_usage_update(turn, usage);
+                        turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
+                            session_id,
+                            thread_id: turn.thread_id.clone(),
+                            run_id: Some(turn.run_id.clone()),
+                            usage: recorded,
+                            model_usage: None,
+                            delta: None,
+                            scope_id: None,
+                        })
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(ev) = event {
+                let _ = handle.events.send(ev);
+            }
+        }
+        "config_option_update" => {
+            if let Some(opts) = update.get("configOptions").and_then(Value::as_array) {
+                handle.state.lock().await.config_options = opts.clone();
+            }
+        }
+        "current_mode_update" => {
+            if let Some(mode_id) = json_str(update, "currentModeId") {
+                handle.state.lock().await.current_mode = Some(mode_id.to_owned());
+            }
+        }
+        "agent_message_chunk" => {
+            let Some(delta) = extract_chunk_text(update) else {
+                return;
+            };
+            if delta.is_empty() {
+                return;
+            }
+            let event = {
+                let mut st = handle.state.lock().await;
+                let Some(turn) = st.active_turn.as_mut() else {
+                    return;
+                };
+                let item_id = turn.stream_item_id(StreamKind::Message);
+                ProviderEvent::TextDelta {
+                    thread_id: turn.thread_id.clone(),
+                    run_id: turn.run_id.clone(),
+                    item_id,
+                    delta,
+                }
+            };
+            let _ = handle.events.send(event);
+        }
+        "agent_thought_chunk" => {
+            let Some(delta) = extract_chunk_text(update) else {
+                return;
+            };
+            if delta.is_empty() {
+                return;
+            }
+            let event = {
+                let mut st = handle.state.lock().await;
+                let Some(turn) = st.active_turn.as_mut() else {
+                    return;
+                };
+                let item_id = turn.stream_item_id(StreamKind::Reasoning);
+                ProviderEvent::ReasoningDelta {
+                    thread_id: turn.thread_id.clone(),
+                    run_id: turn.run_id.clone(),
+                    item_id,
+                    delta,
+                }
+            };
+            let _ = handle.events.send(event);
+        }
+        "tool_call" | "tool_call_update" => {
+            let Some(native_id) = json_str(update, "toolCallId") else {
+                return;
+            };
+            let events = {
+                let mut st = handle.state.lock().await;
+                let Some(turn) = st.active_turn.as_mut() else {
+                    return;
+                };
+                turn.break_stream();
+                let now = IsoDateTime::now();
+                let mut out = Vec::new();
+
+                let raw_status = json_str(update, "status");
+                let exit_code = extract_exit_code(update);
+                let output = extract_tool_output(update);
+                let input = update.get("rawInput").cloned();
+                let update_kind = json_str(update, "kind");
+                let update_title = json_str(update, "title");
+
+                if !turn.open_tools.contains_key(native_id) {
+                    let tool_kind = update_kind.unwrap_or("other").to_owned();
+                    let tool_name = update_title
+                        .or(update_kind)
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let item_id = TurnItemId::generate();
+                    let init_input = input.unwrap_or_else(|| json!({}));
+                    out.push(ProviderEvent::ToolCallStarted {
+                        thread_id: turn.thread_id.clone(),
+                        run_id: turn.run_id.clone(),
+                        item_id: item_id.clone(),
+                        native_item_id: Some(native_id.to_owned()),
+                        tool_name,
+                        input: init_input,
+                        started_at: now.clone(),
+                    });
+                    let status = parse_tool_status(raw_status, &tool_kind, exit_code);
+                    if is_terminal_tool_status(status) {
+                        out.push(ProviderEvent::ToolCallCompleted {
+                            thread_id: turn.thread_id.clone(),
+                            run_id: turn.run_id.clone(),
+                            item_id,
+                            output,
+                            exit_code,
+                            status,
+                            completed_at: now,
+                        });
+                    } else {
+                        turn.open_tools.insert(
+                            native_id.to_owned(),
+                            OpenToolCall {
+                                item_id,
+                                kind: tool_kind,
+                                output,
+                                exit_code,
+                            },
+                        );
+                    }
+                } else {
+                    let entry = turn.open_tools.get_mut(native_id).expect("checked exists");
+                    if let Some(k) = update_kind {
+                        entry.kind = k.to_owned();
+                    }
+                    if let Some(out_val) = output {
+                        entry.output = Some(out_val);
+                    }
+                    if exit_code.is_some() {
+                        entry.exit_code = exit_code;
+                    }
+                    let status = parse_tool_status(raw_status, &entry.kind, entry.exit_code);
+                    if is_terminal_tool_status(status) {
+                        let closed = turn.open_tools.remove(native_id).expect("checked exists");
+                        out.push(ProviderEvent::ToolCallCompleted {
+                            thread_id: turn.thread_id.clone(),
+                            run_id: turn.run_id.clone(),
+                            item_id: closed.item_id,
+                            output: closed.output,
+                            exit_code: closed.exit_code,
+                            status,
+                            completed_at: now,
+                        });
+                    } else {
+                        out.push(ProviderEvent::ToolCallUpdated {
+                            thread_id: turn.thread_id.clone(),
+                            run_id: turn.run_id.clone(),
+                            item_id: entry.item_id.clone(),
+                            output: entry.output.clone(),
+                            status,
+                            updated_at: now,
+                        });
+                    }
+                }
+                out
+            };
+            for event in events {
+                let _ = handle.events.send(event);
+            }
+        }
+        "plan" => {
+            let entries = update.get("entries").cloned().unwrap_or_else(|| json!([]));
+            let event = {
+                let mut st = handle.state.lock().await;
+                let Some(turn) = st.active_turn.as_mut() else {
+                    return;
+                };
+                turn.break_stream();
+                let now = IsoDateTime::now();
+                let payload = json!({ "entries": entries });
+                match turn.plan_item_id.clone() {
+                    None => {
+                        let item_id = TurnItemId::generate();
+                        turn.plan_item_id = Some(item_id.clone());
+                        ProviderEvent::ToolCallStarted {
+                            thread_id: turn.thread_id.clone(),
+                            run_id: turn.run_id.clone(),
+                            item_id,
+                            native_item_id: None,
+                            tool_name: "plan".to_owned(),
+                            input: payload,
+                            started_at: now,
+                        }
+                    }
+                    Some(item_id) => ProviderEvent::ToolCallUpdated {
+                        thread_id: turn.thread_id.clone(),
+                        run_id: turn.run_id.clone(),
+                        item_id,
+                        output: Some(payload),
+                        status: ToolCallStatus::InProgress,
+                        updated_at: now,
+                    },
+                }
+            };
+            let _ = handle.events.send(event);
+        }
+        _ => {
+            debug!(session_update = kind, "ignoring unhandled ACP session update");
+        }
+    }
+}

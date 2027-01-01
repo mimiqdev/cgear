@@ -53,7 +53,7 @@ export type InteractionMode = "default" | "plan";
 
 // --- provider.rs ---
 
-export type ProviderDriverKind = "pi" | "codex" | "antigravity" | "claudeAgent";
+export type ProviderDriverKind = "pi" | "codex" | "antigravity" | "claudeAgent" | "acp";
 
 export type RuntimePolicyEnforcement = "native" | "client-boundary";
 
@@ -3014,6 +3014,16 @@ export interface ServerUpdateResponse {
 
 // --- settings.rs ---
 
+export interface AcpAgentConfig {
+  instanceId: string;
+  displayName: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  defaultModel?: string | null;
+  enabled: boolean;
+}
+
 export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
@@ -3032,6 +3042,7 @@ export interface ServerSettings {
   customInstructions: string | null;
   autoCompactThresholdTokens?: number | null;
   autoCompactIdleMinutes?: number | null;
+  acpAgents?: AcpAgentConfig[];
 }
 
 export type McpTransport =

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cgear-contracts",
     "crates/cgear-core",
+    "crates/cgear-provider-acp",
     "crates/cgear-provider-antigravity",
     "crates/cgear-provider-claude",
     "crates/cgear-provider-codex",
@@ -43,6 +44,7 @@ zeroize = "1"
 
 cgear-contracts = { path = "crates/cgear-contracts" }
 cgear-core = { path = "crates/cgear-core" }
+cgear-provider-acp = { path = "crates/cgear-provider-acp" }
 cgear-provider-antigravity = { path = "crates/cgear-provider-antigravity" }
 cgear-provider-claude = { path = "crates/cgear-provider-claude" }
 cgear-provider-codex = { path = "crates/cgear-provider-codex" }

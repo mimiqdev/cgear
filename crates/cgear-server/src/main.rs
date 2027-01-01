@@ -90,6 +90,9 @@ struct ServeArgs {
     /// Register the optional Claude Code driver with this executable.
     #[arg(long)]
     claude_bin: Option<String>,
+    /// Register an optional generic ACP agent (`id[\\:display_name]=command` or JSON `AcpAgentConfig`; repeatable).
+    #[arg(long = "acp-agent")]
+    acp_agents: Vec<String>,
     /// Optional Antigravity `--gemini-dir` profile directory (also read from `CGEAR_AGY_GEMINI_DIR`).
     #[arg(long)]
     agy_gemini_dir: Option<PathBuf>,
@@ -405,6 +408,23 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         cgear_server::ClaudeLaunchSpec::from_startup(instance_id, Some(binary))
     });
 
+    let mut parsed_acp_agents = Vec::with_capacity(args.acp_agents.len());
+    for raw in &args.acp_agents {
+        let cfg = cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        parsed_acp_agents.push(cfg);
+    }
+    cgear_server::validate_acp_agent_configs(&parsed_acp_agents)
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+
+    let mut acp_specs = Vec::with_capacity(parsed_acp_agents.len());
+    for cfg in &parsed_acp_agents {
+        let spec = cgear_server::AcpLaunchSpec::from_config(cfg)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let adapter = cgear_provider_acp::AcpProviderAdapter::new(spec.to_adapter_config());
+        registry.register(Arc::new(adapter), spec.display_name.clone(), cfg.enabled);
+        acp_specs.push(spec);
+    }
+
     // Never execute a previously stored path just because the host restarted.
     if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {
         use cgear_server::{
@@ -426,6 +446,9 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             ));
         if let Some(spec) = claude_spec {
             rebuilder.register(ProviderLaunchSpec::Claude(spec));
+        }
+        for spec in acp_specs {
+            rebuilder.register(ProviderLaunchSpec::Acp(spec));
         }
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }
