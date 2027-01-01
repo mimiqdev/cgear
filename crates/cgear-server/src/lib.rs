@@ -99,7 +99,11 @@ pub async fn start_server(listener: TcpListener, state: AppState) -> Result<()> 
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
-    axum::serve(listener, build_router(state)).await?;
+    let lifecycle = workspace_api::layerfs_lifecycle(state.clone());
+    tokio::select! {
+        served = async { axum::serve(listener, build_router(state)).await } => served?,
+        _ = lifecycle => unreachable!("LayerFS lifecycle loop terminated"),
+    }
     Ok(())
 }
 
@@ -135,9 +139,11 @@ where
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
+    let lifecycle = workspace_api::layerfs_lifecycle(state.clone());
     let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
     let served = tokio::select! {
         result = async { server.await } => result,
+        _ = lifecycle => unreachable!("LayerFS lifecycle loop terminated"),
         _ = recovery => unreachable!("handoff recovery loop terminated"),
     };
     preview_browser.shutdown().await;

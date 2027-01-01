@@ -583,7 +583,7 @@ impl LayerfsBackend {
     }
 
     /// Unmount a LayerFS workspace while preserving its branch and committed state in the Store.
-    pub async fn unmount_workspace(
+    pub async fn unmount_workspace_preserve_branch(
         &self,
         binding: &WorkspaceBinding,
         caller: &str,
@@ -1968,7 +1968,10 @@ impl LayerfsBackend {
             &caller,
             self.config.command_timeout,
         ) {
-            Ok(_) => {}
+            Ok(_) => tracing::info!(
+                workspace = %meta.workspace_handle, path = %binding.root_path,
+                branch = %meta.branch, "reclaimed LayerFS mount"
+            ),
             Err(err) if err.is_not_found() => {}
             Err(err) => return Err(err.into_workspace_error(Some(&binding.root_path))),
         }
@@ -1996,45 +1999,17 @@ impl LayerfsBackend {
         let meta = require_layerfs_meta(binding)?;
         let sys_caller = LayerfsCaller::System.as_caller_string()?;
 
-        match self.run_raw_cli(
-            &["workspace", "unmount", &meta.workspace_handle],
-            &sys_caller,
-            self.config.command_timeout,
-        ) {
-            Ok(_) => {}
-            Err(err) if err.is_not_found() => {}
-            Err(err) => return Err(err.into_workspace_error(Some(&binding.root_path))),
-        }
-
+        self.unmount_workspace_blocking(binding, &sys_caller)?;
         match self.run_raw_cli(
             &["branch", "remove", &meta.project, &meta.branch],
             &sys_caller,
             self.config.command_timeout,
         ) {
-            Ok(_) => {}
+            Ok(_) => tracing::info!(
+                project = %meta.project, branch = %meta.branch, "removed LayerFS branch"
+            ),
             Err(err) if err.is_not_found() => {}
-            Err(err) => {
-                tracing::warn!(
-                    project = %meta.project,
-                    branch = %meta.branch,
-                    error = %err.formatted_message(),
-                    "best-effort LayerFS branch remove failed after unmount"
-                );
-            }
-        }
-
-        let mount_path = Path::new(&binding.root_path);
-        if self.is_under_mounts_root_lexical(mount_path) {
-            // Never use remove_dir_all: only remove an empty unmounted directory.
-            if let Err(err) = fs::remove_dir(mount_path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    path = %mount_path.display(),
-                    %err,
-                    "could not remove LayerFS mount directory after unmount"
-                );
-            }
+            Err(err) => return Err(err.into_workspace_error(Some(&binding.root_path))),
         }
         Ok(())
     }
@@ -2637,7 +2612,7 @@ impl WorkspaceBackend for LayerfsBackend {
         binding: &WorkspaceBinding,
         caller: &str,
     ) -> Result<(), WorkspaceBackendError> {
-        LayerfsBackend::unmount_workspace(self, binding, caller).await
+        LayerfsBackend::unmount_workspace_preserve_branch(self, binding, caller).await
     }
 
     async fn inspect_workspace(
@@ -5245,13 +5220,13 @@ else:
                 last_commit_id: Some("c1".to_owned()),
             }),
         };
-        rt.block_on(backend.unmount_workspace(&binding, "topic:top1:worker:w1"))
+        rt.block_on(backend.unmount_workspace_preserve_branch(&binding, "topic:top1:worker:w1"))
             .unwrap();
         assert!(!mount_path.exists(), "empty mount dir removed after unmount");
 
         // 5. unmount_workspace tolerates NotFound idempotently
         fs::write(base.join("ws-missing"), "1").unwrap();
-        rt.block_on(backend.unmount_workspace(&binding, "topic:top1:worker:w1"))
+        rt.block_on(backend.unmount_workspace_preserve_branch(&binding, "topic:top1:worker:w1"))
             .unwrap();
 
         // 6. commit_workspace timeout maps to CommandFailed (never MountUnavailable).

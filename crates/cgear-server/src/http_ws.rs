@@ -255,15 +255,22 @@ impl AppState {
         );
         let terminals = pty_manager.clone();
         let scripts = settlement_scripts.clone();
+        let mounts = pty_manager.clone();
+        orchestrator.set_layerfs_terminal_check(move |path| {
+            mounts.has_running_session_under(std::path::Path::new(path))
+        });
         let previews = preview_browser.clone();
         orchestrator.set_terminal_cleanup(move |owners| {
-            terminals.detach_threads(owners);
+            let closures = terminals.detach_threads(owners);
             previews.schedule_close_threads(owners);
             scripts.wake();
+            closures
         });
         let terminals = pty_manager.clone();
         let scripts = settlement_scripts.clone();
+        let wake = orchestrator.layerfs_sweep_notify();
         orchestrator.set_terminal_settlement(move |owner, command| {
+            let wake = wake.clone();
             let cleanup = terminals.prepare_settlement(owner);
             let scripts = scripts.clone();
             let key = command.to_string();
@@ -272,6 +279,7 @@ impl AppState {
                 if let Err(error) = scripts.ready(&key) {
                     tracing::warn!(%error, "could not release settlement queue");
                 }
+                wake.notify_one();
             });
         });
 

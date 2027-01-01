@@ -17,6 +17,7 @@ import {
   isLayerfsWorkspace,
   layerfsMountErrorBannerMeta,
   resolveForkTurnActionMeta,
+  parseLayerfsIdleUnmountMinutes,
   shortLayerfsCommit,
   SIDE_CHAT_SANDBOX_BADGE_LABEL,
 } from "./layerfsWorkspaceLogic";
@@ -46,6 +47,15 @@ const GIT_WORKTREE_WORKSPACE: WorkspaceBinding = {
 };
 
 describe("layerfsWorkspaceLogic", () => {
+  test("idle unmount accepts zero and whole u32 minutes", () => {
+    expect(parseLayerfsIdleUnmountMinutes("0")).toBe(0);
+    expect(parseLayerfsIdleUnmountMinutes(" 45 ")).toBe(45);
+    expect(parseLayerfsIdleUnmountMinutes("4294967295")).toBe(4294967295);
+    for (const value of ["", "-1", "3.5", "1e3", "4294967296"]) {
+      expect(parseLayerfsIdleUnmountMinutes(value)).toBe(null);
+    }
+  });
+
   test("detects LayerFS workspaces accurately", () => {
     expect(isLayerfsWorkspace(LAYERFS_WORKSPACE)).toBe(true);
     expect(isLayerfsWorkspace(GIT_WORKTREE_WORKSPACE)).toBe(false);

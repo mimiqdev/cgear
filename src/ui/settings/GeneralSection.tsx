@@ -108,6 +108,7 @@ export interface GeneralSectionProps {
   onSaveLayerfsPaths?: (patch: {
     layerfsBin: string | null;
     layerfsRoot: string | null;
+    layerfsIdleUnmountMinutes: number;
   }) => Promise<ServerSettings | null>;
   onToggleAutoTitle: (checked: boolean) => void;
   onToggleKeepAwake: (checked: boolean) => void;

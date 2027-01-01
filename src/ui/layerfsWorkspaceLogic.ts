@@ -416,3 +416,10 @@ export function isLayerfsSideChatSandbox(
   if (parentHandle && parentHandle === childHandle) return false;
   return true;
 }
+
+export function parseLayerfsIdleUnmountMinutes(input: string): number | null {
+  const value = input.trim();
+  if (!/^\d+$/.test(value)) return null;
+  const minutes = Number(value);
+  return minutes <= 0xffff_ffff ? minutes : null;
+}

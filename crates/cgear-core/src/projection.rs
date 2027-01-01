@@ -1266,6 +1266,34 @@ impl ProjectionStore {
         Ok(changed > 0)
     }
 
+    pub fn record_layerfs_unmount(conn: &Connection, handle: &str) -> Result<()> {
+        conn.execute(
+            "INSERT OR REPLACE INTO layerfs_mount_lifecycle(workspace_handle, remounted_at)
+             VALUES (?1, NULL)", [handle],
+        )?;
+        Ok(())
+    }
+
+    /// Remount assigns a new live identity. Refresh every alias of the same mount.
+    pub fn record_layerfs_remount(
+        tx: &Transaction<'_>,
+        old_handle: &str,
+        workspace: &WorkspaceBinding,
+    ) -> Result<()> {
+        let meta = workspace.layerfs.as_ref().context("missing LayerFS metadata")?;
+        tx.execute(
+            "UPDATE threads SET workspace_json = json_set(workspace_json, '$.layerfs', json(?2))
+             WHERE json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?1",
+            params![old_handle, serde_json::to_string(meta)?],
+        )?;
+        tx.execute("DELETE FROM layerfs_mount_lifecycle WHERE workspace_handle = ?1", [old_handle])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO layerfs_mount_lifecycle(workspace_handle, remounted_at)
+             VALUES (?1, ?2)", params![meta.workspace_handle, IsoDateTime::now().as_str()],
+        )?;
+        Ok(())
+    }
+
     /// Derive deterministic LayerFS `--caller` provenance identity for `thread`.
     /// Provenance is strictly for audit/history, never for authorization.
     pub fn layerfs_caller_for_thread(
@@ -1785,7 +1813,7 @@ impl ProjectionStore {
 
     // Git capture can already be marked "captured" while its paired LayerFS
     // commit is still running or waiting for a retry in the notification lane.
-    pub(crate) fn has_pending_layerfs_capture(conn: &Connection, thread: &ThreadId) -> Result<bool> {
+    pub fn has_pending_layerfs_capture(conn: &Connection, thread: &ThreadId) -> Result<bool> {
         Ok(query_row_cached(
             conn,
             "SELECT EXISTS (

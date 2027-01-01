@@ -404,7 +404,7 @@ describe("settingsSaveHelpers", () => {
       registry,
       environmentId: ENV_A,
       getSettingsByEnv: () => settingsByEnv,
-      patch: { layerfsBin: "/opt/layerfs", layerfsRoot: "/data/lfs" },
+      patch: { layerfsBin: "/opt/layerfs", layerfsRoot: "/data/lfs", layerfsIdleUnmountMinutes: 0 },
       onSaved: (saved) => {
         settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
       },
@@ -416,6 +416,7 @@ describe("settingsSaveHelpers", () => {
     expect(savedSecond?.defaultWorkspaceBackend).toBe("layerfs");
     expect(savedSecond?.layerfsBin).toBe("/opt/layerfs");
     expect(savedSecond?.layerfsRoot).toBe("/data/lfs");
+    expect(savedSecond?.layerfsIdleUnmountMinutes).toBe(0);
   });
 
   test("fails closed when target environment settings are not cached instead of using another machine baseline", async () => {

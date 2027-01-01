@@ -21,6 +21,7 @@ use crate::cli::is_iso_expired;
 pub const EXPECTED_TABLES: &[&str] = &[
     "environment_meta",
     "projects",
+    "layerfs_mount_lifecycle",
     "threads",
     "runs",
     "turn_items",

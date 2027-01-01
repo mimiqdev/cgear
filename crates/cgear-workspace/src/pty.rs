@@ -839,6 +839,13 @@ impl PtyManager {
         Ok(())
     }
 
+    /// A terminal can still be using a mount after its thread hands off the workspace.
+    pub fn has_running_session_under(&self, root: &Path) -> bool {
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|s| Path::new(&s.cwd).starts_with(root) && lock_state(&s.state).running)
+    }
+
     /// List sessions belonging to `thread_id`, ordered by creation time.
     pub fn list_sessions(&self, thread_id: &ThreadId) -> Vec<TerminalSessionInfo> {
         let sessions = self
@@ -901,12 +908,11 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn detach_threads(&self, owners: &[ThreadId]) {
-        for session in self.take_sessions(owners) {
-            if Self::begin_close(&session) {
-                tokio::task::spawn_blocking(move || Self::finish_close(&session));
-            }
-        }
+    pub fn detach_threads(&self, owners: &[ThreadId]) -> Vec<tokio::task::JoinHandle<()>> {
+        self.take_sessions(owners).into_iter()
+            .filter(|session| Self::begin_close(session))
+            .map(|session| tokio::task::spawn_blocking(move || Self::finish_close(&session)))
+            .collect()
     }
 
     fn begin_close(session: &PtySession) -> bool {

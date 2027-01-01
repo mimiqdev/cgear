@@ -14,7 +14,7 @@ describe("LayerFS settings and workspace actions UI", () => {
       );
 
       // Restart note and path inputs are visible.
-      expect(app.texts().join(" ")).toContain("Changes to LayerFS binary or root take effect after restarting cgear.");
+      expect(app.texts().join(" ")).toContain("Only path changes require a restart.");
       expect(app.shows("id:settings-layerfs-bin")).toBe(true);
       expect(app.shows("id:settings-layerfs-root")).toBe(true);
 
@@ -97,6 +97,29 @@ describe("LayerFS settings and workspace actions UI", () => {
     }
   });
 
+  test("rejects fractional idle minutes and saves zero for this machine", async () => {
+    const app = await open("./layerfsWorkspace.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 1200,
+    });
+    try {
+      await app.waitFor("id:settings-layerfs-idle-minutes");
+      await app.clear("id:settings-layerfs-idle-minutes");
+      await app.type("id:settings-layerfs-idle-minutes", "1.5");
+      await app.press("id:settings-layerfs-save-paths");
+      expect(app.texts().join(" ")).toContain("Enter a whole number of minutes");
+      expect(app.texts("id:fixture-last-action").join(" ")).toBe("none");
+      await app.clear("id:settings-layerfs-idle-minutes");
+      await app.type("id:settings-layerfs-idle-minutes", "0");
+      await app.press("id:settings-layerfs-save-paths");
+      await app.waitUntil(() => app.texts("id:fixture-last-action").join(" ").endsWith(":0"));
+      expect(app.value("id:settings-layerfs-idle-minutes")).toBe("0");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("restricts LayerFS controls in All Machines scope", async () => {
     const app = await open("./layerfsWorkspace.fixture.tsx", {
       platform: "linux",
@@ -112,6 +135,7 @@ describe("LayerFS settings and workspace actions UI", () => {
       );
       expect(app.shows("id:settings-layerfs-backend-options")).toBe(false);
       expect(app.shows("id:settings-layerfs-paths-row")).toBe(false);
+      expect(app.shows("id:settings-layerfs-idle-minutes")).toBe(false);
       expect(app.shows("id:settings-layerfs-refresh-base-row")).toBe(false);
     } finally {
       app.dispose();
@@ -126,6 +150,7 @@ describe("LayerFS settings and workspace actions UI", () => {
     });
     try {
       await app.waitFor("id:settings-layerfs-save-paths");
+      expect(app.value("id:settings-layerfs-idle-minutes")).toBe("45");
       await app.press("id:fixture-defer-save");
       await app.press("id:settings-layerfs-save-paths");
       await app.waitUntil(() =>
@@ -138,6 +163,7 @@ describe("LayerFS settings and workspace actions UI", () => {
         app.texts("id:fixture-last-action").join(" ").includes("switched:env-b"),
       );
       expect(app.value("id:settings-layerfs-bin")).toBe("/opt/env-b/layerfs");
+      expect(app.value("id:settings-layerfs-idle-minutes")).toBe("0");
 
       // Now complete env A's stale save — must not overwrite env B's drafts or show success banner.
       await app.press("id:fixture-resolve-stale-save");
@@ -146,8 +172,9 @@ describe("LayerFS settings and workspace actions UI", () => {
       );
       await app.wait(30);
       expect(app.value("id:settings-layerfs-bin")).toBe("/opt/env-b/layerfs");
+      expect(app.value("id:settings-layerfs-idle-minutes")).toBe("0");
       expect(app.texts("id:settings-layerfs-paths-row").join(" ")).not.toContain(
-        "Saved LayerFS paths",
+        "Saved LayerFS settings",
       );
     } finally {
       app.dispose();

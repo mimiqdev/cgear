@@ -14,6 +14,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   automaticGitFetchInterval: 30_000,
   layerfsBin: null,
   layerfsRoot: null,
+  layerfsIdleUnmountMinutes: 45,
   customInstructions: null,
   autoCompactThresholdTokens: null,
   autoCompactIdleMinutes: null,

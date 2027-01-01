@@ -3058,6 +3058,7 @@ export interface ServerSettings {
   providers?: Record<string, ProviderSettingsEntry>;
   layerfsBin?: string | null;
   layerfsRoot?: string | null;
+  layerfsIdleUnmountMinutes?: number | null;
   customInstructions: string | null;
   autoCompactThresholdTokens?: number | null;
   autoCompactIdleMinutes?: number | null;
