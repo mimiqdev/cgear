@@ -48,7 +48,7 @@ impl Orchestrator {
         input: Transcript,
         ceiling: RuntimeMode,
     ) -> Result<(bool, Option<RunId>)> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let mut result = (false, None);
         self.sink.write_internal_with(|tx| {
             let parent = ProjectionStore::get_thread_shell(tx, caller)?.context("caller not found")?;
@@ -177,7 +177,7 @@ impl Orchestrator {
         thread_id: ThreadId,
         input: ExternalSessionImport,
     ) -> Result<ExternalSessionImportOutcome> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let mut outcome = ExternalSessionImportOutcome::Skipped {
             reason: "already_imported".to_owned(),
         };

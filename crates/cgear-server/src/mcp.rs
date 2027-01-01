@@ -5564,22 +5564,20 @@ pub(crate) fn sync_remote_attention_to_local(
         synced
     };
 
-    let shell_attention = {
+    {
         let Ok(db) = orchestrator.db().lock() else {
             return;
         };
-        let conn = db.connection();
-        let _ = PeerStore::update_remote_delegation_attention(conn, task_id, &remote_attention);
-        let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
-        let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
-        (seq, items)
-    };
-    orchestrator
-        .hub()
-        .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
-            seq: shell_attention.0,
-            items: shell_attention.1,
-        });
+        if let Err(error) = PeerStore::update_remote_delegation_attention(
+            db.connection(), task_id, &remote_attention,
+        ) {
+            tracing::warn!(%task_id, %error, "failed to store remote delegation attention");
+            return;
+        }
+    }
+    // Peer updates share the local event cursor, so serialize the read and broadcast
+    // with local refreshes after releasing the writer.
+    orchestrator.publish_attention_snapshot();
 }
 
 fn remote_delegation_json(record: &RemoteDelegationRecord) -> Value {

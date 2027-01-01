@@ -921,6 +921,13 @@ async fn streaming_closes_on_tool_request_and_kind_boundaries() {
         CommandReceiptStatus::Accepted
     );
 
+    // A second projection of a newly inserted item would write identical JSON.
+    orch.db().lock().unwrap().connection().execute_batch(
+        "CREATE TEMP TRIGGER prevent_repeated_projection BEFORE UPDATE ON turn_items
+         WHEN OLD.payload_json = NEW.payload_json
+         BEGIN SELECT RAISE(ABORT, 'item projected twice'); END;"
+    ).unwrap();
+
     let r1 = TurnItemId::generate();
     let t1 = TurnItemId::generate();
     let tool_id = TurnItemId::generate();
@@ -1048,6 +1055,16 @@ async fn streaming_closes_on_tool_request_and_kind_boundaries() {
     .unwrap();
 
     let final_detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(final_detail.thread.item_count as usize, final_detail.items.len());
+    orch.with_read_connection(|conn| {
+        let mut rows = conn.prepare("SELECT payload_json FROM events WHERE event_type = 'turnItemUpserted'")?;
+        for row in rows.query_map([], |r| r.get::<_, String>(0))? {
+            let raw = row?;
+            let event: cgear_contracts::OrchestrationEvent = serde_json::from_str(&raw)?;
+            assert_eq!(raw, serde_json::to_string(&event)?);
+        }
+        Ok(())
+    }).unwrap();
     assert!(final_detail.items.iter().any(|item| matches!(
         item,
         TurnItem::AssistantMessage { id, text, streaming: false, .. }
@@ -1378,4 +1395,444 @@ async fn thread_user_input_dismiss_cancels_question_and_rejects_approval_or_reso
         assert_eq!(req.status, RequestStatus::Cancelled);
         assert!(req.resolved_at.is_some());
     }
+}
+
+#[tokio::test]
+async fn tool_output_is_coalesced_and_completion_preserves_the_last_snapshot() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
+    let run_id = RunId::generate();
+    send_message(&orch, &thread_id, run_id.clone(), "tools", false).await;
+    let item_id = TurnItemId::generate();
+    let start = ProviderEvent::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        native_item_id: None,
+        tool_name: "read".into(),
+        input: serde_json::json!({"path": "README.md"}),
+        started_at: IsoDateTime::now(),
+    };
+    orch.ingest_provider_event(start.clone()).await.unwrap();
+    orch.ingest_provider_event(start).await.unwrap();
+    assert_eq!(
+        orch.get_thread_shell(&thread_id)
+            .unwrap()
+            .unwrap()
+            .item_count,
+        2
+    );
+    let update = |output: Option<&str>| ProviderEvent::ToolCallUpdated {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        output: output.map(serde_json::Value::from),
+        status: ToolCallStatus::InProgress,
+        updated_at: IsoDateTime::now(),
+    };
+    let read = || orch.get_turn_item(&thread_id, &item_id).unwrap().unwrap();
+    let output_is = |expected: &str| {
+        matches!(read(), TurnItem::ToolCall {
+        output: Some(ref output), .. } if output == expected)
+    };
+    let seq = || {
+        orch.with_read_connection(ProjectionStore::latest_seq)
+            .unwrap()
+    };
+    let before = seq();
+    orch.ingest_provider_event(update(Some("a"))).await.unwrap();
+    assert!(output_is("a"));
+    orch.ingest_provider_event(update(Some("ab")))
+        .await
+        .unwrap();
+    orch.ingest_provider_event(update(Some("abc")))
+        .await
+        .unwrap();
+    assert_eq!(seq(), before + 1);
+    wait_until(Duration::from_secs(2), || output_is("abc")).await;
+
+    orch.ingest_provider_event(update(Some("abcd")))
+        .await
+        .unwrap();
+    orch.ingest_provider_event(update(None)).await.unwrap();
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        output: None,
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let end = seq();
+    assert!(output_is("abcd"));
+    assert!(matches!(
+        read(),
+        TurnItem::ToolCall {
+            status: ToolCallStatus::Completed,
+            exit_code: Some(0),
+            ..
+        }
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(seq(), end, "the timer must not resurrect a completed call");
+    let replay = orch
+        .with_read_connection(|conn| {
+            ProjectionStore::read_events_range(conn, before, end, Some(&thread_id))
+        })
+        .unwrap();
+    let items: Vec<_> = replay
+        .into_iter()
+        .filter_map(|e| match e.event {
+            cgear_contracts::OrchestrationEvent::TurnItemUpserted { item } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items.last(), Some(&read()));
+}
+
+#[tokio::test]
+async fn effect_lane_wakes_for_an_earlier_enqueue_and_returns_to_its_deadline() {
+    use cgear_core::{InternalWrite, PendingEffect};
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread = create_thread(&orch, &project, "mock", "Outbox").await;
+    let enqueue = |delay_ms| {
+        let at = chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms);
+        let effect = PendingEffect::with_available_at(
+            thread.clone(),
+            OutboxEffect::CloseSession {
+                thread_id: thread.clone(),
+                session_id: SessionId::generate(),
+            },
+            IsoDateTime::new(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+        let id = effect.effect_id.clone();
+        orch.event_sink()
+            .write_internal_with(|_| {
+                Ok(InternalWrite {
+                    effects: vec![effect],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        id
+    };
+    let status = |id: &str| {
+        orch.with_read_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM effect_outbox WHERE effect_id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let later = enqueue(400);
+    let worker = EffectWorker::start(orch.clone(), ProviderRegistry::new());
+    tokio::task::yield_now().await;
+    let immediate = enqueue(0);
+    wait_until(Duration::from_secs(2), || status(&immediate) == "succeeded").await;
+    assert_eq!(status(&later), "pending");
+    wait_until(Duration::from_secs(2), || status(&later) == "succeeded").await;
+    tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn usage_window_keeps_utc_boundaries_fallbacks_and_unbounded_unknowns() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread = create_thread(&orch, &project, "mock", "Usage").await;
+    let today = chrono::Utc::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let tomorrow = today.succ_opt().unwrap();
+    let db = orch.db().lock().unwrap();
+    let conn = db.connection();
+    for (i, (requested, started, completed)) in [
+        (
+            format!("{yesterday}T23:30:00-02:00"),
+            String::new(),
+            String::new(),
+        ),
+        (
+            "2000-01-01".into(),
+            format!("{today} 23:59:59.999999"),
+            String::new(),
+        ),
+        (
+            "2000-01-01".into(),
+            "2000-01-02".into(),
+            format!("{tomorrow}T01:00:00+08:00"),
+        ),
+        (
+            today.to_string(),
+            String::new(),
+            format!("{today}T01:00:00+08:00"),
+        ),
+        ("2000-01-01".into(), String::new(), String::new()),
+        ("invalid".into(), String::new(), String::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO runs(id,thread_id,ordinal,status,provider_instance_id,model_selection_json,
+                runtime_mode,interaction_mode,created_by,creation_source,requested_at,started_at,completed_at,usage_json)
+             VALUES (?1,?2,?3,'completed','mock','{}','auto','default','user','client',?4,?5,?6,'{\"totalTokens\":10}')",
+            rusqlite::params![format!("run-{i}"),thread.as_str(),i,requested,started,completed]
+        ).unwrap();
+    }
+    let bounded = ProjectionStore::query_usage_summary(
+        conn,
+        Some(1),
+        Some(&project),
+        Some(&ProviderInstanceId::new("mock")),
+    )
+    .unwrap();
+    assert_eq!(bounded.totals.total_tokens, 30);
+    assert_eq!(bounded.daily[0].date, today.to_string());
+    let all = ProjectionStore::query_usage_summary(conn, None, None, None).unwrap();
+    assert_eq!(all.totals.total_tokens, 60);
+    assert!(all.daily.iter().any(|day| day.date == "unknown"));
+}
+
+async fn run_with_buffered_tool_output() -> (Orchestrator, ThreadId, RunId, TurnItemId) {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project, "mock", "Incomplete tool").await;
+    let run_id = RunId::generate();
+    send_message(&orch, &thread_id, run_id.clone(), "run", false).await;
+    let item_id = TurnItemId::generate();
+    for value in ["first", "last"] {
+        orch.ingest_provider_event(ProviderEvent::ToolCallUpdated {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            item_id: item_id.clone(),
+            output: Some(value.into()),
+            status: ToolCallStatus::InProgress,
+            updated_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    }
+    (orch, thread_id, run_id, item_id)
+}
+
+#[tokio::test]
+async fn secret_start_survives_a_failed_tool_flush_and_redacts_inline_completion() {
+    let (orch, thread_id, run_id, _) = run_with_buffered_tool_output().await;
+    let item_id = TurnItemId::generate();
+    let sql = |query| {
+        orch.db()
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch(query)
+            .unwrap()
+    };
+    sql(
+        "CREATE TEMP TRIGGER fail_flush BEFORE UPDATE ON turn_items BEGIN
+             SELECT RAISE(ABORT, 'preceding tool write failed');
+         END;",
+    );
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        native_item_id: None,
+        tool_name: "request_secret".into(),
+        input: serde_json::json!({"label": "Token"}),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    sql("DROP TRIGGER fail_flush");
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: Some(serde_json::json!({"delivery": "inline", "value": "test-inline-value"})),
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        orch.get_turn_item(&thread_id, &item_id).unwrap(),
+        Some(TurnItem::ToolCall {
+            tool_name, status: ToolCallStatus::Completed, output: Some(output), ..
+        }) if tool_name == "request_secret" && output["value"] == "[REDACTED]"
+    ));
+    let leaked: bool = orch.db().lock().unwrap().connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE instr(payload_json, 'test-inline-value') > 0)",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(!leaked);
+}
+
+#[tokio::test]
+async fn settlement_flushes_tool_output_even_without_start_or_completion() {
+    let (orch, thread_id, run_id, _) = run_with_buffered_tool_output().await;
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id,
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.thread.item_count as usize, detail.items.len());
+    assert!(matches!(
+        detail.items.last(),
+        Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
+    ));
+}
+
+#[tokio::test]
+async fn settlement_survives_partial_tool_flush_failure_and_retries_only_uncommitted_updates() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
+    let run_id = RunId::generate();
+    send_message(&orch, &thread_id, run_id.clone(), "run", false).await;
+    let items = [TurnItemId::generate(), TurnItemId::generate(), TurnItemId::generate()];
+    for item in &items {
+        for value in ["first", "last"] {
+            orch.ingest_provider_event(ProviderEvent::ToolCallUpdated {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                item_id: item.clone(),
+                output: Some(value.into()),
+                status: ToolCallStatus::InProgress,
+                updated_at: IsoDateTime::now(),
+            })
+            .await
+            .unwrap();
+        }
+    }
+    // Fail the second write regardless of map order. The primary key also catches
+    // a retry of the first, already committed update.
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TABLE flushed(id TEXT PRIMARY KEY);
+         CREATE TEMP TRIGGER record_flush AFTER UPDATE ON turn_items BEGIN
+             INSERT INTO flushed VALUES (NEW.id);
+         END;
+         CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON turn_items
+         WHEN (SELECT COUNT(*) FROM flushed) = 1 BEGIN
+             SELECT RAISE(ABORT, 'second tool write failed');
+         END;");
+    let settle = ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id,
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    };
+    orch.ingest_provider_event(settle).await.unwrap();
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs[0].status, RunStatus::Completed);
+    assert!(detail.thread.active_run_id.is_none());
+
+    let flushed_count = || {
+        items.iter()
+            .filter(|item| {
+                matches!(
+                    orch.get_turn_item(&thread_id, item).unwrap(),
+                    Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
+                )
+            })
+            .count()
+    };
+    assert_eq!(flushed_count(), 1);
+    sql("DROP TRIGGER fail_second");
+    // The pending timers retry the remaining writes without replaying settlement.
+    wait_until(Duration::from_secs(2), || flushed_count() == items.len()).await;
+}
+
+#[tokio::test]
+async fn completion_without_output_keeps_the_snapshot_after_a_failed_tool_timer() {
+    let (orch, thread_id, run_id, item_id) = run_with_buffered_tool_output().await;
+
+    // SQLite counts the trigger's insert in total_changes even after rollback.
+    // Wait for the timer to actually attempt the write before completing the call.
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TABLE attempts(id TEXT);
+         CREATE TEMP TRIGGER fail_timer BEFORE UPDATE ON turn_items BEGIN
+             INSERT INTO attempts VALUES (NEW.id);
+             SELECT RAISE(ABORT, 'timer write failed');
+         END;");
+    let changes = || orch.db().lock().unwrap().connection().total_changes();
+    // Observe both the original attempt and an automatic retry.
+    for _ in 0..2 {
+        let before = changes();
+        wait_until(Duration::from_secs(2), || changes() > before).await;
+    }
+    sql("DROP TRIGGER fail_timer");
+
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: None,
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        orch.get_turn_item(&thread_id, &item_id).unwrap(),
+        Some(TurnItem::ToolCall {
+            status: ToolCallStatus::Completed, output: Some(v), ..
+        }) if v == "last"
+    ));
+}
+
+#[tokio::test]
+async fn failed_tool_completion_retries_with_the_buffered_output() {
+    let (orch, thread_id, run_id, item_id) = run_with_buffered_tool_output().await;
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TRIGGER fail_completion BEFORE UPDATE ON turn_items BEGIN
+             SELECT RAISE(ABORT, 'completion write failed');
+         END;");
+    let err = orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: None,
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("completion write failed"));
+    sql("DROP TRIGGER fail_completion");
+
+    // No second provider event: the window retries the merged completion itself.
+    wait_until(Duration::from_secs(2), || {
+        matches!(
+            orch.get_turn_item(&thread_id, &item_id).unwrap(),
+            Some(TurnItem::ToolCall {
+                status: ToolCallStatus::Completed,
+                output: Some(v),
+                exit_code: Some(0),
+                completed_at: Some(_),
+                ..
+            }) if v == "last"
+        )
+    })
+    .await;
 }

@@ -1145,3 +1145,81 @@ async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_qu
         "TopicUpdate unpause must promote already-queued wake run when Lead is idle"
     );
 }
+
+#[tokio::test]
+async fn attention_tracks_visibility_and_pending_titles_without_duplicate_frames() {
+    use cgear_contracts::{AggregateKind, OrchestrationEvent};
+    use cgear_core::{InternalWrite, PendingEvent};
+    let (orch, _dir) = new_orchestrator();
+    let (_, id, _) = create_topic(&orch, "attention", "lead", "scratch", vec![], 15).await;
+    let run_id = start_human_lead_run(&orch, &id, "start").await;
+    let mut rx = orch.hub().subscribe_shell_raw();
+    let mut frames = || {
+        let mut frames = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ShellStreamMessage::AttentionUpdated { seq, items } = msg.as_ref() {
+                frames.push((*seq, items.clone()));
+            }
+        }
+        frames
+    };
+    orch.dispatch(OrchestrationCommand::ThreadVisit {
+        thread_id: id.clone(),
+        command_id: CommandId::generate(),
+    })
+    .await
+    .unwrap();
+    assert!(frames().is_empty());
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: id.clone(),
+        run_id,
+        request_id: RequestId::generate(),
+        native_request_id: None,
+        kind: RuntimeRequestKind::Command,
+        prompt: Some("run?".into()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: vec![],
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let first = orch.get_shell_snapshot().unwrap();
+    assert_eq!(frames(), vec![(first.seq, first.pending_attention)]);
+    orch.publish_attention_snapshot();
+    assert!(frames().is_empty());
+    for (archived, title, expected) in [(false, "new", 1), (true, "new", 0), (false, "new", 1)] {
+        let mut thread = orch.get_thread_shell(&id).unwrap().unwrap();
+        thread.archived_at = archived.then(IsoDateTime::now);
+        thread.title = title.into();
+        orch.event_sink()
+            .write_internal_with(|_| {
+                Ok(InternalWrite {
+                    events: vec![PendingEvent {
+                        stream_id: id.to_string(),
+                        aggregate_kind: AggregateKind::Thread,
+                        event: OrchestrationEvent::ThreadUpdated { thread },
+                    }],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let snap = orch.get_shell_snapshot().unwrap();
+        assert_eq!(snap.pending_attention.len(), expected);
+        assert_eq!(frames(), vec![(snap.seq, snap.pending_attention)]);
+    }
+    // File-backed refresh must work while a different writer owns the mutex.
+    let writer = orch.db().lock().unwrap();
+    let other = orch.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        other.publish_attention_snapshot();
+        done.send(()).unwrap();
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+    drop(writer);
+    reader.join().unwrap();
+    result.expect("refresh should use the WAL read pool");
+    assert!(frames().is_empty());
+}
