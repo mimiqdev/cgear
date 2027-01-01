@@ -116,6 +116,8 @@ if os.path.exists(mode_file):
     mode = open(mode_file).read().strip()
 state_dir = {state_dir:?}
 ws_file = os.path.join(state_dir, "workspaces.json")
+with open(os.path.join(state_dir, "calls"), "a") as log:
+    print(" ".join(args), file=log)
 if mode == "capacity" and args[:2] in (["workspace", "mount"], ["project", "get"]):
     print(json.dumps({{"error": "Capacity", "message": "store quota exceeded", "fix": "free disk space"}}))
     sys.exit(125)
@@ -131,8 +133,14 @@ elif args[:2] == ["project", "get"]:
     sys.exit(125)
 elif args[:2] == ["project", "init"]:
     print(json.dumps({{"commit": "lfs-base-commit-1", "outcome": "created"}}))
+elif args[:2] == ["workspace", "status"] and mode == "settlement" and os.path.exists(ws_file):
+    print(json.dumps({{"state": "ready"}}))
 elif args[:2] == ["workspace", "status"]:
     print(json.dumps({{"state": "idle", "reason": "daemon exited"}}))
+elif args[:2] == ["workspace", "commit"]:
+    print(json.dumps({{"commit": "saved"}}))
+elif args[:2] == ["branch", "remove"]:
+    print(json.dumps({{"ok": True}}))
 elif args[:2] == ["workspace", "unmount"]:
     print(json.dumps({{"ok": True, "outcome": "unmounted"}}))
 elif args[:2] == ["workspace", "mount"]:
@@ -185,6 +193,234 @@ fn model_selection() -> ModelSelection {
         model: "test".to_owned(),
         options: Vec::new(),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_unmounted_layerfs_runs_settlement_script_then_releases_mount() {
+    use cgear_server::workspace_api::sweep_layerfs_workspaces;
+    use std::{fs, time::Duration};
+
+    let temp = TempDir::new("cgear-lfs-settle");
+    let mode = temp.path().join("mode");
+    fs::write(&mode, "settlement").unwrap();
+    let binary = write_fake_layerfs(temp.path(), temp.path(), &mode);
+    let db = Database::open(temp.path().join("cgear.db")).unwrap();
+    let mut settings = SettingsStore::get_server_settings(db.connection()).unwrap();
+    settings.layerfs_bin = Some(binary.to_string_lossy().into_owned());
+    SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    let orch = Orchestrator::new(db, Default::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = AppState::new_with_worktrees_root(
+        orch.clone(), ProviderRegistry::new(), listener.local_addr().unwrap(), temp.path().join("worktrees"),
+    );
+    let project = ProjectId::generate();
+    let tid = ThreadId::generate();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(), project_id: project.clone(), title: "Settlement".into(),
+        workspace_root: repo.to_string_lossy().into_owned(), default_model_selection: Some(model_selection()),
+    }).await.unwrap();
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(), thread_id: tid.clone(), project_id: Some(project.clone()),
+        title: "Worker".into(), model_selection: model_selection(), runtime_mode: RuntimeMode::ApprovalRequired,
+        interaction_mode: InteractionMode::Default, created_by: Actor::User, creation_source: CreationSource::Client,
+        initial_text: None, worktree_base_ref: None, worktree_branch: None, worktree_pull_request: None,
+        worktree_repositories: vec![], workspace_mode: None, workspace_backend: None, link_origin: None, output_schema: None,
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    let root = temp.path().join("layerfs-mounts").join(tid.as_str());
+    fs::create_dir_all(&root).unwrap();
+    let binding = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree, backend: WorkspaceBackendKind::Layerfs,
+        root_path: root.to_string_lossy().into_owned(), branch: None, base_commit: None, repositories: vec![],
+        layerfs: Some(LayerfsBindingMeta {
+            store: "cgear".into(), store_kind: None,
+            project: format!("cgear/{}", cgear_workspace::derive_project_slug(&repo.canonicalize().unwrap())),
+            branch: "worker".into(), parent_branch: Some("main".into()),
+            workspace_handle: "host:worker".into(), workspace_id: Some("previous-id".into()),
+            caller: None, base_layerfs_commit: None, last_commit_id: None,
+        }),
+    };
+    {
+        let db = orch.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        ProjectionStore::update_thread_workspace(&tx, &tid, &binding).unwrap();
+        tx.execute("UPDATE threads SET last_activity_at = '2020-01-01T00:00:00.000Z' WHERE id=?1", [tid.as_str()]).unwrap();
+        let script = r#"echo "$PWD" >> "$T3CODE_PROJECT_ROOT/started"
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                test -f "$T3CODE_PROJECT_ROOT/release" && exit 0
+                sleep 1
+            done
+            exit 1"#;
+        SettingsStore::save_project_scripts(&tx, &project, serde_json::from_value(json!({
+            "expectedRevision": "", "scripts": [{
+                "id": "settings:cleanup", "name": "Cleanup", "source": "settings",
+                "runOnSettle": true, "command": script
+            }]
+        })).unwrap()).unwrap().unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 1);
+    assert!(!root.exists());
+    // Settlement must reclaim the mount even when timer expiry is disabled.
+    settings.layerfs_idle_unmount_minutes = Some(0);
+    SettingsStore::save_server_settings(orch.db().lock().unwrap().connection(), &settings).unwrap();
+    let server = tokio::spawn(start_server(listener, state.clone()));
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadSettle {
+        thread_id: tid.clone(), command_id: CommandId::generate(),
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !repo.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the settlement script should start on the remounted branch");
+    assert_eq!(fs::read_to_string(repo.join("started")).unwrap().trim(), root.to_string_lossy());
+    assert!(state.pty_manager.list_sessions(&tid).iter().any(|s| s.running));
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 0);
+    assert!(root.is_dir());
+    fs::write(repo.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while root.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("script exit should wake the sweeper");
+    let calls = fs::read_to_string(temp.path().join("calls")).unwrap();
+    assert_eq!(calls.matches("workspace mount ").count(), 1, "{calls}");
+    assert_eq!(calls.matches("workspace unmount host:worker ").count(), 2, "{calls}");
+    assert!(!calls.contains("branch remove"));
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_lifecycle_reclaims_only_idle_owned_mounts_and_reaps_on_delete() {
+    use cgear_server::workspace_api::sweep_layerfs_workspaces;
+    use cgear_contracts::TerminalCreateRequest;
+
+    let temp = TempDir::new("cgear-lfs-lifecycle");
+    let binary = write_fake_layerfs(temp.path(), temp.path(), &temp.path().join("mode"));
+    let db = Database::open(temp.path().join("cgear.db")).unwrap();
+    let mut settings = SettingsStore::get_server_settings(db.connection()).unwrap();
+    settings.layerfs_bin = Some(binary.to_string_lossy().into_owned());
+    settings.layerfs_idle_unmount_minutes = Some(0);
+    SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    let orch = Orchestrator::new(db, Default::default());
+    let state = AppState::new_with_worktrees_root(
+        orch.clone(), ProviderRegistry::new(), "127.0.0.1:0".parse().unwrap(), temp.path().join("worktrees"),
+    );
+    let project = ProjectId::generate();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(), project_id: project.clone(), title: "Lifecycle".into(),
+        workspace_root: temp.path().to_string_lossy().into_owned(),
+        default_model_selection: Some(model_selection()),
+    }).await.unwrap();
+    let mount = |id: &str| temp.path().join("layerfs-mounts").join(id);
+    for id in ["recent", "expired", "settled", "archived", "running", "terminal", "pending", "shared", "alias", "handoff"] {
+        let tid = ThreadId::new(id);
+        let receipt = orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(), thread_id: tid.clone(), project_id: Some(project.clone()),
+            title: id.into(), model_selection: model_selection(), runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default, created_by: Actor::User, creation_source: CreationSource::Client,
+            initial_text: None, worktree_base_ref: None, worktree_branch: None, worktree_pull_request: None,
+            worktree_repositories: vec![], workspace_mode: None, workspace_backend: None, link_origin: None, output_schema: None,
+        }).await.unwrap();
+        assert_eq!(receipt.error, None);
+        let owner = match id {
+            "alias" => "shared",
+            "handoff" => "other-owner",
+            _ => id,
+        };
+        let ws = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree, backend: WorkspaceBackendKind::Layerfs,
+            root_path: mount(owner).to_string_lossy().into_owned(),
+            branch: None, base_commit: None, repositories: vec![],
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".into(), store_kind: None, project: "cgear/project".into(),
+                branch: format!("branch-{owner}"), parent_branch: Some("main".into()),
+                workspace_handle: format!("host:{owner}"), workspace_id: None, caller: None,
+                base_layerfs_commit: Some("base".into()), last_commit_id: None,
+            }),
+        };
+        ProjectionStore::update_thread_workspace(orch.db().lock().unwrap().connection(), &tid, &ws).unwrap();
+    }
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection().execute_batch(
+            "UPDATE threads SET last_activity_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-46 minutes') WHERE id = 'expired';
+             UPDATE threads SET relationship_to_parent = 'subagent';
+             INSERT INTO thread_settlements(thread_id, settled_override, settled_at)
+               SELECT id, 'settled', datetime('now') FROM threads WHERE id IN ('settled','running','pending','terminal','shared','handoff');
+             UPDATE threads SET status = 'running', active_run_id = 'run-1' WHERE id IN ('running','alias');
+             INSERT INTO effect_outbox(effect_id, command_id, thread_id, lane, effect_type, payload_json,
+               status, available_at, created_at, updated_at)
+               VALUES ('capture','cmd','pending','notification','captureCheckpoint','{}','pending','now','now','now');"
+        ).unwrap();
+    }
+    std::fs::create_dir_all(mount("terminal")).unwrap();
+    state.pty_manager.create_session(&ThreadId::new("terminal"), mount("terminal"), TerminalCreateRequest {
+        cols: 80, rows: 24, shell: Some("/bin/sh".into()), stop_on_settle: None,
+    }).unwrap();
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadArchive {
+        thread_id: ThreadId::new("archived"), command_id: CommandId::generate(),
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 2);
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 0);
+    settings.layerfs_idle_unmount_minutes = Some(45);
+    SettingsStore::save_server_settings(orch.db().lock().unwrap().connection(), &settings).unwrap();
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 1);
+    let calls = || std::fs::read_to_string(temp.path().join("calls")).unwrap();
+    let log = calls();
+    assert!(!log.contains("branch remove") && !log.contains("--discard") && !log.contains("--force"));
+    for id in ["settled", "archived", "expired"] {
+        assert!(log.contains(&format!("workspace unmount host:{id} --caller ")), "{log}");
+        let workspace = orch.get_thread_shell(&ThreadId::new(id)).unwrap().unwrap().workspace.unwrap();
+        let meta = workspace.layerfs.unwrap();
+        assert_eq!(meta.branch, format!("branch-{id}"));
+        assert_eq!(meta.last_commit_id.as_deref(), Some("saved"));
+    }
+    assert_eq!(log.matches("workspace unmount").count(), 3, "{log}");
+    state.pty_manager.drain_thread(&ThreadId::new("terminal")).unwrap();
+    orch.db().lock().unwrap().connection().execute("DELETE FROM effect_outbox WHERE effect_id='capture'", []).unwrap();
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 2);
+    for id in ["handoff", "archived"] {
+        let receipt = orch.dispatch(OrchestrationCommand::ThreadDelete {
+            thread_id: ThreadId::new(id), command_id: CommandId::generate(), only_if_unused: false,
+        }).await.unwrap();
+        assert_eq!(receipt.error, None);
+    }
+    let log = calls();
+    assert_eq!(log.matches("branch remove").count(), 1, "{log}");
+    assert!(log.contains("branch remove cgear/project branch-archived"));
+    assert!(!log.contains("other-owner"));
+
+    // Exercise the background wake and HTTP remount, without waiting for a timer tick.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(start_server(listener, state.clone()));
+    let token = exchange_token(addr, &orch, default_scopes(), None).await;
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadSettle {
+        thread_id: ThreadId::new("recent"), command_id: CommandId::generate(),
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !orch.db().lock().unwrap().connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM layerfs_mount_lifecycle WHERE workspace_handle='host:recent' AND remounted_at IS NULL)",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let (status, response) = http_request(
+        addr, "POST", "/api/threads/recent/workspace/remount", Some(&token), None,
+    ).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["workspace"]["layerfs"]["workspaceId"], "ws-remounted-id");
+    assert_eq!(sweep_layerfs_workspaces(&state).await.unwrap(), 0);
+    server.abort();
 }
 
 #[cfg(unix)]
@@ -2365,6 +2601,13 @@ async fn real_layerfs_same_thread_rollback() {
         eprintln!("Restored tracked README.md and ignored node_modules/dep on {} at {:?}", after.branch, after.last_commit_id);
         before = after;
     }
+    // A historical fork reads the preserved branch even after settlement released the mount.
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadSettle {
+        command_id: CommandId::generate(), thread_id: tid.clone(),
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    assert_eq!(cgear_server::workspace_api::sweep_layerfs_workspaces(&state).await.unwrap(), 1);
+    assert!(!root.join("README.md").exists());
     let child = ThreadId::generate();
     let receipt = orch.dispatch(OrchestrationCommand::ThreadFork {
         command_id: CommandId::generate(), source_thread_id: tid, new_thread_id: child.clone(),

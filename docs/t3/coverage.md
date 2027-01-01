@@ -29,7 +29,7 @@ Live tracker of current NSH framework limitations (`DELAY`) and open product gap
 ## Current Known Gaps & Roadmap
 
 - **Unified `SecretProvider` layer**: Pluggable secret backends covering OS native keyring (A19), 1Password, and Bitwarden.
-- **LayerFS multi-host storage (`StoreKind::Postgres`) & 3-tier lifecycle (`#480`)**: Extend LayerFS beyond single-host SQLite (`Hot` / `Warm` / `Cold` mount governance).
+- **LayerFS multi-host storage** would extend single-host SQLite with shared PostgreSQL stores (`StoreKind::Postgres`).
 - **Orchestrator v2 Phase B (`#482`)**: Candidate Groups / Arena with configurable `promotionPolicy: "manual" | "lead"` gated on `orchestratorMode === "v2"`.
 - **Native Desktop `libghostty` terminal**: Unlocks A29, A72, and A74 natively on desktop builds.
 - **Mobile client parity**: Dedicated mobile approval, notification, and offline recovery workflows.

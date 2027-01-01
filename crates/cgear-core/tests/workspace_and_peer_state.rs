@@ -3020,6 +3020,18 @@ impl WorkspaceBackend for RecordingChildForkBackend {
         })
     }
 
+    async fn remount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let mut ws = binding.clone();
+        let meta = ws.layerfs.as_mut().unwrap();
+        meta.workspace_id = Some("new-live-id".into());
+        meta.caller = Some(caller.to_owned());
+        Ok(ws)
+    }
+
     async fn restore_workspace_snapshot(
         &self,
         binding: &WorkspaceBinding,
@@ -3658,6 +3670,79 @@ async fn wait_for_layerfs_capture(orch: &Orchestrator, thread: &ThreadId, run: &
 }
 
 #[tokio::test]
+async fn follow_up_remounts_preserved_branch_and_refreshes_shared_binding() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider.clone()), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let first = RunId::generate();
+    orch.dispatch(edit_file(thread.clone(), first.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &first).await;
+
+    let side = ThreadId::generate();
+    let fork = orch.dispatch(OrchestrationCommand::ThreadFork {
+        command_id: CommandId::generate(), source_thread_id: thread.clone(),
+        new_thread_id: side.clone(), up_to_run_id: None, title: None,
+        workspace_mode: None, workspace_backend: None, side_chat: true,
+    }).await.unwrap();
+    assert_eq!(fork.error, None);
+    let before = orch.get_thread_shell(&thread).unwrap().unwrap().workspace.unwrap();
+    let meta = before.layerfs.unwrap();
+    ProjectionStore::record_layerfs_unmount(
+        orch.db().lock().unwrap().connection(), &meta.workspace_handle,
+    ).unwrap();
+    let follow_up = RunId::generate();
+    orch.dispatch(edit_file(thread.clone(), follow_up.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &follow_up).await;
+    for id in [&thread, &side] {
+        let ws = orch.get_thread_shell(id).unwrap().unwrap().workspace.unwrap();
+        let refreshed = ws.layerfs.unwrap();
+        assert_eq!(refreshed.workspace_id.as_deref(), Some("new-live-id"));
+        assert_eq!(refreshed.branch, meta.branch);
+    }
+    assert_eq!(provider.state.lock().unwrap().started_cwds.len(), 2);
+    assert!(backend.removed_handles.lock().unwrap().is_empty());
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_reaps_only_the_owners_external_cargo_caches() {
+    use sha2::{Digest, Sha256};
+
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    let thread = create_layerfs_thread(&orch).await;
+    let mut ws = orch.get_thread_shell(&thread).unwrap().unwrap().workspace.unwrap();
+    let base = std::env::temp_dir().join(format!("cgear-reap-{}", uuid::Uuid::new_v4()));
+    ws.root_path = base.join(thread.as_str()).to_string_lossy().into_owned();
+    ProjectionStore::update_thread_workspace(orch.db().lock().unwrap().connection(), &thread, &ws).unwrap();
+    let key = hex::encode(&Sha256::digest(&ws.root_path)[..16]);
+    let full = base.join(".cargo-targets").join(&key);
+    let sandboxed = std::env::temp_dir().join(format!("cgear-cargo-{key}"));
+    let sibling = base.join(".cargo-targets/another-mount");
+    for path in [&full, &sandboxed, &sibling] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("artifact"), "build").unwrap();
+    }
+    assert!(!orch.reap_owned_layerfs_workspace(&thread, &ws).await.unwrap());
+    assert!(full.exists() && sandboxed.exists());
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadDelete {
+        command_id: CommandId::generate(), thread_id: thread, only_if_unused: false,
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    assert_eq!(backend.removed_handles.lock().unwrap().as_slice(), &[ws.layerfs.unwrap().workspace_handle]);
+    assert!(!full.exists() && !sandboxed.exists());
+    assert!(sibling.join("artifact").exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
 async fn dropping_rollback_caller_keeps_mount_reserved_until_publication_and_cleanup() {
     let orch = make_orchestrator();
     let pause = Arc::new(SwitchPause::default());
@@ -4005,7 +4090,7 @@ async fn side_chat_default_inherits_parent_workspace_and_never_removes_parent_mo
     assert_eq!(del_receipt.status, CommandReceiptStatus::Accepted);
     assert!(backend.removed_handles.lock().unwrap().is_empty());
 
-    // Even cascading parent deletion with a shared side-chat must NOT remove the parent's workspace.
+    // A cascading delete releases the owner and its last alias. Reap the parent exactly once.
     let side_id_2 = ThreadId::new("thr_sc_shared_child_2");
     let fork_receipt_2 = orch
         .dispatch(OrchestrationCommand::ThreadFork {
@@ -4030,7 +4115,8 @@ async fn side_chat_default_inherits_parent_workspace_and_never_removes_parent_mo
         .await
         .expect("delete parent");
     assert_eq!(del_parent.status, CommandReceiptStatus::Accepted);
-    assert!(backend.removed_handles.lock().unwrap().is_empty());
+    assert_eq!(backend.removed_handles.lock().unwrap().as_slice(),
+        &[parent_ws.layerfs.unwrap().workspace_handle]);
 }
 
 #[tokio::test]

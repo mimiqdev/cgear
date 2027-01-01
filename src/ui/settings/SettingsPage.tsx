@@ -1359,7 +1359,7 @@ export function SettingsPage(props: SettingsPageProps) {
             settingsBase={settingsBase()}
             onChangeWorkspaceBackend={(defaultWorkspaceBackend) => { void saveSingleEnvPatch({ defaultWorkspaceBackend }, "Default workspace backend saved").catch((e) => generalError.set(describeError(e))); }}
             onChangeOrchestratorMode={(orchestratorMode) => { void saveSingleEnvPatch({ orchestratorMode }, "Orchestrator mode saved").catch((e) => generalError.set(describeError(e))); }}
-            onSaveLayerfsPaths={(patch) => saveSingleEnvPatch(patch, "LayerFS paths saved")}
+            onSaveLayerfsPaths={(patch) => saveSingleEnvPatch(patch, "LayerFS settings saved")}
             scopedProject={scopedProject()}
             settingsLoading={settingsLoading()}
             settingsError={settingsError()}

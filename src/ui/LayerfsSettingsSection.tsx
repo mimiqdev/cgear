@@ -20,6 +20,7 @@ import {
   formatLayerfsCapabilityStatus,
   formatLayerfsCompactSummary,
   formatLayerfsProjectStatusBadge,
+  parseLayerfsIdleUnmountMinutes,
   shortLayerfsCommit,
 } from "./layerfsWorkspaceLogic";
 import { describeError } from "./logic";
@@ -63,6 +64,7 @@ export interface LayerfsSettingsSectionProps {
   onSaveLayerfsPaths: (patch: {
     layerfsBin: string | null;
     layerfsRoot: string | null;
+    layerfsIdleUnmountMinutes: number;
   }) => Promise<ServerSettings | null>;
 }
 
@@ -78,6 +80,7 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
 
   const layerfsBinDraft = linkedSignal(() => props.settingsBase.layerfsBin ?? "");
   const layerfsRootDraft = linkedSignal(() => props.settingsBase.layerfsRoot ?? "");
+  const idleMinutesDraft = linkedSignal(() => String(props.settingsBase.layerfsIdleUnmountMinutes ?? 45));
   const pathsSaving = signal(false);
   const pathsError = signal<string | null>(null);
   const pathsSuccess = signal<string | null>(null);
@@ -270,7 +273,13 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
     pathsError.set(null);
     pathsSuccess.set(null);
     try {
+      const layerfsIdleUnmountMinutes = parseLayerfsIdleUnmountMinutes(idleMinutesDraft());
+      if (layerfsIdleUnmountMinutes === null) {
+        pathsError.set("Enter a whole number of minutes from 0 to 4294967295.");
+        return;
+      }
       const saved = await props.onSaveLayerfsPaths({
+        layerfsIdleUnmountMinutes,
         layerfsBin: normalizeOptionalString(layerfsBinDraft()),
         layerfsRoot: normalizeOptionalString(layerfsRootDraft()),
       });
@@ -278,8 +287,9 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       if (saved !== null) {
         layerfsBinDraft.set(saved.layerfsBin ?? "");
         layerfsRootDraft.set(saved.layerfsRoot ?? "");
+        idleMinutesDraft.set(String(saved.layerfsIdleUnmountMinutes ?? 45));
         pathsSuccess.set(
-          "Saved LayerFS paths. Restart cgear for binary or root changes to take effect.",
+          "Saved LayerFS settings. Restart cgear for binary or root changes to take effect.",
         );
       }
     } catch (error) {
@@ -573,8 +583,8 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
           scope="environment"
           showScopeBadge={props.showScopeBadge}
           testID="settings-layerfs-paths-row"
-          title="Optional LayerFS paths"
-          description="Changes to LayerFS binary or root take effect after restarting cgear."
+          title="LayerFS storage"
+          description="Set idle minutes to 0 to disable the timer. Settling or archiving still releases idle mounts. Only path changes require a restart."
         >
           <View class="gap-3">
             <ToneAlert message={pathsError()} />
@@ -607,10 +617,22 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
                   testID="settings-layerfs-root"
                 />
               </View>
+              <View class="gap-1.5">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  Idle unmount (minutes)
+                </Text>
+                <SettingsShortInput
+                  value={idleMinutesDraft()}
+                  onChange={idleMinutesDraft.set}
+                  placeholder="45"
+                  width={148}
+                  testID="settings-layerfs-idle-minutes"
+                />
+              </View>
               <UiButton
                 size="md"
                 variant="secondary"
-                label={pathsSaving() ? "Saving…" : "Save LayerFS paths"}
+                label={pathsSaving() ? "Saving…" : "Save LayerFS settings"}
                 disabled={pathsSaving() || props.settingsLoading}
                 leading={pathsSaving() ? <Spinner class="size-3.5" /> : undefined}
                 onPress={() => void savePaths()}

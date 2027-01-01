@@ -93,6 +93,8 @@ Packaging the Web UI requires `rustup target add wasm32-unknown-unknown` and LLV
 
 ### Run locally
 
+LayerFS releases idle mounts after 45 minutes by default. In a single machine’s LayerFS settings, set **Idle unmount (minutes)** to `0` to disable the timer. Settling or archiving still releases an idle mount. A follow-up turn remounts the preserved branch. Deleting its owner also removes the branch and external Cargo caches once unreferenced.
+
 The examples assume Cargo's default `target/` directory. Inside a LayerFS agent session, C-Gear automatically sets `CARGO_BUILD_TARGET_DIR` outside the mount so Cargo outputs stay out of snapshots; an explicit `CARGO_TARGET_DIR` takes precedence. For a separate terminal inside a LayerFS mount, set `CARGO_TARGET_DIR` to an external directory before building.
 
 ```sh

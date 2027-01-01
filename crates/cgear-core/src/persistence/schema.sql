@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS thread_settlements (
     CHECK ((settled_override = 'settled') = (settled_at IS NOT NULL))
 );
 
+-- One mount may back multiple threads. NULL means intentionally unmounted.
+CREATE TABLE IF NOT EXISTS layerfs_mount_lifecycle (
+    workspace_handle TEXT PRIMARY KEY,
+    remounted_at TEXT
+);
+
 -- Setup is staged in the creation command before its ThreadCreated projection.
 CREATE TABLE IF NOT EXISTS worktree_setup (
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,

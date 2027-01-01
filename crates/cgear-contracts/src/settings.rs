@@ -126,12 +126,21 @@ pub struct ServerSettings {
     pub layerfs_bin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layerfs_root: Option<String>,
+    /// Zero disables only the idle timer. Settlement and archive still release mounts.
+    #[serde(default = "default_layerfs_idle_unmount_minutes")]
+    pub layerfs_idle_unmount_minutes: Option<u32>,
     #[serde(default)]
     pub custom_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_threshold_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_idle_minutes: Option<u32>,
+}
+
+pub const DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES: u32 = 45;
+
+fn default_layerfs_idle_unmount_minutes() -> Option<u32> {
+    Some(DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES)
 }
 
 impl Default for ServerSettings {
@@ -149,6 +158,7 @@ impl Default for ServerSettings {
             providers: BTreeMap::new(),
             layerfs_bin: None,
             layerfs_root: None,
+            layerfs_idle_unmount_minutes: default_layerfs_idle_unmount_minutes(),
             custom_instructions: None,
             auto_compact_threshold_tokens: None,
             auto_compact_idle_minutes: None,

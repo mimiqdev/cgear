@@ -1282,6 +1282,16 @@ pub(crate) struct ThreadSessionCloser {
 }
 
 impl ThreadSessionCloser {
+    /// A long-lived provider process may hold a cwd on the old FUSE mount.
+    /// Retain its persisted native thread ID for resume on the next turn.
+    pub(crate) async fn close_idle(&self, orch: &Orchestrator, id: &ThreadId) {
+        let Some(sessions) = self.sessions.upgrade() else { return };
+        let active = sessions.lock().await.remove(id);
+        if let Some(active) = active {
+            close_and_stop_active_session(orch, active).await;
+        }
+    }
+
     pub(crate) fn supports_checkpoint_rewind(&self, instance_id: &ProviderInstanceId) -> bool {
         let Some(providers) = self.providers.upgrade() else {
             return false;
@@ -3396,13 +3406,7 @@ async fn execute_effect(
                             "workspace_backend_unavailable: LayerFS workspace backend is not configured"
                         );
                     };
-                    let ws_clone = ws.clone();
-                    let ready = tokio::task::spawn_blocking(move || backend.ensure_ready(&ws_clone))
-                        .await
-                        .map_err(|err| anyhow::anyhow!("workspace readiness check failed: {err}"))?;
-                    if let Err(err) = ready {
-                        anyhow::bail!("{}: {err}", err.code());
-                    }
+                    orchestrator.ensure_layerfs_turn_ready(&thread.id, ws, backend).await?;
                     // Cargo prioritizes an explicit CARGO_TARGET_DIR (including provider
                     // settings) over this build.target-dir default.
                     if std::env::var_os("CARGO_BUILD_TARGET_DIR").is_none() {
@@ -4612,6 +4616,18 @@ async fn execute_effect(
                 return Ok(EffectOutcome::Completed);
             };
 
+            // Deletion drops outbox rows immediately. Keep the mount until an already
+            // executing Git capture and its paired LayerFS commit have both drained.
+            let _mount = if let Some((ws, _)) = &layerfs_commit_target {
+                let guard = orchestrator.lock_layerfs_mount(&ws.root_path).await;
+                if orchestrator.get_thread_shell(thread_id)?.is_none() {
+                    return Ok(EffectOutcome::Completed);
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
             if let Some(cp) = existing_cp
                 .as_ref()
                 .filter(|cp| cp.status == CheckpointStatus::Captured)
@@ -4722,7 +4738,7 @@ async fn execute_effect(
 
 // LayerFS 2.0.2 commits even gitignored files. Keep each mount's Cargo cache
 // outside its snapshot and use the writable temp area for sandboxed runs.
-fn layerfs_cargo_target_dir(root: &str, mode: RuntimeMode) -> std::path::PathBuf {
+pub(crate) fn layerfs_cargo_target_dir(root: &str, mode: RuntimeMode) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
 
     let key = hex::encode(&Sha256::digest(root)[..16]);

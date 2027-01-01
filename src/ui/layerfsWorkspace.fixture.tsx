@@ -162,6 +162,7 @@ export function LayerfsWorkspaceFixture() {
       defaultWorkspaceBackend: "git-worktree",
       layerfsBin: "/opt/env-b/layerfs",
       layerfsRoot: "/opt/env-b/root",
+      layerfsIdleUnmountMinutes: 0,
     });
     envId.set("env-b" as EnvironmentId);
     lastAction.set("switched:env-b");
@@ -249,7 +250,7 @@ export function LayerfsWorkspaceFixture() {
             settings.update((prev) => ({ ...prev, defaultWorkspaceBackend }));
           }}
           onSaveLayerfsPaths={async (patch) => {
-            lastAction.set(`save:${patch.layerfsBin ?? ""}:${patch.layerfsRoot ?? ""}`);
+            lastAction.set(`save:${patch.layerfsBin ?? ""}:${patch.layerfsRoot ?? ""}:${patch.layerfsIdleUnmountMinutes}`);
             if (deferNextSave()) {
               deferNextSave.set(false);
               return new Promise<ServerSettings>((resolve) => {

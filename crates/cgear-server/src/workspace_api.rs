@@ -63,6 +63,13 @@ impl WorkspaceGates {
         self.gate(id).blocking_read_owned()
     }
 
+    pub(crate) async fn settlement_launch(
+        &self,
+        id: &ThreadId,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.gate(id).read_owned().await
+    }
+
     pub(crate) fn exclusive(
         &self,
         id: &ThreadId,
@@ -616,6 +623,7 @@ pub(crate) async fn post_thread_workspace_remount(
         ProjectionStore::layerfs_caller_for_thread(db.connection(), &thread)
             .unwrap_or_else(|_| format!("thread:{}", tid.as_str()))
     };
+    let _mount = state.orchestrator.lock_layerfs_mount(&binding.root_path).await;
     let expected_handle = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone());
     let old_last_commit_id = binding
         .layerfs
@@ -664,7 +672,11 @@ pub(crate) async fn post_thread_workspace_remount(
                         upd_meta.last_commit_id = curr.last_commit_id.clone();
                     }
                 }
-                ProjectionStore::update_thread_workspace(tx, &tid, &updated)?;
+                ProjectionStore::record_layerfs_remount(
+                    tx, expected_handle.as_deref().ok_or_else(|| anyhow::anyhow!("missing LayerFS handle"))?,
+                    &updated,
+                    cgear_core::projection::LayerfsRemount::Rework,
+                )?;
                 Ok(RemountPersistOutcome::Updated(updated.clone()))
             })
             .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -947,18 +959,56 @@ fn persist_layerfs_commit_if_unchanged(
     .map_err(|err| ApiError::internal(err.to_string()))
 }
 
-fn thread_has_queued_or_running_run_conn(
-    conn: &rusqlite::Connection,
-    thread_id: &ThreadId,
-) -> bool {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running') LIMIT 1",
-            [thread_id.as_str()],
-            |row| row.get(0),
-        )
-        .ok();
-    exists.is_some()
+fn mount_work_pending(conn: &rusqlite::Connection, id: &ThreadId) -> anyhow::Result<bool> {
+    Ok(ProjectionStore::has_pending_layerfs_capture(conn, id)? || conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued','running')
+            UNION ALL SELECT 1 FROM checkpoints WHERE thread_id = ?1 AND status = 'pending'
+            UNION ALL SELECT 1 FROM pending_settle_scripts WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM worktree_setup WHERE thread_id = ?1 AND status IN ('pending','starting','waiting'))",
+        [id.as_str()], |row| row.get(0),
+    )?)
+}
+
+#[derive(Clone, Copy)]
+enum UnmountPolicy {
+    Explicit,
+    SettledWorkers,
+    Automatic(u32),
+}
+
+impl UnmountPolicy {
+    fn eligible(self, conn: &rusqlite::Connection, thread: &cgear_contracts::ThreadShell) -> anyhow::Result<bool> {
+        match self {
+            Self::Explicit => Ok(true),
+            Self::SettledWorkers => {
+                let caller = ProjectionStore::layerfs_caller_for_thread(conn, thread)?;
+                Ok((thread.archived_at.is_some() || thread.settled_at.is_some())
+                    && is_layerfs_worker_thread(&caller, thread))
+            }
+            Self::Automatic(minutes) => {
+                use rusqlite::OptionalExtension;
+
+                // A user remount starts a fresh rework window, even on a settled thread.
+                let Some(handle) = layerfs_handle_of(thread) else { return Ok(false) };
+                let lifecycle = conn.query_row(
+                    "SELECT remounted_at FROM layerfs_mount_lifecycle WHERE workspace_handle = ?1",
+                    [handle], |row| row.get::<_, Option<String>>(0),
+                ).optional()?;
+                let remounted_at = match lifecycle {
+                    Some(None) => return Ok(false),
+                    Some(Some(at)) => Some(IsoDateTime::new(at)),
+                    None => None,
+                };
+                let transition = thread.archived_at.as_ref().or(thread.settled_at.as_ref());
+                if transition.is_some() && transition > remounted_at.as_ref() {
+                    return Ok(true);
+                }
+                let activity = thread.last_activity_at.as_ref().unwrap_or(&thread.updated_at);
+                let last_use = remounted_at.as_ref().map_or(activity, |at| at.max(activity));
+                Ok(minutes > 0 && last_use.age_secs().is_some_and(|age| age >= i64::from(minutes) * 60))
+            }
+        }
+    }
 }
 
 fn layerfs_handle_of(thread: &cgear_contracts::ThreadShell) -> Option<&str> {
@@ -970,17 +1020,31 @@ fn layerfs_handle_of(thread: &cgear_contracts::ThreadShell) -> Option<&str> {
         .map(|m| m.workspace_handle.as_str())
 }
 
+fn layerfs_threads(conn: &rusqlite::Connection, handle: Option<&str>) -> anyhow::Result<Vec<cgear_contracts::ThreadShell>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM threads WHERE json_extract(workspace_json, '$.backend') = 'layerfs'
+         AND (json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?1
+              OR (?1 IS NULL AND NOT EXISTS (
+                  SELECT 1 FROM layerfs_mount_lifecycle
+                  WHERE workspace_handle = json_extract(threads.workspace_json, '$.layerfs.workspaceHandle')
+                  AND remounted_at IS NULL)))
+         ORDER BY id"
+    )?;
+    let ids = stmt.query_map([handle], |row| row.get::<_, String>(0))?;
+    let mut threads = Vec::new();
+    for id in ids {
+        if let Some(thread) = ProjectionStore::get_thread_shell(conn, &ThreadId::new(id?))? {
+            threads.push(thread);
+        }
+    }
+    Ok(threads)
+}
+
 fn threads_sharing_layerfs_handle(
     conn: &rusqlite::Connection,
     handle: &str,
 ) -> Result<Vec<cgear_contracts::ThreadShell>, ApiError> {
-    let mut threads: Vec<_> = ProjectionStore::list_threads(conn, true)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .into_iter()
-        .filter(|t| layerfs_handle_of(t) == Some(handle))
-        .collect();
-    threads.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-    Ok(threads)
+    layerfs_threads(conn, Some(handle)).map_err(|err| ApiError::internal(err.to_string()))
 }
 
 struct SharedHandleGuards {
@@ -1046,7 +1110,7 @@ fn validate_shared_handle_before_unmount(
     guards: &mut SharedHandleGuards,
     primary_tid: &ThreadId,
     expected_handle: &str,
-    require_settled_or_archived: bool,
+    policy: UnmountPolicy,
 ) -> Result<cgear_contracts::ThreadShell, ApiError> {
     let (primary, sharing) = {
         let db = state
@@ -1072,6 +1136,16 @@ fn validate_shared_handle_before_unmount(
             ));
         }
         let sharing = threads_sharing_layerfs_handle(conn, expected_handle)?;
+        let path = &primary.workspace.as_ref().unwrap().root_path;
+        let other_binding: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1
+             AND json_extract(workspace_json, '$.layerfs.workspaceHandle') IS NOT ?2)",
+            rusqlite::params![path, expected_handle], |row| row.get(0),
+        ).map_err(|err| ApiError::internal(err.to_string()))?;
+        if other_binding {
+            return Err(ApiError::new(StatusCode::CONFLICT, "workspace_busy",
+                "Another workspace binding uses this mount path.", true));
+        }
         let mut busy_reasons: Vec<(ThreadId, &'static str, String)> = Vec::new();
         for t in &sharing {
             if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(t) {
@@ -1091,42 +1165,23 @@ fn validate_shared_handle_before_unmount(
             }
             if thread_has_active_run(t)
                 || t.pending_request_count > 0
-                || thread_has_queued_or_running_run_conn(conn, &t.id)
+                || mount_work_pending(conn, &t.id).map_err(|err| ApiError::internal(err.to_string()))?
             {
                 busy_reasons.push((
                     t.id.clone(),
                     "workspace_busy",
                     format!(
-                        "Thread {} sharing LayerFS workspace '{expected_handle}' has an active or queued run and cannot be unmounted.",
+                        "Thread {} sharing LayerFS workspace '{expected_handle}' has pending work and cannot be unmounted.",
                         t.id
                     ),
                 ));
                 continue;
             }
-            if require_settled_or_archived {
-                if t.archived_at.is_none() && t.settled_at.is_none() {
-                    busy_reasons.push((
-                        t.id.clone(),
-                        "workspace_busy",
-                        format!(
-                            "Thread {} sharing LayerFS workspace '{expected_handle}' is still active (not settled or archived).",
-                            t.id
-                        ),
-                    ));
-                    continue;
-                }
-                let caller = ProjectionStore::layerfs_caller_for_thread(conn, t)
-                    .unwrap_or_else(|_| format!("thread:{}", t.id.as_str()));
-                if !is_layerfs_worker_thread(&caller, t) {
-                    busy_reasons.push((
-                        t.id.clone(),
-                        "workspace_busy",
-                        format!(
-                            "Thread {} sharing LayerFS workspace '{expected_handle}' is not a worker thread.",
-                            t.id
-                        ),
-                    ));
-                }
+            if !policy.eligible(conn, t).map_err(|err| ApiError::internal(err.to_string()))? {
+                busy_reasons.push((
+                    t.id.clone(), "workspace_busy",
+                    format!("Thread {} sharing LayerFS workspace '{expected_handle}' is still active.", t.id),
+                ));
             }
         }
         if let Some((_, code, msg)) = busy_reasons.into_iter().next() {
@@ -1135,6 +1190,12 @@ fn validate_shared_handle_before_unmount(
         (primary, sharing)
     };
 
+    if let Some(ws) = &primary.workspace
+        && state.pty_manager.has_running_session_under(std::path::Path::new(&ws.root_path))
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, "workspace_busy",
+            "A terminal is running on this LayerFS mount.", true));
+    }
     for t in &sharing {
         guards.ensure_locked(state, &t.id)?;
         if thread_has_active_pty(&state.pty_manager, &t.id) {
@@ -1209,8 +1270,9 @@ pub(crate) async fn post_thread_workspace_unmount(
                 false,
             )
         })?;
+    let _mount = state.orchestrator.lock_layerfs_mount(&binding.root_path).await;
     let expected_handle_opt = Some(expected_handle.clone());
-    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, UnmountPolicy::Explicit)?;
 
     let caller = {
         let db = state
@@ -1248,8 +1310,9 @@ pub(crate) async fn post_thread_workspace_unmount(
         }
     }
 
+    state.orchestrator.release_idle_layerfs_sessions(&guards.locked_ids).await;
     // Revalidate ALL threads sharing this workspace handle immediately before unmount.
-    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, UnmountPolicy::Explicit)?;
 
     cgear_contracts::WorkspaceBackend::unmount_workspace(
         state.workspace_router.as_ref(),
@@ -1258,6 +1321,9 @@ pub(crate) async fn post_thread_workspace_unmount(
     )
     .await
     .map_err(map_workspace_backend_err)?;
+
+    ProjectionStore::record_layerfs_unmount(state.db().connection(), &expected_handle)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
 
     Ok(Json(json!({
         "unmounted": true,
@@ -1292,41 +1358,69 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         ));
     }
 
-    let candidates: Vec<(ThreadId, String)> = {
-        let db = state
-            .orchestrator
-            .db()
-            .lock()
-            .expect("database mutex poisoned");
-        let conn = db.connection();
-        let threads = ProjectionStore::list_threads(conn, true)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+    let report = unmount_idle(&state, UnmountPolicy::SettledWorkers).await?;
+    Ok(Json(json!({
+        "unmounted": report.unmounted,
+        "unmountedCount": report.unmounted.len(),
+        "skipped": report.skipped,
+        "errors": report.errors,
+    })))
+}
+
+/// Run once on startup, after settle/archive, and once a minute for idle expiry.
+pub(crate) async fn layerfs_lifecycle(state: AppState) {
+    let wake = state.orchestrator.layerfs_sweep_notify();
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {}
+            _ = wake.notified() => {}
+        }
+        if state.workspace_router.has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+            && let Err(error) = sweep_layerfs_workspaces(&state).await
+        {
+            tracing::warn!(%error, "LayerFS lifecycle sweep failed");
+        }
+    }
+}
+
+pub async fn sweep_layerfs_workspaces(state: &AppState) -> anyhow::Result<usize> {
+    let minutes = SettingsStore::get_server_settings(state.db().connection())?
+        .layerfs_idle_unmount_minutes.unwrap_or(cgear_contracts::DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES);
+    let report = unmount_idle(state, UnmountPolicy::Automatic(minutes)).await
+        .map_err(|err| anyhow::anyhow!("{}", err.message()))?;
+    for error in report.errors {
+        tracing::warn!(%error, "could not release idle LayerFS workspace");
+    }
+    Ok(report.unmounted.len())
+}
+
+struct UnmountReport {
+    unmounted: Vec<String>,
+    skipped: Vec<Value>,
+    errors: Vec<Value>,
+}
+
+async fn unmount_idle(state: &AppState, policy: UnmountPolicy) -> Result<UnmountReport, ApiError> {
+    let candidates = state.orchestrator.with_read_transaction(|conn| {
         let mut out = Vec::new();
-        for thread in threads {
-            let Some(ref ws) = thread.workspace else {
-                continue;
-            };
-            if ws.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
-                continue;
-            }
-            if thread.link_origin.as_ref().is_some_and(|l| l.fenced) {
-                continue;
-            }
-            if thread.archived_at.is_none() && thread.settled_at.is_none() {
+        for thread in layerfs_threads(conn, None)? {
+            let Some(ws) = &thread.workspace else { continue };
+            if thread.link_origin.as_ref().is_some_and(|l| l.fenced)
+                || thread_has_active_run(&thread) || thread.pending_request_count > 0
+                || (matches!(policy, UnmountPolicy::Automatic(_))
+                    && !cgear_core::orchestrator::owns_layerfs_workspace(&thread.id, ws))
+                || !policy.eligible(conn, &thread)?
+                || mount_work_pending(conn, &thread.id)?
+            {
                 continue;
             }
-            if thread_has_active_run(&thread) || thread.pending_request_count > 0 {
-                continue;
-            }
-            let caller = ProjectionStore::layerfs_caller_for_thread(conn, &thread)
-                .unwrap_or_else(|_| format!("thread:{}", thread.id.as_str()));
-            if !is_layerfs_worker_thread(&caller, &thread) {
-                continue;
-            }
+            let caller = ProjectionStore::layerfs_caller_for_thread(conn, &thread)?;
             out.push((thread.id, caller));
         }
-        out
-    };
+        Ok(out)
+    }).map_err(|err| ApiError::internal(err.to_string()))?;
 
     let mut unmounted: Vec<String> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
@@ -1340,7 +1434,7 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         }
         // Hold exclusive workspace locks on ALL threads sharing this LayerFS handle
         // across commit, post-commit revalidation, and unmount.
-        let Ok((mut guards, thread)) = exclusive_threads_for_unmount(&state, &tid) else {
+        let Ok((mut guards, thread)) = exclusive_threads_for_unmount(state, &tid) else {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "busy" }));
             continue;
         };
@@ -1355,10 +1449,16 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         else {
             continue;
         };
+        if matches!(policy, UnmountPolicy::Automatic(_))
+            && !cgear_core::orchestrator::owns_layerfs_workspace(&tid, &binding)
+        {
+            continue;
+        }
+        let _mount = state.orchestrator.lock_layerfs_mount(&binding.root_path).await;
         if !handled_handles.insert(expected_handle.clone()) {
             continue;
         }
-        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+        if validate_shared_handle_before_unmount(state, &mut guards, &tid, &expected_handle, policy)
             .is_err()
         {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
@@ -1376,7 +1476,7 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         {
             Ok(Some(cid)) => {
                 if let Err(err) =
-                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle_opt, &cid)
+                    persist_layerfs_commit_if_unchanged(state, &tid, &expected_handle_opt, &cid)
                 {
                     errors.push(json!({ "threadId": tid.as_str(), "error": err.message() }));
                     continue;
@@ -1391,8 +1491,9 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
             }
         }
 
+        state.orchestrator.release_idle_layerfs_sessions(&guards.locked_ids).await;
         // Revalidate ALL threads sharing this workspace handle immediately before unmount.
-        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+        if validate_shared_handle_before_unmount(state, &mut guards, &tid, &expected_handle, policy)
             .is_err()
         {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
@@ -1406,17 +1507,17 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         )
         .await
         {
-            Ok(()) => unmounted.push(tid.as_str().to_owned()),
+            Ok(()) => {
+                ProjectionStore::record_layerfs_unmount(state.db().connection(), &expected_handle)
+                    .map_err(|err| ApiError::internal(err.to_string()))?;
+                tracing::info!(thread = %tid, workspace = %expected_handle, "unmounted idle LayerFS workspace");
+                unmounted.push(tid.as_str().to_owned());
+            }
             Err(err) => errors.push(json!({ "threadId": tid.as_str(), "error": err.to_string() })),
         }
     }
 
-    Ok(Json(json!({
-        "unmounted": unmounted,
-        "unmountedCount": unmounted.len(),
-        "skipped": skipped,
-        "errors": errors,
-    })))
+    Ok(UnmountReport { unmounted, skipped, errors })
 }
 
 #[derive(Debug, Deserialize, Default)]

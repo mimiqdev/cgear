@@ -146,6 +146,9 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
     assert!(defaults.keep_awake_while_agents_work);
     assert!(defaults.continue_threads_after_server_update);
     assert!(defaults.providers.is_empty());
+    assert_eq!(defaults.layerfs_idle_unmount_minutes, Some(45));
+    let omitted: ServerSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(omitted.layerfs_idle_unmount_minutes, Some(45));
 
     let mut providers = BTreeMap::new();
     providers.insert(
@@ -187,6 +190,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         providers,
         layerfs_bin: None,
         layerfs_root: None,
+        layerfs_idle_unmount_minutes: Some(0),
         custom_instructions: Some("Be concise.".to_owned()),
         auto_compact_threshold_tokens: None,
         auto_compact_idle_minutes: None,

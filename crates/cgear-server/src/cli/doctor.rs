@@ -601,6 +601,8 @@ fn check_settings(conn: &Connection) -> (DoctorCheck, Option<ServerSettings>) {
                     "hasCustomClaudeBin": claude_entry.and_then(|e| e.command.as_deref()).is_some_and(|s| !s.trim().is_empty()),
                     "hasCustomLayerfsBin": settings.layerfs_bin.is_some(),
                     "hasCustomLayerfsRoot": settings.layerfs_root.is_some(),
+                    "layerfsIdleUnmountMinutes": settings.layerfs_idle_unmount_minutes
+                        .unwrap_or(cgear_contracts::DEFAULT_LAYERFS_IDLE_UNMOUNT_MINUTES),
                     "hasCustomInstructions": settings.custom_instructions.is_some(),
                     "autoCompactThresholdTokens": settings.auto_compact_threshold_tokens,
                     "autoCompactIdleMinutes": settings.auto_compact_idle_minutes,

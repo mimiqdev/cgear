@@ -43,6 +43,7 @@ use crate::thread_title;
 use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
 mod checkpoint_restore;
+mod layerfs_lifecycle;
 mod tool_updates;
 
 const MAX_PORTABLE_ITEMS: usize = 100;
@@ -373,7 +374,8 @@ struct ThreadLifecycleCleanup {
 
 type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
 type RollbackReservation = dyn Fn(&ThreadId) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> + Send + Sync;
-type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
+type MountTerminalCheck = dyn Fn(&str) -> bool + Send + Sync;
+type TerminalCleanup = dyn Fn(&[ThreadId]) -> Vec<tokio::task::JoinHandle<()>> + Send + Sync;
 pub(crate) type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 
 struct PendingSecretAnswer {
@@ -389,17 +391,17 @@ fn sweep_expired_secret_answers(map: &mut HashMap<RequestId, PendingSecretAnswer
 }
 
 #[derive(Default)]
-struct ThreadLocks(StdMutex<HashMap<ThreadId, std::sync::Weak<AsyncMutex<()>>>>);
+struct KeyedLocks(StdMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>);
 
-impl ThreadLocks {
-    fn for_thread(&self, id: &ThreadId) -> Arc<AsyncMutex<()>> {
+impl KeyedLocks {
+    fn for_key(&self, id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.0.lock().expect("thread lock map poisoned");
         if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         locks.retain(|_, weak| weak.strong_count() > 0);
         let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(id.clone(), Arc::downgrade(&lock));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
         lock
     }
 }
@@ -407,7 +409,7 @@ impl ThreadLocks {
 #[derive(Default)]
 struct CommandLocks {
     gate: Arc<tokio::sync::RwLock<()>>,
-    threads: ThreadLocks,
+    threads: KeyedLocks,
 }
 
 enum CommandGuard<'a> {
@@ -431,7 +433,7 @@ impl CommandLocks {
     async fn thread(&self, id: &ThreadId) -> CommandGuard<'_> {
         // Queue on the thread first, so its backlog never holds up a global writer.
         CommandGuard::Thread {
-            _thread: self.threads.for_thread(id).lock_owned().await,
+            _thread: self.threads.for_key(id.as_str()).lock_owned().await,
             _shared: self.gate.read().await,
         }
     }
@@ -491,7 +493,10 @@ pub struct Orchestrator {
     shell_stream: ShellStream,
     thread_stream: ThreadStream,
     command_lock: Arc<CommandLocks>,
-    snapshot_prep_locks: Arc<ThreadLocks>,
+    snapshot_prep_locks: Arc<KeyedLocks>,
+    layerfs_mount_locks: Arc<KeyedLocks>,
+    layerfs_sweep: Arc<tokio::sync::Notify>,
+    layerfs_terminal_check: Arc<RwLock<Option<Arc<MountTerminalCheck>>>>,
     tool_windows: Arc<tool_updates::ToolWindows>,
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
@@ -534,6 +539,9 @@ impl Orchestrator {
             thread_stream,
             command_lock: Arc::default(),
             snapshot_prep_locks: Arc::default(),
+            layerfs_mount_locks: Arc::default(),
+            layerfs_sweep: Arc::default(),
+            layerfs_terminal_check: Arc::default(),
             tool_windows: Arc::default(),
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
             workspace_backend: Arc::new(RwLock::new(None)),
@@ -901,7 +909,10 @@ impl Orchestrator {
     }
 
     /// Called after commit under command serialization. Detach immediately, reap asynchronously.
-    pub fn set_terminal_cleanup(&self, cleanup: impl Fn(&[ThreadId]) + Send + Sync + 'static) {
+    pub fn set_terminal_cleanup(
+        &self,
+        cleanup: impl Fn(&[ThreadId]) -> Vec<tokio::task::JoinHandle<()>> + Send + Sync + 'static,
+    ) {
         *self.terminal_cleanup.write().expect("terminal cleanup poisoned") = Some(Arc::new(cleanup));
     }
 
@@ -2710,7 +2721,7 @@ impl Orchestrator {
             && *workspace_backend != Some(WorkspaceBackendKind::GitWorktree)
             && let Some(backend) = self.workspace_backend()
         {
-            let prep_lock = self.snapshot_prep_locks.for_thread(child_thread_id);
+            let prep_lock = self.snapshot_prep_locks.for_key(child_thread_id.as_str());
             _snapshot_prep_guard = Some(prep_lock.lock_owned().await);
             if let Some(existing) = self.with_read_connection(|conn| {
                 if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
@@ -3038,6 +3049,7 @@ impl Orchestrator {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&req_id);
         }
+        let mut terminal_closures = Vec::new();
         let cleanup = if !outcome.already_applied
             && outcome.receipt.status == CommandReceiptStatus::Accepted
         {
@@ -3057,7 +3069,7 @@ impl Orchestrator {
                 }
                 let callback = self.terminal_cleanup.read().expect("terminal cleanup poisoned").clone();
                 if let Some(callback) = callback {
-                    callback(&terminal_owners);
+                    terminal_closures = callback(&terminal_owners);
                 }
             }
             lifecycle_cleanup
@@ -3113,34 +3125,17 @@ impl Orchestrator {
                         .await;
                 }
             }
-            if let Some(backend) = self.workspace_backend() {
-                for entry in cleanup {
-                    let Some(ws) = entry.remove_workspace else {
-                        continue;
-                    };
-                    let handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str());
-                    let still_referenced = self
-                        .with_read_connection(|conn| {
-                            let count: i64 = conn.query_row(
-                                "SELECT COUNT(*) FROM threads
-                                 WHERE json_extract(workspace_json, '$.rootPath') = ?1
-                                    OR (?2 IS NOT NULL AND json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2)",
-                                rusqlite::params![ws.root_path.as_str(), handle],
-                                |row| row.get(0),
-                            )?;
-                            Ok(count > 0)
-                        })
-                        .unwrap_or(true);
-                    if !still_referenced
-                        && let Err(err) = backend.remove_worktree(&ws).await
-                    {
-                        tracing::warn!(
-                            thread_id = %entry.thread_id,
-                            worktree = %ws.root_path,
-                            error = %err,
-                            "failed to clean up deleted side-chat sandbox workspace"
-                        );
-                    }
+            // Terminal detachment is immediate, but the shell may retain its cwd until exit.
+            for close in terminal_closures {
+                let _ = close.await;
+            }
+            self.layerfs_sweep.notify_one();
+            for entry in cleanup {
+                if let Some(ws) = entry.remove_workspace
+                    && let Err(error) = self.reap_owned_layerfs_workspace(&entry.thread_id, &ws).await
+                {
+                    tracing::warn!(thread_id = %entry.thread_id, path = %ws.root_path, %error,
+                        "failed to reap deleted LayerFS workspace");
                 }
             }
         }
@@ -8301,33 +8296,23 @@ fn sanitized_thread_dir_name(thread_id: &ThreadId) -> Option<String> {
     }
 }
 
-fn isolated_layerfs_side_chat_workspace(
+/// A handoff or shared chat retains the directory of the original owner.
+/// LayerFS callers identify provenance and confer no ownership.
+pub fn owns_layerfs_workspace(id: &ThreadId, ws: &WorkspaceBinding) -> bool {
+    ws.backend == WorkspaceBackendKind::Layerfs
+        && ws.mode == WorkspaceMode::Worktree
+        && ws.layerfs.as_ref().is_some_and(|m| !m.workspace_handle.is_empty())
+        && sanitized_thread_dir_name(id).is_some_and(|dir| {
+            std::path::Path::new(&ws.root_path).file_name() == Some(std::ffi::OsStr::new(&dir))
+        })
+}
+
+fn owned_layerfs_workspace(
     thread: &ThreadShell,
     parent: Option<&ThreadShell>,
 ) -> Option<WorkspaceBinding> {
-    if !thread.side_chat {
-        return None;
-    }
-    let ws = thread.workspace.as_ref()?;
-    if ws.backend != WorkspaceBackendKind::Layerfs || ws.mode != WorkspaceMode::Worktree {
-        return None;
-    }
+    let ws = thread.workspace.as_ref().filter(|ws| owns_layerfs_workspace(&thread.id, ws))?;
     let meta = ws.layerfs.as_ref()?;
-    if meta.workspace_handle.trim().is_empty() {
-        return None;
-    }
-    // Only auto-remove a workspace provisioned for this specific Side-Chat thread.
-    // A handed-off workspace (e.g. via `cgear_worktree_handoff`) or a shared parent
-    // workspace keeps its original owner's mount directory name and must never be
-    // deleted when this Side-Chat closes. `meta.caller` is provenance only and is
-    // intentionally not used for ownership checks.
-    let expected_dir = sanitized_thread_dir_name(&thread.id)?;
-    let actual_dir = std::path::Path::new(&ws.root_path)
-        .file_name()
-        .and_then(|name| name.to_str())?;
-    if actual_dir != expected_dir {
-        return None;
-    }
     if let Some(parent_ws) = parent.and_then(|p| p.workspace.as_ref()) {
         if parent_ws.root_path == ws.root_path {
             return None;
@@ -8726,7 +8711,7 @@ fn delete_single_thread(
     lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
 ) -> Result<()> {
     let remove_workspace =
-        isolated_layerfs_side_chat_workspace(&thread, parent_for_side_chat_check);
+        owned_layerfs_workspace(&thread, parent_for_side_chat_check);
     let thread_id = thread.id;
     // ProjectionStore::delete_thread performs a hard DELETE with ON DELETE CASCADE,
     // so emit cancellation updates BEFORE ThreadDeleted and close live provider

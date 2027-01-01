@@ -83,7 +83,7 @@ pub struct AppState {
     pub(crate) workspace_gates: crate::workspace_api::WorkspaceGates,
     pub(crate) layerfs_prewarm: crate::workspace_api::LayerfsPrewarmTracker,
     pub pty_manager: Arc<PtyManager>,
-    pub(crate) settlement_scripts: crate::settle_scripts::SettlementScripts,
+    pub(crate) settlement_scripts: Arc<crate::settle_scripts::SettlementScripts>,
     pub worktrees_root: PathBuf,
     pub workspace_router: Arc<WorkspaceBackendRouter>,
     pub db_path: Option<PathBuf>,
@@ -250,28 +250,41 @@ impl AppState {
             tracing::warn!(%error, "could not recover interrupted worktree setup");
         }
         orchestrator.set_worktree_setup(Arc::new(setup));
-        let settlement_scripts = crate::settle_scripts::SettlementScripts::new(
-            orchestrator.db().clone(), pty_manager.clone(), workspace_router.clone(), workspace_gates.clone(),
-        );
+        let settlement_scripts = Arc::new(crate::settle_scripts::SettlementScripts::new(
+            orchestrator.clone(), pty_manager.clone(), workspace_router.clone(), workspace_gates.clone(),
+        ));
+        // The queue owns an orchestrator handle. Its callbacks must not own the queue.
         let terminals = pty_manager.clone();
-        let scripts = settlement_scripts.clone();
+        let scripts = Arc::downgrade(&settlement_scripts);
+        let mounts = pty_manager.clone();
+        orchestrator.set_layerfs_terminal_check(move |path| {
+            mounts.has_running_session_under(std::path::Path::new(path))
+        });
         let previews = preview_browser.clone();
         orchestrator.set_terminal_cleanup(move |owners| {
-            terminals.detach_threads(owners);
+            let closures = terminals.detach_threads(owners);
             previews.schedule_close_threads(owners);
-            scripts.wake();
+            if let Some(scripts) = scripts.upgrade() {
+                scripts.wake();
+            }
+            closures
         });
         let terminals = pty_manager.clone();
-        let scripts = settlement_scripts.clone();
+        let scripts = Arc::downgrade(&settlement_scripts);
+        let wake = orchestrator.layerfs_sweep_notify();
         orchestrator.set_terminal_settlement(move |owner, command| {
+            let wake = wake.clone();
             let cleanup = terminals.prepare_settlement(owner);
             let scripts = scripts.clone();
             let key = command.to_string();
             tokio::task::spawn_blocking(move || {
                 cleanup();
-                if let Err(error) = scripts.ready(&key) {
+                if let Some(scripts) = scripts.upgrade()
+                    && let Err(error) = scripts.ready(&key)
+                {
                     tracing::warn!(%error, "could not release settlement queue");
                 }
+                wake.notify_one();
             });
         });
 
