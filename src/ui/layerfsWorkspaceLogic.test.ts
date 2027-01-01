@@ -2,6 +2,7 @@ import { describe, expect, test } from "nsh/test";
 
 import type { WorkspaceBinding } from "../contracts";
 import {
+  buildForkThreadOptions,
   classifyLayerfsMountError,
   defaultExportBranchName,
   formatLayerfsBytes,
@@ -13,6 +14,7 @@ import {
   isLayerfsMountError,
   isLayerfsWorkspace,
   layerfsMountErrorBannerMeta,
+  resolveForkTurnActionMeta,
   shortLayerfsCommit,
 } from "./layerfsWorkspaceLogic";
 
@@ -249,5 +251,52 @@ describe("layerfsWorkspaceLogic", () => {
         freedBytes: 0,
       }),
     ).toBe("Store cgear is already compact.");
+  });
+
+  test("resolves Timeline fork-at-turn metadata and request options", () => {
+    const gitWorkspace: WorkspaceBinding = {
+      mode: "worktree",
+      backend: "git-worktree",
+      rootPath: "/tmp/wt-1",
+    };
+
+    expect(resolveForkTurnActionMeta(LAYERFS_WORKSPACE, "lfs-commit-123456")).toEqual({
+      label: "Fork from this turn (LayerFS snapshot lfs-comm)",
+      tooltip: "Fork from this turn (LayerFS snapshot lfs-comm)",
+      toastSuccess: "Forked thread from LayerFS snapshot lfs-comm",
+      layerfsCommitId: "lfs-commit-123456",
+      shortCommit: "lfs-comm",
+      hasLayerfsSnapshot: true,
+    });
+
+    expect(resolveForkTurnActionMeta(LAYERFS_WORKSPACE, "   ")).toEqual({
+      label: "Fork from here",
+      tooltip: "Fork from here",
+      toastSuccess: "Forked thread created",
+      layerfsCommitId: null,
+      shortCommit: null,
+      hasLayerfsSnapshot: false,
+    });
+
+    expect(resolveForkTurnActionMeta(gitWorkspace, "lfs-commit-123456")).toEqual({
+      label: "Fork from here",
+      tooltip: "Fork from here",
+      toastSuccess: "Forked thread created",
+      layerfsCommitId: null,
+      shortCommit: null,
+      hasLayerfsSnapshot: false,
+    });
+
+    expect(buildForkThreadOptions(LAYERFS_WORKSPACE, "run-1")).toEqual({
+      upToRunId: "run-1",
+      workspaceMode: "worktree",
+      workspaceBackend: "layerfs",
+    });
+    expect(buildForkThreadOptions(gitWorkspace, "run-1")).toEqual({
+      upToRunId: "run-1",
+    });
+    expect(buildForkThreadOptions(undefined, "run-2")).toEqual({
+      upToRunId: "run-2",
+    });
   });
 });

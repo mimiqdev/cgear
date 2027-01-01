@@ -296,6 +296,7 @@ fn seed_turn(
                 run_id: run_id.clone(),
                 git_ref: checkpoint.git_ref.to_owned(),
                 tree_sha: None,
+                layerfs_commit_id: None,
                 status: checkpoint.status,
                 error: checkpoint.error.map(str::to_owned),
                 created_at: IsoDateTime::new(checkpoint.created_at),

@@ -1640,7 +1640,7 @@ impl ProjectionStore {
         thread_id: &ThreadId,
     ) -> Result<Vec<CheckpointRecord>> {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at, layerfs_commit_id
              FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_checkpoint_row)?;
@@ -1668,7 +1668,7 @@ impl ProjectionStore {
         limit: usize,
     ) -> Result<Vec<CheckpointRecord>> {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at, layerfs_commit_id
              FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![thread_id.as_str(), limit as i64], map_checkpoint_row)?;
@@ -1685,13 +1685,31 @@ impl ProjectionStore {
         checkpoint_id: &str,
     ) -> Result<Option<CheckpointRecord>> {
         conn.query_row(
-            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at, layerfs_commit_id
              FROM checkpoints WHERE id = ?1",
             [checkpoint_id],
             map_checkpoint_row,
         )
         .optional()
         .context("failed to query checkpoint")
+    }
+
+    pub fn get_run_layerfs_commit(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints
+             WHERE thread_id = ?1 AND run_id = ?2
+               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![thread_id.as_str(), run_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query run checkpoint layerfs commit")
     }
 
     pub fn get_checkpoint_layerfs_commit(
@@ -6125,6 +6143,7 @@ fn map_checkpoint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointRec
         run_id: RunId::new(row.get::<_, String>(2)?),
         git_ref: row.get(3)?,
         tree_sha: row.get(4)?,
+        layerfs_commit_id: row.get(8)?,
         status,
         error: row.get(6)?,
         created_at: IsoDateTime::new(row.get::<_, String>(7)?),

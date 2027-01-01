@@ -642,6 +642,7 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 run_id: run_id.clone(),
                 git_ref,
                 tree_sha: Some(tree_sha),
+                layerfs_commit_id: None,
                 status: cgear_contracts::CheckpointStatus::Captured,
                 error: None,
                 created_at: cgear_contracts::IsoDateTime::now(),

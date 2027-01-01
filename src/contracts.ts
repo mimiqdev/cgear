@@ -818,6 +818,7 @@ export interface CheckpointRecord {
   runId: RunId;
   gitRef: string;
   treeSha?: string;
+  layerfsCommitId?: string;
   status: CheckpointStatus;
   error?: string;
   createdAt: IsoDateTime;

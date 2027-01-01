@@ -124,7 +124,13 @@ import {
 } from "./logic";
 import { UsageLimitRecoveryBanner } from "./UsageLimitRecoveryBanner";
 import { LayerfsMountErrorBanner } from "./LayerfsWorkspaceActions";
-import { isLayerfsMountError, isLayerfsWorkspace } from "./layerfsWorkspaceLogic";
+import {
+  buildForkThreadOptions,
+  isLayerfsMountError,
+  isLayerfsWorkspace,
+  resolveForkTurnActionMeta,
+  type ForkTurnActionMeta,
+} from "./layerfsWorkspaceLogic";
 import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
@@ -1179,6 +1185,21 @@ export function Timeline(props: TimelineProps) {
     }
     return map;
   });
+  const layerfsCommitByRun = computed(() => {
+    const map = new Map<RunId, string>();
+    for (const checkpoint of detail()?.checkpoints ?? []) {
+      const commitId = checkpoint.layerfsCommitId?.trim();
+      if (commitId) {
+        map.set(checkpoint.runId, commitId);
+      }
+    }
+    return map;
+  });
+  const forkMetaForRun = (runId: RunId | null): ForkTurnActionMeta =>
+    resolveForkTurnActionMeta(
+      thread()?.workspace,
+      runId !== null ? layerfsCommitByRun().get(runId) : undefined,
+    );
 
   // The queue owns unsent follow-up inputs. The active run starts in `queued`
   // while its provider turn is starting, so keep the active run's user message
@@ -2802,11 +2823,16 @@ export function Timeline(props: TimelineProps) {
     const environmentId = actionEnvironmentId();
     const activeThread = thread();
     if (environmentId === null || activeThread === null) return;
+    const forkMeta = forkMetaForRun(runId);
     forkError.set(null);
     forkingRunId.set(runId);
     try {
-      await props.registry.forkThread(environmentId, activeThread.id, { upToRunId: runId });
-      toast.success("Forked thread created");
+      await props.registry.forkThread(
+        environmentId,
+        activeThread.id,
+        buildForkThreadOptions(activeThread.workspace, runId),
+      );
+      toast.success(forkMeta.toastSuccess);
     } catch (error) {
       const message = describeError(error);
       forkError.set(message);
@@ -3316,6 +3342,7 @@ export function Timeline(props: TimelineProps) {
                           delegationContextsByRun={delegationContextsByRun}
                           showFork={canForkItem(item())}
                           forking={item().runId !== null && forkingRunId() === item().runId}
+                          forkMeta={forkMetaForRun(item().runId)}
                           canProposeTopicMemory={() => proposeTopicMemoryTopicId() !== null}
                           proposingTopicMemoryItemId={proposingMemoryItemId}
                           onProposeTopicMemory={(msg) => void proposeTopicMemory(msg)}
@@ -3869,6 +3896,7 @@ function NonWorkTimelineItem(props: {
   delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
   forking: boolean;
+  forkMeta: ForkTurnActionMeta;
   canProposeTopicMemory: Accessor<boolean>;
   proposingTopicMemoryItemId: Accessor<TurnItemId | null>;
   onProposeTopicMemory: (item: AssistantMessageItem) => void;
@@ -3920,6 +3948,7 @@ function NonWorkTimelineItem(props: {
                   onPreviewAttachment={props.onPreviewAttachment}
                   showFork={props.showFork}
                   forking={props.forking}
+                  forkMeta={props.forkMeta}
                   onFork={props.onFork}
                 />
               </If>
@@ -3955,6 +3984,7 @@ function NonWorkTimelineItem(props: {
           onPreviewMarkdownImage={props.onPreviewMarkdownImage}
           showFork={props.showFork}
           forking={props.forking}
+          forkMeta={props.forkMeta}
           canProposeTopicMemory={props.canProposeTopicMemory}
           proposingTopicMemory={
             () => props.proposingTopicMemoryItemId() === props.item().id
@@ -4249,6 +4279,7 @@ function UserMessageRow(props: {
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
   showFork: boolean;
   forking: boolean;
+  forkMeta: ForkTurnActionMeta;
   onFork: () => void;
 }) {
   const hovered = signal(false);
@@ -4412,15 +4443,23 @@ function UserMessageRow(props: {
                   <UiIconButton
                     icon="gitFork"
                     size="xs"
-                    accessibilityLabel="Fork from here"
+                    accessibilityLabel={props.forkMeta.label}
                     disabled={props.forking}
                     onPress={props.onFork}
                     testID={`fork-from-user-${props.item().id}`}
                   />
                 }
               >
-                <TooltipContent text="Fork from here" />
+                <TooltipContent text={props.forkMeta.tooltip} />
               </Tooltip>
+              <If when={props.forkMeta.hasLayerfsSnapshot && props.forkMeta.shortCommit !== null}>
+                <UiBadge
+                  label={props.forkMeta.shortCommit!}
+                  tone="info"
+                  mono
+                  testID={`fork-layerfs-badge-user-${props.item().id}`}
+                />
+              </If>
             </If>
             <Tooltip
               side="top"
@@ -4483,6 +4522,7 @@ function AssistantMessageRow(props: {
   onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
   showFork: boolean;
   forking: boolean;
+  forkMeta: ForkTurnActionMeta;
   canProposeTopicMemory: Accessor<boolean>;
   proposingTopicMemory: Accessor<boolean>;
   onProposeTopicMemory: (item: AssistantMessageItem) => void;
@@ -4909,15 +4949,23 @@ function AssistantMessageRow(props: {
                     <UiIconButton
                       icon="gitFork"
                       size="xs"
-                      accessibilityLabel="Fork from here"
+                      accessibilityLabel={props.forkMeta.label}
                       disabled={props.forking}
                       onPress={props.onFork}
                       testID={`fork-from-run-${props.item().runId ?? ""}`}
                     />
                   }
                 >
-                  <TooltipContent text="Fork from here" />
+                  <TooltipContent text={props.forkMeta.tooltip} />
                 </Tooltip>
+                <If when={props.forkMeta.hasLayerfsSnapshot && props.forkMeta.shortCommit !== null}>
+                  <UiBadge
+                    label={props.forkMeta.shortCommit!}
+                    tone="info"
+                    mono
+                    testID={`fork-layerfs-badge-run-${props.item().runId ?? ""}`}
+                  />
+                </If>
               </If>
               <If when={timestampText() !== ""}>
                 <Text class="pl-1 text-[11px] font-normal text-muted-foreground">{timestampText()}</Text>

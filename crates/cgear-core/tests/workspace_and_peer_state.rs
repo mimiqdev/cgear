@@ -3229,3 +3229,384 @@ async fn thread_fork_from_layerfs_thread_uses_prepare_child_from_parent() {
     assert_eq!(calls[0].2.as_deref(), Some("lfs-lead-c42"));
     assert_eq!(calls[0].3, "thread:thr_forked_lfs");
 }
+
+#[tokio::test]
+async fn thread_fork_at_turn_uses_historical_layerfs_commit_and_truncates_history() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_lfs_turn_fork", "/repo/lfs-turn-fork").await;
+    let source_id = ThreadId::new("thr_src_lfs_turn");
+
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: source_id.clone(),
+            project_id: Some(project_id),
+            title: "Turn Fork Source".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1 prompt".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create source");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted, "{:?}", create_receipt.error);
+
+    let (run1_id, handle) = {
+        let db = orch.db().lock().unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &source_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        let thread = ProjectionStore::get_thread_shell(db.connection(), &source_id)
+            .unwrap()
+            .unwrap();
+        let handle = thread
+            .workspace
+            .unwrap()
+            .layerfs
+            .unwrap()
+            .workspace_handle;
+        (runs[0].id.clone(), handle)
+    };
+
+    // Complete Turn 1 with assistant reply and checkpoint lfs-commit-1.
+    let now1 = IsoDateTime::new("2027-01-01T10:00:00.000Z");
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut run1 = ProjectionStore::get_run(tx, &run1_id)?.expect("run 1");
+            run1.status = RunStatus::Completed;
+            run1.completed_at = Some(now1.clone());
+            ProjectionStore::upsert_run(tx, &run1)?;
+            tx.execute(
+                "UPDATE threads SET active_run_id = NULL, status = 'idle' WHERE id = ?1",
+                [source_id.as_str()],
+            )?;
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &cgear_contracts::TurnItem::AssistantMessage {
+                    id: cgear_contracts::TurnItemId::new("item_t1_asst"),
+                    thread_id: source_id.clone(),
+                    run_id: Some(run1_id.clone()),
+                    text: "turn 1 reply".to_owned(),
+                    streaming: false,
+                    created_at: now1.clone(),
+                    updated_at: now1.clone(),
+                },
+            )?;
+            let cp1_id = format!("cp_{run1_id}");
+            ProjectionStore::upsert_checkpoint(
+                tx,
+                &cgear_contracts::CheckpointRecord {
+                    id: cp1_id.clone(),
+                    thread_id: source_id.clone(),
+                    run_id: run1_id.clone(),
+                    git_ref: "refs/cgear/cp/1".to_owned(),
+                    tree_sha: Some("tree-1".to_owned()),
+                    layerfs_commit_id: None,
+                    status: CheckpointStatus::Captured,
+                    error: None,
+                    created_at: now1.clone(),
+                },
+            )?;
+            ProjectionStore::record_checkpoint_layerfs_commit(
+                tx,
+                &cp1_id,
+                &source_id,
+                Some(&handle),
+                "lfs-commit-1",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Add and complete Turn 2 with checkpoint lfs-commit-2 (advances last_commit_id).
+    let run2_id = RunId::new("run_lfs_turn_2");
+    let send2 = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: source_id.clone(),
+            run_id: run2_id.clone(),
+            text: "turn 2 prompt".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send turn 2");
+    assert_eq!(send2.status, CommandReceiptStatus::Accepted, "{:?}", send2.error);
+
+    let now2 = IsoDateTime::new("2027-01-01T10:01:00.000Z");
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut run2 = ProjectionStore::get_run(tx, &run2_id)?.expect("run 2");
+            run2.status = RunStatus::Completed;
+            run2.completed_at = Some(now2.clone());
+            ProjectionStore::upsert_run(tx, &run2)?;
+            tx.execute(
+                "UPDATE threads SET active_run_id = NULL, status = 'idle' WHERE id = ?1",
+                [source_id.as_str()],
+            )?;
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &cgear_contracts::TurnItem::AssistantMessage {
+                    id: cgear_contracts::TurnItemId::new("item_t2_asst"),
+                    thread_id: source_id.clone(),
+                    run_id: Some(run2_id.clone()),
+                    text: "turn 2 reply".to_owned(),
+                    streaming: false,
+                    created_at: now2.clone(),
+                    updated_at: now2.clone(),
+                },
+            )?;
+            let cp2_id = format!("cp_{run2_id}");
+            ProjectionStore::upsert_checkpoint(
+                tx,
+                &cgear_contracts::CheckpointRecord {
+                    id: cp2_id.clone(),
+                    thread_id: source_id.clone(),
+                    run_id: run2_id.clone(),
+                    git_ref: "refs/cgear/cp/2".to_owned(),
+                    tree_sha: Some("tree-2".to_owned()),
+                    layerfs_commit_id: None,
+                    status: CheckpointStatus::Captured,
+                    error: None,
+                    created_at: now2.clone(),
+                },
+            )?;
+            ProjectionStore::record_checkpoint_layerfs_commit(
+                tx,
+                &cp2_id,
+                &source_id,
+                Some(&handle),
+                "lfs-commit-2",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Confirm checkpoints expose layerfs_commit_id / camelCase layerfsCommitId.
+    {
+        let db = orch.db().lock().unwrap();
+        let cps = ProjectionStore::list_checkpoints(db.connection(), &source_id).unwrap();
+        assert_eq!(cps.len(), 2);
+        assert_eq!(cps[0].layerfs_commit_id.as_deref(), Some("lfs-commit-1"));
+        assert_eq!(cps[1].layerfs_commit_id.as_deref(), Some("lfs-commit-2"));
+        let json = serde_json::to_value(&cps[0]).unwrap();
+        assert_eq!(json.get("layerfsCommitId").and_then(|v| v.as_str()), Some("lfs-commit-1"));
+    }
+
+    backend.prepare_calls.lock().unwrap().clear();
+    backend.prewarm_calls.lock().unwrap().clear();
+    backend.child_fork_calls.lock().unwrap().clear();
+
+    // Fork at Turn 1 without passing explicit workspace_mode/workspace_backend:
+    // server must still inherit LayerFS from source and pass lfs-commit-1 (not lfs-commit-2).
+    let forked_id = ThreadId::new("thr_forked_lfs_turn_1");
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: source_id.clone(),
+            new_thread_id: forked_id.clone(),
+            up_to_run_id: Some(run1_id.clone()),
+            title: Some("Fork at Turn 1".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: false,
+        })
+        .await
+        .expect("fork at turn 1");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+
+    assert!(backend.prepare_calls.lock().unwrap().is_empty());
+    assert!(backend.prewarm_calls.lock().unwrap().is_empty());
+    let calls = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "thr_forked_lfs_turn_1");
+    assert_eq!(calls[0].2.as_deref(), Some("lfs-commit-1"));
+    assert_eq!(calls[0].3, "thread:thr_forked_lfs_turn_1");
+
+    // Verify forked thread has only Turn 1 runs/items and exact base_layerfs_commit.
+    let db = orch.db().lock().unwrap();
+    let forked_shell = ProjectionStore::get_thread_shell(db.connection(), &forked_id)
+        .unwrap()
+        .expect("forked thread");
+    assert_eq!(forked_shell.forked_from_run_id.as_ref(), Some(&run1_id));
+    assert_eq!(
+        forked_shell
+            .workspace
+            .as_ref()
+            .and_then(|w| w.layerfs.as_ref())
+            .and_then(|m| m.base_layerfs_commit.as_deref()),
+        Some("lfs-commit-1")
+    );
+    let forked_runs = ProjectionStore::list_runs(db.connection(), &forked_id).unwrap();
+    assert_eq!(forked_runs.len(), 1);
+    let forked_items = ProjectionStore::list_turn_items(db.connection(), &forked_id).unwrap();
+    let forked_texts: Vec<&str> = forked_items
+        .iter()
+        .filter_map(|item| match item {
+            cgear_contracts::TurnItem::UserMessage { text, .. }
+            | cgear_contracts::TurnItem::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forked_texts, vec!["turn 1 prompt", "turn 1 reply"]);
+
+    // Source thread stays completely untouched.
+    let src_shell = ProjectionStore::get_thread_shell(db.connection(), &source_id)
+        .unwrap()
+        .expect("source thread");
+    assert_eq!(
+        src_shell
+            .workspace
+            .as_ref()
+            .and_then(|w| w.layerfs.as_ref())
+            .and_then(|m| m.last_commit_id.as_deref()),
+        Some("lfs-commit-2")
+    );
+    assert_eq!(ProjectionStore::list_runs(db.connection(), &source_id).unwrap().len(), 2);
+    assert_eq!(ProjectionStore::list_checkpoints(db.connection(), &source_id).unwrap().len(), 2);
+    assert_eq!(ProjectionStore::list_turn_items(db.connection(), &source_id).unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_lfs_turn_fallback", "/repo/lfs-turn-fallback").await;
+    let source_id = ThreadId::new("thr_src_lfs_fallback");
+
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: source_id.clone(),
+            project_id: Some(project_id),
+            title: "Fallback Source".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("turn 1 prompt".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create source");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted);
+
+    let (run1_id, handle) = {
+        let db = orch.db().lock().unwrap();
+        let runs = ProjectionStore::list_runs(db.connection(), &source_id).unwrap();
+        let thread = ProjectionStore::get_thread_shell(db.connection(), &source_id)
+            .unwrap()
+            .unwrap();
+        (runs[0].id.clone(), thread.workspace.unwrap().layerfs.unwrap().workspace_handle)
+    };
+
+    let now = IsoDateTime::new("2027-01-01T10:00:00.000Z");
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut run1 = ProjectionStore::get_run(tx, &run1_id)?.expect("run 1");
+            run1.status = RunStatus::Completed;
+            run1.completed_at = Some(now.clone());
+            ProjectionStore::upsert_run(tx, &run1)?;
+            ProjectionStore::upsert_checkpoint(
+                tx,
+                &cgear_contracts::CheckpointRecord {
+                    id: format!("cp_{run1_id}"),
+                    thread_id: source_id.clone(),
+                    run_id: run1_id.clone(),
+                    git_ref: "refs/cgear/cp/1".to_owned(),
+                    tree_sha: Some("tree-1".to_owned()),
+                    layerfs_commit_id: None,
+                    status: CheckpointStatus::Captured,
+                    error: None,
+                    created_at: now.clone(),
+                },
+            )?;
+            // Advance parent HEAD via a separate run 2 checkpoint.
+            let mut run2 = run1.clone();
+            run2.id = RunId::new("run_lfs_fallback_2");
+            run2.ordinal = 2;
+            ProjectionStore::upsert_run(tx, &run2)?;
+            let cp2_id = format!("cp_{}", run2.id);
+            ProjectionStore::upsert_checkpoint(
+                tx,
+                &cgear_contracts::CheckpointRecord {
+                    id: cp2_id.clone(),
+                    thread_id: source_id.clone(),
+                    run_id: run2.id.clone(),
+                    git_ref: "refs/cgear/cp/2".to_owned(),
+                    tree_sha: Some("tree-2".to_owned()),
+                    layerfs_commit_id: None,
+                    status: CheckpointStatus::Captured,
+                    error: None,
+                    created_at: IsoDateTime::new("2027-01-01T10:01:00.000Z"),
+                },
+            )?;
+            ProjectionStore::record_checkpoint_layerfs_commit(
+                tx,
+                &cp2_id,
+                &source_id,
+                Some(&handle),
+                "lfs-commit-latest",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    backend.child_fork_calls.lock().unwrap().clear();
+    let forked_id = ThreadId::new("thr_forked_lfs_fallback");
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: source_id,
+            new_thread_id: forked_id.clone(),
+            up_to_run_id: Some(run1_id),
+            title: Some("Fallback Fork".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: false,
+        })
+        .await
+        .expect("fork fallback");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+
+    let calls = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].2.as_deref(), Some("lfs-commit-latest"));
+    let db = orch.db().lock().unwrap();
+    assert_eq!(ProjectionStore::list_runs(db.connection(), &forked_id).unwrap().len(), 1);
+}

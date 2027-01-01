@@ -4573,6 +4573,7 @@ async fn execute_effect(
                 run_id: run_id.clone(),
                 git_ref: String::new(),
                 tree_sha: None,
+                layerfs_commit_id: None,
                 status: CheckpointStatus::Pending,
                 error: None,
                 created_at: IsoDateTime::now(),

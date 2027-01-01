@@ -112,6 +112,7 @@
 - **冲突与 `.git/` 红线**：`/.lww` 规则严格限定为忽略与构建产物（`%include .gitignore`、`/.git/index`），绝不覆盖源码；绝不在包含 `.git/` 的分支间执行 `layerfs branch merge`，所有代码导出与合并均走 Git 原生链路（`POST /api/threads/{id}/workspace/export-git-branch` 通过 `git fetch` 导出到宿主仓库分支）。
 - **一致性与运维状态**：单机 SQLite Store（`<data_dir>/layerfs`，`StoreKind::Sqlite`，预留 `StoreKind::Postgres`；SQLite `synchronous=NORMAL` 无掉电保证，回合边界成对提交，卸载前 drain 写入）。区分 `60s` 空闲守护进程退出（正常）、`workspace_capacity_exceeded` 与 `workspace_mount_broken`，并提供 `POST /api/threads/{id}/workspace/remount`、`POST /api/projects/{id}/layerfs/refresh-base`（非破坏性刷新基线快照，不改写活跃线程分支）以及 `GET /api/workspace/backends` / `GET /api/threads/{id}/workspace/provenance`。
 - **客户端控制面（Phase 4A）**：`src/runtime/rpcClient.ts` 与 `src/runtime/registry.ts` 接入上述 HTTP 接口；`Settings → General` 内置 `LayerfsSettingsSection`（状态探测、默认后端切换、`layerfsBin`/`layerfsRoot` 配置并提示重启 `cgear` 生效、按项目 Refresh Base）；`BranchToolbar`、`ThreadDetailsPanel` 与 `Timeline` 展示 `LayerFS` 徽章、分支/父分支/短提交摘要、一键 Remount、Export Git Branch 与无宿主机回退的挂载错误恢复横幅。
+- **Timeline 按回合时间旅行分叉（`layerfs_commit_id`）**：`CheckpointRecord` 向客户端透出 `layerfsCommitId`；`Orchestrator` 在 `ThreadFork`（`side_chat: false`）未显式覆盖后端时自动继承源线程的 `Layerfs` 隔离后端，若指定 `up_to_run_id` 且该回合存在 `checkpoints.layerfs_commit_id`，则精确传给 `prepare_child_from_parent_for` 的 `--at <commit>`（否则回退至父线程 `last_commit_id`/`base_layerfs_commit`），同时截断新线程历史至该回合并保持源线程不受影响。Timeline 在已绑定 LayerFS 快照的完成回合按钮上提示 `Fork from this turn (LayerFS snapshot <short>)` 并显示短提交徽章。
 
 ### 通用 ACP + `_meta.lody` 扩展适配器（#453）
 
