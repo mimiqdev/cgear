@@ -1,9 +1,13 @@
 //! Generic ACP v1 (+ optional `_meta.lody` v1 extension) provider adapter for c-gear.
 
 pub mod adapter;
+mod attachments;
 pub mod capabilities;
+mod event_pump;
+mod handshake;
 pub mod protocol;
 pub mod rpc;
+mod session_state;
 
 pub use adapter::{AcpAdapterConfig, AcpProviderAdapter, probe_status_with_timeout};
 pub use capabilities::{

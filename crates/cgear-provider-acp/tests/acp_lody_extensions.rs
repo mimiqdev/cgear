@@ -1,0 +1,742 @@
+mod common;
+
+use std::fs;
+use std::time::Duration;
+
+use cgear_contracts::adapter::{
+    NativeForkAtTurnRequest, ProviderAdapter, ProviderAdapterError, ProviderEvent,
+    ProviderOpenSessionInput, ProviderStartTurnInput, ProviderSteerTurnInput,
+    ProviderTurnMessage, SessionActivityState, SubagentEventKind,
+};
+use cgear_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use cgear_contracts::orchestration::{Actor, CreationSource};
+use cgear_contracts::permissions::RuntimeMode;
+use cgear_contracts::provider::ProviderCapabilitiesSource;
+use cgear_provider_acp::{AcpAdapterConfig, AcpProviderAdapter};
+use tokio::sync::mpsc;
+
+use common::{
+    EXIT_WITH_ACTIVITY_SCRIPT, model_selection, recv_until, runtime_policy, write_fake_acp_script,
+};
+
+const LODY_METHOD_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+prompt_id = None
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "lody-fake", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "_meta": {
+                        "lody": {
+                            "steering": {"version": 1, "transport": "method"},
+                            "usage": {"version": 1},
+                            "rateLimits": {"version": 1},
+                            "compaction": {"version": 1},
+                            "sessionActivity": {"version": 1},
+                            "subagentEvents": {"version": 1},
+                            "forkAtTurn": {"version": 1}
+                        }
+                    }
+                }
+            }
+        })
+    elif method == "session/new":
+        origin = ((params.get("_meta") or {}).get("lody") or {}).get("worktreeProject", {}).get("originProjectPath")
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"lody-sess:{origin or 'none'}"}
+        })
+    elif method == "session/fork":
+        up_to = params.get("upToTurnId") or "latest"
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"lody-forked:{up_to}"}
+        })
+    elif method == "session/prompt":
+        prompt_id = req_id
+        send({
+            "jsonrpc": "2.0",
+            "method": "_lody/session/activity_update",
+            "params": {"state": "requires_action", "backgroundTaskCount": 2}
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "_lody/session/usage_update",
+            "params": {
+                "usage": {
+                    "inputTokens": 200,
+                    "outputTokens": 50,
+                    "totalTokens": 250,
+                    "contextTokens": 1800
+                },
+                "modelUsage": {
+                    "kimi-k2": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250}
+                },
+                "delta": {"inputTokens": 20, "outputTokens": 5, "totalTokens": 25},
+                "scopeId": "main"
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "_lody/rate_limits/update",
+            "params": {
+                "windows": [
+                    {
+                        "windowId": "kimi:5h",
+                        "label": "5h",
+                        "usedPercent": 42.5,
+                        "remaining": 57,
+                        "limit": 100,
+                        "resetsAt": "2027-01-01T15:00:00Z",
+                        "status": "ok"
+                    }
+                ]
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "_lody/subagents/event",
+            "params": {
+                "runId": "sub-1",
+                "kind": "progress",
+                "label": "researcher",
+                "status": "running",
+                "summary": "scanning files"
+            }
+        })
+        # started phase must NOT emit ContextCompacted
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "_meta": {"lody": {"activity": {"type": "compaction", "phase": "started"}}},
+                "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "compacting"}}
+            }
+        })
+        # completed phase MUST emit ContextCompacted
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "_meta": {"lody": {"activity": {"type": "compaction", "phase": "completed", "reason": "auto"}}},
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "ready"}}
+            }
+        })
+    elif method == "_lody/session/steer":
+        steer_text = params.get("text", "")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"applied": True}})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": f"steered:{steer_text}"}
+                }
+            }
+        })
+        if prompt_id is not None:
+            pid = prompt_id
+            prompt_id = None
+            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn", "turnId": "lody-turn-7"}})
+"#;
+
+#[tokio::test]
+async fn lody_v1_agent_negotiates_capabilities_and_maps_all_extensions() {
+    let (dir, script) = write_fake_acp_script("lody", LODY_METHOD_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-kimi"), script.to_string_lossy())
+            .with_display_name("Kimi ACP")
+            .with_origin_project_path(Some("/repo/origin".to_owned())),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_lody");
+    let tid = ThreadId::new("thread_lody");
+    let opened = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-kimi", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open lody ACP session");
+
+    assert_eq!(opened.native_thread_id, "lody-sess:/repo/origin");
+
+    let caps = adapter.capabilities();
+    assert_eq!(caps.source, Some(ProviderCapabilitiesSource::Negotiated));
+    assert!(caps.turns.supports_active_steering);
+    assert!(caps.turns.steering_applied_ack);
+    assert!(caps.structured_usage);
+    assert!(caps.rate_limits);
+    assert!(caps.emits_compaction_signal);
+    assert!(caps.session_activity);
+    assert!(caps.subagent_events);
+    assert!(caps.native_fork_at_turn);
+
+    let run = RunId::new("run_lody");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-kimi", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    let mut saw_activity = false;
+    let mut saw_usage = false;
+    let mut saw_rate_limit = false;
+    let mut saw_subagent = false;
+    let mut compaction_count = 0usize;
+
+    while !(saw_activity && saw_usage && saw_rate_limit && saw_subagent && compaction_count == 1) {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        match ev {
+            ProviderEvent::SessionActivityChanged {
+                state,
+                background_task_count,
+                ..
+            } => {
+                assert_eq!(state, SessionActivityState::RequiresAction);
+                assert_eq!(background_task_count, 2);
+                saw_activity = true;
+            }
+            ProviderEvent::UsageUpdated {
+                usage,
+                model_usage,
+                delta,
+                scope_id,
+                ..
+            } => {
+                assert_eq!(usage.context_tokens, Some(1800));
+                assert_eq!(usage.total_tokens, 250);
+                assert!(model_usage.as_ref().is_some_and(|m| m.contains_key("kimi-k2")));
+                assert_eq!(delta.as_ref().map(|d| d.total_tokens), Some(25));
+                assert_eq!(scope_id.as_deref(), Some("main"));
+                saw_usage = true;
+            }
+            ProviderEvent::RateLimitsUpdated { windows, .. } => {
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].window_id, "kimi:5h");
+                saw_rate_limit = true;
+            }
+            ProviderEvent::SubagentEvent {
+                run_id,
+                kind,
+                label,
+                ..
+            } => {
+                assert_eq!(run_id, "sub-1");
+                assert_eq!(kind, SubagentEventKind::Progress);
+                assert_eq!(label.as_deref(), Some("researcher"));
+                saw_subagent = true;
+            }
+            ProviderEvent::ContextCompacted { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("auto"));
+                compaction_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let cached_limits = adapter
+        .query_rate_limits()
+        .await
+        .expect("query rate limits")
+        .expect("rate limits cached");
+    assert_eq!(cached_limits.len(), 1);
+    assert_eq!(cached_limits[0].used_percent, Some(42.5));
+
+    // Steering via `_lody/session/steer`
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            message: ProviderTurnMessage {
+                text: "focus".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect("method steer succeeds");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "steered:focus")
+    })
+    .await;
+    let settled_ev = recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+    let emitted_turn_id = match settled_ev {
+        ProviderEvent::TurnSettled { native_turn_id, .. } => {
+            assert_eq!(native_turn_id.as_deref(), Some("lody-turn-7"));
+            native_turn_id.expect("emitted native_turn_id")
+        }
+        _ => unreachable!(),
+    };
+
+    // Historical fork without a recorded native_turn_id must fail closed with Unsupported.
+    let missing_turn_err = adapter
+        .native_fork_at_turn(NativeForkAtTurnRequest {
+            source_session_id: Some(sid.clone()),
+            source_native_thread_id: opened.native_thread_id.clone(),
+            target_thread_id: ThreadId::new("thread_forked_bad"),
+            up_to_run_id: Some(run.clone()),
+            up_to_native_turn_id: None,
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            model_selection: model_selection("acp-kimi", "default"),
+        })
+        .await
+        .expect_err("historical fork without native_turn_id must return Unsupported");
+    assert!(matches!(missing_turn_err, ProviderAdapterError::Unsupported(_)));
+
+    // Native forkAtTurn via `session/fork` using the captured native_turn_id.
+    let forked = adapter
+        .native_fork_at_turn(NativeForkAtTurnRequest {
+            source_session_id: Some(sid.clone()),
+            source_native_thread_id: opened.native_thread_id.clone(),
+            target_thread_id: ThreadId::new("thread_forked"),
+            up_to_run_id: Some(run),
+            up_to_native_turn_id: Some(emitted_turn_id),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            model_selection: model_selection("acp-kimi", "default"),
+        })
+        .await
+        .expect("native forkAtTurn succeeds");
+    assert_eq!(forked.native_thread_id, "lody-forked:lody-turn-7");
+
+    // Closing resets sessionActivity to Idle / 0 background tasks before SessionClosed
+    adapter.close_session(&sid).await.expect("close session");
+    let reset = recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ProviderEvent::SessionActivityChanged {
+                state: SessionActivityState::Idle,
+                background_task_count: 0,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(matches!(reset, ProviderEvent::SessionActivityChanged { .. }));
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::SessionClosed { .. })
+    })
+    .await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const LODY_PROMPT_META_AND_V2_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "_meta": {
+                        "lody": {
+                            "steering": {"version": 1, "transport": "promptMeta"},
+                            "usage": {"version": 2},
+                            "rateLimits": {"version": "1"},
+                            "compaction": {"version": 1.0},
+                            "sessionActivity": {"version": 2},
+                            "subagentEvents": {"version": True},
+                            "forkAtTurn": {"version": 99}
+                        }
+                    }
+                }
+            }
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "pm-sess-1"}
+        }), flush=True)
+    elif method == "session/prompt":
+        is_steer = bool(((params.get("_meta") or {}).get("lody") or {}).get("steer"))
+        # Emit notifications for rejected v2 extensions; adapter must drop them.
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "_lody/session/activity_update",
+            "params": {"state": "running", "backgroundTaskCount": 9}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "_lody/rate_limits/update",
+            "params": {"windows": [{"windowId": "bad"}]}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "_lody/subagents/event",
+            "params": {"runId": "bad", "kind": "progress"}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "_meta": {"lody": {"activity": {"type": "compaction", "phase": "completed"}}},
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "steer-ok" if is_steer else "turn-ok"}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn lody_prompt_meta_steering_and_unknown_version_rejection() {
+    let (dir, script) = write_fake_acp_script("prompt-meta", LODY_PROMPT_META_AND_V2_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-omp"),
+        script.to_string_lossy(),
+    ));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_pm");
+    let tid = ThreadId::new("thread_pm");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-omp", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::FullAccess),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open promptMeta session");
+
+    let caps = adapter.capabilities();
+    assert_eq!(caps.source, Some(ProviderCapabilitiesSource::Negotiated));
+    assert!(caps.turns.supports_active_steering);
+    assert!(!caps.turns.steering_applied_ack);
+    assert!(!caps.structured_usage);
+    assert!(!caps.rate_limits);
+    assert!(!caps.emits_compaction_signal);
+    assert!(!caps.session_activity);
+    assert!(!caps.subagent_events);
+    assert!(!caps.native_fork_at_turn);
+
+    let run = RunId::new("run_pm");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-omp", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::FullAccess),
+            message: ProviderTurnMessage {
+                text: "start".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+            message: ProviderTurnMessage {
+                text: "redirect".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect("promptMeta steer succeeds");
+
+    let mut saw_steer_ok = false;
+    let mut settled = false;
+    while !settled {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        match ev {
+            ProviderEvent::SessionActivityChanged { .. } => {
+                panic!("rejected v2 sessionActivity must not emit events");
+            }
+            ProviderEvent::RateLimitsUpdated { .. } => {
+                panic!("rejected string v1 rateLimits must not emit events");
+            }
+            ProviderEvent::SubagentEvent { .. } => {
+                panic!("rejected bool subagentEvents must not emit events");
+            }
+            ProviderEvent::ContextCompacted { .. } => {
+                panic!("rejected float 1.0 compaction must not emit events");
+            }
+            ProviderEvent::TextDelta { delta, .. } if delta == "steer-ok" => {
+                saw_steer_ok = true;
+            }
+            ProviderEvent::TurnSettled { .. } => {
+                settled = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_steer_ok);
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lody_session_activity_resets_to_idle_on_unexpected_exit() {
+    let (dir, script) = write_fake_acp_script("exit-idle", EXIT_WITH_ACTIVITY_SCRIPT);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-exit"),
+        script.to_string_lossy(),
+    ));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_exit"),
+                thread_id: ThreadId::new("thread_exit"),
+                model_selection: model_selection("acp-exit", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ProviderEvent::SessionActivityChanged {
+                state: SessionActivityState::Running,
+                background_task_count: 3,
+                ..
+            }
+        )
+    })
+    .await;
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ProviderEvent::SessionActivityChanged {
+                state: SessionActivityState::Idle,
+                background_task_count: 0,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const STEER_REJECT_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+prompt_id = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "_meta": {
+                        "lody": {"steering": {"version": 1, "transport": "method"}}
+                    }
+                }
+            }
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "sr-sess"}
+        }), flush=True)
+    elif method == "session/prompt":
+        prompt_id = req_id
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "running"}
+                }
+            }
+        }), flush=True)
+    elif method == "_lody/session/steer":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"applied": False}
+        }), flush=True)
+        if prompt_id is not None:
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": "end_turn"}
+            }), flush=True)
+            prompt_id = None
+"#;
+
+#[tokio::test]
+async fn lody_method_steer_rejects_applied_false() {
+    let (dir, script) = write_fake_acp_script("steer-reject", STEER_REJECT_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-sr"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_sr");
+    let tid = ThreadId::new("thread_sr");
+    let run = RunId::new("run_sr");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-sr", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open steer-reject session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-sr", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "running")
+    })
+    .await;
+
+    let err = adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+            message: ProviderTurnMessage {
+                text: "redirect".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect_err("applied=false must return SteerFailed");
+    assert!(
+        matches!(err, ProviderAdapterError::SteerFailed(ref msg) if msg.contains("applied=false")),
+        "unexpected error: {err:?}"
+    );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

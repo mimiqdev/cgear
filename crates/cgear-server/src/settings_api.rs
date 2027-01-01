@@ -22,7 +22,7 @@ use crate::auth::{
     purge_revoked_sessions, require_scope, revoke_session, runtime_mode_from_str,
 };
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
-use crate::provider_config;
+use crate::{acp_registry, provider_config};
 use crate::scheduler::{self, SchedulerError};
 
 fn storage_err(err: anyhow::Error) -> ApiError {
@@ -595,9 +595,7 @@ fn parse_json_body(body: String) -> Result<Value, ApiError> {
 
 /// Strips raw `env` maps from ACP agent entries before returning settings over HTTP.
 fn redact_server_settings(mut settings: ServerSettings) -> ServerSettings {
-    for agent in &mut settings.acp_agents {
-        agent.env.clear();
-    }
+    acp_registry::redact_acp_env(&mut settings.acp_agents);
     settings
 }
 
@@ -652,31 +650,11 @@ pub(crate) async fn put_settings(
                 if key == "acpAgents"
                     && let Value::Array(incoming_agents) = value
                 {
-                    let mut patched = incoming_agents.clone();
-                    for entry in &mut patched {
-                        if let Some(entry_obj) = entry.as_object_mut() {
-                            let env_missing = match entry_obj.get("env") {
-                                None | Some(Value::Null) => true,
-                                Some(_) => false,
-                            };
-                            if env_missing
-                                && let Some(id) = entry_obj
-                                    .get("instanceId")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                && let Some(existing) = current
-                                    .acp_agents
-                                    .iter()
-                                    .find(|a| a.instance_id.trim() == id)
-                            {
-                                entry_obj.insert(
-                                    "env".to_owned(),
-                                    serde_json::to_value(&existing.env)
-                                        .map_err(|err| storage_err(err.into()))?,
-                                );
-                            }
-                        }
-                    }
+                    let patched = acp_registry::preserve_omitted_acp_env(
+                        incoming_agents,
+                        &current.acp_agents,
+                    )
+                    .map_err(|err| storage_err(err.into()))?;
                     map.insert(key.clone(), Value::Array(patched));
                     continue;
                 }
