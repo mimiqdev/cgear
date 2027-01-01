@@ -403,6 +403,10 @@ CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
     ON effect_outbox(command_id, effect_id);
 
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_pending_capture
+    ON effect_outbox(thread_id)
+    WHERE effect_type = 'captureCheckpoint' AND status IN ('pending', 'running');
+
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_start_turn_run
     ON effect_outbox(thread_id, json_extract(payload_json, '$.runId'))
     WHERE effect_type = 'startTurn' AND status = 'succeeded';
@@ -756,7 +760,7 @@ CREATE TABLE IF NOT EXISTS provider_turn_bindings (
     rewound_to TEXT
 );
 
--- A provider rewind and a Git restore cannot share a transaction. Persist the
+-- A provider rewind and a workspace restore cannot share a transaction. Persist the
 -- requested boundary so a failed restore can be retried without a second rewind.
 CREATE TABLE IF NOT EXISTS checkpoint_recovery (
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,

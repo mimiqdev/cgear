@@ -527,6 +527,33 @@ pub trait WorkspaceBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Switch an isolated mount to an exact snapshot and commit the restored state.
+    /// The old branch remains recoverable until the caller publishes the new binding.
+    async fn restore_workspace_snapshot(
+        &self,
+        _binding: &WorkspaceBinding,
+        _thread_id: &ThreadId,
+        _commit: &str,
+        _caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "restore_workspace_snapshot".to_owned(),
+        })
+    }
+
+    /// Retire an unreferenced branch without touching the replacement mount.
+    async fn retire_workspace_branch(
+        &self,
+        _binding: &WorkspaceBinding,
+        _caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "retire_workspace_branch".to_owned(),
+        })
+    }
+
     /// Safely recover and remount an existing isolated workspace binding.
     async fn remount_workspace(
         &self,

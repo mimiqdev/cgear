@@ -235,6 +235,13 @@ impl AppState {
             crate::preview_browser::PreviewBrowserConfig::from_env(listen_addr.port()),
         );
         let workspace_gates = crate::workspace_api::WorkspaceGates::default();
+        let gates = workspace_gates.clone();
+        let terminals = pty_manager.clone();
+        orchestrator.set_rollback_reservation(move |owner| {
+            let guard = gates.exclusive(owner).map_err(|err| anyhow::anyhow!(err.message))?;
+            terminals.drain_thread(owner)?;
+            Ok(guard)
+        });
         let setup = crate::worktree_setup::SetupRunner::new(
             orchestrator.db().clone(), pty_manager.clone(), workspace_router.clone(),
             workspace_gates.clone(), orchestrator.config().host_max_runtime_mode,

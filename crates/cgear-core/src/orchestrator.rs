@@ -42,6 +42,7 @@ use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscri
 use crate::thread_title;
 use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
+mod checkpoint_restore;
 mod tool_updates;
 
 const MAX_PORTABLE_ITEMS: usize = 100;
@@ -371,6 +372,7 @@ struct ThreadLifecycleCleanup {
 }
 
 type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
+type RollbackReservation = dyn Fn(&ThreadId) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
 pub(crate) type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 
@@ -492,6 +494,7 @@ pub struct Orchestrator {
     worktree_setup: Arc<RwLock<Option<Arc<dyn WorktreeSetup>>>>,
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
+    rollback_reservation: Arc<RwLock<Option<Arc<RollbackReservation>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
     provider_registry: Arc<RwLock<Option<crate::effect_worker::ProviderRegistry>>>,
     runtime_telemetry: Arc<RwLock<RuntimeTelemetry>>,
@@ -533,6 +536,7 @@ impl Orchestrator {
             worktree_setup: Arc::new(RwLock::new(None)),
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
+            rollback_reservation: Arc::default(),
             session_closer: Arc::new(RwLock::new(None)),
             provider_registry: Arc::new(RwLock::new(None)),
             runtime_telemetry: Arc::new(RwLock::new(RuntimeTelemetry::default())),
@@ -900,6 +904,14 @@ impl Orchestrator {
 
     pub fn worktree_setup(&self) -> Option<Arc<dyn WorktreeSetup>> {
         self.worktree_setup.read().expect("worktree setup poisoned").clone()
+    }
+
+    /// Reserve the mount against new writers and drain bound terminals before a switch.
+    pub fn set_rollback_reservation(
+        &self,
+        reserve: impl Fn(&ThreadId) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> + Send + Sync + 'static,
+    ) {
+        *self.rollback_reservation.write().unwrap() = Some(Arc::new(reserve));
     }
 
     pub fn set_terminal_settlement(&self, settle: impl Fn(&ThreadId, &CommandId) + Send + Sync + 'static) {
@@ -2658,9 +2670,7 @@ impl Orchestrator {
                         }
                     ) || self
                         .resolve_layerfs_parent_fork(&command)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                        .map_or(true, |plan| plan.is_some());
                     if skips_prewarm {
                         None
                     } else {
@@ -3565,9 +3575,8 @@ impl Orchestrator {
                     else {
                         return Ok(None);
                     };
-                    let Some(parent_meta) = parent_binding.layerfs.as_ref() else {
-                        return Ok(None);
-                    };
+                    let parent_meta = parent_binding.layerfs.as_ref()
+                        .context("LayerFS fork requires a mounted source workspace")?;
                     let child_seg = crate::projection::sanitize_layerfs_caller_segment(
                         new_thread_id.as_str(),
                     );
@@ -3580,13 +3589,8 @@ impl Orchestrator {
                         format!("thread:{child_seg}")
                     };
                     let at_commit = if let Some(run_id) = up_to_run_id {
-                        ProjectionStore::get_run_layerfs_commit(conn, source_thread_id, run_id)?
-                            .or_else(|| {
-                                parent_meta
-                                    .last_commit_id
-                                    .clone()
-                                    .or_else(|| parent_meta.base_layerfs_commit.clone())
-                            })
+                        Some(ProjectionStore::get_captured_run_layerfs_commit(conn, source_thread_id, run_id)?
+                            .with_context(|| missing_layerfs_snapshot(run_id))?)
                     } else {
                         parent_meta
                             .last_commit_id
@@ -3734,6 +3738,11 @@ impl Orchestrator {
             }
         }
         let Some(backend) = self.workspace_backend() else {
+            if let OrchestrationCommand::ThreadFork { new_thread_id, .. } = command
+                && self.thread_fork_inherits_layerfs(command)
+            {
+                return Err((new_thread_id.to_string(), "LayerFS fork requires an available workspace backend".to_owned()));
+            }
             return Ok(None);
         };
         let requested_backend = self.resolve_command_workspace_backend(command, explicit_backend);
@@ -3921,8 +3930,7 @@ impl Orchestrator {
         }
     }
 
-    /// Runs checkpoint rollback safety checks, restores the workspace via the registered
-    /// `CheckpointEngine`, and records a `SystemNote` turn item on the thread.
+    /// Restore the backend-native checkpoint and record the rollback on the thread.
     pub async fn execute_checkpoint_rollback(
         &self,
         thread_id: &ThreadId,
@@ -3938,11 +3946,7 @@ impl Orchestrator {
         run_id: &RunId,
         command_id: Option<&CommandId>,
     ) -> Result<()> {
-        let engine = self
-            .checkpoint_engine()
-            .context("no CheckpointEngine registered")?;
-
-        let (root_path, checkpoint, rewind, pending) = self.with_read_transaction(|conn| {
+        let (plan, checkpoint, rewind, pending) = self.with_read_transaction(|conn| {
             let thread = ProjectionStore::get_thread_shell(conn, thread_id)?
                 .with_context(|| format!("thread {thread_id} not found"))?;
             if let Some(reason) = check_handoff_mutation_lock(&thread) {
@@ -3963,11 +3967,17 @@ impl Orchestrator {
             let checkpoints = ProjectionStore::list_checkpoints(conn, thread_id)?;
             anyhow::ensure!(!checkpoints.iter().any(|c| c.status == CheckpointStatus::Pending),
                 "checkpoint rollback refused: checkpoint capture still pending");
+            let mount = thread.workspace.as_ref().filter(|ws| ws.backend == WorkspaceBackendKind::Layerfs);
             let cp = checkpoints
                 .into_iter()
                 .rev()
                 .find(|cp| cp.run_id == *run_id)
-                .with_context(|| format!("no checkpoint found for run {run_id}"))?;
+                .with_context(|| if mount.is_some() {
+                    missing_layerfs_snapshot(run_id)
+                } else {
+                    format!("no checkpoint found for run {run_id}")
+                })?;
+            let plan = checkpoint_restore::CheckpointRestore::plan(self, conn, &thread, &cp)?;
             match cp.status {
                 CheckpointStatus::Captured => {}
                 CheckpointStatus::Pending => {
@@ -3980,17 +3990,6 @@ impl Orchestrator {
                     );
                 }
             }
-            let project = match thread.project_id.as_ref() {
-                Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
-                None => None,
-            };
-            let root_path = thread
-                .workspace
-                .as_ref()
-                .map(|ws| ws.root_path.clone())
-                .filter(|p| !p.trim().is_empty())
-                .or_else(|| project.map(|p| p.workspace_root))
-                .with_context(|| format!("no workspace root path for thread {thread_id}"))?;
             let supports_checkpoint_rewind = self
                 .session_closer()
                 .is_some_and(|closer| closer.supports_checkpoint_rewind(&thread.provider_instance_id));
@@ -4002,25 +4001,10 @@ impl Orchestrator {
                 pending.is_some(),
                 supports_checkpoint_rewind,
             )?;
-            Ok((root_path, cp, rewind, pending))
+            Ok((plan, cp, rewind, pending))
         })?;
 
-        let safety = engine
-            .check_rollback_safety(&root_path, &checkpoint.git_ref)
-            .await?;
-        if !safety.safe {
-            let reason = safety
-                .reason
-                .unwrap_or_else(|| "rollback safety check failed".to_owned());
-            if safety.dirty_files.is_empty() {
-                anyhow::bail!("checkpoint rollback refused: {reason}");
-            }
-            anyhow::bail!(
-                "checkpoint rollback refused: {reason} (dirty files: {})",
-                safety.dirty_files.join(", ")
-            );
-        }
-
+        let _reservation = plan.prepare(self, &checkpoint).await?;
         if let Some(input) = &rewind && !matches!(pending, Some((_, true))) {
             let closer = self.session_closer().context("checkpoint rollback refused: no session manager")?;
             let adapter = closer.rewind_adapter(input).await?;
@@ -4047,7 +4031,7 @@ impl Orchestrator {
             db.connection().execute("UPDATE checkpoint_recovery SET files_pending=1 WHERE thread_id=?1",
                 [thread_id.as_str()])?;
         }
-        engine.rollback(&root_path, &checkpoint.git_ref).await.map_err(|e| {
+        let restored = plan.restore(&checkpoint).await.map_err(|e| {
             if rewind.is_some() {
                 anyhow::anyhow!("workspace restore failed after native rewind: {e}. Retry the same checkpoint to finish.")
             } else { e }
@@ -4060,7 +4044,7 @@ impl Orchestrator {
             if rewind.is_some() { " Provider history was rewound. Later messages remain visible for review." } else { "" }
         );
         let receipt = command_id.map(|_| (AggregateKind::Thread, thread_id.as_str(), "checkpointRollback"));
-        self.sink.write_internal_and_record(receipt, |tx| {
+        let published = self.sink.write_internal_and_record(receipt, |tx| {
             if let Some(input) = &rewind {
                 for (removed, _) in input.turns.iter().skip(1) {
                     tx.execute("UPDATE provider_turn_bindings SET rewound_to=?1 WHERE run_id=?2",
@@ -4073,6 +4057,13 @@ impl Orchestrator {
             };
             if rewind.is_some() {
                 thread.latest_run_id = Some(run_id.clone());
+            }
+            if let Some(ws) = &restored {
+                let commit = ws.layerfs.as_ref().and_then(|m| m.last_commit_id.as_deref())
+                    .context("LayerFS restore did not return a commit")?;
+                tx.execute("UPDATE checkpoints SET layerfs_commit_id = ?2 WHERE id = ?1",
+                    params![checkpoint.id, commit])?;
+                thread.workspace = Some(ws.clone());
             }
             let note = TurnItem::SystemNote {
                 id: TurnItemId::generate(),
@@ -4093,7 +4084,21 @@ impl Orchestrator {
                 ],
                 ..Default::default()
             })
-        })?;
+        });
+        if let Err(err) = published {
+            // The DB still points at the old branch. Free its mount path for remount.
+            if let Some(ws) = restored && let Some(backend) = self.workspace_backend()
+                && let Err(cleanup) = backend.remove_worktree(&ws).await
+            {
+                tracing::warn!(%thread_id, %cleanup, "could not remove unpublished LayerFS workspace");
+            }
+            return Err(err);
+        }
+        // Rewound turns remain available for historical forks. Keep their branch
+        // reachable across store compaction when switching to an earlier turn.
+        if rewind.is_none() && let Err(err) = plan.retire_branch(self).await {
+            tracing::warn!(%thread_id, %err, "could not retire superseded LayerFS branch");
+        }
         Ok(())
     }
 
@@ -18090,6 +18095,10 @@ fn checkpoint_recovery_error(conn: &Connection, thread: &ThreadId) -> Result<Opt
     Ok(checkpoint_recovery(conn, thread)?.map(|(target, _)| {
         format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing.")
     }))
+}
+
+fn missing_layerfs_snapshot(run: &RunId) -> String {
+    format!("Missing LayerFS snapshot for run {run}. Choose a captured turn, fork from the latest commit without selecting a turn, or use a Git worktree.")
 }
 
 fn plan_checkpoint_rewind(
