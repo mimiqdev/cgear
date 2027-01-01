@@ -1012,4 +1012,82 @@ mod replay_tests {
         assert_eq!(snapshot(&state, None, 0).data, "");
         assert!(!snapshot(&state, Some(100), 0).replace);
     }
+
+    #[test]
+    fn burst_output_coalesces_and_wait_until_exited_wakes_via_condvar() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let manager = PtyManager::new();
+        let thread_id = ThreadId::new("thread_pty_coalesce");
+        let cwd = std::env::temp_dir();
+        let payload = std::env::temp_dir().join(format!(
+            "cgear-pty-coalesce-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        let total_expected = 1024 * 1024usize;
+        {
+            let mut file = std::fs::File::create(&payload).expect("create payload");
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..(total_expected / chunk.len()) {
+                file.write_all(&chunk).expect("write payload");
+            }
+        }
+        let info = manager
+            .run_script_if(
+                &thread_id,
+                &PtyLocation {
+                    cwd: cwd.clone(),
+                    project_root: cwd.clone(),
+                    is_worktree: false,
+                },
+                &format!("cat {}", payload.display()),
+                false,
+                || Ok(true),
+            )
+            .expect("run_script_if")
+            .expect("session created");
+        let session = manager.get_session(&info.id).expect("session lookup");
+        let (_, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
+        let (frames, bytes) = rt.block_on(async {
+            let mut frames = 0usize;
+            let mut bytes = 0usize;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("pty receive timeout")
+                {
+                    Ok(PtyEvent::Output { data, .. }) => {
+                        frames += 1;
+                        bytes += data.len();
+                    }
+                    Ok(PtyEvent::Exit(code)) => {
+                        assert_eq!(code, Some(0));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        panic!("unexpected broadcast lag: {skipped}");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            (frames, bytes)
+        });
+        let wait_start = Instant::now();
+        assert!(wait_until_exited(&session, Duration::from_secs(5)));
+        assert!(
+            wait_start.elapsed() < Duration::from_millis(200),
+            "expected prompt condvar wakeup, took {:?}",
+            wait_start.elapsed()
+        );
+        let _ = std::fs::remove_file(&payload);
+        assert_eq!(bytes, total_expected);
+        // 1 MiB coalesced into ~16 frames (64 KiB cap) instead of 256+ 4 KiB reads.
+        assert!(
+            frames <= 64,
+            "expected coalesced PTY frames for 1 MiB burst, got {frames}"
+        );
+    }
 }
