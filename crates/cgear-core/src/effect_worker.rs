@@ -708,6 +708,10 @@ impl ProviderRegistry {
         map.get(instance_id).map(|entry| entry.provider.clone())
     }
 
+    fn weak_providers(&self) -> Weak<RwLock<HashMap<ProviderInstanceId, RegistryEntry>>> {
+        Arc::downgrade(&self.providers)
+    }
+
     fn instance_refresh_lock(&self, instance_id: &ProviderInstanceId) -> Arc<AsyncMutex<()>> {
         let mut map = self
             .refresh_locks
@@ -1058,13 +1062,12 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
     }
 }
 
-/// Low-frequency safety refresh interval for providers without a native compaction event
-/// (`Antigravity`).
+/// Low-frequency safety refresh interval for providers that do not emit native compaction signals.
 pub const L2_REFRESH_FALLBACK_TURNS: u64 = 20;
 
 #[allow(clippy::too_many_arguments)]
 fn should_inject_topic_l2(
-    driver: ProviderDriverKind,
+    emits_compaction_signal: bool,
     reused_existing: bool,
     open_disposition: Option<cgear_contracts::SessionOpenDisposition>,
     observed_compaction_generation: u64,
@@ -1084,7 +1087,7 @@ fn should_inject_topic_l2(
         );
     let compacted_since_last_inject =
         observed_compaction_generation > last_injected_compaction_generation;
-    let provider_lacks_compaction_signal = matches!(driver, ProviderDriverKind::Antigravity);
+    let provider_lacks_compaction_signal = !emits_compaction_signal;
     let fallback_refresh_due = provider_lacks_compaction_signal
         && turns_since_last_l2_inject >= L2_REFRESH_FALLBACK_TURNS;
 
@@ -1182,9 +1185,21 @@ enum PersistSessionOutcome {
 #[derive(Clone)]
 pub(crate) struct ThreadSessionCloser {
     sessions: Weak<AsyncMutex<HashMap<ThreadId, ActiveSession>>>,
+    providers: Weak<RwLock<HashMap<ProviderInstanceId, RegistryEntry>>>,
 }
 
 impl ThreadSessionCloser {
+    pub(crate) fn supports_checkpoint_rewind(&self, instance_id: &ProviderInstanceId) -> bool {
+        let Some(providers) = self.providers.upgrade() else {
+            return false;
+        };
+        let map = providers.read().expect("providers lock poisoned");
+        map.get(instance_id).is_some_and(|entry| {
+            entry.provider.adapter.capabilities().supports_checkpoint_rewind
+                && entry.provider.adapter.supports_checkpoint_rewind()
+        })
+    }
+
     pub(crate) async fn rewind_adapter(
         &self,
         input: &cgear_contracts::ProviderCheckpointRewind,
@@ -1195,8 +1210,11 @@ impl ThreadSessionCloser {
             .filter(|s| s.session_id == input.session_id
                 && s.native_thread_id.as_deref() == Some(input.native_thread_id.as_str()))
             .context("checkpoint rollback refused: missing or changed live provider session")?;
-        anyhow::ensure!(live.adapter.supports_checkpoint_rewind(),
-            "checkpoint rollback refused: provider does not support native rewind");
+        anyhow::ensure!(
+            live.adapter.capabilities().supports_checkpoint_rewind
+                && live.adapter.supports_checkpoint_rewind(),
+            "checkpoint rollback refused: provider does not support native rewind"
+        );
         Ok(Arc::clone(&live.adapter))
     }
 
@@ -1304,6 +1322,7 @@ impl ProviderSessionManager {
     pub(crate) fn thread_closer(&self) -> ThreadSessionCloser {
         ThreadSessionCloser {
             sessions: Arc::downgrade(&self.sessions),
+            providers: self.registry.weak_providers(),
         }
     }
 
@@ -1547,6 +1566,7 @@ impl ProviderSessionManager {
                 } else {
                     let driver_for_target = target_driver_hint
                         .or_else(|| latest_db_session.as_ref().map(|s| s.driver))
+                        // driver-branch-ok: legacy fallback when neither registry nor session history exists
                         .unwrap_or(ProviderDriverKind::Pi);
                     let supports_model_switch = target_registered.as_ref().is_some_and(|reg| {
                         reg.adapter
@@ -3570,7 +3590,7 @@ async fn execute_effect(
                 }
                 if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
                     let should_inject_l2 = should_inject_topic_l2(
-                        acquisition.adapter.driver(),
+                        acquisition.adapter.capabilities().emits_compaction_signal,
                         acquisition.reused_existing,
                         acquisition.open_disposition,
                         acquisition.observed_compaction_generation,
@@ -4965,18 +4985,28 @@ mod tests {
     use cgear_contracts::SessionOpenDisposition;
 
     #[test]
-    fn only_antigravity_uses_turn_count_fallback_refresh() {
-        let driver = ProviderDriverKind::Antigravity;
+    fn providers_without_compaction_signal_use_turn_count_fallback_refresh() {
+        let emits_compaction_signal = false;
         // Reused session, unchanged revision, no compaction, turns 0..19 -> skip L2.
         for turns in 0..L2_REFRESH_FALLBACK_TURNS {
             assert!(
-                !should_inject_topic_l2(driver, true, None, 0, 0, turns, false, Some(7), 7),
-                "{driver:?} should skip L2 at turn {turns}"
+                !should_inject_topic_l2(
+                    emits_compaction_signal,
+                    true,
+                    None,
+                    0,
+                    0,
+                    turns,
+                    false,
+                    Some(7),
+                    7
+                ),
+                "provider without compaction signal should skip L2 at turn {turns}"
             );
         }
         // At fallback interval (20 turns) -> refresh L2.
         assert!(should_inject_topic_l2(
-            driver,
+            emits_compaction_signal,
             true,
             None,
             0,
@@ -4988,7 +5018,7 @@ mod tests {
         ));
         // Immediate triggers override fallback skip.
         assert!(should_inject_topic_l2(
-            driver,
+            emits_compaction_signal,
             false,
             Some(SessionOpenDisposition::Created),
             0,
@@ -4999,7 +5029,7 @@ mod tests {
             7,
         ));
         assert!(should_inject_topic_l2(
-            driver,
+            emits_compaction_signal,
             false,
             Some(SessionOpenDisposition::Unconfirmed),
             0,
@@ -5010,51 +5040,77 @@ mod tests {
             7,
         ));
         assert!(should_inject_topic_l2(
-            driver, true, None, 1, 0, 0, false, Some(7), 7,
+            emits_compaction_signal,
+            true,
+            None,
+            1,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
         ));
         assert!(should_inject_topic_l2(
-            driver, true, None, 0, 0, 0, true, Some(7), 7,
+            emits_compaction_signal,
+            true,
+            None,
+            0,
+            0,
+            0,
+            true,
+            Some(7),
+            7,
         ));
         assert!(should_inject_topic_l2(
-            driver, true, None, 0, 0, 0, false, Some(7), 8,
+            emits_compaction_signal,
+            true,
+            None,
+            0,
+            0,
+            0,
+            false,
+            Some(7),
+            8,
         ));
         assert!(should_inject_topic_l2(
-            driver, true, None, 0, 0, 0, false, None, 7,
+            emits_compaction_signal,
+            true,
+            None,
+            0,
+            0,
+            0,
+            false,
+            None,
+            7,
         ));
 
-        // Providers with native ContextCompacted events (including Pi) do not run
-        // turn-count fallback refresh.
-        for native_driver in [
-            ProviderDriverKind::Pi,
-            ProviderDriverKind::Codex,
-            ProviderDriverKind::ClaudeAgent,
-        ] {
-            assert!(
-                !should_inject_topic_l2(
-                    native_driver,
-                    true,
-                    None,
-                    0,
-                    0,
-                    L2_REFRESH_FALLBACK_TURNS + 5,
-                    false,
-                    Some(7),
-                    7,
-                ),
-                "{native_driver:?} emits native ContextCompacted and must skip fallback refresh"
-            );
-            assert!(should_inject_topic_l2(
-                native_driver,
+        // Providers with native compaction signals do not run turn-count fallback refresh.
+        let native_emits_compaction_signal = true;
+        assert!(
+            !should_inject_topic_l2(
+                native_emits_compaction_signal,
                 true,
                 None,
-                1,
                 0,
                 0,
+                L2_REFRESH_FALLBACK_TURNS + 5,
                 false,
                 Some(7),
                 7,
-            ));
-        }
+            ),
+            "provider with native compaction signal must skip fallback refresh"
+        );
+        assert!(should_inject_topic_l2(
+            native_emits_compaction_signal,
+            true,
+            None,
+            1,
+            0,
+            0,
+            false,
+            Some(7),
+            7,
+        ));
     }
 
     #[test]

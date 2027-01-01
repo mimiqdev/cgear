@@ -9,6 +9,7 @@ pub use adapter::{AntigravityAdapterConfig, AntigravityProviderAdapter};
 pub use models::{
     ANTIGRAVITY_DEFAULT_MODEL, CGEAR_MCP_BEARER_TOKEN_ENV, CGEAR_MCP_URL_ENV, PermissionDisposition,
     antigravity_capabilities, antigravity_capabilities_for_version,
+    antigravity_capabilities_from_initialize,
     antigravity_permission_disposition, antigravity_permission_mode, antigravity_session_mode,
     default_model_catalog, extract_model_catalog, extract_user_input_question,
     is_antigravity_user_input_request, legacy_antigravity_family, parse_available_modes,

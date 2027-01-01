@@ -58,5 +58,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | No raw `navigator.clipboard` or `.clipboard?.writeText` outside `src/ui/clipboard.ts`; use NSH `Clipboard.writeText` via `src/ui/clipboard.ts` (#390) | `scripts/check-repo.mjs` (`no-raw-navigator-clipboard`) |
 | No raw `window.open(` or `globalThis as { open?:` outside `src/ui/externalUrl.ts`; use NSH `openUrl` via `src/ui/externalUrl.ts` (#403) | `scripts/check-repo.mjs` (`no-raw-window-open`) |
 | No raw `localStorage` or `sessionStorage` in non-test `src/ui/` files; use `uiStorage` from `src/ui/nshPersistence.ts` (NSH `Storage`) (#401) | `scripts/check-repo.mjs` (`no-raw-web-storage`) |
+| No driver-identity behavioral branches (`ProviderDriverKind::X`, `driver === "x"`, `instanceId === "x"`) in `crates/cgear-core/src/`, `crates/cgear-server/src/` orchestration paths, or `src/ui/`; branch on `ProviderCapabilities` instead (#451) | `scripts/check-repo.mjs` (`no-driver-behavior-branch`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

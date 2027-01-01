@@ -42,6 +42,14 @@ pub fn codex_capabilities() -> ProviderCapabilities {
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
         lead_enforcement: LeadEnforcementLevel::Enforced,
+        emits_compaction_signal: true,
+        supports_checkpoint_rewind: true,
+        session_activity: false,
+        structured_usage: false,
+        rate_limits: false,
+        subagent_events: false,
+        native_fork_at_turn: false,
+        source: Some(cgear_contracts::ProviderCapabilitiesSource::Static),
     }
 }
 

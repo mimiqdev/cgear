@@ -254,7 +254,9 @@ export function findModelInfoForSelection(
 export function resolvePiModelSelection(store: EnvironmentStore | null): ModelSelection {
   const providers = store?.providers() ?? [];
   const provider =
+    // driver-branch-ok: default-model selection preference when no model is explicitly chosen
     providers.find((entry) => entry.driver === "pi" && entry.enabled) ??
+    // driver-branch-ok: default-model selection preference when no model is explicitly chosen
     providers.find((entry) => entry.driver === "pi") ??
     providers.find((entry) => entry.enabled) ??
     providers[0];
@@ -348,40 +350,29 @@ export interface EffortOptionDescriptor {
 
 export function primaryEffortOption(
   model: ProviderModelInfo | null,
-  instanceId?: ProviderInstanceId,
 ): EffortOptionDescriptor | null {
-  if (model !== null) {
-    const opt =
-      model.options?.find((entry) =>
-        (EFFORT_OPTION_IDS as readonly string[]).includes(entry.id),
-      ) ??
-      model.options?.find((entry) => entry.values.some((v) => typeof v === "string"));
-    if (opt === undefined) return null;
-    const values = opt.values.filter((v): v is string => typeof v === "string");
-    if (values.length === 0) return null;
-    return {
-      id: opt.id,
-      label: opt.id === "reasoningEffort" ? "Effort" : "Thinking",
-      values,
-      defaultValue: typeof opt.default === "string" ? opt.default : (values[0] ?? null),
-    };
-  }
-  if (instanceId === undefined || instanceId === "pi") {
-    return {
-      id: "thinking",
-      label: "Thinking",
-      values: [...PI_THINKING_LEVELS],
-      defaultValue: "off",
-    };
-  }
-  return null;
+  if (model === null) return null;
+  const opt =
+    model.options?.find((entry) =>
+      (EFFORT_OPTION_IDS as readonly string[]).includes(entry.id),
+    ) ??
+    model.options?.find((entry) => entry.values.some((v) => typeof v === "string"));
+  if (opt === undefined) return null;
+  const values = opt.values.filter((v): v is string => typeof v === "string");
+  if (values.length === 0) return null;
+  return {
+    id: opt.id,
+    label: opt.id === "reasoningEffort" ? "Effort" : "Thinking",
+    values,
+    defaultValue: typeof opt.default === "string" ? opt.default : (values[0] ?? null),
+  };
 }
 
 export function currentEffortValue(
   model: ProviderModelInfo | null,
   selection: ModelSelection | null,
 ): { optionId: string; label: string; value: string; values: string[] } | null {
-  const descriptor = primaryEffortOption(model, selection?.instanceId);
+  const descriptor = primaryEffortOption(model);
   if (descriptor === null) return null;
   const explicit = selection?.options?.find((entry) => entry.id === descriptor.id);
   const value =

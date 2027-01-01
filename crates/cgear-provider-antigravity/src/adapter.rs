@@ -30,7 +30,8 @@ use tracing::debug;
 
 use crate::models::{
     ANTIGRAVITY_DEFAULT_MODEL, CGEAR_MCP_BEARER_TOKEN_ENV, CGEAR_MCP_URL_ENV,
-    PermissionDisposition, antigravity_capabilities_for_version, antigravity_permission_disposition,
+    PermissionDisposition, antigravity_capabilities_for_version,
+    antigravity_capabilities_from_initialize, antigravity_permission_disposition,
     antigravity_permission_mode, antigravity_session_mode, default_model_catalog,
     extract_model_catalog, extract_user_input_question, find_mode_config_option_id,
     find_model_config_option_id, find_thinking_config_option, is_antigravity_user_input_request,
@@ -1119,6 +1120,7 @@ pub struct AntigravityProviderAdapter {
     config: AntigravityAdapterConfig,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>,
     detected_version: Arc<std::sync::RwLock<Option<String>>>,
+    negotiated_capabilities: Arc<std::sync::RwLock<Option<ProviderCapabilities>>>,
 }
 
 impl AntigravityProviderAdapter {
@@ -1127,6 +1129,7 @@ impl AntigravityProviderAdapter {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             detected_version: Arc::new(std::sync::RwLock::new(None)),
+            negotiated_capabilities: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -1139,6 +1142,19 @@ impl AntigravityProviderAdapter {
             && let Ok(mut guard) = self.detected_version.write()
         {
             *guard = Some(version.trim().to_owned());
+        }
+    }
+
+    fn record_initialize_capabilities(&self, init_response: &Value) {
+        if let Some(version) = extract_initialize_version(init_response) {
+            self.record_detected_version(&version);
+        }
+        let negotiated = antigravity_capabilities_from_initialize(
+            init_response,
+            self.detected_version_snapshot().as_deref(),
+        );
+        if let Ok(mut guard) = self.negotiated_capabilities.write() {
+            *guard = Some(negotiated);
         }
     }
 
@@ -1470,6 +1486,11 @@ impl ProviderAdapter for AntigravityProviderAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        if let Ok(guard) = self.negotiated_capabilities.read()
+            && let Some(caps) = guard.as_ref()
+        {
+            return caps.clone();
+        }
         antigravity_capabilities_for_version(self.detected_version_snapshot().as_deref())
     }
 
@@ -1492,9 +1513,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             let init_resp = conn
                 .request_with_timeout("initialize", initialize_params(), LIST_MODELS_TIMEOUT)
                 .await?;
-            if let Some(version) = extract_initialize_version(&init_resp) {
-                self.record_detected_version(&version);
-            }
+            self.record_initialize_capabilities(&init_resp);
             let session_resp = conn
                 .request_with_timeout(
                     "session/new",
@@ -1583,15 +1602,13 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             }
         };
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
+        self.record_initialize_capabilities(&init_response);
         let supports_system_prompt_append = init_response
             .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let steers_with_prompt = match extract_initialize_version(&init_response) {
-            Some(version) => {
-                self.record_detected_version(&version);
-                antigravity_steers_with_prompt(&version)
-            }
+            Some(version) => antigravity_steers_with_prompt(&version),
             None => self
                 .detected_version_snapshot()
                 .as_deref()
