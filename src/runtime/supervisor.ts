@@ -1106,7 +1106,8 @@ export class EnvironmentSupervisor {
       onTerminalOutput: (frame) => {
         if (!isCurrent()) return;
         const thread = this.activeTerminals.get(frame.terminalId);
-        if (thread && !this.store.applyTerminalOutput(frame, thread)) {
+        if (thread && !this.store.enqueueTerminalOutput(frame, thread)) {
+          this.store.flushPendingTerminalOutputs(frame.terminalId);
           void this.terminalAttach(thread, frame.terminalId);
         }
       },

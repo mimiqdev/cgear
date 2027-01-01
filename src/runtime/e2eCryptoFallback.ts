@@ -773,34 +773,69 @@ function ghashUpdate(y: Uint32Array, table: Uint32Array, data: Uint8Array): void
   }
 }
 
-function ghash(
-  h: Uint32Array,
+/**
+ * Pre-expanded AES-256-GCM key material (round keys, hash subkey H, and 4-bit
+ * Shoup GHASH table) reused across frames on a long-lived session.
+ * Call `dispose()` on session close to zero all derived key tables.
+ */
+export interface PreparedAes256GcmKey {
+  readonly rk: Uint32Array;
+  readonly h: Uint32Array;
+  readonly ghashTable: Uint32Array;
+  readonly disposed: boolean;
+  dispose(): void;
+}
+
+/**
+ * Expands an AES-256 key, computes GHASH subkey `H = AES(K, 0)`, and builds
+ * the 64-word Shoup multiplication table once for reuse across messages.
+ */
+export function prepareAes256GcmKey(key: Uint8Array): PreparedAes256GcmKey {
+  const rk = expandAes256Key(key);
+  const h = new Uint32Array(4);
+  aes256EncryptWords(rk, 0, 0, 0, 0, h);
+  const ghashTable = buildGhashTable(h[0]!, h[1]!, h[2]!, h[3]!);
+  let disposed = false;
+  return {
+    rk,
+    h,
+    ghashTable,
+    get disposed(): boolean {
+      return disposed;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      rk.fill(0);
+      h.fill(0);
+      ghashTable.fill(0);
+    },
+  };
+}
+
+function ghashWithTable(
+  table: Uint32Array,
   aad: Uint8Array,
   ciphertext: Uint8Array,
   out: Uint32Array,
 ): void {
-  const table = buildGhashTable(h[0]!, h[1]!, h[2]!, h[3]!);
   out[0] = 0;
   out[1] = 0;
   out[2] = 0;
   out[3] = 0;
-  try {
-    if (aad.byteLength > 0) {
-      ghashUpdate(out, table, aad);
-    }
-    if (ciphertext.byteLength > 0) {
-      ghashUpdate(out, table, ciphertext);
-    }
-    const aadBits = aad.byteLength * 8;
-    const ctBits = ciphertext.byteLength * 8;
-    out[0] = (out[0]! ^ Math.floor(aadBits / 0x1_0000_0000)) >>> 0;
-    out[1] = (out[1]! ^ (aadBits >>> 0)) >>> 0;
-    out[2] = (out[2]! ^ Math.floor(ctBits / 0x1_0000_0000)) >>> 0;
-    out[3] = (out[3]! ^ (ctBits >>> 0)) >>> 0;
-    ghashMulState(out, table);
-  } finally {
-    table.fill(0);
+  if (aad.byteLength > 0) {
+    ghashUpdate(out, table, aad);
   }
+  if (ciphertext.byteLength > 0) {
+    ghashUpdate(out, table, ciphertext);
+  }
+  const aadBits = aad.byteLength * 8;
+  const ctBits = ciphertext.byteLength * 8;
+  out[0] = (out[0]! ^ Math.floor(aadBits / 0x1_0000_0000)) >>> 0;
+  out[1] = (out[1]! ^ (aadBits >>> 0)) >>> 0;
+  out[2] = (out[2]! ^ Math.floor(ctBits / 0x1_0000_0000)) >>> 0;
+  out[3] = (out[3]! ^ (ctBits >>> 0)) >>> 0;
+  ghashMulState(out, table);
 }
 
 function gctr(
@@ -856,6 +891,50 @@ function gctr(
 }
 
 /**
+ * Encrypts plaintext with a pre-expanded AES-256-GCM key (96-bit IV, 128-bit tag).
+ * Returns `ciphertext || tag` matching WebCrypto and Rust `aes-gcm`.
+ */
+export function aes256GcmEncryptPrepared(
+  prepared: PreparedAes256GcmKey,
+  iv: Uint8Array,
+  plaintext: Uint8Array,
+  aad: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+  if (prepared.disposed) {
+    throw new Error("Prepared AES-256-GCM key has been disposed.");
+  }
+  if (iv.byteLength !== AES_GCM_IV_BYTES) {
+    throw new Error(`Invalid AES-GCM nonce length: expected ${AES_GCM_IV_BYTES}, got ${iv.byteLength}.`);
+  }
+  if (plaintext.byteLength > AES_GCM_MAX_MESSAGE_BYTES) {
+    throw new Error(
+      `AES-GCM plaintext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
+    );
+  }
+  const s0 = new Uint32Array(4);
+  const g = new Uint32Array(4);
+  const cb0 = readBe32(iv, 0);
+  const cb1 = readBe32(iv, 4);
+  const cb2 = readBe32(iv, 8);
+  try {
+    aes256EncryptWords(prepared.rk, cb0, cb1, cb2, 1, s0);
+    const out = new Uint8Array(plaintext.byteLength + AES_GCM_TAG_BYTES);
+    const ciphertext = out.subarray(0, plaintext.byteLength);
+    gctr(prepared.rk, cb0, cb1, cb2, 2, plaintext, ciphertext);
+    ghashWithTable(prepared.ghashTable, aad, ciphertext, g);
+    const tagOff = plaintext.byteLength;
+    writeBe32(out, tagOff, (g[0]! ^ s0[0]!) >>> 0);
+    writeBe32(out, tagOff + 4, (g[1]! ^ s0[1]!) >>> 0);
+    writeBe32(out, tagOff + 8, (g[2]! ^ s0[2]!) >>> 0);
+    writeBe32(out, tagOff + 12, (g[3]! ^ s0[3]!) >>> 0);
+    return out;
+  } finally {
+    s0.fill(0);
+    g.fill(0);
+  }
+}
+
+/**
  * Encrypts plaintext with AES-256-GCM (96-bit IV, 128-bit tag).
  * Returns `ciphertext || tag` matching WebCrypto and Rust `aes-gcm`.
  */
@@ -865,37 +944,64 @@ export function aes256GcmEncrypt(
   plaintext: Uint8Array,
   aad: Uint8Array = new Uint8Array(0),
 ): Uint8Array {
+  const prepared = prepareAes256GcmKey(key);
+  try {
+    return aes256GcmEncryptPrepared(prepared, iv, plaintext, aad);
+  } finally {
+    prepared.dispose();
+  }
+}
+
+/**
+ * Decrypts `ciphertext || tag` with a pre-expanded AES-256-GCM key (96-bit IV,
+ * 128-bit tag). Verifies the authentication tag in constant time before
+ * decrypting and throws on any mismatch without returning partial plaintext.
+ */
+export function aes256GcmDecryptPrepared(
+  prepared: PreparedAes256GcmKey,
+  iv: Uint8Array,
+  ciphertextWithTag: Uint8Array,
+  aad: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+  if (prepared.disposed) {
+    throw new Error("Prepared AES-256-GCM key has been disposed.");
+  }
   if (iv.byteLength !== AES_GCM_IV_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: expected ${AES_GCM_IV_BYTES}, got ${iv.byteLength}.`);
   }
-  if (plaintext.byteLength > AES_GCM_MAX_MESSAGE_BYTES) {
+  if (ciphertextWithTag.byteLength < AES_GCM_TAG_BYTES) {
+    throw new Error("AES-GCM ciphertext too short (missing 16-byte authentication tag).");
+  }
+  const ctLen = ciphertextWithTag.byteLength - AES_GCM_TAG_BYTES;
+  if (ctLen > AES_GCM_MAX_MESSAGE_BYTES) {
     throw new Error(
-      `AES-GCM plaintext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
+      `AES-GCM ciphertext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
     );
   }
-  const rk = expandAes256Key(key);
-  const h = new Uint32Array(4);
+  const ciphertext = ciphertextWithTag.subarray(0, ctLen);
+  const tag = ciphertextWithTag.subarray(ctLen);
+
   const s0 = new Uint32Array(4);
   const g = new Uint32Array(4);
+  const expectedTag = new Uint8Array(AES_GCM_TAG_BYTES);
   const cb0 = readBe32(iv, 0);
   const cb1 = readBe32(iv, 4);
   const cb2 = readBe32(iv, 8);
   try {
-    aes256EncryptWords(rk, 0, 0, 0, 0, h);
-    aes256EncryptWords(rk, cb0, cb1, cb2, 1, s0);
-    const out = new Uint8Array(plaintext.byteLength + AES_GCM_TAG_BYTES);
-    const ciphertext = out.subarray(0, plaintext.byteLength);
-    gctr(rk, cb0, cb1, cb2, 2, plaintext, ciphertext);
-    ghash(h, aad, ciphertext, g);
-    const tagOff = plaintext.byteLength;
-    writeBe32(out, tagOff, (g[0]! ^ s0[0]!) >>> 0);
-    writeBe32(out, tagOff + 4, (g[1]! ^ s0[1]!) >>> 0);
-    writeBe32(out, tagOff + 8, (g[2]! ^ s0[2]!) >>> 0);
-    writeBe32(out, tagOff + 12, (g[3]! ^ s0[3]!) >>> 0);
-    return out;
+    aes256EncryptWords(prepared.rk, cb0, cb1, cb2, 1, s0);
+    ghashWithTable(prepared.ghashTable, aad, ciphertext, g);
+    writeBe32(expectedTag, 0, (g[0]! ^ s0[0]!) >>> 0);
+    writeBe32(expectedTag, 4, (g[1]! ^ s0[1]!) >>> 0);
+    writeBe32(expectedTag, 8, (g[2]! ^ s0[2]!) >>> 0);
+    writeBe32(expectedTag, 12, (g[3]! ^ s0[3]!) >>> 0);
+    if (!constantTimeEqual(tag, expectedTag)) {
+      throw new Error("AES-GCM authentication failed.");
+    }
+    const plaintext = new Uint8Array(ctLen);
+    gctr(prepared.rk, cb0, cb1, cb2, 2, ciphertext, plaintext);
+    return plaintext;
   } finally {
-    rk.fill(0);
-    h.fill(0);
+    expectedTag.fill(0);
     s0.fill(0);
     g.fill(0);
   }
@@ -912,48 +1018,10 @@ export function aes256GcmDecrypt(
   ciphertextWithTag: Uint8Array,
   aad: Uint8Array = new Uint8Array(0),
 ): Uint8Array {
-  if (iv.byteLength !== AES_GCM_IV_BYTES) {
-    throw new Error(`Invalid AES-GCM nonce length: expected ${AES_GCM_IV_BYTES}, got ${iv.byteLength}.`);
-  }
-  if (ciphertextWithTag.byteLength < AES_GCM_TAG_BYTES) {
-    throw new Error("AES-GCM ciphertext too short (missing 16-byte authentication tag).");
-  }
-  const ctLen = ciphertextWithTag.byteLength - AES_GCM_TAG_BYTES;
-  if (ctLen > AES_GCM_MAX_MESSAGE_BYTES) {
-    throw new Error(
-      `AES-GCM ciphertext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
-    );
-  }
-  const ciphertext = ciphertextWithTag.subarray(0, ctLen);
-  const tag = ciphertextWithTag.subarray(ctLen);
-
-  const rk = expandAes256Key(key);
-  const h = new Uint32Array(4);
-  const s0 = new Uint32Array(4);
-  const g = new Uint32Array(4);
-  const expectedTag = new Uint8Array(AES_GCM_TAG_BYTES);
-  const cb0 = readBe32(iv, 0);
-  const cb1 = readBe32(iv, 4);
-  const cb2 = readBe32(iv, 8);
+  const prepared = prepareAes256GcmKey(key);
   try {
-    aes256EncryptWords(rk, 0, 0, 0, 0, h);
-    aes256EncryptWords(rk, cb0, cb1, cb2, 1, s0);
-    ghash(h, aad, ciphertext, g);
-    writeBe32(expectedTag, 0, (g[0]! ^ s0[0]!) >>> 0);
-    writeBe32(expectedTag, 4, (g[1]! ^ s0[1]!) >>> 0);
-    writeBe32(expectedTag, 8, (g[2]! ^ s0[2]!) >>> 0);
-    writeBe32(expectedTag, 12, (g[3]! ^ s0[3]!) >>> 0);
-    if (!constantTimeEqual(tag, expectedTag)) {
-      throw new Error("AES-GCM authentication failed.");
-    }
-    const plaintext = new Uint8Array(ctLen);
-    gctr(rk, cb0, cb1, cb2, 2, ciphertext, plaintext);
-    return plaintext;
+    return aes256GcmDecryptPrepared(prepared, iv, ciphertextWithTag, aad);
   } finally {
-    expectedTag.fill(0);
-    rk.fill(0);
-    h.fill(0);
-    s0.fill(0);
-    g.fill(0);
+    prepared.dispose();
   }
 }

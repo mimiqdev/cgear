@@ -6,6 +6,7 @@ import {
   findTimelineRowIndexForKey,
   firstItemIdOfRow,
   resolveVisibleTurnItemRange,
+  shareTimelineSegments,
   verticalToViewPosition,
   type TimelineSegmentLocator,
 } from "./timelineListRows";
@@ -73,4 +74,48 @@ test("resolves exact visible turn item range from viewable list segment indices"
   });
   expect(resolveVisibleTurnItemRange(sampleSegments, [], indexById)).toBeNull();
   expect(resolveVisibleTurnItemRange(sampleSegments, [99], indexById)).toBeNull();
+});
+
+test("shareTimelineSegments reuses unchanged array and segment object references", () => {
+  const itemU1 = { id: id("u1") };
+  const itemR1 = { id: id("r1") };
+  const itemT1 = { id: id("t1") };
+  const itemA1 = { id: id("a1") };
+  const prev: TimelineSegmentLocator[] = [
+    { kind: "item", key: "u1", item: itemU1 },
+    { kind: "work_group", key: "wg:r1", items: [itemR1, itemT1] },
+    { kind: "item", key: "a1", item: itemA1 },
+  ];
+
+  // Identical fresh objects return the exact previous array reference.
+  const identical = [
+    { kind: "item" as const, key: "u1", item: itemU1 },
+    { kind: "work_group" as const, key: "wg:r1", items: [itemR1, itemT1] },
+    { kind: "item" as const, key: "a1", item: itemA1 },
+  ];
+  expect(shareTimelineSegments(prev, identical)).toBe(prev);
+
+  // Changing one sibling reuses the untouched segment object references.
+  const updatedA1 = { id: id("a1") };
+  const partial = shareTimelineSegments(prev, [
+    { kind: "item" as const, key: "u1", item: itemU1 },
+    { kind: "work_group" as const, key: "wg:r1", items: [itemR1, itemT1] },
+    { kind: "item" as const, key: "a1", item: updatedA1 },
+  ]);
+  expect(partial).not.toBe(prev);
+  expect(partial[0]).toBe(prev[0]);
+  expect(partial[1]).toBe(prev[1]);
+  expect(partial[2]).not.toBe(prev[2]);
+
+  // Reordering/insertion reuses matching keys from anywhere in prev.
+  const inserted = shareTimelineSegments(prev, [
+    { kind: "item" as const, key: "u0", item: { id: id("u0") } },
+    { kind: "item" as const, key: "u1", item: itemU1 },
+    { kind: "work_group" as const, key: "wg:r1", items: [itemR1, itemT1] },
+    { kind: "item" as const, key: "a1", item: itemA1 },
+  ]);
+  expect(inserted.length).toBe(4);
+  expect(inserted[1]).toBe(prev[0]);
+  expect(inserted[2]).toBe(prev[1]);
+  expect(inserted[3]).toBe(prev[2]);
 });

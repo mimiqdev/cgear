@@ -1,3 +1,4 @@
+import { batch } from "nsh";
 import { connect, type WebSocketConnection } from "websocket";
 
 import { AUTH_SCOPES, PROTOCOL_VERSION, type AuthScope } from "../contracts";
@@ -207,9 +208,10 @@ function httpE2eSessionCacheKey(origin: string, serverPublicKey: string): string
 
 function clearHttpE2eSessionsForOrigin(origin: string): void {
   const prefix = `${canonicalizeOrigin(origin)}\n`;
-  for (const key of httpE2eSessionsByKey.keys()) {
+  for (const [key, session] of httpE2eSessionsByKey.entries()) {
     if (key.startsWith(prefix)) {
       httpE2eSessionsByKey.delete(key);
+      session.dispose();
     }
   }
 }
@@ -251,6 +253,9 @@ export function clearRegisteredServerPublicKey(baseUrl: string): void {
 
 export function clearAllRegisteredServerPublicKeys(): void {
   serverPublicKeysByBaseUrl.clear();
+  for (const session of httpE2eSessionsByKey.values()) {
+    session.dispose();
+  }
   httpE2eSessionsByKey.clear();
 }
 
@@ -686,49 +691,61 @@ async function requestE2eTunnel(
   if (cachedSession !== undefined) {
     const fastTx = await cachedSession.encryptRequest(innerReq);
     if (fastTx !== null) {
-      const { response, outerText } = await fetchWithBodyTimeout(
-        tunnelUrl,
-        {
-          method: "POST",
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(fastTx.envelope),
-          ...(init.signal !== undefined ? { signal: init.signal } : {}),
-          ...(init.cache !== undefined ? { cache: init.cache } : {}),
-          redirect: "error",
-        },
-        async (res) => {
-          assertSameOriginResponse(tunnelUrl, res);
-          return { response: res, outerText: await res.text() };
-        },
-        timeoutMs,
-      );
-      if (!response.ok) {
-        const httpErr = buildHttpError(response.status, response.statusText, outerText);
-        if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
-          httpE2eSessionsByKey.delete(cacheKey);
-        }
-        if (
-          allowSessionRetry &&
-          response.status === 409 &&
-          (httpErr.code === "e2e_session_unknown" || httpErr.code === "e2e_session_expired")
-        ) {
-          return requestE2eTunnel(parsedUrl, serverPublicKey, init, false, timeoutMs);
-        }
-        throw httpErr;
-      }
-      let outerJson: unknown;
+      let retryWithNewSession = false;
       try {
-        outerJson = JSON.parse(outerText) as unknown;
-      } catch {
-        throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
+        const { response, outerText } = await fetchWithBodyTimeout(
+          tunnelUrl,
+          {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(fastTx.envelope),
+            ...(init.signal !== undefined ? { signal: init.signal } : {}),
+            ...(init.cache !== undefined ? { cache: init.cache } : {}),
+            redirect: "error",
+          },
+          async (res) => {
+            assertSameOriginResponse(tunnelUrl, res);
+            return { response: res, outerText: await res.text() };
+          },
+          timeoutMs,
+        );
+        if (!response.ok) {
+          const httpErr = buildHttpError(response.status, response.statusText, outerText);
+          if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
+            httpE2eSessionsByKey.delete(cacheKey);
+            cachedSession.dispose();
+          }
+          if (
+            allowSessionRetry &&
+            response.status === 409 &&
+            (httpErr.code === "e2e_session_unknown" || httpErr.code === "e2e_session_expired")
+          ) {
+            retryWithNewSession = true;
+          } else {
+            throw httpErr;
+          }
+        } else {
+          let outerJson: unknown;
+          try {
+            outerJson = JSON.parse(outerText) as unknown;
+          } catch {
+            throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
+          }
+          return await fastTx.decryptResponse(outerJson);
+        }
+      } finally {
+        fastTx.release();
       }
-      return fastTx.decryptResponse(outerJson);
+      if (retryWithNewSession) {
+        return requestE2eTunnel(parsedUrl, serverPublicKey, init, false, timeoutMs);
+      }
     }
     if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
       httpE2eSessionsByKey.delete(cacheKey);
+      cachedSession.dispose();
     }
   }
 
@@ -763,6 +780,10 @@ async function requestE2eTunnel(
   }
   const result = await tx.decryptResponse(outerJson);
   if (result.session !== null) {
+    const previous = httpE2eSessionsByKey.get(cacheKey);
+    if (previous !== undefined && previous !== result.session) {
+      previous.dispose();
+    }
     httpE2eSessionsByKey.set(cacheKey, result.session);
   }
   return result.response;
@@ -4131,16 +4152,19 @@ export class RpcWebSocket {
         throw new E2eCryptoUnavailableError();
       }
       let connection: WebSocketConnection | null = null;
+      let wsE2eSession: WsE2eClientSession | null = null;
       try {
         const { session, helloFrame } = await WsE2eClientSession.start(
           serverPublicKey,
           options.ticket ?? "",
         );
+        wsE2eSession = session;
         const url = appendQuery(options.wsUrl, "e2e", "1");
         connection = await connect(url);
         await connection.write(JSON.stringify(helloFrame));
         return new RpcWebSocket(connection, handlers, session);
       } catch (error) {
+        wsE2eSession?.dispose();
         if (connection !== null) {
           try {
             connection.dispose();
@@ -4481,7 +4505,9 @@ export class RpcWebSocket {
 
   private safeDispatchServerFrame(frame: WsServerFrame): void {
     try {
-      this.dispatchServerFrame(frame);
+      batch(() => {
+        this.dispatchServerFrame(frame);
+      });
     } catch (error) {
       console.error(`WebSocket frame handler failed for "${frame.type}":`, error);
     }
@@ -4547,6 +4573,7 @@ export class RpcWebSocket {
     while (this.pendingE2eSends.length > 0) {
       this.pendingE2eSends.shift()!.reject(rejectError);
     }
+    this.e2eSession?.dispose();
     try {
       this.connection.dispose();
     } catch {

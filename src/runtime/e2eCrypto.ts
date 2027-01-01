@@ -16,10 +16,14 @@
 
 import {
   aes256GcmDecrypt,
+  aes256GcmDecryptPrepared,
   aes256GcmEncrypt,
+  aes256GcmEncryptPrepared,
   hkdfSha256,
+  prepareAes256GcmKey,
   x25519PublicKey,
   x25519SharedSecret,
+  type PreparedAes256GcmKey,
 } from "./e2eCryptoFallback";
 
 export const E2E_VERSION = 1;
@@ -612,12 +616,16 @@ async function aesGcmEncrypt(
   nonce: Uint8Array,
   plaintext: Uint8Array,
   aad: string,
+  prepared: PreparedAes256GcmKey | null = null,
 ): Promise<Uint8Array> {
   if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
   }
   if (!isNativeCryptoKey(key)) {
-    return aes256GcmEncrypt(key, nonce, plaintext, textEncoder.encode(aad));
+    const aadBytes = textEncoder.encode(aad);
+    return prepared !== null
+      ? aes256GcmEncryptPrepared(prepared, nonce, plaintext, aadBytes)
+      : aes256GcmEncrypt(key, nonce, plaintext, aadBytes);
   }
   const subtle = getSubtle();
   if (subtle === null) {
@@ -642,12 +650,16 @@ async function aesGcmDecrypt(
   nonce: Uint8Array,
   ciphertext: Uint8Array,
   aad: string,
+  prepared: PreparedAes256GcmKey | null = null,
 ): Promise<Uint8Array> {
   if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
   }
   if (!isNativeCryptoKey(key)) {
-    return aes256GcmDecrypt(key, nonce, ciphertext, textEncoder.encode(aad));
+    const aadBytes = textEncoder.encode(aad);
+    return prepared !== null
+      ? aes256GcmDecryptPrepared(prepared, nonce, ciphertext, aadBytes)
+      : aes256GcmDecrypt(key, nonce, ciphertext, aadBytes);
   }
   const subtle = getSubtle();
   if (subtle === null) {
@@ -665,6 +677,10 @@ async function aesGcmDecrypt(
     toArrayBuffer(ciphertext),
   );
   return new Uint8Array(buf);
+}
+
+function maybePrepareFallbackKey(key: E2eCryptoKey): PreparedAes256GcmKey | null {
+  return isNativeCryptoKey(key) ? null : prepareAes256GcmKey(key);
 }
 
 function assertResponseEnvelope(value: unknown): E2eResponseEnvelope {
@@ -836,11 +852,15 @@ async function deriveRawHkdfBytes(
  */
 export class HttpE2eClientSession {
   readonly sessionId: string;
-  private readonly reqKey: E2eCryptoKey;
-  private readonly respKey: E2eCryptoKey;
+  private reqKey: E2eCryptoKey | null;
+  private respKey: E2eCryptoKey | null;
+  private reqPrepared: PreparedAes256GcmKey | null;
+  private respPrepared: PreparedAes256GcmKey | null;
   private readonly expiresAt: number;
   private readonly maxUses: number;
   private nextSeq = 0;
+  private inFlight = 0;
+  private disposeRequested = false;
 
   constructor(
     sessionId: string,
@@ -852,12 +872,38 @@ export class HttpE2eClientSession {
     this.sessionId = sessionId;
     this.reqKey = reqKey;
     this.respKey = respKey;
+    this.reqPrepared = maybePrepareFallbackKey(reqKey);
+    this.respPrepared = maybePrepareFallbackKey(respKey);
     this.expiresAt = expiresAt;
     this.maxUses = maxUses;
   }
 
   isUsable(now: number = Date.now()): boolean {
-    return now < this.expiresAt && this.nextSeq < this.maxUses;
+    return !this.disposeRequested && now < this.expiresAt && this.nextSeq < this.maxUses;
+  }
+
+  private zeroKeysNow(): void {
+    this.reqPrepared?.dispose();
+    this.reqPrepared = null;
+    this.respPrepared?.dispose();
+    this.respPrepared = null;
+    if (this.reqKey !== null && !isNativeCryptoKey(this.reqKey)) {
+      this.reqKey.fill(0);
+    }
+    this.reqKey = null;
+    if (this.respKey !== null && !isNativeCryptoKey(this.respKey)) {
+      this.respKey.fill(0);
+    }
+    this.respKey = null;
+  }
+
+  /** Marks the session unusable and zeroes derived key material once in-flight responses settle. */
+  dispose(): void {
+    if (this.disposeRequested) return;
+    this.disposeRequested = true;
+    if (this.inFlight === 0) {
+      this.zeroKeysNow();
+    }
   }
 
   async encryptRequest(
@@ -865,8 +911,9 @@ export class HttpE2eClientSession {
   ): Promise<{
     envelope: E2eSessionRequestEnvelope;
     decryptResponse(respEnvelope: unknown): Promise<E2eHttpResponse>;
+    release(): void;
   } | null> {
-    if (!this.isUsable()) {
+    if (!this.isUsable() || this.reqKey === null || this.respKey === null) {
       return null;
     }
     const seq = this.nextSeq;
@@ -878,8 +925,26 @@ export class HttpE2eClientSession {
     const reqAad = `cgear-e2e-v2:http:req:${sessionId}:${seq}`;
     const respAad = `cgear-e2e-v2:http:resp:${sessionId}:${seq}:${method}:${path}`;
     const plaintext = textEncoder.encode(JSON.stringify(innerReq));
-    const ciphertext = await aesGcmEncrypt(this.reqKey, nonce, plaintext, reqAad);
+    const reqKey = this.reqKey;
+    const reqPrepared = this.reqPrepared;
     const respKey = this.respKey;
+    const respPrepared = this.respPrepared;
+    this.inFlight += 1;
+    let ciphertext: Uint8Array;
+    try {
+      ciphertext = await aesGcmEncrypt(reqKey, nonce, plaintext, reqAad, reqPrepared);
+    } catch (error) {
+      this.inFlight -= 1;
+      if (this.disposeRequested && this.inFlight === 0) this.zeroKeysNow();
+      throw error;
+    }
+    let responseSettled = false;
+    const releaseInFlight = () => {
+      if (responseSettled) return;
+      responseSettled = true;
+      this.inFlight -= 1;
+      if (this.disposeRequested && this.inFlight === 0) this.zeroKeysNow();
+    };
     return {
       envelope: {
         e2e: E2E_SESSION_VERSION,
@@ -887,27 +952,33 @@ export class HttpE2eClientSession {
         seq,
         ciphertext: base64UrlEncode(ciphertext),
       },
-      async decryptResponse(respEnvelope: unknown): Promise<E2eHttpResponse> {
-        if (typeof respEnvelope !== "object" || respEnvelope === null || Array.isArray(respEnvelope)) {
-          throw new Error("Invalid E2E v2 response envelope.");
+      release: releaseInFlight,
+      decryptResponse: async (respEnvelope: unknown): Promise<E2eHttpResponse> => {
+        try {
+          if (typeof respEnvelope !== "object" || respEnvelope === null || Array.isArray(respEnvelope)) {
+            throw new Error("Invalid E2E v2 response envelope.");
+          }
+          const record = respEnvelope as Record<string, unknown>;
+          if (
+            record.e2e !== E2E_SESSION_VERSION ||
+            record.sessionId !== sessionId ||
+            record.seq !== seq ||
+            typeof record.ciphertext !== "string" ||
+            record.ciphertext.length === 0
+          ) {
+            throw new Error("Invalid E2E v2 response envelope.");
+          }
+          const decrypted = await aesGcmDecrypt(
+            respKey,
+            nonce,
+            base64UrlDecode(record.ciphertext),
+            respAad,
+            respPrepared,
+          );
+          return JSON.parse(textDecoder.decode(decrypted)) as E2eHttpResponse;
+        } finally {
+          releaseInFlight();
         }
-        const record = respEnvelope as Record<string, unknown>;
-        if (
-          record.e2e !== E2E_SESSION_VERSION ||
-          record.sessionId !== sessionId ||
-          record.seq !== seq ||
-          typeof record.ciphertext !== "string" ||
-          record.ciphertext.length === 0
-        ) {
-          throw new Error("Invalid E2E v2 response envelope.");
-        }
-        const decrypted = await aesGcmDecrypt(
-          respKey,
-          nonce,
-          base64UrlDecode(record.ciphertext),
-          respAad,
-        );
-        return JSON.parse(textDecoder.decode(decrypted)) as E2eHttpResponse;
       },
     };
   }
@@ -1026,9 +1097,12 @@ export class WsE2eClientSession {
   private sharedStatic: Uint8Array | null;
   private c2sKey: E2eCryptoKey | null = null;
   private s2cKey: E2eCryptoKey | null = null;
+  private c2sPrepared: PreparedAes256GcmKey | null = null;
+  private s2cPrepared: PreparedAes256GcmKey | null = null;
   private c2sSeq = 0;
   private expectedS2cSeq = 0;
   private encryptChain: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   private constructor(
     clientPrivateKey: E2eCryptoKey,
@@ -1076,10 +1150,39 @@ export class WsE2eClientSession {
   }
 
   get isReady(): boolean {
-    return this.c2sKey !== null && this.s2cKey !== null;
+    return !this.disposed && this.c2sKey !== null && this.s2cKey !== null;
+  }
+
+  /** Zeroes session keys and pre-expanded AES-GCM tables on close/dispose. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.c2sPrepared?.dispose();
+    this.c2sPrepared = null;
+    this.s2cPrepared?.dispose();
+    this.s2cPrepared = null;
+    if (this.sharedStatic !== null) {
+      this.sharedStatic.fill(0);
+      this.sharedStatic = null;
+    }
+    if (this.clientPrivateKey !== null && !isNativeCryptoKey(this.clientPrivateKey)) {
+      this.clientPrivateKey.fill(0);
+    }
+    this.clientPrivateKey = null;
+    if (this.c2sKey !== null && !isNativeCryptoKey(this.c2sKey)) {
+      this.c2sKey.fill(0);
+    }
+    this.c2sKey = null;
+    if (this.s2cKey !== null && !isNativeCryptoKey(this.s2cKey)) {
+      this.s2cKey.fill(0);
+    }
+    this.s2cKey = null;
   }
 
   async completeHandshake(serverEphemeralPubKeyB64: string): Promise<void> {
+    if (this.disposed) {
+      throw new Error("WebSocket E2E session has been disposed.");
+    }
     if (this.isReady) {
       throw new Error("WebSocket E2E handshake already completed.");
     }
@@ -1100,8 +1203,15 @@ export class WsE2eClientSession {
         deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO),
         deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO),
       ]);
+      if (this.disposed) {
+        if (!isNativeCryptoKey(c2sKey)) c2sKey.fill(0);
+        if (!isNativeCryptoKey(s2cKey)) s2cKey.fill(0);
+        throw new Error("WebSocket E2E session has been disposed.");
+      }
       this.c2sKey = c2sKey;
       this.s2cKey = s2cKey;
+      this.c2sPrepared = maybePrepareFallbackKey(c2sKey);
+      this.s2cPrepared = maybePrepareFallbackKey(s2cKey);
       sharedStatic.fill(0);
       this.sharedStatic = null;
       if (!isNativeCryptoKey(privateKey)) {
@@ -1116,7 +1226,7 @@ export class WsE2eClientSession {
 
   async encryptFrame(plaintextJson: string): Promise<E2eWsDataFrame> {
     const key = this.c2sKey;
-    if (key === null) {
+    if (this.disposed || key === null) {
       throw new Error("WebSocket E2E session is not ready.");
     }
     const seq = this.c2sSeq;
@@ -1124,7 +1234,11 @@ export class WsE2eClientSession {
       throw new Error(`Invalid WebSocket E2E sequence number: ${seq}.`);
     }
     this.c2sSeq = seq + 1;
+    const prepared = this.c2sPrepared;
     const run = this.encryptChain.then(async () => {
+      if (this.disposed || this.c2sKey === null) {
+        throw new Error("WebSocket E2E session has been disposed.");
+      }
       const nonce = buildWsSeqNonce(seq);
       const aad = `${E2E_WS_C2S_INFO}:${seq}`;
       const ciphertext = await aesGcmEncrypt(
@@ -1132,6 +1246,7 @@ export class WsE2eClientSession {
         nonce,
         textEncoder.encode(plaintextJson),
         aad,
+        prepared,
       );
       return {
         type: "e2e" as const,
@@ -1147,7 +1262,7 @@ export class WsE2eClientSession {
   }
 
   async decryptFrame(frame: E2eWsDataFrame): Promise<string> {
-    if (this.s2cKey === null) {
+    if (this.disposed || this.s2cKey === null) {
       throw new Error("WebSocket E2E session is not ready.");
     }
     if (
@@ -1173,6 +1288,7 @@ export class WsE2eClientSession {
       nonce,
       base64UrlDecode(frame.ciphertext),
       aad,
+      this.s2cPrepared,
     );
     this.expectedS2cSeq += 1;
     return textDecoder.decode(plaintext);

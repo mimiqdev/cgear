@@ -33,6 +33,7 @@ import type {
   TopicId,
   TopicShell,
   TurnItem,
+  TurnItemId,
 } from "../contracts";
 
 /** Server-recorded activity newer than the last visit from any device. */
@@ -340,6 +341,24 @@ export class EnvironmentStore {
 
   /** Per-thread detail signals so streaming textDelta on thread A never wakes thread B. */
   private readonly threadDetailSignals = new Map<ThreadId, Signal<ThreadDetail | null>>();
+  /** Per-thread structural signals; unchanged when textDelta only appends to an existing streaming item. */
+  private readonly threadStructureSignals = new Map<ThreadId, Signal<number>>();
+  /** Per-streaming-item text signals keyed by `${threadId}\0${itemId}`. */
+  private readonly streamingItemTextSignals = new Map<string, Signal<string>>();
+  /** Active streaming item keys per thread for O(active) cleanup. */
+  private readonly streamingItemKeysByThread = new Map<ThreadId, Set<string>>();
+  /** Per-key remote peer thread detail signals so one relayed thread never wakes another. */
+  private readonly peerThreadDetailSignals = new Map<string, Signal<ThreadDetail | null>>();
+  /** Per-terminal buffer signals so PTY output on one terminal never wakes another. */
+  private readonly terminalBufferSignals = new Map<TerminalId, Signal<TerminalBuffer | null>>();
+  /** Buffered contiguous non-replace terminal frames coalesced per animation frame (~16ms). */
+  private readonly pendingTerminalFrames = new Map<TerminalId, TerminalBuffer>();
+  /** Tracks unpublished delta bytes and entry count per terminal so coalescing never evicts unread bytes. */
+  private readonly pendingTerminalStats = new Map<TerminalId, { bytes: number; count: number }>();
+  private terminalFlushHandle:
+    | { kind: "raf"; id: number }
+    | { kind: "timeout"; id: ReturnType<typeof setTimeout> }
+    | null = null;
   /** Per-thread synchronization signals so catch-up state never wakes unrelated threads. */
   private readonly threadSyncSignals = new Map<ThreadId, Signal<boolean>>();
   /** Bumps ONLY on thread lifecycle updates (snapshot/run/thread/request/shell), never textDelta. */
@@ -396,9 +415,104 @@ export class EnvironmentStore {
     return sig;
   }
 
-  private publishThreadDetail(threadId: ThreadId, detail: ThreadDetail | null): void {
+  private getOrCreateThreadStructureSignal(threadId: ThreadId): Signal<number> {
+    let sig = this.threadStructureSignals.get(threadId);
+    if (sig === undefined) {
+      sig = signal<number>(0);
+      this.threadStructureSignals.set(threadId, sig);
+    }
+    return sig;
+  }
+
+  private bumpThreadStructure(threadId: ThreadId): void {
+    const sig = this.threadStructureSignals.get(threadId);
+    if (sig !== undefined) {
+      sig.update((rev) => rev + 1);
+    }
+  }
+
+  private streamingItemKey(threadId: ThreadId, itemId: TurnItemId): string {
+    return `${threadId}\0${itemId}`;
+  }
+
+  private setStreamingItemText(threadId: ThreadId, itemId: TurnItemId, text: string): void {
+    const key = this.streamingItemKey(threadId, itemId);
+    let sig = this.streamingItemTextSignals.get(key);
+    if (sig === undefined) {
+      sig = signal<string>(text);
+      this.streamingItemTextSignals.set(key, sig);
+      let keys = this.streamingItemKeysByThread.get(threadId);
+      if (keys === undefined) {
+        keys = new Set<string>();
+        this.streamingItemKeysByThread.set(threadId, keys);
+      }
+      keys.add(key);
+      return;
+    }
+    if (untracked(sig) !== text) {
+      sig.set(text);
+    }
+  }
+
+  private deleteStreamingItemSignal(threadId: ThreadId, itemId: TurnItemId): void {
+    const key = this.streamingItemKey(threadId, itemId);
+    this.streamingItemTextSignals.delete(key);
+    const keys = this.streamingItemKeysByThread.get(threadId);
+    if (keys !== undefined) {
+      keys.delete(key);
+      if (keys.size === 0) {
+        this.streamingItemKeysByThread.delete(threadId);
+      }
+    }
+  }
+
+  private clearStreamingItemSignalsForThread(threadId: ThreadId): void {
+    const keys = this.streamingItemKeysByThread.get(threadId);
+    if (keys === undefined) return;
+    for (const key of keys) {
+      this.streamingItemTextSignals.delete(key);
+    }
+    this.streamingItemKeysByThread.delete(threadId);
+  }
+
+  private syncStreamingItemSignalsForDetail(threadId: ThreadId, detail: ThreadDetail | null): void {
+    if (detail === null) {
+      this.clearStreamingItemSignalsForThread(threadId);
+      return;
+    }
+    const activeKeys = new Set<string>();
+    for (const item of detail.items) {
+      if ((item.type === "assistant_message" || item.type === "reasoning") && item.streaming) {
+        const key = this.streamingItemKey(threadId, item.id);
+        activeKeys.add(key);
+        const sig = this.streamingItemTextSignals.get(key);
+        if (sig !== undefined && untracked(sig) !== item.text) {
+          sig.set(item.text);
+        }
+      }
+    }
+    const existingKeys = this.streamingItemKeysByThread.get(threadId);
+    if (existingKeys !== undefined) {
+      for (const key of [...existingKeys]) {
+        if (!activeKeys.has(key)) {
+          this.streamingItemTextSignals.delete(key);
+          existingKeys.delete(key);
+        }
+      }
+      if (existingKeys.size === 0) {
+        this.streamingItemKeysByThread.delete(threadId);
+      }
+    }
+  }
+
+  private publishThreadDetail(
+    threadId: ThreadId,
+    detail: ThreadDetail | null,
+    structureChanged = true,
+  ): void {
     if (detail === null) {
       this.threadDetails.delete(threadId);
+      this.clearStreamingItemSignalsForThread(threadId);
     } else {
       this.threadDetails.set(threadId, detail);
     }
@@ -406,6 +520,39 @@ export class EnvironmentStore {
     if (sig !== undefined) {
       sig.set(detail);
     }
+    if (structureChanged) {
+      this.bumpThreadStructure(threadId);
+    }
+  }
+
+  /**
+   * Structure-scoped thread detail reader for Timeline layout/segments.
+   * Does NOT wake when `textDelta` only appends text to an existing streaming
+   * `assistant_message` or `reasoning` item; pair with `getStreamingItemText`.
+   */
+  getThreadDetailForStructure(threadId: ThreadId): ThreadDetail | null {
+    this.getOrCreateThreadStructureSignal(threadId)();
+    return this.threadDetails.get(threadId) ?? null;
+  }
+
+  /**
+   * Fine-grained reactive reader for a single streaming turn item's text.
+   * Only wakes when that specific item's text changes.
+   */
+  getStreamingItemText(threadId: ThreadId, itemId: TurnItemId, fallbackText: string): string {
+    const key = this.streamingItemKey(threadId, itemId);
+    let sig = this.streamingItemTextSignals.get(key);
+    if (sig === undefined) {
+      sig = signal<string>(fallbackText);
+      this.streamingItemTextSignals.set(key, sig);
+      let keys = this.streamingItemKeysByThread.get(threadId);
+      if (keys === undefined) {
+        keys = new Set<string>();
+        this.streamingItemKeysByThread.set(threadId, keys);
+      }
+      keys.add(key);
+    }
+    return sig();
   }
 
   private getOrCreateThreadSyncSignal(threadId: ThreadId): Signal<boolean> {
@@ -451,8 +598,11 @@ export class EnvironmentStore {
 
   /** Updates a cached thread detail and notifies only that thread's subscribers. */
   setThreadDetail(threadId: ThreadId, detail: ThreadDetail | null): void {
-    this.publishThreadDetail(threadId, detail);
-    this.bumpLifecycleRevision();
+    batch(() => {
+      this.syncStreamingItemSignalsForDetail(threadId, detail);
+      this.publishThreadDetail(threadId, detail);
+      this.bumpLifecycleRevision();
+    });
   }
 
   /** Replaces a thread's workspace binding in both shell list and cached detail. */
@@ -1108,7 +1258,9 @@ export class EnvironmentStore {
     let base: ThreadDetail | undefined = initialDetail;
     let itemsCopy: TurnItem[] | null = null;
     const indexByItemId = new Map<string, number>();
+    const updatedStreamingTexts = new Map<TurnItemId, string>();
     let mutated = false;
+    let createdNewItem = false;
     let nextSeq = currentSeq;
 
     for (const msg of queue) {
@@ -1151,15 +1303,18 @@ export class EnvironmentStore {
           >;
           const now = new Date().toISOString();
           if (draft === base.items[index]) {
+            const nextText = draft.text + msg.delta;
             itemsCopy[index] = {
               ...draft,
-              text: draft.text + msg.delta,
+              text: nextText,
               streaming: true,
               updatedAt: now,
             };
+            updatedStreamingTexts.set(msg.itemId, nextText);
           } else {
             draft.text += msg.delta;
             draft.updatedAt = now;
+            updatedStreamingTexts.set(msg.itemId, draft.text);
           }
           mutated = true;
         }
@@ -1181,17 +1336,29 @@ export class EnvironmentStore {
           : { type: "assistant_message", ...itemBase };
         indexByItemId.set(msg.itemId, itemsCopy.length);
         itemsCopy.push(item);
+        updatedStreamingTexts.set(msg.itemId, msg.delta);
         nextSeq = msg.seq;
         mutated = true;
+        createdNewItem = true;
       }
     }
 
     if (base === undefined || (!mutated && nextSeq === currentSeq)) return;
+    const structureChanged = initialDetail === undefined || createdNewItem;
     this.threadSeqMap.set(threadId, nextSeq);
-    this.publishThreadDetail(threadId, {
-      ...base,
-      items: itemsCopy ?? base.items,
-      seq: nextSeq,
+    batch(() => {
+      for (const [itemId, text] of updatedStreamingTexts) {
+        this.setStreamingItemText(threadId, itemId, text);
+      }
+      this.publishThreadDetail(
+        threadId,
+        {
+          ...base,
+          items: itemsCopy ?? base.items,
+          seq: nextSeq,
+        },
+        structureChanged,
+      );
     });
   }
 
@@ -1212,8 +1379,9 @@ export class EnvironmentStore {
     }
     const currentSeq = this.threadSeqMap.get(threadId) ?? 0;
     const hasSnapshot = this.threadSnapshotIds.has(threadId);
+    const prevDetail = this.threadDetails.get(threadId);
     const result = this.applyStreamMessage(
-      this.threadDetails.get(threadId),
+      prevDetail,
       currentSeq,
       hasSnapshot,
       msg,
@@ -1233,8 +1401,36 @@ export class EnvironmentStore {
     if (msg.type === "snapshot") {
       this.threadSnapshotIds.add(threadId);
     }
+    let structureChanged = true;
+    let deltaItemText: string | null = null;
+    if (msg.type === "textDelta") {
+      const prevCount = prevDetail?.items.length ?? 0;
+      const nextCount = result.detail.items.length;
+      structureChanged = prevDetail === undefined || nextCount !== prevCount;
+      for (let i = nextCount - 1; i >= 0; i -= 1) {
+        const entry = result.detail.items[i]!;
+        if (entry.id === msg.itemId && (entry.type === "assistant_message" || entry.type === "reasoning")) {
+          if (entry.streaming) deltaItemText = entry.text;
+          break;
+        }
+      }
+    }
     batch(() => {
-      this.publishThreadDetail(threadId, result.detail);
+      if (msg.type === "textDelta") {
+        if (deltaItemText !== null) {
+          this.setStreamingItemText(threadId, msg.itemId, deltaItemText);
+        }
+      } else if (msg.type === "itemUpserted") {
+        const item = msg.item;
+        if ((item.type === "assistant_message" || item.type === "reasoning") && item.streaming) {
+          this.setStreamingItemText(threadId, item.id, item.text);
+        } else {
+          this.deleteStreamingItemSignal(threadId, item.id);
+        }
+      } else if (msg.type === "snapshot") {
+        this.syncStreamingItemSignalsForDetail(threadId, result.detail);
+      }
+      this.publishThreadDetail(threadId, result.detail, structureChanged);
       if (msg.type === "synchronized") {
         this.publishThreadSync(threadId, true);
       }
@@ -1267,15 +1463,19 @@ export class EnvironmentStore {
     const key = peerThreadKey(linkId, remoteThreadId);
     const currentSeq = this.peerThreadSeqMap.get(key) ?? 0;
     const hasSnapshot = this.peerThreadSnapshotKeys.has(key);
-    const current = this.peerThreadDetails();
+    const current = untracked(this.peerThreadDetails);
     const result = this.applyStreamMessage(current[key], currentSeq, hasSnapshot, msg, () => undefined);
     if (result === null) return;
     this.peerThreadSeqMap.set(key, result.seq);
     if (msg.type === "snapshot") {
       this.peerThreadSnapshotKeys.add(key);
     }
-    this.peerThreadDetails.set({ ...current, [key]: result.detail });
-    this.setPeerThreadError(linkId, remoteThreadId, null);
+    batch(() => {
+      this.peerThreadDetails.set({ ...current, [key]: result.detail });
+      const sig = this.peerThreadDetailSignals.get(key);
+      if (sig !== undefined) sig.set(result.detail);
+      this.setPeerThreadError(linkId, remoteThreadId, null);
+    });
   }
 
   setPeerThreadError(linkId: PeerLinkId, remoteThreadId: ThreadId, error: RpcError | null): void {
@@ -1579,7 +1779,13 @@ export class EnvironmentStore {
   }
 
   getPeerThreadDetail(linkId: PeerLinkId, remoteThreadId: ThreadId): ThreadDetail | null {
-    return this.peerThreadDetails()[peerThreadKey(linkId, remoteThreadId)] ?? null;
+    const key = peerThreadKey(linkId, remoteThreadId);
+    let sig = this.peerThreadDetailSignals.get(key);
+    if (sig === undefined) {
+      sig = signal<ThreadDetail | null>(untracked(this.peerThreadDetails)[key] ?? null);
+      this.peerThreadDetailSignals.set(key, sig);
+    }
+    return sig();
   }
 
   getPeerThreadSeq(linkId: PeerLinkId, remoteThreadId: ThreadId): number {
@@ -1592,11 +1798,15 @@ export class EnvironmentStore {
       const key = peerThreadKey(linkId, remoteThreadId);
       this.peerThreadSeqMap.delete(key);
       this.peerThreadSnapshotKeys.delete(key);
-      const current = this.peerThreadDetails();
+      const current = untracked(this.peerThreadDetails);
       if (key in current) {
         const next = { ...current };
         delete next[key];
-        this.peerThreadDetails.set(next);
+        batch(() => {
+          this.peerThreadDetails.set(next);
+          const sig = this.peerThreadDetailSignals.get(key);
+          if (sig !== undefined) sig.set(null);
+        });
       }
       return;
     }
@@ -1608,24 +1818,39 @@ export class EnvironmentStore {
       for (const key of [...this.peerThreadSnapshotKeys]) {
         if (key.startsWith(prefix)) this.peerThreadSnapshotKeys.delete(key);
       }
-      const current = this.peerThreadDetails();
+      const current = untracked(this.peerThreadDetails);
       const next: Record<string, ThreadDetail> = {};
+      const clearedKeys: string[] = [];
       let changed = false;
       for (const [key, value] of Object.entries(current)) {
         if (key.startsWith(prefix)) {
           changed = true;
+          clearedKeys.push(key);
           continue;
         }
         next[key] = value;
       }
-      if (changed) this.peerThreadDetails.set(next);
+      if (changed) {
+        batch(() => {
+          this.peerThreadDetails.set(next);
+          for (const key of clearedKeys) {
+            const sig = this.peerThreadDetailSignals.get(key);
+            if (sig !== undefined) sig.set(null);
+          }
+        });
+      }
       return;
     }
     this.peerThreadSeqMap.clear();
     this.peerThreadSnapshotKeys.clear();
-    if (Object.keys(this.peerThreadDetails()).length > 0) {
-      this.peerThreadDetails.set({});
-    }
+    batch(() => {
+      if (Object.keys(untracked(this.peerThreadDetails)).length > 0) {
+        this.peerThreadDetails.set({});
+      }
+      for (const sig of this.peerThreadDetailSignals.values()) {
+        if (untracked(sig) !== null) sig.set(null);
+      }
+    });
   }
 
   // --- terminal buffers ----------------------------------------------------
@@ -1636,7 +1861,7 @@ export class EnvironmentStore {
   }
 
   terminalReplayOptions(id: TerminalId): TerminalReplayOptions {
-    const buffer = this.getTerminalBuffer(id);
+    const buffer = this.pendingTerminalFrames.get(id) ?? this.getTerminalBuffer(id);
     return {
       maxHistoryBytes: TERMINAL_HISTORY_BYTES,
       ...(buffer?.sessionGeneration ? {
@@ -1645,16 +1870,62 @@ export class EnvironmentStore {
     };
   }
 
-  // Return false on a gap. Reattach from the last contiguous byte.
-  applyTerminalOutput(frame: Extract<WsServerFrame, { type: "terminalOutput" }>, ownerThreadId?: ThreadId): boolean {
+  private cancelTerminalFlush(): void {
+    const handle = this.terminalFlushHandle;
+    if (handle === null) return;
+    this.terminalFlushHandle = null;
+    if (handle.kind === "raf") {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(handle.id);
+      }
+    } else {
+      clearTimeout(handle.id);
+    }
+  }
+
+  private scheduleTerminalFlush(): void {
+    if (this.terminalFlushHandle !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => {
+        this.terminalFlushHandle = null;
+        this.flushPendingTerminalOutputs();
+      });
+      this.terminalFlushHandle = { kind: "raf", id };
+      return;
+    }
+    const id = setTimeout(() => {
+      this.terminalFlushHandle = null;
+      this.flushPendingTerminalOutputs();
+    }, 16);
+    this.terminalFlushHandle = { kind: "timeout", id };
+  }
+
+  private publishTerminalBuffer(terminalId: TerminalId, buffer: TerminalBuffer | null): void {
+    const current = untracked(this.terminalBuffers);
+    if (buffer === null) {
+      if (terminalId in current) {
+        const next = { ...current };
+        delete next[terminalId];
+        this.terminalBuffers.set(next);
+      }
+    } else {
+      this.terminalBuffers.set({ ...current, [terminalId]: buffer });
+    }
+    const sig = this.terminalBufferSignals.get(terminalId);
+    if (sig !== undefined) sig.set(buffer);
+  }
+
+  private computeNextTerminalBuffer(
+    existing: TerminalBuffer | undefined,
+    frame: Extract<WsServerFrame, { type: "terminalOutput" }>,
+    ownerThreadId?: ThreadId,
+  ): TerminalBuffer | "ignore" | null {
     const { terminalId, data, sequence, sessionGeneration, replace } = frame;
-    const current = this.terminalBuffers();
-    const existing = current[terminalId];
     const bytes = terminalEncoder.encode(data).length;
     if (!replace) {
-      if (!existing || existing.sessionGeneration !== sessionGeneration) return false;
-      if (sequence <= existing.sequence) return true;
-      if (sequence - existing.sequence !== bytes) return false;
+      if (!existing || existing.sessionGeneration !== sessionGeneration) return null;
+      if (sequence <= existing.sequence) return "ignore";
+      if (sequence - existing.sequence !== bytes) return null;
     }
     const base = replace || !existing ? emptyTerminalBuffer(terminalId) : existing;
     let chunks = [...base.chunks];
@@ -1695,7 +1966,7 @@ export class EnvironmentStore {
     }
     const nextDisplayed =
       base.displayed + (isContinuationBoundary ? chunks.join("").length : data.length);
-    const next = createTerminalBuffer({
+    return createTerminalBuffer({
       ownerThreadId: ownerThreadId ?? existing?.ownerThreadId,
       terminalId,
       chunks,
@@ -1713,51 +1984,163 @@ export class EnvironmentStore {
       exitCode: base.exitCode,
       exited: base.exited,
     });
-    this.terminalBuffers.set({ ...current, [terminalId]: next });
+  }
+
+  /**
+   * Queues a PTY output frame for animation-frame (~16ms) coalescing while
+   * validating gaps synchronously so the caller can reattach immediately.
+   * `replace: true` frames flush immediately.
+   */
+  enqueueTerminalOutput(
+    frame: Extract<WsServerFrame, { type: "terminalOutput" }>,
+    ownerThreadId?: ThreadId,
+  ): boolean {
+    const terminalId = frame.terminalId;
+    const incomingBytes = terminalEncoder.encode(frame.data).length;
+    if (!frame.replace && this.pendingTerminalFrames.has(terminalId)) {
+      const pending = this.pendingTerminalFrames.get(terminalId)!;
+      const stats = this.pendingTerminalStats.get(terminalId) ?? { bytes: 0, count: 0 };
+      const wouldExceedRing =
+        incomingBytes > 0 &&
+        (stats.bytes + incomingBytes > TERMINAL_HISTORY_BYTES ||
+          stats.count + 1 > MAX_TERMINAL_DELTAS);
+      const isValidContinuation =
+        pending.sessionGeneration === frame.sessionGeneration &&
+        (frame.sequence <= pending.sequence || frame.sequence - pending.sequence === incomingBytes);
+      if (wouldExceedRing && isValidContinuation && frame.sequence > pending.sequence) {
+        this.flushPendingTerminalOutputs(terminalId);
+      }
+    }
+    const existing =
+      this.pendingTerminalFrames.get(terminalId) ??
+      untracked(this.terminalBuffers)[terminalId];
+    const next = this.computeNextTerminalBuffer(existing, frame, ownerThreadId);
+    if (next === null) return false;
+    if (next === "ignore") return true;
+    if (frame.replace || incomingBytes > TERMINAL_HISTORY_BYTES) {
+      this.pendingTerminalFrames.delete(terminalId);
+      this.pendingTerminalStats.delete(terminalId);
+      if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
+      batch(() => {
+        this.publishTerminalBuffer(terminalId, next);
+      });
+      return true;
+    }
+    const prevStats = this.pendingTerminalStats.get(terminalId) ?? { bytes: 0, count: 0 };
+    this.pendingTerminalFrames.set(terminalId, next);
+    this.pendingTerminalStats.set(terminalId, {
+      bytes: prevStats.bytes + incomingBytes,
+      count: prevStats.count + (incomingBytes > 0 ? 1 : 0),
+    });
+    this.scheduleTerminalFlush();
+    return true;
+  }
+
+  /** Flushes coalesced terminal output buffers immediately inside a single batch. */
+  flushPendingTerminalOutputs(targetTerminalId?: TerminalId): void {
+    if (targetTerminalId !== undefined) {
+      const pending = this.pendingTerminalFrames.get(targetTerminalId);
+      if (pending === undefined) return;
+      this.pendingTerminalFrames.delete(targetTerminalId);
+      this.pendingTerminalStats.delete(targetTerminalId);
+      if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
+      batch(() => {
+        this.publishTerminalBuffer(targetTerminalId, pending);
+      });
+      return;
+    }
+    this.cancelTerminalFlush();
+    if (this.pendingTerminalFrames.size === 0) return;
+    const entries = [...this.pendingTerminalFrames.entries()];
+    this.pendingTerminalFrames.clear();
+    this.pendingTerminalStats.clear();
+    batch(() => {
+      const nextMap: Record<TerminalId, TerminalBuffer> = { ...untracked(this.terminalBuffers) };
+      for (const [terminalId, buffer] of entries) {
+        nextMap[terminalId] = buffer;
+      }
+      this.terminalBuffers.set(nextMap);
+      for (const [terminalId, buffer] of entries) {
+        const sig = this.terminalBufferSignals.get(terminalId);
+        if (sig !== undefined) sig.set(buffer);
+      }
+    });
+  }
+
+  // Return false on a gap. Reattach from the last contiguous byte.
+  applyTerminalOutput(frame: Extract<WsServerFrame, { type: "terminalOutput" }>, ownerThreadId?: ThreadId): boolean {
+    if (this.pendingTerminalFrames.has(frame.terminalId)) {
+      this.flushPendingTerminalOutputs(frame.terminalId);
+    }
+    const existing = untracked(this.terminalBuffers)[frame.terminalId];
+    const next = this.computeNextTerminalBuffer(existing, frame, ownerThreadId);
+    if (next === null) return false;
+    if (next === "ignore") return true;
+    batch(() => {
+      this.publishTerminalBuffer(frame.terminalId, next);
+    });
     return true;
   }
 
   applyTerminalExit(terminalId: TerminalId, exitCode: number | null, ownerThreadId?: ThreadId): void {
-    const current = this.terminalBuffers();
-    const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
-    this.terminalBuffers.set({
-      ...current,
-      [terminalId]: createTerminalBuffer({
-        ownerThreadId: ownerThreadId ?? existing.ownerThreadId,
-        replay: existing.replay,
-        displayed: existing.displayed,
-        continuation: existing.continuation,
-        alternateScreen: existing.alternateScreen,
-        privateModes: existing.privateModes,
-        sequence: existing.sequence,
-        sessionGeneration: existing.sessionGeneration,
-        retainedBytes: existing.retainedBytes,
-        terminalId: existing.terminalId,
-        chunks: existing.chunks,
-        deltas: existing.deltas,
-        deltaBytes: existing.deltaBytes,
-        exitCode,
-        exited: true,
-      }),
+    if (this.pendingTerminalFrames.has(terminalId)) {
+      this.flushPendingTerminalOutputs(terminalId);
+    }
+    const existing = untracked(this.terminalBuffers)[terminalId] ?? emptyTerminalBuffer(terminalId);
+    const next = createTerminalBuffer({
+      ownerThreadId: ownerThreadId ?? existing.ownerThreadId,
+      replay: existing.replay,
+      displayed: existing.displayed,
+      continuation: existing.continuation,
+      alternateScreen: existing.alternateScreen,
+      privateModes: existing.privateModes,
+      sequence: existing.sequence,
+      sessionGeneration: existing.sessionGeneration,
+      retainedBytes: existing.retainedBytes,
+      terminalId: existing.terminalId,
+      chunks: existing.chunks,
+      deltas: existing.deltas,
+      deltaBytes: existing.deltaBytes,
+      exitCode,
+      exited: true,
+    });
+    batch(() => {
+      this.publishTerminalBuffer(terminalId, next);
     });
   }
 
   getTerminalBuffer(terminalId: TerminalId): TerminalBuffer | null {
-    return this.terminalBuffers()[terminalId] ?? null;
+    let sig = this.terminalBufferSignals.get(terminalId);
+    if (sig === undefined) {
+      sig = signal<TerminalBuffer | null>(untracked(this.terminalBuffers)[terminalId] ?? null);
+      this.terminalBufferSignals.set(terminalId, sig);
+    }
+    return sig();
   }
 
   clearTerminalBuffer(terminalId?: TerminalId): void {
     if (terminalId === undefined) {
-      if (Object.keys(this.terminalBuffers()).length > 0) {
-        this.terminalBuffers.set({});
-      }
+      this.cancelTerminalFlush();
+      this.pendingTerminalFrames.clear();
+      this.pendingTerminalStats.clear();
+      batch(() => {
+        if (Object.keys(untracked(this.terminalBuffers)).length > 0) {
+          this.terminalBuffers.set({});
+        }
+        for (const sig of this.terminalBufferSignals.values()) {
+          if (untracked(sig) !== null) sig.set(null);
+        }
+      });
       return;
     }
-    const current = this.terminalBuffers();
-    if (!(terminalId in current)) return;
-    const next = { ...current };
-    delete next[terminalId];
-    this.terminalBuffers.set(next);
+    this.pendingTerminalFrames.delete(terminalId);
+    this.pendingTerminalStats.delete(terminalId);
+    if (this.pendingTerminalFrames.size === 0) this.cancelTerminalFlush();
+    const current = untracked(this.terminalBuffers);
+    if (!(terminalId in current) && !this.terminalBufferSignals.has(terminalId)) return;
+    batch(() => {
+      this.publishTerminalBuffer(terminalId, null);
+    });
   }
 
   // --- selection / cache helpers -------------------------------------------
@@ -1964,9 +2347,17 @@ export class EnvironmentStore {
       if (threadId === undefined) {
         this.cancelTextDeltaFlush();
         this.pendingTextDeltas.clear();
+        for (const sig of this.streamingItemTextSignals.values()) {
+          sig.set("");
+        }
+        this.streamingItemTextSignals.clear();
+        this.streamingItemKeysByThread.clear();
         for (const [id, sig] of this.threadDetailSignals) {
           sig.set(null);
           this.threadDetails.delete(id);
+        }
+        for (const sig of this.threadStructureSignals.values()) {
+          sig.update((rev) => rev + 1);
         }
         this.threadDetails.clear();
         this.threadSeqMap.clear();
@@ -1978,6 +2369,7 @@ export class EnvironmentStore {
       } else {
         this.pendingTextDeltas.delete(threadId);
         if (this.pendingTextDeltas.size === 0) this.cancelTextDeltaFlush();
+        this.clearStreamingItemSignalsForThread(threadId);
         this.publishThreadDetail(threadId, null);
         this.threadSeqMap.delete(threadId);
         this.threadSnapshotIds.delete(threadId);
@@ -1991,6 +2383,9 @@ export class EnvironmentStore {
   reset(): void {
     this.cancelTextDeltaFlush();
     this.pendingTextDeltas.clear();
+    this.cancelTerminalFlush();
+    this.pendingTerminalFrames.clear();
+    this.pendingTerminalStats.clear();
     this.gitActions.clear();
     this.vcsBranchStreams.reset();
     this.vcsStatusStreams.reset();
@@ -2016,12 +2411,23 @@ export class EnvironmentStore {
       for (const sig of this.threadDetailSignals.values()) {
         sig.set(null);
       }
+      for (const sig of this.threadStructureSignals.values()) {
+        sig.update((rev) => rev + 1);
+      }
+      for (const sig of this.peerThreadDetailSignals.values()) {
+        if (untracked(sig) !== null) sig.set(null);
+      }
+      for (const sig of this.terminalBufferSignals.values()) {
+        if (untracked(sig) !== null) sig.set(null);
+      }
       for (const sig of this.threadSyncSignals.values()) {
         sig.set(false);
       }
       this.bumpLifecycleRevision();
       this.topicDetailsRevision.update((revision) => revision + 1);
     });
+    this.streamingItemTextSignals.clear();
+    this.streamingItemKeysByThread.clear();
     this.hasShellSnapshot = false;
     this.topicDetails.clear();
     this.threadDetails.clear();

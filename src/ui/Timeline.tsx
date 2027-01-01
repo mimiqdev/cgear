@@ -150,6 +150,7 @@ import {
   buildTimelineItemIndexMap,
   findTimelineRowIndexForItem,
   resolveVisibleTurnItemRange,
+  shareTimelineSegments,
   verticalToViewPosition,
   firstItemIdOfRow,
 } from "./timelineListRows";
@@ -871,8 +872,14 @@ export function Timeline(props: TimelineProps) {
   const detail = computed(() => {
     if (props.remoteDetail !== undefined) return props.remoteDetail;
     const id = targetThreadId();
-    return id !== null ? (store()?.getThreadDetail(id) ?? null) : null;
+    return id !== null ? (store()?.getThreadDetailForStructure(id) ?? null) : null;
   });
+  const getStreamingItemText = (itemId: TurnItemId, fallbackText: string): string => {
+    if (props.remoteDetail !== undefined) return fallbackText;
+    const id = targetThreadId();
+    if (id === null) return fallbackText;
+    return store()?.getStreamingItemText(id, itemId, fallbackText) ?? fallbackText;
+  };
   const thread = computed(() => {
     const currentDetail = detail();
     if (currentDetail !== null) return currentDetail.thread;
@@ -1201,13 +1208,12 @@ export function Timeline(props: TimelineProps) {
       runId !== null ? layerfsCommitByRun().get(runId) : undefined,
     );
 
-  // The queue owns unsent follow-up inputs. The active run starts in `queued`
-  // while its provider turn is starting, so keep the active run's user message
-  // visible immediately (matching ChatComposer's queued-run filter).
-  const items = computed(() => {
-    const runs = runsById();
-    const activeRunId = detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null;
-    return loadedItems().filter(item => {
+  const filterVisibleItems = (
+    list: readonly TurnItem[],
+    runs: ReadonlyMap<RunId, RunRecord>,
+    activeRunId: RunId | null,
+  ): TurnItem[] =>
+    list.filter((item) => {
       if (item.type !== "user_message" || item.runId === null) return true;
       const run = runs.get(item.runId);
       const unsent =
@@ -1215,6 +1221,14 @@ export function Timeline(props: TimelineProps) {
         (run?.status === "cancelled" && run.startedAt === null);
       return !unsent || isVisibleWhileRunQueued(item);
     });
+
+  // The queue owns unsent follow-up inputs. The active run starts in `queued`
+  // while its provider turn is starting, so keep the active run's user message
+  // visible immediately (matching ChatComposer's queued-run filter).
+  const items = computed(() => {
+    const runs = runsById();
+    const activeRunId = detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null;
+    return filterVisibleItems(loadedItems(), runs, activeRunId);
   });
 
   const lastAssistantIdByRun = computed(() => {
@@ -1260,12 +1274,22 @@ export function Timeline(props: TimelineProps) {
     return null;
   });
 
-  const searchEntries = computed(() =>
-    indexTurnItems(items(), {
+  const searchEntries = computed(() => {
+    if (!searchOpen()) return [];
+    const id = targetThreadId();
+    const liveItems =
+      props.remoteDetail !== undefined || id === null
+        ? items()
+        : filterVisibleItems(
+            store()?.getThreadDetail(id)?.items ?? items(),
+            runsById(),
+            detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null,
+          );
+    return indexTurnItems(liveItems, {
       getItemText: (item) =>
         isImportContinuation(item) ? importLabel() : extractTurnItemSearchText(item),
-    }),
-  );
+    });
+  });
 
   const searchMatches = computed(() => {
     if (!searchOpen()) return [];
@@ -1293,6 +1317,7 @@ export function Timeline(props: TimelineProps) {
   const wakeFolds = computed(() =>
     planWakeFolds(items(), runsById(), detail()?.delegatedTasks ?? []),
   );
+  let previousSegments: TimelineSegment[] = [];
   const segments = computed<TimelineSegment[]>(() => {
     const folds = wakeFolds();
     const list = items();
@@ -1338,7 +1363,7 @@ export function Timeline(props: TimelineProps) {
       if (results) raw.push({ kind: "delegation_notifications", notifications: results, folded: true });
     }
 
-    return raw.map((entry, index): TimelineSegment => {
+    const nextSegments = raw.map((entry, index): TimelineSegment => {
       const prev = raw[index - 1];
       const next = raw[index + 1];
       const isLast = index === raw.length - 1;
@@ -1429,6 +1454,8 @@ export function Timeline(props: TimelineProps) {
         spacingClass,
       };
     });
+    previousSegments = shareTimelineSegments(previousSegments, nextSegments);
+    return previousSegments;
   });
 
   const selectionPreview = computed(() => {
@@ -3167,6 +3194,7 @@ export function Timeline(props: TimelineProps) {
                         environmentId={computed(() => actionEnvironmentId())}
                         registry={props.registry}
                         group={group}
+                        getStreamingItemText={getStreamingItemText}
                         expanded={computed(() => isWorkGroupExpanded(group().items))}
                         highlightedItemId={highlightedItemId}
                         onItemRef={registerItemRef}
@@ -3307,6 +3335,7 @@ export function Timeline(props: TimelineProps) {
                         <NonWorkTimelineItem
                           registry={props.registry}
                           item={item}
+                          getStreamingItemText={getStreamingItemText}
                           environmentId={computed(() => actionEnvironmentId())}
                           threadId={targetThreadId}
                           threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
@@ -3716,6 +3745,7 @@ function WorkGroupView(props: {
   environmentId: Accessor<string | null>;
   registry: ClientRegistry;
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
+  getStreamingItemText: (itemId: TurnItemId, fallbackText: string) => string;
   expanded: Accessor<boolean>;
   highlightedItemId: Accessor<TurnItemId | null>;
   onItemRef: (id: TurnItemId, node: ViewRef) => void;
@@ -3816,6 +3846,7 @@ function WorkGroupView(props: {
                 <If when={entry().type === "reasoning"}>
                   <ReasoningRow
                     item={entry as Accessor<ReasoningItem>}
+                    getStreamingItemText={props.getStreamingItemText}
                     workspaceRoot={props.root}
                     defaultRepo={props.defaultRepo}
                     onLinkPress={props.onLinkPress}
@@ -3858,6 +3889,7 @@ function WorkGroupView(props: {
 function NonWorkTimelineItem(props: {
   registry: ClientRegistry;
   item: Accessor<NonWorkLogItem>;
+  getStreamingItemText: (itemId: TurnItemId, fallbackText: string) => string;
   environmentId: Accessor<string | null>;
   threadId: Accessor<ThreadId | null>;
   threadInteractionMode: Accessor<InteractionMode | null>;
@@ -3959,6 +3991,7 @@ function NonWorkTimelineItem(props: {
       <If when={props.item().type === "assistant_message"}>
         <AssistantMessageRow
           item={props.item as Accessor<AssistantMessageItem>}
+          getStreamingItemText={props.getStreamingItemText}
           environmentId={props.environmentId}
           threadId={props.threadId}
           threadInteractionMode={props.threadInteractionMode}
@@ -4489,6 +4522,7 @@ function UserMessageRow(props: {
 
 function AssistantMessageRow(props: {
   item: Accessor<AssistantMessageItem>;
+  getStreamingItemText: (itemId: TurnItemId, fallbackText: string) => string;
   environmentId: Accessor<string | null>;
   threadId: Accessor<ThreadId | null>;
   threadInteractionMode: Accessor<InteractionMode | null>;
@@ -4528,9 +4562,13 @@ function AssistantMessageRow(props: {
   onProposeTopicMemory: (item: AssistantMessageItem) => void;
   onFork: () => void;
 }) {
-  const targetText = computed(() => props.item().text);
   const streaming = computed(() => props.item().streaming);
-  const revealedLength = signal(props.item().text.length);
+  const targetText = computed(() => {
+    const item = props.item();
+    if (!item.streaming) return item.text;
+    return props.getStreamingItemText(item.id, item.text);
+  });
+  const revealedLength = signal(untracked(targetText).length);
   const revealedText = computed(() =>
     resolveRevealedStreamingText(
       targetText(),
@@ -4544,12 +4582,86 @@ function AssistantMessageRow(props: {
     const run = runId !== null ? props.runsById().get(runId) : undefined;
     return isPlanModeTurn(props.item(), run, props.threadInteractionMode());
   });
-  const planSegments = computed(() =>
-    splitAssistantMessagePlanSegments(revealedText(), {
-      isPlanMode: isPlanTurn(),
-      streaming: streaming(),
+  const STREAM_PLAN_SEGMENTS_THROTTLE_MS = 60;
+  const planSegments = signal(
+    splitAssistantMessagePlanSegments(untracked(revealedText), {
+      isPlanMode: untracked(isPlanTurn),
+      streaming: untracked(streaming),
     }),
   );
+  let lastPlanCommitAt = Date.now();
+  let lastPlanText = untracked(revealedText);
+  let lastPlanItemId: TurnItemId | null = untracked(() => props.item().id);
+  let lastPlanMode = untracked(isPlanTurn);
+  let lastPlanStreaming = untracked(streaming);
+  let planFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearPlanFlushTimer = () => {
+    if (planFlushTimer !== null) {
+      clearTimeout(planFlushTimer);
+      planFlushTimer = null;
+    }
+  };
+  const commitPlanSegments = (
+    itemId: TurnItemId,
+    text: string,
+    isPlanMode: boolean,
+    isStreaming: boolean,
+  ) => {
+    lastPlanItemId = itemId;
+    lastPlanMode = isPlanMode;
+    lastPlanStreaming = isStreaming;
+    lastPlanText = text;
+    lastPlanCommitAt = Date.now();
+    planSegments.set(
+      splitAssistantMessagePlanSegments(text, {
+        isPlanMode,
+        streaming: isStreaming,
+      }),
+    );
+  };
+  effect(() => {
+    const itemId = props.item().id;
+    const nextText = revealedText();
+    const nextIsPlanMode = isPlanTurn();
+    const nextStreaming = streaming();
+    if (
+      itemId === lastPlanItemId &&
+      nextIsPlanMode === lastPlanMode &&
+      nextStreaming === lastPlanStreaming &&
+      nextText === lastPlanText
+    ) {
+      return;
+    }
+    if (
+      !nextStreaming ||
+      itemId !== lastPlanItemId ||
+      nextIsPlanMode !== lastPlanMode ||
+      nextText.length < lastPlanText.length ||
+      !nextText.startsWith(lastPlanText)
+    ) {
+      clearPlanFlushTimer();
+      commitPlanSegments(itemId, nextText, nextIsPlanMode, nextStreaming);
+      return;
+    }
+    const elapsed = Date.now() - lastPlanCommitAt;
+    if (elapsed >= STREAM_PLAN_SEGMENTS_THROTTLE_MS) {
+      clearPlanFlushTimer();
+      commitPlanSegments(itemId, nextText, nextIsPlanMode, nextStreaming);
+      return;
+    }
+    if (planFlushTimer === null) {
+      planFlushTimer = setTimeout(() => {
+        planFlushTimer = null;
+        if (disposed) return;
+        commitPlanSegments(
+          untracked(() => props.item().id),
+          untracked(revealedText),
+          untracked(isPlanTurn),
+          untracked(streaming),
+        );
+      }, STREAM_PLAN_SEGMENTS_THROTTLE_MS - elapsed);
+    }
+  });
   const sourceTestId = computed(() => {
     const envId = props.environmentId();
     const threadId = props.threadId();
@@ -4582,12 +4694,13 @@ function AssistantMessageRow(props: {
   const quoteResponse = () => {
     const envId = props.environmentId();
     const threadId = props.threadId();
+    const liveText = untracked(targetText);
     if (props.onQuoteCitation !== undefined && envId !== null && threadId !== null) {
       const citation = createAssistantCitationFromMessage({
         environmentId: envId,
         threadId,
         messageId: props.item().id,
-        messageText: props.item().text,
+        messageText: liveText,
       });
       if (citation !== null) {
         props.onQuoteCitation(citation);
@@ -4595,7 +4708,7 @@ function AssistantMessageRow(props: {
       }
     }
     props.onQuoteText?.({
-      text: props.item().text.slice(0, 400),
+      text: liveText.slice(0, 400),
       author: "Assistant",
     });
   };
@@ -4716,6 +4829,7 @@ function AssistantMessageRow(props: {
     disposed = true;
     copyGeneration += 1;
     clearCopyResetTimer();
+    clearPlanFlushTimer();
     cancelRevealTick();
     entranceMotion.stop();
   });
@@ -4724,7 +4838,7 @@ function AssistantMessageRow(props: {
     clearCopyResetTimer();
     copied.set(false);
     const generation = ++copyGeneration;
-    void writeTextToClipboard(props.item().text).then((ok) => {
+    void writeTextToClipboard(untracked(targetText)).then((ok) => {
       if (disposed || generation !== copyGeneration) return;
       if (!ok) {
         toast.error("Failed to copy to clipboard");
@@ -4923,7 +5037,7 @@ function AssistantMessageRow(props: {
                   <TooltipContent text="Quote response" />
                 </Tooltip>
               </If>
-              <If when={props.canProposeTopicMemory() && props.item().text.trim() !== ""}>
+              <If when={props.canProposeTopicMemory() && targetText().trim() !== ""}>
                 <Tooltip
                   side="top"
                   delayDuration={400}
@@ -4999,6 +5113,7 @@ function AssistantMessageRow(props: {
 
 function ReasoningRow(props: {
   item: Accessor<ReasoningItem>;
+  getStreamingItemText: (itemId: TurnItemId, fallbackText: string) => string;
   workspaceRoot: Accessor<string | null>;
   defaultRepo: Accessor<string | null>;
   onLinkPress: (url: string, modifiers?: Modifiers) => void;
@@ -5010,7 +5125,12 @@ function ReasoningRow(props: {
     open.set(props.item().streaming);
   });
   const streaming = computed(() => props.item().streaming);
-  const preview = computed(() => firstLinePreview(props.item().text, 92));
+  const itemText = computed(() => {
+    const item = props.item();
+    if (!item.streaming) return item.text;
+    return props.getStreamingItemText(item.id, item.text);
+  });
+  const preview = computed(() => firstLinePreview(itemText(), 92));
 
   return (
     <View class="mb-0">
@@ -5046,7 +5166,7 @@ function ReasoningRow(props: {
         <CollapsibleContent contentClass="ml-2.5 mb-1.5 mt-0.5 border-l border-border/50 pl-3.5 py-0.5">
           <View class="min-w-0">
             <TimelineMarkdown
-              markdown={props.item().text}
+              markdown={itemText()}
               streaming={streaming()}
               compact
               workspaceRoot={props.workspaceRoot()}

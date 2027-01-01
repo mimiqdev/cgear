@@ -1,5 +1,10 @@
 import { expect, test } from "nsh/test";
-import { computed, Storage } from "nsh";
+import { computed, effect, Storage } from "nsh";
+import {
+  EMPTY_TERMINAL_WRITE_CURSOR,
+  planTerminalWrite,
+  type TerminalWriteCursor,
+} from "../ui/terminalBufferSync";
 
 import type {
   EnvironmentDescriptor,
@@ -1377,4 +1382,229 @@ test("getThreadById and isThreadUnread stay consistent across shell updates and 
 
   store.setActiveThread("t1");
   expect(store.isThreadUnread("t1")).toBe(false);
+});
+
+test("streaming textDelta isolates per-item signals and skips thread structure wakes", () => {
+  const store = new EnvironmentStore("env-1");
+  const tA = makeThread("tA");
+  const tB = makeThread("tB");
+  const history = Array.from({ length: 200 }, (_, i) => ({
+    type: "assistant_message" as const,
+    id: `hist-${i}`,
+    threadId: "tA",
+    runId: "r0",
+    text: `msg ${i}`,
+    streaming: false,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  }));
+  const liveItem = {
+    type: "assistant_message" as const,
+    id: "live-1",
+    threadId: "tA",
+    runId: "r1",
+    text: "start:",
+    streaming: true,
+    createdAt: "2026-01-01T00:00:01Z",
+    updatedAt: "2026-01-01T00:00:01Z",
+  };
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [tA, tB] });
+  store.applyThreadMessage("tA", {
+    type: "snapshot",
+    seq: 1,
+    detail: { ...makeDetail(tA), items: [...history, liveItem] },
+  });
+  store.applyThreadMessage("tB", { type: "snapshot", seq: 1, detail: makeDetail(tB) });
+
+  let structureRuns = 0;
+  let lifecycleRuns = 0;
+  let threadBRuns = 0;
+  let otherItemRuns = 0;
+  let liveItemRuns = 0;
+
+  const structureView = computed(() => {
+    structureRuns += 1;
+    return store.getThreadDetailForStructure("tA")?.items.length ?? 0;
+  });
+  const lifecycleView = computed(() => {
+    lifecycleRuns += 1;
+    return store.getThreadDetailForLifecycle("tA")?.items.length ?? 0;
+  });
+  const threadBView = computed(() => {
+    threadBRuns += 1;
+    return store.getThreadDetail("tB")?.items.length ?? 0;
+  });
+  const otherItemView = computed(() => {
+    otherItemRuns += 1;
+    return store.getStreamingItemText("tA", "hist-0", "msg 0");
+  });
+  const liveItemView = computed(() => {
+    liveItemRuns += 1;
+    return store.getStreamingItemText("tA", "live-1", "start:");
+  });
+
+  expect(structureView()).toBe(201);
+  expect(lifecycleView()).toBe(201);
+  expect(threadBView()).toBe(0);
+  expect(otherItemView()).toBe("msg 0");
+  expect(liveItemView()).toBe("start:");
+
+  for (let i = 0; i < 1000; i += 1) {
+    store.enqueueThreadMessage("tA", {
+      type: "textDelta",
+      seq: 1,
+      threadId: "tA",
+      runId: "r1",
+      itemId: "live-1",
+      delta: "x",
+      isReasoning: false,
+    });
+  }
+  store.flushPendingTextDeltas();
+
+  expect(liveItemView()).toBe(`start:${"x".repeat(1000)}`);
+  expect(structureView()).toBe(201);
+  expect(lifecycleView()).toBe(201);
+  expect(threadBView()).toBe(0);
+  expect(otherItemView()).toBe("msg 0");
+  expect(structureRuns).toBe(1);
+  expect(lifecycleRuns).toBe(1);
+  expect(threadBRuns).toBe(1);
+  expect(otherItemRuns).toBe(1);
+  expect(liveItemRuns).toBe(2);
+
+  // Completing the item bumps structure once and delivers final text.
+  store.enqueueThreadMessage("tA", {
+    type: "itemUpserted",
+    seq: 2,
+    item: { ...liveItem, text: "done", streaming: false },
+  });
+  expect(structureView()).toBe(201);
+  expect(structureRuns).toBe(2);
+  expect(store.getThreadDetailForStructure("tA")?.items[200]?.type).toBe("assistant_message");
+
+  // Clearing a thread detail removes cached streaming item signals too.
+  store.enqueueThreadMessage("tA", {
+    type: "textDelta",
+    seq: 3,
+    threadId: "tA",
+    runId: "r2",
+    itemId: "live-2",
+    delta: "cleanup-me",
+    isReasoning: false,
+  });
+  store.flushPendingTextDeltas();
+  expect(store.getStreamingItemText("tA", "live-2", "")).toBe("cleanup-me");
+  store.setThreadDetail("tA", null);
+  expect(store.getStreamingItemText("tA", "live-2", "cleared")).toBe("cleared");
+});
+
+test("terminal buffers and peer thread details isolate per-key signals and coalesce PTY bursts", () => {
+  const store = new EnvironmentStore("env-1");
+  let term1Runs = 0;
+  let term2Runs = 0;
+  let term1Resets = 0;
+  let term1Rendered = "";
+  let term1Cursor: TerminalWriteCursor = EMPTY_TERMINAL_WRITE_CURSOR;
+  effect(() => {
+    const buffer = store.getTerminalBuffer("term-1");
+    term1Runs += 1;
+    if (buffer === null) return;
+    const plan = planTerminalWrite(term1Cursor, buffer);
+    if (plan.reset) {
+      term1Resets += 1;
+      term1Rendered = plan.data;
+    } else if (plan.data.length > 0) {
+      term1Rendered += plan.data;
+    }
+    term1Cursor = plan.nextCursor;
+  });
+  const term2View = computed(() => {
+    term2Runs += 1;
+    return store.getTerminalBuffer("term-2")?.sequence ?? 0;
+  });
+  expect(term1Runs).toBe(1);
+  expect(term2View()).toBe(0);
+
+  expect(
+    store.enqueueTerminalOutput({
+      type: "terminalOutput",
+      terminalId: "term-1",
+      sessionGeneration: "gen-1",
+      data: "seed",
+      sequence: 4,
+      replace: true,
+    }),
+  ).toBe(true);
+  expect(term1Resets).toBe(1);
+  expect(term1Rendered).toBe("seed");
+  expect(term2View()).toBe(0);
+  expect(term1Runs).toBe(2);
+  expect(term2Runs).toBe(1);
+
+  // Rapid contiguous PTY chunks spanning 512 KiB auto-flush before evicting
+  // unpublished deltas, preserving 0 incremental resets and 100% of output.
+  let seq = 4;
+  let expected = "seed";
+  for (let i = 0; i < 1000; i += 1) {
+    const tag = String(i % 10);
+    const chunk = tag.repeat(512);
+    expected += chunk;
+    seq += chunk.length;
+    expect(
+      store.enqueueTerminalOutput({
+        type: "terminalOutput",
+        terminalId: "term-1",
+        sessionGeneration: "gen-1",
+        data: chunk,
+        sequence: seq,
+        replace: false,
+      }),
+    ).toBe(true);
+  }
+  // Auto-flush fired once when the first 256 KiB delta ring filled (not per chunk).
+  expect(term1Runs).toBe(3);
+  expect(store.terminalReplayOptions("term-1").afterSequence).toBe(seq);
+
+  // Gap detection runs synchronously against the pending buffer before flush.
+  expect(
+    store.enqueueTerminalOutput({
+      type: "terminalOutput",
+      terminalId: "term-1",
+      sessionGeneration: "gen-1",
+      data: "gap",
+      sequence: seq + 99,
+      replace: false,
+    }),
+  ).toBe(false);
+
+  store.flushPendingTerminalOutputs();
+  expect(term1Cursor.sequence).toBe(seq);
+  expect(term1Runs).toBe(4);
+  expect(term1Resets).toBe(1); // Only the initial replace: true snapshot reset.
+  expect(term1Rendered.length).toBe(expected.length);
+  expect(term1Rendered).toBe(expected);
+  expect(term2Runs).toBe(1);
+
+  // Peer thread detail signals are isolated per (linkId, remoteThreadId).
+  const peerA: ThreadShell = { ...makeThread("rt-1"), title: "Peer A" };
+  const peerB: ThreadShell = { ...makeThread("rt-2"), title: "Peer B" };
+  store.applyPeerThreadMessage("link-b", "rt-2", { type: "snapshot", seq: 1, detail: makeDetail(peerB) });
+  let peerARuns = 0;
+  let peerBRuns = 0;
+  const peerAView = computed(() => {
+    peerARuns += 1;
+    return store.getPeerThreadDetail("link-a", "rt-1")?.thread.title ?? null;
+  });
+  const peerBView = computed(() => {
+    peerBRuns += 1;
+    return store.getPeerThreadDetail("link-b", "rt-2")?.thread.title ?? null;
+  });
+  expect(peerAView()).toBeNull();
+  expect(peerBView()).toBe("Peer B");
+  store.applyPeerThreadMessage("link-a", "rt-1", { type: "snapshot", seq: 1, detail: makeDetail(peerA) });
+  expect(peerAView()).toBe("Peer A");
+  expect(peerBView()).toBe("Peer B");
+  expect(peerARuns).toBe(2);
+  expect(peerBRuns).toBe(1);
 });
