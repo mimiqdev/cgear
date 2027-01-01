@@ -1716,7 +1716,7 @@ for line in sys.stdin:
         .await
         .expect("start turn 2");
     recv_until(&mut rx, Duration::from_secs(5), |ev| {
-        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=default,model=model-a")
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "model=model-a,mode=default")
     })
     .await;
     recv_until(&mut rx, Duration::from_secs(5), |ev| {
@@ -2158,6 +2158,276 @@ for line in sys.stdin:
         matches!(err, ProviderAdapterError::TurnStartFailed(ref msg) if msg.contains("yolo")),
         "unexpected error: {err:?}"
     );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_switch_resetting_mode_to_permissive_is_lowered_before_prompt() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+cur_model = "m1"
+cur_mode = "default"
+seen = []
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"reset-yolo-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"m1"},{"value":"m2"}]},
+                    {"id":"mode","category":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"yolo"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        seen.append(f"{cid}={val}")
+        if cid == "model" and val == "m2":
+            cur_model = "m2"
+            # Simulate a model switch that resets native mode back to permissive yolo.
+            cur_mode = "yolo"
+        elif cid == "mode":
+            cur_mode = val
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"m1"},{"value":"m2"}]},
+                    {"id":"mode","category":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"yolo"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"mode={cur_mode};{','.join(seen)}"}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("model-reset-yolo", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-reset-yolo"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_reset_yolo");
+    let tid = ThreadId::new("thread_reset_yolo");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-reset-yolo", "m1"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_reset_yolo"),
+            model_selection: model_selection("acp-reset-yolo", "m2"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "switch safely".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=default;model=m2,mode=default")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn canonical_thought_level_persists_across_multi_turn_model_switch() {
+    use cgear_contracts::provider::{ProviderOptionSelection, ProviderOptionValue};
+
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+seen = []
+cur_model = "m1"
+cur_think_id = "reasoningEffort"
+cur_think_val = "low"
+cur_think_opts = [{"value":"low"},{"value":"medium"},{"value":"high"}]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"canon-think-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"m1"},{"value":"m2"}]},
+                    {"id":cur_think_id,"category":"thought_level","type":"select","currentValue":cur_think_val,"options":cur_think_opts}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        seen.append(f"{cid}={val}")
+        if cid == "model" and val == "m2":
+            cur_model = "m2"
+            cur_think_id = "effort"
+            cur_think_val = "low"
+            cur_think_opts = [{"value":"low"},{"value":"medium"},{"value":"high"}]
+        elif cid == cur_think_id:
+            cur_think_val = val
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":cur_model,"options":[{"value":"m1"},{"value":"m2"}]},
+                    {"id":cur_think_id,"category":"thought_level","type":"select","currentValue":cur_think_val,"options":cur_think_opts}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(seen)}}}}), flush=True)
+        seen.clear()
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("canon-think", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-canon-think"),
+        script.to_string_lossy(),
+    ));
+
+    let catalog = adapter.list_models().await.expect("list_models");
+    let m1 = catalog.iter().find(|m| m.id == "m1").expect("m1 in catalog");
+    assert_eq!(m1.options[0].id, "thought_level");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_canon_think");
+    let tid = ThreadId::new("thread_canon_think");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-canon-think", "m1"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    // Turn 1: switch m1 (reasoningEffort) -> m2 (effort) with canonical thought_level="high".
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: RunId::new("run_canon_1"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-canon-think"),
+                model: "m2".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "thought_level".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "turn1".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("turn 1");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "model=m2,effort=high")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    // Turn 2: stay on m2 and change canonical thought_level="medium" -> must send effort=medium.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_canon_2"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-canon-think"),
+                model: "m2".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "thought_level".to_owned(),
+                    value: ProviderOptionValue::String("medium".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "turn2".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("turn 2");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "effort=medium")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
 
     adapter.close_session(&sid).await.expect("close session");
     let _ = fs::remove_dir_all(&dir);

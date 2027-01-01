@@ -558,6 +558,10 @@ impl ProviderAdapter for AcpProviderAdapter {
         let handle = self.get_session(&input.session_id).await?;
         handle.lock_state().ensure_idle()?;
 
+        self.apply_model_selection(&handle, &input.model_selection)
+            .await?;
+        // Enforce native mode AFTER model/thinking updates so a model switch that resets
+        // configOptions back to a permissive mode is lowered or fails closed before prompt.
         self.apply_mode(
             &handle,
             input.runtime_policy.runtime_mode,
@@ -568,8 +572,6 @@ impl ProviderAdapter for AcpProviderAdapter {
             ProviderAdapterError::TurnStartFailed(_) => err,
             other => ProviderAdapterError::TurnStartFailed(other.to_string()),
         })?;
-        self.apply_model_selection(&handle, &input.model_selection)
-            .await?;
 
         let (prompt_capabilities, pending_instructions_preview) =
             handle.lock_state().prompt_inputs_preview()?;

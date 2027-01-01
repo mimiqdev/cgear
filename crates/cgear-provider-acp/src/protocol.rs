@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::rpc::json_str;
 
 pub const ACP_DEFAULT_MODEL: &str = "acp-default";
+pub const ACP_CANONICAL_THINKING_OPTION_ID: &str = "thought_level";
 pub const ORIGIN_PROJECT_PATH_ENV: &str = "CGEAR_ORIGIN_PROJECT_PATH";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +253,7 @@ pub fn extract_model_catalog(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let thinking_option = find_thinking_config_option(config_options).map(|(id, opt)| {
+    let thinking_option = find_thinking_config_option(config_options).map(|(_, opt)| {
         let values = flatten_select_option_values(opt)
             .into_iter()
             .map(|(v, _, _)| ProviderOptionValue::String(v))
@@ -260,7 +261,7 @@ pub fn extract_model_catalog(
         let default =
             json_str(opt, "currentValue").map(|v| ProviderOptionValue::String(v.to_owned()));
         ProviderModelOption {
-            id,
+            id: ACP_CANONICAL_THINKING_OPTION_ID.to_owned(),
             values,
             default,
         }
@@ -619,13 +620,11 @@ pub fn extract_compaction_reason(params_or_update: &Value) -> Option<Option<Stri
         .get("phase")
         .or_else(|| obj.get("state"))
         .or_else(|| obj.get("status"))
-        .and_then(Value::as_str);
-    if let Some(p) = phase
-        && !matches!(
-            p.to_ascii_lowercase().as_str(),
-            "completed" | "complete" | "done" | "finished" | "end" | "succeeded"
-        )
-    {
+        .and_then(Value::as_str)?;
+    if !matches!(
+        phase.to_ascii_lowercase().as_str(),
+        "completed" | "done" | "finished" | "succeeded"
+    ) {
         return None;
     }
     let reason = obj
@@ -712,14 +711,64 @@ mod tests {
                     "lody": {
                         "activity": {
                             "type": "compaction",
-                            "phase": "completed",
-                            "reason": "auto-threshold"
+                            "reason": "missing-phase"
                         }
                     }
                 }
             })),
-            Some(Some("auto-threshold".to_owned()))
+            None
         );
+        for phase in ["completed", "done", "finished", "succeeded"] {
+            assert_eq!(
+                extract_compaction_reason(&json!({
+                    "_meta": {
+                        "lody": {
+                            "activity": {
+                                "type": "compaction",
+                                "phase": phase,
+                                "reason": "auto-threshold"
+                            }
+                        }
+                    }
+                })),
+                Some(Some("auto-threshold".to_owned())),
+                "phase={phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_model_catalog_uses_canonical_thought_level_id() {
+        let catalog = extract_model_catalog(
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "m1",
+                        "options": [{"value": "m1"}, {"value": "m2"}]
+                    },
+                    {
+                        "id": "reasoningEffort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(!catalog.is_empty());
+        for model in catalog {
+            assert_eq!(model.options.len(), 1);
+            assert_eq!(model.options[0].id, ACP_CANONICAL_THINKING_OPTION_ID);
+            assert_eq!(
+                model.options[0].default,
+                Some(ProviderOptionValue::String("medium".to_owned()))
+            );
+        }
     }
 
     #[test]
