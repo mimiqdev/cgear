@@ -1570,7 +1570,17 @@ async fn get_providers(
     headers: HeaderMap,
 ) -> ApiResult<Vec<cgear_contracts::ProviderInstanceDescriptor>> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    Ok(Json(state.registry.list_descriptors().await))
+    let settings = {
+        let db = state.db();
+        cgear_core::SettingsStore::get_server_settings(db.connection())
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    let mut descriptors = state.registry.list_descriptors().await;
+    crate::provider_config::apply_configured_default_models_to_descriptors(
+        &mut descriptors,
+        &settings,
+    );
+    Ok(Json(descriptors))
 }
 
 async fn get_provider_models(
@@ -1585,7 +1595,15 @@ async fn get_provider_models(
             "Provider instance {id} not found."
         )));
     };
-    let models = registered.adapter.list_models().await.map_err(|err| {
+    if !registered.enabled {
+        return Ok(Json(Vec::new()));
+    }
+    let settings = {
+        let db = state.db();
+        cgear_core::SettingsStore::get_server_settings(db.connection())
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    let mut models = registered.adapter.list_models().await.map_err(|err| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "provider_error",
@@ -1593,6 +1611,11 @@ async fn get_provider_models(
             true,
         )
     })?;
+    crate::provider_config::apply_configured_default_model_to_models(
+        instance_id.as_str(),
+        &mut models,
+        &settings,
+    );
     Ok(Json(models))
 }
 

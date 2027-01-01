@@ -27,7 +27,11 @@ pub(super) async fn probe(adapter: &ClaudeAdapter) -> Result<Vec<ProviderModelIn
     let data = result
         .map_err(|_| Error::SessionOpenFailed("Claude capability probe timed out".into()))?
         .map_err(Error::SessionOpenFailed)?;
-    let custom_endpoint = std::env::var("ANTHROPIC_BASE_URL").is_ok_and(|s| !s.trim().is_empty());
+    let custom_endpoint = adapter
+        .extra_env
+        .get("ANTHROPIC_BASE_URL")
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("ANTHROPIC_BASE_URL").is_ok_and(|s| !s.trim().is_empty());
     parse(&data, custom_endpoint)
 }
 

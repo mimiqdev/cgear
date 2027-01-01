@@ -825,10 +825,7 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     continueThreadsAfterServerUpdate: true,
     allowPeerClientPairing: true,
     automaticGitFetchInterval: 30_000,
-    piBin: "/usr/bin/pi",
-    codexBin: null,
-    agyBin: null,
-    agyGeminiDir: null,
+    providers: { pi: { driver: "pi", enabled: true, command: "/usr/bin/pi" } },
     customInstructions: null,
   };
   const mcpServer: McpServerConfig = {

@@ -447,7 +447,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(defaults["defaultRuntimeMode"], "full-access");
     assert_eq!(defaults["defaultWorkspaceMode"], "shared");
     assert_eq!(defaults["autoTitleEnabled"], true);
-    assert!(defaults["piBin"].is_null());
+    assert!(defaults.get("providers").is_none());
 
     let (status, body) = http_request(
         addr,
@@ -456,7 +456,13 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
         Some(&admin_token),
         Some(&json!({
             "autoTitleEnabled": false,
-            "piBin": "/custom/pi",
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": "/custom/pi"
+                }
+            },
             "customInstructions": "Stay concise."
         })),
     )
@@ -464,7 +470,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(status, 200, "PUT /api/settings failed: {body}");
     let updated: Value = serde_json::from_str(&body).expect("updated settings json");
     assert_eq!(updated["autoTitleEnabled"], false);
-    assert_eq!(updated["piBin"], "/custom/pi");
+    assert_eq!(updated["providers"]["pi"]["command"], "/custom/pi");
     assert_eq!(updated["customInstructions"], "Stay concise.");
     assert_eq!(updated["defaultRuntimeMode"], "full-access");
     assert_eq!(updated["defaultWorkspaceMode"], "shared");
@@ -473,7 +479,7 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert_eq!(status, 200);
     let fetched: Value = serde_json::from_str(&body).expect("fetched settings json");
     assert_eq!(fetched["autoTitleEnabled"], false);
-    assert_eq!(fetched["piBin"], "/custom/pi");
+    assert_eq!(fetched["providers"]["pi"]["command"], "/custom/pi");
 
     // --- MCP servers ---
     let (status, body) = http_request(
@@ -1521,27 +1527,34 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         .unwrap()
         .to_owned();
 
-    // Admin saves an ACP agent with secret env via PUT /api/settings.
+    // Admin saves both a built-in provider (`pi`) and a custom ACP agent with secret env via PUT /api/settings.
     let (status, put_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "env": { "ACP_API_KEY": "super-secret-xyz" },
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "env": { "PI_API_KEY": "builtin-secret-abc" }
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "env": { "ACP_API_KEY": "super-secret-xyz" },
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
     assert_eq!(status, 200, "PUT /api/settings failed: {put_body}");
     assert!(
-        !put_body.contains("super-secret-xyz"),
+        !put_body.contains("super-secret-xyz") && !put_body.contains("builtin-secret-abc"),
         "PUT /api/settings leaked env secret: {put_body}"
     );
     assert!(
@@ -1549,7 +1562,7 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "PUT /api/settings must sync persisted ACP agent into registry"
     );
 
-    // AccessRead-only token must never see env secrets, and `env` must be omitted from JSON.
+    // AccessRead-only token must never see env secrets, and `env` must be omitted from JSON for ALL providers.
     let (status, ro_body) = http_request(
         addr,
         "GET",
@@ -1560,13 +1573,17 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     .await;
     assert_eq!(status, 200, "GET /api/settings failed: {ro_body}");
     assert!(
-        !ro_body.contains("super-secret-xyz"),
+        !ro_body.contains("super-secret-xyz") && !ro_body.contains("builtin-secret-abc"),
         "GET /api/settings leaked env secret to AccessRead token: {ro_body}"
     );
     let ro_json: Value = serde_json::from_str(&ro_body).unwrap();
     assert!(
-        ro_json["acpAgents"][0].get("env").is_none(),
+        ro_json["providers"]["acp-secret"].get("env").is_none(),
         "redacted ACP `env` must be omitted from GET /api/settings: {ro_body}"
+    );
+    assert!(
+        ro_json["providers"]["pi"].get("env").is_none(),
+        "redacted built-in `env` must be omitted from GET /api/settings: {ro_body}"
     );
 
     // Admin GET /api/settings also redacts and omits env secrets.
@@ -1579,9 +1596,10 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     )
     .await;
     assert_eq!(status, 200);
-    assert!(!admin_body.contains("super-secret-xyz"));
+    assert!(!admin_body.contains("super-secret-xyz") && !admin_body.contains("builtin-secret-abc"));
     let mut roundtrip_settings: Value = serde_json::from_str(&admin_body).unwrap();
-    assert!(roundtrip_settings["acpAgents"][0].get("env").is_none());
+    assert!(roundtrip_settings["providers"]["acp-secret"].get("env").is_none());
+    assert!(roundtrip_settings["providers"]["pi"].get("env").is_none());
 
     // Round-tripping the exact GET /api/settings payload with an unrelated change preserves stored secrets.
     roundtrip_settings["autoTitleEnabled"] = json!(false);
@@ -1600,25 +1618,36 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
     };
     assert_eq!(stored_rt.auto_title_enabled, false);
     assert_eq!(
-        stored_rt.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        stored_rt.providers["acp-secret"].env.get("ACP_API_KEY").map(String::as_str),
         Some("super-secret-xyz"),
         "spreading GET /api/settings back into PUT /api/settings must preserve stored ACP env secrets"
     );
+    assert_eq!(
+        stored_rt.providers["pi"].env.get("PI_API_KEY").map(String::as_str),
+        Some("builtin-secret-abc"),
+        "spreading GET /api/settings back into PUT /api/settings must preserve stored built-in env secrets"
+    );
 
-    // Updating displayName with `env` omitted preserves the stored secret.
+    // Updating displayName/enabled with `env` omitted preserves stored secrets.
     let (status, update_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP v2",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": false
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP v2",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
@@ -1628,8 +1657,12 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
     };
     assert_eq!(
-        stored.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        stored.providers["acp-secret"].env.get("ACP_API_KEY").map(String::as_str),
         Some("super-secret-xyz")
+    );
+    assert_eq!(
+        stored.providers["pi"].env.get("PI_API_KEY").map(String::as_str),
+        Some("builtin-secret-abc")
     );
     assert_eq!(
         registry
@@ -1639,21 +1672,28 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         "Secret ACP v2"
     );
 
-    // Explicit `env: {}` clears the secret.
+    // Explicit `env: {}` clears the secret for both built-in and custom ACP entries.
     let (status, clear_body) = http_request(
         addr,
         "PUT",
         "/api/settings",
         Some(&admin_token),
         Some(&json!({
-            "acpAgents": [{
-                "instanceId": "acp-secret",
-                "displayName": "Secret ACP v2",
-                "command": "/nonexistent/secret-acp",
-                "args": [],
-                "env": {},
-                "enabled": false
-            }]
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "env": {}
+                },
+                "acp-secret": {
+                    "driver": "acp",
+                    "displayName": "Secret ACP v2",
+                    "command": "/nonexistent/secret-acp",
+                    "args": [],
+                    "env": {},
+                    "enabled": false
+                }
+            }
         })),
     )
     .await;
@@ -1662,7 +1702,573 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
         let db = orchestrator.db().lock().expect("db lock");
         cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
     };
-    assert!(stored_after.acp_agents[0].env.is_empty());
+    assert!(stored_after.providers["acp-secret"].env.is_empty());
+    assert!(stored_after.providers["pi"].env.is_empty());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn builtin_enabled_syncs_without_provider_path_refresh_rebuilder() {
+    let dir = TempDir::new("cgear-builtin-enabled-no-rebuilder");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Default No-Rebuilder Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    // Intentionally do NOT attach an instance_rebuilder (matches default serve without --allow-provider-path-refresh).
+    registry.register(
+        Arc::new(cgear_provider_pi::PiProviderAdapter::new(
+            cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+                .with_binary_path("/nonexistent/pi"),
+        )),
+        "Pi",
+        true,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Disable `pi` via PUT /api/settings -> GET /api/providers must immediately reflect enabled: false.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": false
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT disable pi failed: {put_body}");
+
+    let (status, providers_body) =
+        http_request(addr, "GET", "/api/providers", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers failed: {providers_body}");
+    let providers_json: Value = serde_json::from_str(&providers_body).unwrap();
+    let pi_disabled = providers_json
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "pi")
+        .expect("pi provider descriptor");
+    assert_eq!(pi_disabled["enabled"], false);
+    assert_eq!(pi_disabled["status"]["type"], "unavailable");
+
+    // Re-enable `pi` -> GET /api/providers must immediately reflect enabled: true.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT enable pi failed: {put_body}");
+    assert!(registry.get(&ProviderInstanceId::new("pi")).unwrap().enabled);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn default_model_applies_without_path_refresh_flag_or_409() {
+    use cgear_contracts::{
+        ProviderAdapter, ProviderAdapterError, ProviderCapabilities, ProviderDriverKind,
+        ProviderEvent, ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderStartTurnInput,
+        ProviderSteerTurnInput, SessionId,
+    };
+
+    struct CatalogPiAdapter(ProviderInstanceId);
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for CatalogPiAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.0
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            cgear_provider_pi::pi_capabilities()
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            Ok(vec![
+                ProviderModelInfo {
+                    id: "model-a".to_owned(),
+                    label: Some("Model A".to_owned()),
+                    description: None,
+                    options: Vec::new(),
+                    context_window: None,
+                    is_default: Some(true),
+                },
+                ProviderModelInfo {
+                    id: "model-b".to_owned(),
+                    label: Some("Model B".to_owned()),
+                    description: None,
+                    options: Vec::new(),
+                    context_window: None,
+                    is_default: Some(false),
+                },
+            ])
+        }
+        async fn open_session(
+            &self,
+            _input: ProviderOpenSessionInput,
+            _events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn interrupt_turn(
+            &self,
+            _input: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn respond_to_request(
+            &self,
+            _input: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new("cgear-default-model-no-rebuilder");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Default Model Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    // Intentionally omit instance_rebuilder (matches default serve without --allow-provider-path-refresh).
+    registry.register(
+        Arc::new(CatalogPiAdapter(ProviderInstanceId::new("pi"))),
+        "Pi",
+        true,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Set providers.pi.defaultModel = "model-b" (non-default catalog model).
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "defaultModel": "model-b"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT defaultModel failed: {put_body}");
+
+    // GET /api/providers marks model-b as isDefault: true and model-a as false.
+    let (status, providers_body) =
+        http_request(addr, "GET", "/api/providers", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers failed: {providers_body}");
+    let providers_json: Value = serde_json::from_str(&providers_body).unwrap();
+    let pi_models = providers_json
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "pi")
+        .expect("pi provider")["models"]
+        .as_array()
+        .expect("models array");
+    let model_a = pi_models.iter().find(|m| m["id"] == "model-a").unwrap();
+    let model_b = pi_models.iter().find(|m| m["id"] == "model-b").unwrap();
+    assert_eq!(model_a["isDefault"], false);
+    assert_eq!(model_b["isDefault"], true);
+
+    // POST /api/providers/pi/refresh returns 200 (not 409) and preserves model-b as default.
+    let (status, refresh_body) =
+        http_request(addr, "POST", "/api/providers/pi/refresh", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "POST /api/providers/pi/refresh failed: {refresh_body}");
+    let refreshed: Value = serde_json::from_str(&refresh_body).unwrap();
+    let refreshed_models = refreshed["models"].as_array().expect("refreshed models");
+    assert_eq!(
+        refreshed_models.iter().find(|m| m["id"] == "model-a").unwrap()["isDefault"],
+        false
+    );
+    assert_eq!(
+        refreshed_models.iter().find(|m| m["id"] == "model-b").unwrap()["isDefault"],
+        true
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn get_provider_models_short_circuits_when_disabled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use cgear_contracts::{
+        ProviderAdapter, ProviderAdapterError, ProviderCapabilities, ProviderDriverKind,
+        ProviderEvent, ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderStartTurnInput,
+        ProviderSteerTurnInput, SessionId,
+    };
+
+    struct CountingAdapter {
+        id: ProviderInstanceId,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for CountingAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            cgear_provider_pi::pi_capabilities()
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProviderModelInfo {
+                id: "should-not-probe".to_owned(),
+                label: None,
+                description: None,
+                options: Vec::new(),
+                context_window: None,
+                is_default: Some(true),
+            }])
+        }
+        async fn open_session(
+            &self,
+            _input: ProviderOpenSessionInput,
+            _events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn interrupt_turn(
+            &self,
+            _input: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn respond_to_request(
+            &self,
+            _input: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new("cgear-disabled-models-endpoint");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Disabled Models Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(CountingAdapter {
+            id: ProviderInstanceId::new("pi"),
+            list_calls: Arc::clone(&list_calls),
+        }),
+        "Pi",
+        false,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, models_body) =
+        http_request(addr, "GET", "/api/providers/pi/models", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers/pi/models failed: {models_body}");
+    let models_json: Value = serde_json::from_str(&models_body).unwrap();
+    assert_eq!(models_json, json!([]));
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn put_settings_omitting_providers_preserves_map_and_explicit_empty_clears() {
+    let dir = TempDir::new("cgear-put-settings-omit-providers");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Omit Providers Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    registry.set_instance_rebuilder(Arc::new(cgear_server::ConfiguredProviderRebuilder::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed both a built-in override and a custom ACP entry with secret env.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": "/custom/pi",
+                    "env": { "PI_SECRET": "keep-me-pi" }
+                },
+                "acp-keep": {
+                    "driver": "acp",
+                    "displayName": "Keep ACP",
+                    "command": "/nonexistent/keep-acp",
+                    "env": { "ACP_SECRET": "keep-me-acp" },
+                    "enabled": false
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "seed PUT /api/settings failed: {put_body}");
+
+    // Unrelated PUT omitting `providers` must preserve all entries and secrets verbatim.
+    let (status, unrelated_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "autoTitleEnabled": false,
+            "customInstructions": "Stay concise."
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "unrelated PUT failed: {unrelated_body}");
+    let stored = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert!(!stored.auto_title_enabled);
+    assert_eq!(stored.providers.len(), 2);
+    assert_eq!(stored.providers["pi"].env.get("PI_SECRET").map(String::as_str), Some("keep-me-pi"));
+    assert_eq!(
+        stored.providers["acp-keep"].env.get("ACP_SECRET").map(String::as_str),
+        Some("keep-me-acp")
+    );
+
+    // Explicit `"providers": {}` clears the entire map.
+    let (status, clear_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({ "providers": {} })),
+    )
+    .await;
+    assert_eq!(status, 200, "explicit clear PUT failed: {clear_body}");
+    let stored_after = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert!(stored_after.providers.is_empty());
 
     server_handle.abort();
 }

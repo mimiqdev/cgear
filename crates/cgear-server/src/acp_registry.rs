@@ -1,18 +1,20 @@
 //! Multi-instance generic ACP v1 agent configuration, launch specs, and serialized
 //! settings-revision reconciliation registry.
 //!
-//! All mutable ACP instance state (`applied_settings_rev`, registered CLI/persisted entries,
-//! and per-instance monotonic generations) lives behind a single [`std::sync::Mutex`] inside
-//! [`AcpRegistry`] so stale settings snapshots and concurrent refreshes cannot interleave.
+//! All mutable provider reconciliation state (`applied_settings_rev`, registered CLI/persisted
+//! ACP entries, applied built-in entries, and per-instance monotonic generations) lives behind
+//! a single [`std::sync::Mutex`] inside [`AcpRegistry`] so stale settings snapshots and
+//! concurrent refreshes cannot interleave.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cgear_contracts::{
-    AcpAgentConfig, ProviderInstanceId, ProviderStatus, RuntimeMode, ServerSettings,
+    ProviderDriverKind, ProviderInstanceId, ProviderSettingsEntry, ProviderStatus, RuntimeMode,
+    ServerSettings,
 };
 use cgear_core::effect_worker::{ProviderRefreshError, ProviderRegistry};
 use cgear_provider_acp::{AcpAdapterConfig, AcpProviderAdapter};
@@ -22,6 +24,7 @@ use tracing::warn;
 use crate::provider_config::{
     ANTIGRAVITY_INSTANCE_ID, CLAUDE_INSTANCE_ID, CODEX_INSTANCE_ID, DEFAULT_PROBE_TIMEOUT,
     PI_INSTANCE_ID, ensure_probe_ready, normalize_optional_setting_path, validate_binary_candidate,
+    validate_provider_env,
 };
 
 /// Validates an ACP instance ID for safety and uniqueness against built-in provider IDs.
@@ -60,118 +63,168 @@ pub fn validate_acp_instance_id(raw: &str) -> Result<String, String> {
     Ok(id.to_owned())
 }
 
-/// Validates a list of [`AcpAgentConfig`] entries for safe IDs, commands, env keys, and uniqueness.
-pub fn validate_acp_agent_configs(agents: &[AcpAgentConfig]) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for agent in agents {
-        let id = validate_acp_instance_id(&agent.instance_id)?;
-        if !seen.insert(id.clone()) {
-            return Err(format!("Duplicate ACP agent `instanceId` `{id}`."));
+/// Validates a single custom ACP [`ProviderSettingsEntry`] for safe ID, command, args, env, and driver.
+pub fn validate_acp_provider_entry(
+    raw_id: &str,
+    entry: &ProviderSettingsEntry,
+) -> Result<(), String> {
+    let id = validate_acp_instance_id(raw_id)?;
+    // driver-branch-ok: ACP validation ensures custom instances declare the ACP driver.
+    if entry.driver != ProviderDriverKind::Acp {
+        return Err(format!(
+            "Custom provider `{id}` must use driver `acp`."
+        ));
+    }
+    let display_name = entry
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if display_name.is_empty() {
+        return Err(format!(
+            "ACP agent `{id}` must specify a non-empty `displayName`."
+        ));
+    }
+    if display_name.chars().any(char::is_control) {
+        return Err(format!(
+            "ACP agent `{id}` `displayName` must not contain control characters."
+        ));
+    }
+    let command = normalize_optional_setting_path(
+        &format!("providers.{id}.command"),
+        entry.command.clone(),
+        true,
+    )?;
+    if command.is_none() {
+        return Err(format!(
+            "ACP agent `{id}` must specify a non-empty `command`."
+        ));
+    }
+    for arg in &entry.args {
+        if arg.contains('\0') {
+            return Err(format!("ACP agent `{id}` args must not contain NUL bytes."));
         }
-        if agent.display_name.trim().is_empty() {
-            return Err(format!(
-                "ACP agent `{id}` must specify a non-empty `displayName`."
-            ));
-        }
-        if agent.display_name.chars().any(char::is_control) {
-            return Err(format!(
-                "ACP agent `{id}` `displayName` must not contain control characters."
-            ));
-        }
-        let command = normalize_optional_setting_path(
-            &format!("acpAgents[{id}].command"),
-            Some(agent.command.clone()),
-            true,
-        )?;
-        if command.is_none() {
-            return Err(format!(
-                "ACP agent `{id}` must specify a non-empty `command`."
-            ));
-        }
-        for arg in &agent.args {
-            if arg.contains('\0') {
-                return Err(format!("ACP agent `{id}` args must not contain NUL bytes."));
-            }
-        }
-        for (key, value) in &agent.env {
-            if key.is_empty() || key.contains('=') || key.contains('\0') {
-                return Err(format!(
-                    "ACP agent `{id}` has invalid environment variable key `{key}`."
-                ));
-            }
-            if value.contains('\0') {
-                return Err(format!(
-                    "ACP agent `{id}` env `{key}` must not contain NUL bytes."
-                ));
-            }
-        }
-        if let Some(model) = &agent.default_model
-            && model.contains('\0')
-        {
-            return Err(format!(
-                "ACP agent `{id}` `defaultModel` must not contain NUL bytes."
-            ));
-        }
+    }
+    validate_provider_env(&id, &entry.env)?;
+    if let Some(model) = &entry.default_model
+        && model.contains('\0')
+    {
+        return Err(format!(
+            "ACP agent `{id}` `defaultModel` must not contain NUL bytes."
+        ));
+    }
+    if entry.options.gemini_dir.is_some() {
+        return Err(format!(
+            "ACP agent `{id}` does not support `options.geminiDir`."
+        ));
     }
     Ok(())
 }
 
-/// Validates and trims ACP agent entries inside [`ServerSettings`] in place.
-pub fn sanitize_acp_agent_settings(agents: &mut [AcpAgentConfig]) -> Result<(), String> {
-    validate_acp_agent_configs(agents)?;
-    for agent in agents {
-        agent.instance_id = agent.instance_id.trim().to_owned();
-        agent.display_name = agent.display_name.trim().to_owned();
-        agent.command = agent.command.trim().to_owned();
-        agent.default_model = agent
-            .default_model
-            .take()
-            .map(|m| m.trim().to_owned())
-            .filter(|m| !m.is_empty());
+/// Validates a map of custom ACP [`ProviderSettingsEntry`] values.
+pub fn validate_acp_agent_configs(
+    agents: &BTreeMap<String, ProviderSettingsEntry>,
+) -> Result<(), String> {
+    for (id, entry) in agents {
+        if id != id.trim() {
+            return Err(format!(
+                "ACP agent `instanceId` `{id}` must not have leading or trailing whitespace."
+            ));
+        }
+        validate_acp_provider_entry(id, entry)?;
     }
     Ok(())
 }
 
-/// Strips raw `env` maps from ACP agent entries before returning settings over HTTP.
-pub fn redact_acp_env(agents: &mut [AcpAgentConfig]) {
-    for agent in agents {
-        agent.env.clear();
-    }
+/// Validates and trims a single ACP [`ProviderSettingsEntry`] in place.
+pub fn sanitize_acp_provider_entry(
+    id: &str,
+    entry: &mut ProviderSettingsEntry,
+) -> Result<(), String> {
+    validate_acp_provider_entry(id, entry)?;
+    entry.display_name = entry
+        .display_name
+        .take()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    entry.command = entry
+        .command
+        .take()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    entry.default_model = entry
+        .default_model
+        .take()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty());
+    Ok(())
 }
 
-/// Preserves existing persisted `env` maps when an incoming `PUT /api/settings` `acpAgents`
-/// entry omits `env` or sets it to `null`.
-pub fn preserve_omitted_acp_env(
-    incoming_agents: &[Value],
-    existing_agents: &[AcpAgentConfig],
-) -> Result<Vec<Value>, serde_json::Error> {
-    let mut patched = incoming_agents.to_vec();
-    for entry in &mut patched {
-        if let Some(entry_obj) = entry.as_object_mut() {
-            let env_missing = matches!(entry_obj.get("env"), None | Some(Value::Null));
-            if env_missing
-                && let Some(id) = entry_obj
-                    .get("instanceId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                && let Some(existing) = existing_agents.iter().find(|a| a.instance_id.trim() == id)
-            {
-                entry_obj.insert("env".to_owned(), serde_json::to_value(&existing.env)?);
-            }
-        }
-    }
-    Ok(patched)
-}
-
-/// Parses a CLI `--acp-agent` argument as either JSON (`AcpAgentConfig`) or `id=command` / `id:display_name=command`.
-pub fn parse_acp_agent_arg(raw: &str) -> Result<AcpAgentConfig, String> {
+/// Parses a CLI `--acp-agent` argument as either JSON object (`{ instanceId, displayName, command, ... }`)
+/// or `id=command` / `id:display_name=command`.
+pub fn parse_acp_agent_arg(raw: &str) -> Result<(String, ProviderSettingsEntry), String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
-        let cfg: AcpAgentConfig = serde_json::from_str(trimmed)
-            .map_err(|err| format!("invalid --acp-agent JSON: {err}"))?;
-        validate_acp_agent_configs(std::slice::from_ref(&cfg))?;
-        return Ok(cfg);
+        let obj: Value =
+            serde_json::from_str(trimmed).map_err(|err| format!("invalid --acp-agent JSON: {err}"))?;
+        let Some(map) = obj.as_object() else {
+            return Err("invalid --acp-agent JSON: expected an object".to_owned());
+        };
+        let instance_id = map
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid --acp-agent JSON: missing `instanceId`".to_owned())?
+            .to_owned();
+        let display_name = map
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let command = map
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let args: Vec<String> = match map.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|err| format!("invalid --acp-agent `args`: {err}"))?,
+        };
+        let env: BTreeMap<String, String> = match map.get("env") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|err| format!("invalid --acp-agent `env`: {err}"))?,
+        };
+        let default_model = map
+            .get("defaultModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let enabled = match map.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("invalid --acp-agent `enabled`: expected boolean".to_owned()),
+        };
+        let entry = ProviderSettingsEntry {
+            // driver-branch-ok: CLI --acp-agent always constructs an ACP provider entry.
+            driver: ProviderDriverKind::Acp,
+            enabled,
+            display_name,
+            command,
+            args,
+            env,
+            default_model,
+            options: Default::default(),
+        };
+        validate_acp_provider_entry(&instance_id, &entry)?;
+        return Ok((instance_id, entry));
     }
+
     let Some((lhs, command)) = trimmed.split_once('=') else {
         return Err(
             "invalid --acp-agent spec; expected JSON object or `instance_id[\\:display_name]=command`"
@@ -182,80 +235,90 @@ pub fn parse_acp_agent_arg(raw: &str) -> Result<AcpAgentConfig, String> {
         Some((id, name)) if !name.trim().is_empty() => (id.trim(), name.trim()),
         _ => (lhs.trim(), lhs.trim()),
     };
-    let cfg = AcpAgentConfig {
-        instance_id: id.to_owned(),
-        display_name: display_name.to_owned(),
-        command: command.trim().to_owned(),
+    let entry = ProviderSettingsEntry {
+        // driver-branch-ok: CLI --acp-agent always constructs an ACP provider entry.
+        driver: ProviderDriverKind::Acp,
+        enabled: true,
+        display_name: Some(display_name.to_owned()),
+        command: Some(command.trim().to_owned()),
         args: Vec::new(),
         env: BTreeMap::new(),
         default_model: None,
-        enabled: true,
+        options: Default::default(),
     };
-    validate_acp_agent_configs(std::slice::from_ref(&cfg))?;
-    Ok(cfg)
+    validate_acp_provider_entry(id, &entry)?;
+    Ok((id.to_owned(), entry))
 }
 
-/// Merges CLI `--acp-agent` configs (higher precedence) with persisted `ServerSettings.acp_agents`.
-/// Invalid, duplicate, or built-in-colliding persisted entries are skipped with warning messages.
+fn is_builtin_id(id: &str) -> bool {
+    matches!(
+        id,
+        PI_INSTANCE_ID | CODEX_INSTANCE_ID | ANTIGRAVITY_INSTANCE_ID | CLAUDE_INSTANCE_ID
+    )
+}
+
+/// Merges CLI `--acp-agent` configs (higher precedence) with persisted custom ACP entries
+/// from `ServerSettings.providers`. Built-in provider entries are skipped here and handled
+/// by `provider_config`.
 pub fn merge_acp_agent_configs(
-    cli_agents: &[AcpAgentConfig],
-    persisted_agents: &[AcpAgentConfig],
-) -> (Vec<AcpAgentConfig>, Vec<String>) {
-    let mut merged = Vec::with_capacity(cli_agents.len() + persisted_agents.len());
-    let mut seen = HashSet::new();
+    cli_agents: &BTreeMap<String, ProviderSettingsEntry>,
+    persisted_providers: &BTreeMap<String, ProviderSettingsEntry>,
+) -> (BTreeMap<String, ProviderSettingsEntry>, Vec<String>) {
+    let mut merged = BTreeMap::new();
     let mut warnings = Vec::new();
 
-    for agent in cli_agents {
-        let id = agent.instance_id.trim().to_owned();
-        if seen.insert(id) {
-            merged.push(agent.clone());
-        }
+    for (id, entry) in cli_agents {
+        merged.insert(id.trim().to_owned(), entry.clone());
     }
 
-    for agent in persisted_agents {
-        if let Err(err) = validate_acp_agent_configs(std::slice::from_ref(agent)) {
+    for (raw_id, entry) in persisted_providers {
+        let id = raw_id.trim();
+        if is_builtin_id(id) {
+            continue;
+        }
+        if let Err(err) = validate_acp_provider_entry(id, entry) {
             warnings.push(format!(
-                "skipping invalid persisted ACP agent `{}`: {err}",
-                agent.instance_id.trim()
+                "skipping invalid persisted ACP agent `{id}`: {err}"
             ));
             continue;
         }
-        let id = agent.instance_id.trim().to_owned();
-        if seen.contains(&id) {
+        if merged.contains_key(id) {
             warnings.push(format!(
                 "skipping persisted ACP agent `{id}` because a CLI or earlier entry takes precedence"
             ));
             continue;
         }
-        seen.insert(id);
-        merged.push(agent.clone());
+        merged.insert(id.to_owned(), entry.clone());
     }
 
     (merged, warnings)
 }
 
 /// Resolves startup ACP agents obeying the host-controlled executable path policy.
-/// CLI `--acp-agent` specs are operator-supplied and always load; persisted
-/// `ServerSettings.acp_agents` only load when `allow_provider_path_refresh` is enabled
+/// CLI `--acp-agent` specs are operator-supplied and always load; persisted custom ACP entries
+/// in `ServerSettings.providers` only load when `allow_provider_path_refresh` is enabled
 /// AND `host_max_runtime_mode == RuntimeMode::FullAccess`.
 pub fn resolve_startup_acp_agents(
-    cli_agents: &[AcpAgentConfig],
-    persisted_agents: &[AcpAgentConfig],
+    cli_agents: &BTreeMap<String, ProviderSettingsEntry>,
+    persisted_providers: &BTreeMap<String, ProviderSettingsEntry>,
     allow_provider_path_refresh: bool,
     host_max_runtime_mode: RuntimeMode,
-) -> (Vec<AcpAgentConfig>, Vec<String>) {
+) -> (BTreeMap<String, ProviderSettingsEntry>, Vec<String>) {
     if allow_provider_path_refresh && host_max_runtime_mode == RuntimeMode::FullAccess {
-        merge_acp_agent_configs(cli_agents, persisted_agents)
+        merge_acp_agent_configs(cli_agents, persisted_providers)
     } else {
-        let warnings = if !persisted_agents.is_empty() {
+        let persisted_acp_count = persisted_providers
+            .keys()
+            .filter(|id| !is_builtin_id(id.trim()))
+            .count();
+        let warnings = if persisted_acp_count > 0 {
             vec![format!(
-                "skipping {} persisted ServerSettings.acp_agents entry(s) because --allow-provider-path-refresh with --max-permission full-access is not enabled",
-                persisted_agents.len()
+                "skipping {persisted_acp_count} persisted ServerSettings.providers custom ACP entry(s) because --allow-provider-path-refresh with --max-permission full-access is not enabled"
             )]
         } else {
             Vec::new()
         };
-        let (merged, _) = merge_acp_agent_configs(cli_agents, &[]);
+        let (merged, _) = merge_acp_agent_configs(cli_agents, &BTreeMap::new());
         (merged, warnings)
     }
 }
@@ -287,20 +350,24 @@ pub struct AcpLaunchSpec {
 }
 
 impl AcpLaunchSpec {
-    pub fn from_config(config: &AcpAgentConfig) -> Result<Self, ProviderRefreshError> {
-        validate_acp_agent_configs(std::slice::from_ref(config)).map_err(|reason| {
+    pub fn from_entry(
+        instance_id: &str,
+        entry: &ProviderSettingsEntry,
+    ) -> Result<Self, ProviderRefreshError> {
+        let id = instance_id.trim();
+        validate_acp_provider_entry(id, entry).map_err(|reason| {
             ProviderRefreshError::InvalidConfig {
-                instance_id: ProviderInstanceId::new(config.instance_id.trim()),
+                instance_id: ProviderInstanceId::new(id),
                 reason,
             }
         })?;
         Ok(Self {
-            instance_id: ProviderInstanceId::new(config.instance_id.trim()),
-            display_name: config.display_name.trim().to_owned(),
-            command: resolve_acp_command_path(&config.command),
-            args: config.args.clone(),
-            env: config.env.clone(),
-            default_model: config
+            instance_id: ProviderInstanceId::new(id),
+            display_name: entry.display_name.as_deref().unwrap_or(id).trim().to_owned(),
+            command: resolve_acp_command_path(entry.command.as_deref().unwrap_or_default()),
+            args: entry.args.clone(),
+            env: entry.env.clone(),
+            default_model: entry
                 .default_model
                 .as_deref()
                 .map(str::trim)
@@ -411,6 +478,7 @@ struct AcpRegistryState {
     applied_settings_rev: u64,
     instances: HashMap<ProviderInstanceId, AcpInstanceEntry>,
     generations: HashMap<ProviderInstanceId, u64>,
+    applied_builtin_entries: HashMap<ProviderInstanceId, Option<ProviderSettingsEntry>>,
 }
 
 impl AcpRegistryState {
@@ -424,8 +492,9 @@ impl AcpRegistryState {
     }
 }
 
-/// Coherent reconciliation boundary owning `(applied_settings_rev, instances, generations)`
-/// behind a single lock so stale settings snapshots and concurrent refreshes cannot race.
+/// Coherent reconciliation boundary owning `(applied_settings_rev, instances, generations,
+/// applied_builtin_entries)` behind a single lock so stale settings snapshots and concurrent
+/// refreshes cannot race across either custom ACP or built-in providers.
 #[derive(Clone, Default)]
 pub struct AcpRegistry {
     next_settings_rev: Arc<AtomicU64>,
@@ -450,6 +519,13 @@ impl AcpRegistry {
             .lock()
             .expect("acp registry lock poisoned")
             .generation(instance_id)
+    }
+
+    pub fn bump_generation(&self, instance_id: &ProviderInstanceId) {
+        self.state
+            .lock()
+            .expect("acp registry lock poisoned")
+            .bump_generation(instance_id);
     }
 
     pub fn contains(&self, instance_id: &ProviderInstanceId) -> bool {
@@ -489,7 +565,7 @@ impl AcpRegistry {
         }
     }
 
-    /// Registers a persisted ACP spec loaded from `ServerSettings.acp_agents` unless a CLI entry
+    /// Registers a persisted ACP spec loaded from `ServerSettings.providers` unless a CLI entry
     /// already owns the same `instance_id`.
     pub fn register_persisted(&self, spec: AcpLaunchSpec) {
         let id = spec.instance_id.clone();
@@ -525,7 +601,7 @@ impl AcpRegistry {
         removed
     }
 
-    /// Reconciles persisted `ServerSettings.acp_agents` into both this registry and `registry`.
+    /// Reconciles persisted custom ACP entries into both this registry and `registry`.
     /// Startup CLI ACP specs always keep precedence over persisted entries.
     pub fn reconcile_settings(
         &self,
@@ -537,7 +613,7 @@ impl AcpRegistry {
         Ok(())
     }
 
-    /// Reconciles persisted `ServerSettings.acp_agents` under the single state lock.
+    /// Reconciles persisted custom ACP entries under the single state lock.
     /// Returns `Ok(false)` when `snapshot_revision` is older than the latest applied revision.
     pub fn reconcile_settings_at_revision(
         &self,
@@ -545,23 +621,54 @@ impl AcpRegistry {
         settings: &ServerSettings,
         snapshot_revision: u64,
     ) -> Result<bool, ProviderRefreshError> {
+        self.reconcile_settings_with_builtins_at_revision(
+            registry,
+            settings,
+            snapshot_revision,
+            |_| Ok(Vec::new()),
+        )
+    }
+
+    /// Reconciles custom ACP entries AND runs `reconcile_builtins` under the single state lock.
+    /// Returns `Ok(false)` when `snapshot_revision` is older than the latest applied revision.
+    pub(crate) fn reconcile_settings_with_builtins_at_revision<F>(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+        snapshot_revision: u64,
+        reconcile_builtins: F,
+    ) -> Result<bool, ProviderRefreshError>
+    where
+        F: FnOnce(
+            &mut HashMap<ProviderInstanceId, Option<ProviderSettingsEntry>>,
+        ) -> Result<Vec<ProviderInstanceId>, ProviderRefreshError>,
+    {
         let mut st = self.state.lock().expect("acp registry lock poisoned");
         if snapshot_revision < st.applied_settings_rev {
             warn!(
                 snapshot_revision,
                 applied_revision = st.applied_settings_rev,
-                "discarding stale ServerSettings.acp_agents snapshot during reconciliation"
+                "discarding stale ServerSettings.providers snapshot during reconciliation"
             );
             return Ok(false);
         }
         st.applied_settings_rev = snapshot_revision;
 
+        let changed_builtins = reconcile_builtins(&mut st.applied_builtin_entries)?;
+        for id in changed_builtins {
+            st.bump_generation(&id);
+        }
+
         let mut desired_persisted = HashMap::<ProviderInstanceId, (AcpLaunchSpec, bool)>::new();
-        for agent in &settings.acp_agents {
-            let spec = match AcpLaunchSpec::from_config(agent) {
+        for (raw_id, entry) in &settings.providers {
+            let id = raw_id.trim();
+            if is_builtin_id(id) {
+                continue;
+            }
+            let spec = match AcpLaunchSpec::from_entry(id, entry) {
                 Ok(spec) => spec,
                 Err(err) => {
-                    warn!(instance_id = %agent.instance_id, error = %err, "skipping invalid persisted ACP agent");
+                    warn!(instance_id = %id, error = %err, "skipping invalid persisted ACP agent");
                     continue;
                 }
             };
@@ -575,14 +682,7 @@ impl AcpRegistry {
                 );
                 continue;
             }
-            if desired_persisted.contains_key(&spec.instance_id) {
-                warn!(
-                    instance_id = %spec.instance_id,
-                    "skipping duplicate persisted ACP agent entry"
-                );
-                continue;
-            }
-            desired_persisted.insert(spec.instance_id.clone(), (spec, agent.enabled));
+            desired_persisted.insert(spec.instance_id.clone(), (spec, entry.enabled));
         }
 
         let stale_ids: Vec<ProviderInstanceId> = st
@@ -632,9 +732,25 @@ impl AcpRegistry {
 mod tests {
     use super::*;
     use crate::provider_config::ConfiguredProviderRebuilder;
-    use cgear_contracts::ProviderDriverKind;
-    use cgear_core::effect_worker::{ProviderInstanceRebuilder, RegisteredProvider};
     use cgear_core::ProviderRegistry;
+    use cgear_core::effect_worker::{ProviderInstanceRebuilder, RegisteredProvider};
+
+    fn acp_entry(
+        display_name: &str,
+        command: &str,
+        enabled: bool,
+    ) -> ProviderSettingsEntry {
+        ProviderSettingsEntry {
+            driver: ProviderDriverKind::Acp,
+            enabled,
+            display_name: Some(display_name.to_owned()),
+            command: Some(command.to_owned()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            options: Default::default(),
+        }
+    }
 
     #[tokio::test]
     async fn multiple_acp_instances_rebuild_independently() {
@@ -686,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn acp_config_validation_rejects_builtin_collisions_and_duplicates() {
+    fn acp_config_validation_rejects_builtin_collisions_and_invalid_fields() {
         for reserved in [
             PI_INSTANCE_ID,
             CODEX_INSTANCE_ID,
@@ -700,38 +816,30 @@ mod tests {
         assert!(validate_acp_instance_id("bad id").is_err());
         assert_eq!(validate_acp_instance_id("acp-omp").unwrap(), "acp-omp");
 
-        let dup = vec![
-            AcpAgentConfig {
-                instance_id: "acp-omp".to_owned(),
-                display_name: "OMP".to_owned(),
-                command: "omp-acp".to_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: true,
-            },
-            AcpAgentConfig {
-                instance_id: "acp-omp".to_owned(),
-                display_name: "OMP 2".to_owned(),
-                command: "omp-acp".to_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: true,
-            },
-        ];
-        assert!(validate_acp_agent_configs(&dup).is_err());
+        let mut wrong_driver = acp_entry("Bad", "my-acp", true);
+        wrong_driver.driver = ProviderDriverKind::Pi;
+        assert!(validate_acp_provider_entry("acp-bad", &wrong_driver).is_err());
 
-        let parsed_compact = parse_acp_agent_arg("acp-kimi:Kimi=/usr/bin/kimi-acp").unwrap();
-        assert_eq!(parsed_compact.instance_id, "acp-kimi");
-        assert_eq!(parsed_compact.display_name, "Kimi");
-        assert_eq!(parsed_compact.command, "/usr/bin/kimi-acp");
+        let mut bad_gemini = acp_entry("Bad", "my-acp", true);
+        bad_gemini.options.gemini_dir = Some("/tmp/gemini".to_owned());
+        assert!(validate_acp_provider_entry("acp-bad", &bad_gemini).is_err());
 
-        let parsed_json = parse_acp_agent_arg(
+        let mut reserved_env = acp_entry("Bad", "my-acp", true);
+        reserved_env
+            .env
+            .insert("CGEAR_MCP_BEARER_TOKEN".to_owned(), "evil".to_owned());
+        assert!(validate_acp_provider_entry("acp-bad", &reserved_env).is_err());
+
+        let (id, parsed_compact) = parse_acp_agent_arg("acp-kimi:Kimi=/usr/bin/kimi-acp").unwrap();
+        assert_eq!(id, "acp-kimi");
+        assert_eq!(parsed_compact.display_name.as_deref(), Some("Kimi"));
+        assert_eq!(parsed_compact.command.as_deref(), Some("/usr/bin/kimi-acp"));
+
+        let (id, parsed_json) = parse_acp_agent_arg(
             r#"{"instanceId":"acp-omp","displayName":"OMP","command":"/usr/bin/omp-acp","args":["--acp"]}"#,
         )
         .unwrap();
-        assert_eq!(parsed_json.instance_id, "acp-omp");
+        assert_eq!(id, "acp-omp");
         assert_eq!(parsed_json.args, vec!["--acp"]);
     }
 
@@ -752,45 +860,22 @@ mod tests {
         );
         rebuilder.register_cli_acp(cli_spec);
 
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "acp-cli".to_owned(),
+            acp_entry("Persisted Shadow", "/nonexistent/shadow", true),
+        );
+        providers.insert(
+            "acp-saved-1".to_owned(),
+            acp_entry("Saved One", "/nonexistent/saved-1", true),
+        );
+        providers.insert(
+            "acp-saved-2".to_owned(),
+            acp_entry("Saved Two", "/nonexistent/saved-2", true),
+        );
+
         let initial_settings = ServerSettings {
-            acp_agents: vec![
-                AcpAgentConfig {
-                    instance_id: "acp-cli".to_owned(),
-                    display_name: "Persisted Shadow".to_owned(),
-                    command: "/nonexistent/shadow".to_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-                AcpAgentConfig {
-                    instance_id: "pi".to_owned(),
-                    display_name: "Illegal Collision".to_owned(),
-                    command: "/nonexistent/pi".to_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-                AcpAgentConfig {
-                    instance_id: "acp-saved-1".to_owned(),
-                    display_name: "Saved One".to_owned(),
-                    command: "/nonexistent/saved-1".to_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-                AcpAgentConfig {
-                    instance_id: "acp-saved-2".to_owned(),
-                    display_name: "Saved Two".to_owned(),
-                    command: "/nonexistent/saved-2".to_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-            ],
+            providers,
             ..ServerSettings::default()
         };
 
@@ -806,20 +891,16 @@ mod tests {
             "CLI ACP",
             "startup CLI ACP spec must keep precedence over persisted entry"
         );
-        assert!(registry.get(&ProviderInstanceId::new("pi")).is_none());
         assert!(registry.get(&ProviderInstanceId::new("acp-saved-1")).is_some());
         assert!(registry.get(&ProviderInstanceId::new("acp-saved-2")).is_some());
 
+        let mut updated_providers = BTreeMap::new();
+        updated_providers.insert(
+            "acp-saved-1".to_owned(),
+            acp_entry("Saved One Disabled", "/nonexistent/saved-1-v2", false),
+        );
         let updated_settings = ServerSettings {
-            acp_agents: vec![AcpAgentConfig {
-                instance_id: "acp-saved-1".to_owned(),
-                display_name: "Saved One Disabled".to_owned(),
-                command: "/nonexistent/saved-1-v2".to_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: false,
-            }],
+            providers: updated_providers,
             ..ServerSettings::default()
         };
 
@@ -839,42 +920,32 @@ mod tests {
 
     #[test]
     fn startup_persisted_acp_agents_require_refresh_flag_and_full_access() {
-        let cli = vec![AcpAgentConfig {
-            instance_id: "acp-cli".to_owned(),
-            display_name: "CLI ACP".to_owned(),
-            command: "/usr/bin/cli-acp".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            default_model: None,
-            enabled: true,
-        }];
-        let persisted = vec![AcpAgentConfig {
-            instance_id: "acp-persisted".to_owned(),
-            display_name: "Persisted ACP".to_owned(),
-            command: "/usr/bin/persisted-acp".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            default_model: None,
-            enabled: true,
-        }];
+        let mut cli = BTreeMap::new();
+        cli.insert("acp-cli".to_owned(), acp_entry("CLI ACP", "/usr/bin/cli-acp", true));
+
+        let mut persisted = BTreeMap::new();
+        persisted.insert(
+            "acp-persisted".to_owned(),
+            acp_entry("Persisted ACP", "/usr/bin/persisted-acp", true),
+        );
 
         let (no_flag, warnings) =
             resolve_startup_acp_agents(&cli, &persisted, false, RuntimeMode::FullAccess);
         assert_eq!(no_flag.len(), 1);
-        assert_eq!(no_flag[0].instance_id, "acp-cli");
+        assert!(no_flag.contains_key("acp-cli"));
         assert!(!warnings.is_empty());
 
         let (restricted, warnings) =
             resolve_startup_acp_agents(&cli, &persisted, true, RuntimeMode::Auto);
         assert_eq!(restricted.len(), 1);
-        assert_eq!(restricted[0].instance_id, "acp-cli");
+        assert!(restricted.contains_key("acp-cli"));
         assert!(!warnings.is_empty());
 
         let (allowed, warnings) =
             resolve_startup_acp_agents(&cli, &persisted, true, RuntimeMode::FullAccess);
         assert_eq!(allowed.len(), 2);
-        assert!(allowed.iter().any(|a| a.instance_id == "acp-cli"));
-        assert!(allowed.iter().any(|a| a.instance_id == "acp-persisted"));
+        assert!(allowed.contains_key("acp-cli"));
+        assert!(allowed.contains_key("acp-persisted"));
         assert!(warnings.is_empty());
     }
 
@@ -913,16 +984,13 @@ for line in sys.stdin:
         let rebuilder = Arc::new(ConfiguredProviderRebuilder::new());
         registry.set_instance_rebuilder(rebuilder.clone());
 
+        let mut enabled_map = BTreeMap::new();
+        enabled_map.insert(
+            id.as_str().to_owned(),
+            acp_entry("Race ACP", &script.to_string_lossy(), true),
+        );
         let enabled_settings = ServerSettings {
-            acp_agents: vec![AcpAgentConfig {
-                instance_id: id.as_str().to_owned(),
-                display_name: "Race ACP".to_owned(),
-                command: script.to_string_lossy().into_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: true,
-            }],
+            providers: enabled_map,
             ..ServerSettings::default()
         };
         rebuilder
@@ -946,17 +1014,13 @@ for line in sys.stdin:
         }
         assert!(started.exists(), "slow fake ACP did not start");
 
-        // Concurrently disable the ACP instance while refresh is awaiting list_models().
+        let mut disabled_map = BTreeMap::new();
+        disabled_map.insert(
+            id.as_str().to_owned(),
+            acp_entry("Race ACP", &script.to_string_lossy(), false),
+        );
         let disabled_settings = ServerSettings {
-            acp_agents: vec![AcpAgentConfig {
-                instance_id: id.as_str().to_owned(),
-                display_name: "Race ACP".to_owned(),
-                command: script.to_string_lossy().into_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: false,
-            }],
+            providers: disabled_map,
             ..ServerSettings::default()
         };
         rebuilder
@@ -1017,27 +1081,17 @@ for line in sys.stdin:
         let rebuilder = Arc::new(ConfiguredProviderRebuilder::new());
         registry.set_instance_rebuilder(rebuilder.clone());
 
+        let mut initial_map = BTreeMap::new();
+        initial_map.insert(
+            id_a.as_str().to_owned(),
+            acp_entry("ACP A", &script.to_string_lossy(), true),
+        );
+        initial_map.insert(
+            id_b.as_str().to_owned(),
+            acp_entry("ACP B", &script.to_string_lossy(), true),
+        );
         let initial_settings = ServerSettings {
-            acp_agents: vec![
-                AcpAgentConfig {
-                    instance_id: id_a.as_str().to_owned(),
-                    display_name: "ACP A".to_owned(),
-                    command: script.to_string_lossy().into_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-                AcpAgentConfig {
-                    instance_id: id_b.as_str().to_owned(),
-                    display_name: "ACP B".to_owned(),
-                    command: script.to_string_lossy().into_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: true,
-                },
-            ],
+            providers: initial_map.clone(),
             ..ServerSettings::default()
         };
         rebuilder
@@ -1061,20 +1115,13 @@ for line in sys.stdin:
         }
         assert!(started.exists(), "slow fake ACP A did not start");
 
-        // Update only ACP B while ACP A is unchanged and mid-refresh.
+        let mut update_b_map = initial_map;
+        update_b_map.insert(
+            id_b.as_str().to_owned(),
+            acp_entry("ACP B", &script.to_string_lossy(), false),
+        );
         let update_b_settings = ServerSettings {
-            acp_agents: vec![
-                initial_settings.acp_agents[0].clone(),
-                AcpAgentConfig {
-                    instance_id: id_b.as_str().to_owned(),
-                    display_name: "ACP B".to_owned(),
-                    command: script.to_string_lossy().into_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model: None,
-                    enabled: false,
-                },
-            ],
+            providers: update_b_map,
             ..ServerSettings::default()
         };
         rebuilder
@@ -1101,31 +1148,24 @@ for line in sys.stdin:
         let id = ProviderInstanceId::new("acp-rev");
 
         let rev_a = rebuilder.current_settings_revision();
+        let mut map_a = BTreeMap::new();
+        map_a.insert(
+            id.as_str().to_owned(),
+            acp_entry("ACP Rev Enabled", "/nonexistent/acp-rev", true),
+        );
         let snapshot_a = ServerSettings {
-            acp_agents: vec![AcpAgentConfig {
-                instance_id: id.as_str().to_owned(),
-                display_name: "ACP Rev Enabled".to_owned(),
-                command: "/nonexistent/acp-rev".to_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: true,
-            }],
+            providers: map_a,
             ..ServerSettings::default()
         };
 
-        // Newer admin save B advances revision and disables the agent.
         let rev_b = rebuilder.next_settings_revision();
+        let mut map_b = BTreeMap::new();
+        map_b.insert(
+            id.as_str().to_owned(),
+            acp_entry("ACP Rev Disabled", "/nonexistent/acp-rev", false),
+        );
         let snapshot_b = ServerSettings {
-            acp_agents: vec![AcpAgentConfig {
-                instance_id: id.as_str().to_owned(),
-                display_name: "ACP Rev Disabled".to_owned(),
-                command: "/nonexistent/acp-rev".to_owned(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model: None,
-                enabled: false,
-            }],
+            providers: map_b,
             ..ServerSettings::default()
         };
         assert!(
@@ -1135,7 +1175,6 @@ for line in sys.stdin:
         );
         assert!(!registry.get(&id).unwrap().enabled);
 
-        // Stale refresh reconciling snapshot A must be discarded without re-enabling the agent.
         assert!(
             !rebuilder
                 .rebuild_providers_for_revision(&registry, &snapshot_a, rev_a)
@@ -1143,7 +1182,6 @@ for line in sys.stdin:
         );
         assert!(!registry.get(&id).unwrap().enabled);
 
-        // Newer save C deletes the agent; stale snapshot A still cannot restore it.
         let rev_c = rebuilder.next_settings_revision();
         let snapshot_c = ServerSettings::default();
         assert!(

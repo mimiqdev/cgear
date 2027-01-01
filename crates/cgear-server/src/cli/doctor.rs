@@ -297,9 +297,12 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
 
     checks.push(check_providers(loaded_settings.as_ref()));
     if let Some(settings) = loaded_settings.as_ref()
-        && !settings.acp_agents.is_empty()
+        && settings
+            .providers
+            .keys()
+            .any(|id| !is_builtin_provider_id(id))
     {
-        checks.push(check_acp_agents(&settings.acp_agents));
+        checks.push(check_acp_agents(&settings.providers));
     }
     checks.push(check_layerfs_backend(
         loaded_settings.as_ref(),
@@ -568,6 +571,15 @@ fn check_settings(conn: &Connection) -> (DoctorCheck, Option<ServerSettings>) {
     match serde_json::from_str::<ServerSettings>(&json) {
         Ok(settings) => {
             // Never emit custom_instructions content or raw JSON.
+            let pi_entry = settings.providers.get("pi");
+            let codex_entry = settings.providers.get("codex");
+            let agy_entry = settings.providers.get("antigravity");
+            let claude_entry = settings.providers.get("claude");
+            let custom_acp_count = settings
+                .providers
+                .keys()
+                .filter(|id| !is_builtin_provider_id(id))
+                .count();
             let check = DoctorCheck {
                 id: "settings_config".to_owned(),
                 status: CheckStatus::Ok,
@@ -579,15 +591,19 @@ fn check_settings(conn: &Connection) -> (DoctorCheck, Option<ServerSettings>) {
                     "defaultWorkspaceMode": settings.default_workspace_mode,
                     "defaultWorkspaceBackend": settings.default_workspace_backend,
                     "autoTitleEnabled": settings.auto_title_enabled,
-                    "hasCustomPiBin": settings.pi_bin.is_some(),
-                    "hasCustomCodexBin": settings.codex_bin.is_some(),
-                    "hasCustomAgyBin": settings.agy_bin.is_some(),
-                    "hasAgyGeminiDir": settings.agy_gemini_dir.is_some(),
+                    "configuredProviderCount": settings.providers.len(),
+                    "customAcpCount": custom_acp_count,
+                    "hasCustomPiBin": pi_entry.and_then(|e| e.command.as_deref()).is_some_and(|s| !s.trim().is_empty()),
+                    "hasCustomCodexBin": codex_entry.and_then(|e| e.command.as_deref()).is_some_and(|s| !s.trim().is_empty()),
+                    "hasCustomAgyBin": agy_entry.and_then(|e| e.command.as_deref()).is_some_and(|s| !s.trim().is_empty()),
+                    "hasAgyGeminiDir": agy_entry.and_then(|e| e.options.gemini_dir.as_deref()).is_some_and(|s| !s.trim().is_empty()),
+                    "hasCustomClaudeBin": claude_entry.and_then(|e| e.command.as_deref()).is_some_and(|s| !s.trim().is_empty()),
                     "hasCustomLayerfsBin": settings.layerfs_bin.is_some(),
                     "hasCustomLayerfsRoot": settings.layerfs_root.is_some(),
                     "hasCustomInstructions": settings.custom_instructions.is_some(),
                     "autoCompactThresholdTokens": settings.auto_compact_threshold_tokens,
                     "autoCompactIdleMinutes": settings.auto_compact_idle_minutes,
+                    "envRedacted": true,
                 })),
             };
             (check, Some(settings))
@@ -973,34 +989,38 @@ fn check_layerfs_backend(
 
 fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
     let candidates = [
-        (
-            "pi",
-            settings
-                .and_then(|s| s.pi_bin.as_deref())
-                .filter(|v| !v.trim().is_empty()),
-            "pi",
-        ),
-        (
-            "codex",
-            settings
-                .and_then(|s| s.codex_bin.as_deref())
-                .filter(|v| !v.trim().is_empty()),
-            "codex",
-        ),
-        (
-            "antigravity",
-            settings
-                .and_then(|s| s.agy_bin.as_deref())
-                .filter(|v| !v.trim().is_empty()),
-            "agy",
-        ),
+        ("pi", "pi", false),
+        ("codex", "codex", false),
+        ("antigravity", "agy", false),
+        ("claude", "claude", true),
     ];
 
     let mut found_count = 0usize;
+    let mut enabled_count = 0usize;
     let mut missing_names = Vec::new();
     let mut providers = Vec::new();
 
-    for (name, configured, default_bin) in candidates {
+    for (name, default_bin, optional_by_default) in candidates {
+        let entry = settings.and_then(|s| s.providers.get(name));
+        let enabled = entry.map(|e| e.enabled).unwrap_or(true);
+        let configured = entry
+            .and_then(|e| e.command.as_deref())
+            .filter(|v| !v.trim().is_empty());
+
+        if optional_by_default && entry.is_none() {
+            continue;
+        }
+        if !enabled {
+            providers.push(serde_json::json!({
+                "id": name,
+                "configured": configured.is_some(),
+                "enabled": false,
+                "found": false,
+            }));
+            continue;
+        }
+
+        enabled_count += 1;
         let bin = configured.unwrap_or(default_bin);
         let resolved = if name == "pi" {
             cgear_provider_pi::resolve_pi_binary_from_path_and_shims(
@@ -1017,6 +1037,7 @@ fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
             providers.push(serde_json::json!({
                 "id": name,
                 "configured": configured.is_some(),
+                "enabled": true,
                 "found": true,
                 "resolvedPath": path.display().to_string(),
             }));
@@ -1025,6 +1046,7 @@ fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
             providers.push(serde_json::json!({
                 "id": name,
                 "configured": configured.is_some(),
+                "enabled": true,
                 "found": false,
             }));
         }
@@ -1034,38 +1056,55 @@ fn check_providers(settings: Option<&ServerSettings>) -> DoctorCheck {
         DoctorCheck {
             id: "providers".to_owned(),
             status: CheckStatus::Ok,
-            message: format!("all {found_count} provider CLI binaries located on disk/PATH"),
+            message: format!(
+                "all {found_count}/{enabled_count} enabled provider CLI binaries located on disk/PATH (env secrets redacted)"
+            ),
             remediation: None,
-            details: Some(serde_json::json!({ "providers": providers })),
+            details: Some(serde_json::json!({
+                "envRedacted": true,
+                "providers": providers,
+            })),
         }
     } else {
         DoctorCheck {
             id: "providers".to_owned(),
             status: CheckStatus::Warn,
             message: format!(
-                "{found_count}/{} provider CLI binaries found; missing: {}",
-                candidates.len(),
+                "{found_count}/{enabled_count} enabled provider CLI binaries found; missing: {}",
                 missing_names.join(", ")
             ),
             remediation: Some(
-                "install missing provider CLIs or configure their paths in settings/--pi-bin/--codex-bin/--agy-bin"
+                "install missing provider CLIs or configure their command paths in Settings → Providers or via --pi-bin/--codex-bin/--agy-bin/--claude-bin"
                     .to_owned(),
             ),
-            details: Some(serde_json::json!({ "providers": providers })),
+            details: Some(serde_json::json!({
+                "envRedacted": true,
+                "providers": providers,
+            })),
         }
     }
 }
 
-fn check_acp_agents(agents: &[cgear_contracts::AcpAgentConfig]) -> DoctorCheck {
-    let total = agents.len();
+fn is_builtin_provider_id(id: &str) -> bool {
+    matches!(id, "pi" | "codex" | "antigravity" | "claude")
+}
+
+fn check_acp_agents(
+    providers: &std::collections::BTreeMap<String, cgear_contracts::ProviderSettingsEntry>,
+) -> DoctorCheck {
+    let custom_entries: Vec<(&String, &cgear_contracts::ProviderSettingsEntry)> = providers
+        .iter()
+        .filter(|(id, _)| !is_builtin_provider_id(id))
+        .collect();
+    let total = custom_entries.len();
     let mut enabled_count = 0usize;
     let mut disabled_count = 0usize;
     let mut found_enabled = 0usize;
     let mut missing_enabled = Vec::new();
     let mut items = Vec::with_capacity(total);
 
-    for agent in agents {
-        let cmd = agent.command.trim();
+    for (instance_id, agent) in custom_entries {
+        let cmd = agent.command.as_deref().unwrap_or("").trim();
         let resolved = (!cmd.is_empty())
             .then(|| resolve_executable(cmd))
             .flatten();
@@ -1076,7 +1115,7 @@ fn check_acp_agents(agents: &[cgear_contracts::AcpAgentConfig]) -> DoctorCheck {
             if found {
                 found_enabled += 1;
             } else {
-                missing_enabled.push(agent.instance_id.as_str());
+                missing_enabled.push(instance_id.as_str());
             }
         } else {
             disabled_count += 1;
@@ -1084,9 +1123,12 @@ fn check_acp_agents(agents: &[cgear_contracts::AcpAgentConfig]) -> DoctorCheck {
 
         // Never emit `env` keys or values in doctor output.
         let mut entry = serde_json::Map::new();
-        entry.insert("instanceId".to_owned(), serde_json::json!(agent.instance_id));
-        entry.insert("displayName".to_owned(), serde_json::json!(agent.display_name));
-        entry.insert("command".to_owned(), serde_json::json!(agent.command));
+        entry.insert("instanceId".to_owned(), serde_json::json!(instance_id));
+        entry.insert(
+            "displayName".to_owned(),
+            serde_json::json!(agent.display_name.as_deref().unwrap_or(instance_id)),
+        );
+        entry.insert("command".to_owned(), serde_json::json!(cmd));
         entry.insert("enabled".to_owned(), serde_json::json!(agent.enabled));
         entry.insert("found".to_owned(), serde_json::json!(found));
         if let Some(ref path) = resolved {
@@ -1242,31 +1284,39 @@ mod tests {
     #[test]
     fn acp_agents_check_reports_availability_and_redacts_env() {
         use std::collections::BTreeMap;
+        use cgear_contracts::{ProviderDriverKind, ProviderSettingsEntry};
 
         let mut secret_env = BTreeMap::new();
         secret_env.insert("ACP_API_KEY".to_owned(), "super-secret-doctor-token".to_owned());
 
         let existing_exe = std::env::current_exe().expect("current exe");
-        let agents = vec![
-            cgear_contracts::AcpAgentConfig {
-                instance_id: "acp-ok".to_owned(),
-                display_name: "Working ACP".to_owned(),
-                command: existing_exe.display().to_string(),
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "acp-ok".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Acp,
+                enabled: true,
+                display_name: Some("Working ACP".to_owned()),
+                command: Some(existing_exe.display().to_string()),
                 args: vec!["--acp".to_owned()],
                 env: secret_env.clone(),
                 default_model: Some("m-1".to_owned()),
-                enabled: true,
+                options: Default::default(),
             },
-            cgear_contracts::AcpAgentConfig {
-                instance_id: "acp-disabled-missing".to_owned(),
-                display_name: "Disabled Missing ACP".to_owned(),
-                command: "/nonexistent/disabled-acp-bin".to_owned(),
+        );
+        agents.insert(
+            "acp-disabled-missing".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Acp,
+                enabled: false,
+                display_name: Some("Disabled Missing ACP".to_owned()),
+                command: Some("/nonexistent/disabled-acp-bin".to_owned()),
                 args: Vec::new(),
                 env: secret_env,
                 default_model: None,
-                enabled: false,
+                options: Default::default(),
             },
-        ];
+        );
 
         let ok_check = check_acp_agents(&agents);
         assert_eq!(ok_check.status, CheckStatus::Ok);
@@ -1277,24 +1327,84 @@ mod tests {
         assert_eq!(details["total"], 2);
         assert_eq!(details["enabled"], 1);
         assert_eq!(details["disabled"], 1);
-        assert_eq!(details["acpAgents"][0]["found"], true);
-        assert_eq!(details["acpAgents"][0]["resolvedPath"], existing_exe.display().to_string());
-        assert_eq!(details["acpAgents"][1]["found"], false);
-        assert!(details["acpAgents"][1].get("resolvedPath").is_none());
+        let items = details["acpAgents"].as_array().expect("acpAgents array");
+        let ok_item = items.iter().find(|v| v["instanceId"] == "acp-ok").expect("acp-ok item");
+        let dis_item = items
+            .iter()
+            .find(|v| v["instanceId"] == "acp-disabled-missing")
+            .expect("disabled item");
+        assert_eq!(ok_item["found"], true);
+        assert_eq!(ok_item["resolvedPath"], existing_exe.display().to_string());
+        assert_eq!(dis_item["found"], false);
+        assert!(dis_item.get("resolvedPath").is_none());
 
         let mut with_missing_enabled = agents;
-        with_missing_enabled.push(cgear_contracts::AcpAgentConfig {
-            instance_id: "acp-missing".to_owned(),
-            display_name: "Missing Enabled ACP".to_owned(),
-            command: "/nonexistent/enabled-acp-bin".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            default_model: None,
-            enabled: true,
-        });
+        with_missing_enabled.insert(
+            "acp-missing".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Acp,
+                enabled: true,
+                display_name: Some("Missing Enabled ACP".to_owned()),
+                command: Some("/nonexistent/enabled-acp-bin".to_owned()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                options: Default::default(),
+            },
+        );
         let warn_check = check_acp_agents(&with_missing_enabled);
         assert_eq!(warn_check.status, CheckStatus::Warn);
         assert!(warn_check.message.contains("acp-missing"));
         assert!(!warn_check.message.contains("acp-disabled-missing"));
+    }
+
+    #[test]
+    fn providers_check_skips_disabled_builtins_and_redacts_env() {
+        use std::collections::BTreeMap;
+        use cgear_contracts::{ProviderDriverKind, ProviderSettingsEntry};
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert("PROVIDER_SECRET".to_owned(), "never-leak-this-secret".to_owned());
+
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "pi".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Pi,
+                enabled: false,
+                command: Some("/nonexistent/pi".to_owned()),
+                env: secret_env.clone(),
+                ..ProviderSettingsEntry::new(ProviderDriverKind::Pi)
+            },
+        );
+        providers.insert(
+            "codex".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Codex,
+                enabled: false,
+                command: Some("/nonexistent/codex".to_owned()),
+                env: secret_env.clone(),
+                ..ProviderSettingsEntry::new(ProviderDriverKind::Codex)
+            },
+        );
+        providers.insert(
+            "antigravity".to_owned(),
+            ProviderSettingsEntry {
+                driver: ProviderDriverKind::Antigravity,
+                enabled: false,
+                command: Some("/nonexistent/agy".to_owned()),
+                env: secret_env,
+                ..ProviderSettingsEntry::new(ProviderDriverKind::Antigravity)
+            },
+        );
+        let settings = ServerSettings {
+            providers,
+            ..ServerSettings::default()
+        };
+        let check = check_providers(Some(&settings));
+        assert_eq!(check.status, CheckStatus::Ok);
+        let rendered = serde_json::to_string(&check).expect("serialize");
+        assert!(!rendered.contains("never-leak-this-secret"));
+        assert!(!rendered.contains("PROVIDER_SECRET"));
     }
 }

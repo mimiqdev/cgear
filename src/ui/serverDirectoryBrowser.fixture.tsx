@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { mount, Scroll, signal, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Toaster } from "nsh-shadcn";
 
@@ -6,6 +6,7 @@ import type { EnvironmentId, FsBrowseResult, ProjectShell } from "../contracts";
 import type { ClientRegistry, ConnectionState } from "../runtime";
 import { AddProjectDialog } from "./AddProjectDialog";
 import { ProvidersSection } from "./settings/ProvidersSection";
+import { DEFAULT_SERVER_SETTINGS } from "./settings/settingsSaveHelpers";
 
 const ENV_ID = "env-1" as EnvironmentId;
 
@@ -200,36 +201,41 @@ export default function ServerDirectoryBrowserFixture() {
       </If>
 
       <If when={mode() === "providers"}>
-        <ProvidersSection
-          registry={fakeRegistry}
-          activeEnvironmentId={ENV_ID}
-          providers={[]}
-          providersRefreshingAll={false}
-          refreshingProviderId={null}
-          providersError={null}
-          providersSuccess={null}
-          showScopeBadge={false}
-          piBin=""
-          codexBin=""
-          agyBin=""
-          agyGeminiDir={agyGeminiDir()}
-          pathsSaving={false}
-          pathsError={null}
-          pathsSuccess={null}
-          settingsLoading={false}
-          highlightedTargetId={null}
-          onTargetRef={() => undefined}
-          onControlRef={() => undefined}
-          onRefreshAll={() => undefined}
-          onRefreshProvider={() => undefined}
-          onChangePiBin={() => undefined}
-          onChangeCodexBin={() => undefined}
-          onChangeAgyBin={() => undefined}
-          onChangeAgyGeminiDir={agyGeminiDir.set}
-          onSavePaths={() => undefined}
-          acpAgents={[]}
-          onSaveAcpAgents={async () => null}
-        />
+        <Scroll class="flex-1 min-h-0">
+          <ProvidersSection
+            registry={fakeRegistry}
+            activeEnvironmentId={ENV_ID}
+            providersConfig={{
+              antigravity: {
+                driver: "antigravity",
+                enabled: true,
+                options: { geminiDir: agyGeminiDir() },
+              },
+            }}
+            settingsLoaded={true}
+            providers={[]}
+            providersRefreshingAll={false}
+            refreshingProviderId={null}
+            providersError={null}
+            providersSuccess={null}
+            settingsLoading={false}
+            highlightedTargetId={null}
+            onTargetRef={() => undefined}
+            onRefreshAll={() => undefined}
+            onRefreshProvider={() => undefined}
+            onSaveProviders={async (update) => {
+              const next = update({
+                antigravity: {
+                  driver: "antigravity",
+                  enabled: true,
+                  options: { geminiDir: agyGeminiDir() },
+                },
+              });
+              agyGeminiDir.set(next.antigravity?.options?.geminiDir ?? "");
+              return { ...DEFAULT_SERVER_SETTINGS, providers: next };
+            }}
+          />
+        </Scroll>
       </If>
     </View>
   );

@@ -3015,14 +3015,19 @@ export interface ServerUpdateResponse {
 
 // --- settings.rs ---
 
-export interface AcpAgentConfig {
-  instanceId: string;
-  displayName: string;
-  command: string;
-  args: string[];
+export interface ProviderSpecificOptions {
+  geminiDir?: string | null;
+}
+
+export interface ProviderSettingsEntry {
+  driver: ProviderDriverKind;
+  enabled: boolean;
+  displayName?: string | null;
+  command?: string | null;
+  args?: string[];
   env?: Record<string, string>;
   defaultModel?: string | null;
-  enabled: boolean;
+  options?: ProviderSpecificOptions;
 }
 
 export interface ServerSettings {
@@ -3034,16 +3039,12 @@ export interface ServerSettings {
   continueThreadsAfterServerUpdate: boolean;
   allowPeerClientPairing: boolean;
   automaticGitFetchInterval: number;
-  piBin: string | null;
-  codexBin: string | null;
-  agyBin: string | null;
-  agyGeminiDir: string | null;
+  providers?: Record<string, ProviderSettingsEntry>;
   layerfsBin?: string | null;
   layerfsRoot?: string | null;
   customInstructions: string | null;
   autoCompactThresholdTokens?: number | null;
   autoCompactIdleMinutes?: number | null;
-  acpAgents?: AcpAgentConfig[];
 }
 
 export type McpTransport =

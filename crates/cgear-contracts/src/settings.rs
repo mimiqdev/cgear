@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{IsoDateTime, ProjectId, SessionId, ThreadId};
 use crate::permissions::RuntimeMode;
-use crate::provider::ModelSelection;
+use crate::provider::{ModelSelection, ProviderDriverKind};
 use crate::rpc::AuthScope;
 use crate::workspace::{WorkspaceBackendKind, WorkspaceMode};
 
@@ -35,21 +35,54 @@ fn default_true() -> bool {
     true
 }
 
-/// Configuration for a generic ACP v1 (+ optional `_meta.lody` v1) provider instance.
+/// Driver-specific optional configuration scoped to a single provider instance entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSpecificOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_dir: Option<String>,
+}
+
+impl ProviderSpecificOptions {
+    pub fn is_empty(&self) -> bool {
+        self.gemini_dir.is_none()
+    }
+}
+
+/// Unified per-provider configuration entry keyed by `instanceId` in `ServerSettings.providers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AcpAgentConfig {
-    pub instance_id: String,
-    pub display_name: String,
-    pub command: String,
-    #[serde(default)]
+pub struct ProviderSettingsEntry {
+    pub driver: ProviderDriverKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "ProviderSpecificOptions::is_empty")]
+    pub options: ProviderSpecificOptions,
+}
+
+impl ProviderSettingsEntry {
+    pub fn new(driver: ProviderDriverKind) -> Self {
+        Self {
+            driver,
+            enabled: true,
+            display_name: None,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model: None,
+            options: ProviderSpecificOptions::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,14 +109,8 @@ pub struct ServerSettings {
     /// Milliseconds between active Git status fetches. Zero disables background fetch.
     #[serde(default = "default_git_fetch_interval")]
     pub automatic_git_fetch_interval: u64,
-    #[serde(default)]
-    pub pi_bin: Option<String>,
-    #[serde(default)]
-    pub codex_bin: Option<String>,
-    #[serde(default)]
-    pub agy_bin: Option<String>,
-    #[serde(default)]
-    pub agy_gemini_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderSettingsEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layerfs_bin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,8 +121,6 @@ pub struct ServerSettings {
     pub auto_compact_threshold_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_idle_minutes: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acp_agents: Vec<AcpAgentConfig>,
 }
 
 impl Default for ServerSettings {
@@ -109,16 +134,12 @@ impl Default for ServerSettings {
             continue_threads_after_server_update: true,
             allow_peer_client_pairing: true,
             automatic_git_fetch_interval: default_git_fetch_interval(),
-            pi_bin: None,
-            codex_bin: None,
-            agy_bin: None,
-            agy_gemini_dir: None,
+            providers: BTreeMap::new(),
             layerfs_bin: None,
             layerfs_root: None,
             custom_instructions: None,
             auto_compact_threshold_tokens: None,
             auto_compact_idle_minutes: None,
-            acp_agents: Vec::new(),
         }
     }
 }

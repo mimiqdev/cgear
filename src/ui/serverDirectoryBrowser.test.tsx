@@ -115,6 +115,8 @@ describe("ServerDirectoryBrowser integration", () => {
     });
     try {
       await app.press("id:switch-to-providers");
+      await app.waitFor("id:settings-provider-expand-antigravity");
+      await app.press("id:settings-provider-expand-antigravity");
       await app.waitFor("id:settings-path-agy-gemini-browse");
       await app.press("id:settings-path-agy-gemini-browse");
       await app.waitFor("id:settings-agy-gemini-browse-dialog");
@@ -131,7 +133,9 @@ describe("ServerDirectoryBrowser integration", () => {
       );
       await app.press("id:settings-agy-gemini-browse-confirm");
       await app.waitFor("id:settings-agy-gemini-browse-dialog", { state: "gone" });
-      expect(app.texts("id:agy-dir-value")[0]).toBe("/Users/dev/projects");
+      await app.waitFor("id:settings-provider-save-antigravity");
+      await app.press("id:settings-provider-save-antigravity");
+      await app.waitUntil(() => app.texts("id:agy-dir-value")[0] === "/Users/dev/projects");
     } finally {
       app.dispose();
     }

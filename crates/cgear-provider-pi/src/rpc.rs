@@ -266,7 +266,8 @@ impl PiRpcConnection {
             .env_remove("CGEAR_EXTRA_MCP_SERVERS")
             .env_remove("CGEAR_DEVELOPER_INSTRUCTIONS")
             .env_remove("CGEAR_LEAD_MODE")
-            .env_remove("CGEAR_PI_EXTENSION_PATH");
+            .env_remove("CGEAR_PI_EXTENSION_PATH")
+            .env_remove("CGEAR_RUNTIME_MODE");
         if !options.env.is_empty() {
             cmd.envs(&options.env);
         }

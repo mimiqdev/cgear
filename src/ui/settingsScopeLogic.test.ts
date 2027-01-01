@@ -35,10 +35,7 @@ const BASE_SETTINGS: ServerSettings = {
   continueThreadsAfterServerUpdate: true,
   allowPeerClientPairing: true,
   automaticGitFetchInterval: 30_000,
-  piBin: null,
-  codexBin: null,
-  agyBin: null,
-  agyGeminiDir: null,
+  providers: {},
   customInstructions: null,
   autoCompactThresholdTokens: null,
   autoCompactIdleMinutes: null,
@@ -345,10 +342,7 @@ describe("settingsScopeLogic", () => {
       continueThreadsAfterServerUpdate: BASE_SETTINGS.continueThreadsAfterServerUpdate,
       allowPeerClientPairing: BASE_SETTINGS.allowPeerClientPairing,
       automaticGitFetchInterval: BASE_SETTINGS.automaticGitFetchInterval,
-      piBin: BASE_SETTINGS.piBin,
-      codexBin: BASE_SETTINGS.codexBin,
-      agyBin: BASE_SETTINGS.agyBin,
-      agyGeminiDir: BASE_SETTINGS.agyGeminiDir,
+      providers: BASE_SETTINGS.providers,
       customInstructions: BASE_SETTINGS.customInstructions,
     };
     expect(

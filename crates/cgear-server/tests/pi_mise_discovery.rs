@@ -270,7 +270,15 @@ fn serve_discovers_pi_via_mise_shim_with_minimal_macos_path() {
         "PUT",
         "/api/settings",
         Some(&token),
-        Some(&json!({ "piBin": missing_pi.display().to_string() })),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": missing_pi.display().to_string()
+                }
+            }
+        })),
     );
     assert_eq!(put_status, 200, "PUT /api/settings failed: {put_body}");
 
@@ -308,13 +316,21 @@ fn serve_discovers_pi_via_mise_shim_with_minimal_macos_path() {
     assert_eq!(pi_check["configured"], true);
     assert_eq!(pi_check["found"], false);
 
-    // Clear piBin and verify doctor discovers the mise shim directly.
+    // Clear providers.pi.command and verify doctor discovers the mise shim directly.
     let (clear_status, _) = http_json(
         port,
         "PUT",
         "/api/settings",
         Some(&token),
-        Some(&json!({ "piBin": Value::Null })),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "command": Value::Null
+                }
+            }
+        })),
     );
     assert_eq!(clear_status, 200);
     let doctor_out2 = Command::new(CGEAR_BIN)
