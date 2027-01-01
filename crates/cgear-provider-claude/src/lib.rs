@@ -148,6 +148,12 @@ impl ClaudeAdapter {
         if let Some(cwd) = &input.runtime_policy.cwd {
             cmd.current_dir(cwd);
         }
+        // Forward the workspace build cache without forwarding the MCP credentials.
+        if let Some(target) = policy.env.get("CARGO_BUILD_TARGET_DIR")
+            && !self.extra_env.contains_key("CARGO_BUILD_TARGET_DIR")
+        {
+            cmd.env("CARGO_BUILD_TARGET_DIR", target);
+        }
         if let Some(instructions) = &session.open.developer_instructions {
             cmd.arg("--append-system-prompt").arg(instructions);
         }
