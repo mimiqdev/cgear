@@ -453,3 +453,91 @@ test("createSideChatController reuses unconfirmed forks, cleans up failed sends,
   expect(deleted.length).toBe(2);
   expect(deleted[1]).toEqual({ threadId: lastOpened.threadId, onlyIfUnused: true });
 });
+
+test("createSideChatController allocates fresh IDs when switching between shared and sandbox modes", async () => {
+  const { storage } = makeMemoryStorage();
+  const threads: ThreadShell[] = [makeThread({ id: "t-parent" })];
+  const dispatched: Array<Record<string, unknown>> = [];
+  let failNextFork = true;
+
+  const fakeStore = {
+    threads: () => threads,
+  } as unknown as EnvironmentStore;
+
+  const makeReceipt = (commandId: string, commandType: string, aggregateId: string): CommandReceipt => ({
+    commandId,
+    aggregateKind: "thread",
+    aggregateId,
+    commandType,
+    acceptedAt: "2027-01-01T10:00:00Z",
+    resultSequence: 1,
+    status: "accepted",
+  });
+
+  const fakeRegistry = {
+    getStore: () => fakeStore,
+    getDraft: () => "",
+    setDraft: () => undefined,
+    dispatchCommand: async (_envId: string, cmd: Record<string, unknown>): Promise<CommandReceipt> => {
+      dispatched.push(cmd);
+      if (cmd.type === "threadFork" && failNextFork) {
+        failNextFork = false;
+        throw new Error("Socket dropped");
+      }
+      if (cmd.type === "threadFork") {
+        threads.push(
+          makeThread({
+            id: cmd.newThreadId as string,
+            sideChat: true,
+            title: (cmd.title as string) ?? "Side chat",
+            lineage: {
+              parentThreadId: cmd.sourceThreadId as string,
+              relationshipToParent: "fork",
+              rootThreadId: cmd.sourceThreadId as string,
+            },
+          }),
+        );
+      }
+      return makeReceipt(cmd.commandId as string, String(cmd.type), String(cmd.newThreadId ?? cmd.threadId));
+    },
+    deleteThread: async (_envId: string, threadId: string): Promise<CommandReceipt> =>
+      makeReceipt("del", "threadDelete", threadId),
+  } as unknown as ClientRegistry;
+
+  const controller = createSideChatController({
+    registry: fakeRegistry,
+    getParentRef: () => ({ environmentId: "env-1", threadId: "t-parent" }),
+    onOpenSideChatTab: () => undefined,
+    onError: () => undefined,
+    storage,
+  });
+
+  // 1. Shared fork drops mid-flight, leaving an unconfirmed shared attempt.
+  expect(await controller.open({ sandbox: false })).toBe(false);
+  const sharedFork = dispatched[0]!;
+  expect(sharedFork.workspaceMode).toBeUndefined();
+  expect(sharedFork.workspaceBackend).toBeUndefined();
+
+  // 2. Switching to sandbox allocates fresh IDs and sends isolated LayerFS fields.
+  expect(await controller.open({ sandbox: true })).toBe(true);
+  const sandboxFork = dispatched[1]!;
+  expect(sandboxFork.newThreadId).not.toBe(sharedFork.newThreadId);
+  expect(sandboxFork.commandId).not.toBe(sharedFork.commandId);
+  expect(sandboxFork.workspaceMode).toBe("worktree");
+  expect(sandboxFork.workspaceBackend).toBe("layerfs");
+
+  // 3. Unconfirmed sandbox fork followed by shared request also allocates fresh IDs.
+  failNextFork = true;
+  expect(await controller.open({ sandbox: true })).toBe(false);
+  const droppedSandboxFork = dispatched[2]!;
+  expect(droppedSandboxFork.workspaceMode).toBe("worktree");
+
+  expect(await controller.open({ sandbox: false })).toBe(true);
+  const retrySharedFork = dispatched[3]!;
+  expect(retrySharedFork.newThreadId).toBe(sharedFork.newThreadId);
+  expect(retrySharedFork.commandId).toBe(sharedFork.commandId);
+  expect(retrySharedFork.newThreadId).not.toBe(droppedSandboxFork.newThreadId);
+  expect(retrySharedFork.commandId).not.toBe(droppedSandboxFork.commandId);
+  expect(retrySharedFork.workspaceMode).toBeUndefined();
+  expect(retrySharedFork.workspaceBackend).toBeUndefined();
+});

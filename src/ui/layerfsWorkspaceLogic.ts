@@ -389,14 +389,20 @@ export function buildSideChatForkOptions(mode: "shared" | "sandbox"): {
  */
 export function isLayerfsSideChatSandbox(
   thread: Pick<ThreadShell, "sideChat" | "workspace"> | null | undefined,
-  parentThread?: Pick<ThreadShell, "workspace"> | null,
+  parentThread: Pick<ThreadShell, "workspace"> | null | undefined,
 ): boolean {
-  if (thread?.sideChat !== true || !isLayerfsWorkspace(thread.workspace)) return false;
+  if (
+    thread?.sideChat !== true ||
+    !isLayerfsWorkspace(thread.workspace) ||
+    !parentThread
+  ) {
+    return false;
+  }
   if (thread.workspace.mode !== "worktree") return false;
   const childHandle = thread.workspace.layerfs?.workspaceHandle?.trim();
   if (!childHandle) return false;
-  const parentHandle = isLayerfsWorkspace(parentThread?.workspace)
-    ? parentThread?.workspace.layerfs?.workspaceHandle?.trim()
+  const parentHandle = isLayerfsWorkspace(parentThread.workspace)
+    ? parentThread.workspace.layerfs?.workspaceHandle?.trim()
     : undefined;
   if (parentHandle && parentHandle === childHandle) return false;
   return true;

@@ -334,9 +334,12 @@ describe("layerfsWorkspaceLogic", () => {
     expect(isLayerfsSideChatSandbox(isolatedSideChat, parentLayerfs)).toBe(true);
     // LayerFS side-chat from non-LayerFS parent IS a sandbox.
     expect(isLayerfsSideChatSandbox(isolatedSideChat, { workspace: GIT_WORKTREE_WORKSPACE })).toBe(true);
+    // Missing parent shell must NOT be treated as evidence of isolation.
+    expect(isLayerfsSideChatSandbox(isolatedSideChat, null)).toBe(false);
+    expect(isLayerfsSideChatSandbox(isolatedSideChat, undefined)).toBe(false);
     // Non-side-chat or git-worktree side-chat is NOT a sandbox.
-    expect(isLayerfsSideChatSandbox(regularLayerfs, null)).toBe(false);
-    expect(isLayerfsSideChatSandbox(gitSideChat, null)).toBe(false);
-    expect(isLayerfsSideChatSandbox(null, null)).toBe(false);
+    expect(isLayerfsSideChatSandbox(regularLayerfs, parentLayerfs)).toBe(false);
+    expect(isLayerfsSideChatSandbox(gitSideChat, parentLayerfs)).toBe(false);
+    expect(isLayerfsSideChatSandbox(null, parentLayerfs)).toBe(false);
   });
 });
