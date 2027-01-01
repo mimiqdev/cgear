@@ -7,7 +7,7 @@ Direct-IP Rust + NSH 0.12.0 port of T3 Code (`/tmp/t3code`).
 - Match in-scope T3 functionality, visuals, layout, interactions, keyboard focus and edge cases 1:1. Read the reference source first. Record the upstream commit used for each comparison. Keep Direct-IP and C-Gear-specific orchestration.
 - Support only the current schema, protocol and APIs. Edit schema.sql directly. Remove obsolete implementations and compatibility tests. Never add version negotiation for old releases, legacy readers, migrations, shims or compatibility tests.
 - For an NSH limitation, investigate framework source read-only. Record DELAY in docs/t3/coverage.md with the affected behavior, upstream reference, reproduction, NSH version, proposed framework fix and retest condition. Leave framework changes to the owner and continue independent work.
-- Update every affected non-code document in the same batch, including README, scope, architecture, inventory, coverage, orchestration, audit records and operating instructions as applicable. Check paths, commands and claims. Preserve historical evidence, date corrections and distinguish implementation from verified behavior.
+- Update every affected non-code document in the same batch, including README, architecture, coverage, orchestration, Topic/Lead spec, and operating instructions as applicable. Check paths, commands and claims. Distinguish implementation from verified behavior.
 
 ## Coordination and cost
 - Use Pi + auto/deepseek-v4.1-flash for routine searches, edits, docs and basic audits. Prefer agy + Gemini Helium for substantial implementation and agy + Neon for ideas and optimization research.
@@ -19,7 +19,8 @@ Direct-IP Rust + NSH 0.12.0 port of T3 Code (`/tmp/t3code`).
 - `crates/cgear-contracts`: Shared wire types & traits (`src/contracts.ts` mirrors these verbatim).
 - `crates/cgear-core`: SQLite persistence (`src/persistence/schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`.
 - `crates/cgear-workspace`: Git worktrees, VCS/Diff/Branches, hidden-ref checkpoints, jailed FS, Unix PTY.
-- `crates/cgear-provider-{pi,codex,antigravity,claude}`: Provider adapters (`pi --mode rpc`, `codex app-server`, `agy acp`, optional Claude Code stream-json via `serve --claude-bin`).
+- `crates/cgear-acp-rpc`: Shared JSON-RPC 2.0 stdio JSONL transport for ACP providers.
+- `crates/cgear-provider-{pi,codex,antigravity,claude,acp}`: Provider adapters (`pi --mode rpc`, `codex app-server`, `agy acp`, Claude Code stream-json, and Generic ACP v1 + `_meta.lody` v1).
 - `crates/cgear-server`: Axum HTTP/WS server, direct-IP pairing auth, `/mcp` orchestrator, scheduler, `--web-dir` static hosting.
 - `src/runtime/`: NSH client runtime (`rpcClient`, `environmentStore`, `supervisor`, `registry`, `storage`).
 - `src/ui/`: T3-style NSH UI (`icons.tsx`, `primitives.tsx`, `Workspace.tsx`, `Sidebar.tsx`, `ChatHeader.tsx`, `Timeline.tsx`, `ChatComposer.tsx`, `ModelPicker.tsx`, `SettingsDialog.tsx`).
