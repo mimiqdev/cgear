@@ -10,10 +10,10 @@ use serde_json::Value;
 /// Wire transport declared by `_meta.lody.steering` (v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LodySteeringTransport {
-    /// Dedicated `_lody/session/steer` JSON-RPC request.
-    Method,
-    /// `session/prompt` request annotated with `_meta.lody.steer = true`.
-    PromptMeta,
+    /// Dedicated `_lody/session/steer` JSON-RPC request returning `{ outcome: "injected" | "failed" }`.
+    Request,
+    /// `session/prompt` request annotated with `_meta.lody.steer = { id }`.
+    Prompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub struct LodyCapabilities {
     pub session_activity: bool,
     pub subagent_events: bool,
     pub fork_at_turn: bool,
+    pub worktree_project: bool,
 }
 
 /// Exact integer `1` check: rejects floats (`1.0`), strings (`"1"`), booleans, `0`, `2`, etc.
@@ -49,19 +50,11 @@ fn parse_steering(entry: Option<&Value>) -> Option<LodySteeringCapability> {
     }
     let obj = entry?.as_object()?;
     let transport = match obj.get("transport").and_then(Value::as_str) {
-        None => LodySteeringTransport::Method,
-        Some("method") => LodySteeringTransport::Method,
-        Some("prompt") | Some("promptMeta") | Some("prompt_meta") => {
-            LodySteeringTransport::PromptMeta
-        }
-        Some(_) => return None,
+        Some("request") => LodySteeringTransport::Request,
+        Some("prompt") => LodySteeringTransport::Prompt,
+        _ => return None,
     };
-    let explicit_ack = obj
-        .get("ack")
-        .or_else(|| obj.get("appliedAck"))
-        .or_else(|| obj.get("steeringAppliedAck"))
-        .and_then(Value::as_bool);
-    let applied_ack = explicit_ack.unwrap_or(transport == LodySteeringTransport::Method);
+    let applied_ack = transport == LodySteeringTransport::Request;
     Some(LodySteeringCapability {
         transport,
         applied_ack,
@@ -86,6 +79,7 @@ pub fn parse_lody_capabilities(init_response: &Value) -> LodyCapabilities {
         session_activity: has_exact_version_1(lody.get("sessionActivity")),
         subagent_events: has_exact_version_1(lody.get("subagentEvents")),
         fork_at_turn: has_exact_version_1(lody.get("forkAtTurn")),
+        worktree_project: has_exact_version_1(lody.get("worktreeProject")),
     }
 }
 
@@ -195,13 +189,19 @@ mod tests {
             "agentCapabilities": {
                 "_meta": {
                     "lody": {
-                        "steering": { "version": 1, "transport": "method" },
+                        "steering": {
+                            "version": 1,
+                            "transport": "request",
+                            "upstreamTurn": "same",
+                            "configPolicy": "active"
+                        },
                         "usage": { "version": 2 },
                         "rateLimits": { "version": "1" },
                         "compaction": { "version": 1.0 },
                         "sessionActivity": { "version": true },
                         "subagentEvents": { "version": 1 },
-                        "forkAtTurn": { "version": 0 }
+                        "forkAtTurn": { "version": 0 },
+                        "worktreeProject": { "version": 1 }
                     }
                 }
             }
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(
             lody.steering,
             Some(LodySteeringCapability {
-                transport: LodySteeringTransport::Method,
+                transport: LodySteeringTransport::Request,
                 applied_ack: true,
             })
         );
@@ -222,6 +222,7 @@ mod tests {
         assert!(!caps.session_activity);
         assert!(caps.subagent_events);
         assert!(!caps.native_fork_at_turn);
+        assert!(lody.worktree_project);
     }
 
     #[test]
@@ -230,7 +231,12 @@ mod tests {
             "agentCapabilities": {
                 "_meta": {
                     "lody": {
-                        "steering": { "version": 1, "transport": "promptMeta" }
+                        "steering": {
+                            "version": 1,
+                            "transport": "prompt",
+                            "upstreamTurn": "handoff",
+                            "configPolicy": "apply"
+                        }
                     }
                 }
             }
@@ -240,14 +246,14 @@ mod tests {
         assert!(!caps.turns.steering_applied_ack);
         assert_eq!(
             lody.steering.map(|s| s.transport),
-            Some(LodySteeringTransport::PromptMeta)
+            Some(LodySteeringTransport::Prompt)
         );
 
         let unknown_init = json!({
             "agentCapabilities": {
                 "_meta": {
                     "lody": {
-                        "steering": { "version": 1, "transport": "unsupported" }
+                        "steering": { "version": 1, "transport": "method" }
                     }
                 }
             }

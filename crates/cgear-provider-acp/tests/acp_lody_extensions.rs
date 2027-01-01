@@ -50,27 +50,41 @@ for line in sys.stdin:
                     "loadSession": True,
                     "_meta": {
                         "lody": {
-                            "steering": {"version": 1, "transport": "method"},
+                            "steering": {
+                                "version": 1,
+                                "transport": "request",
+                                "upstreamTurn": "same",
+                                "configPolicy": "active"
+                            },
                             "usage": {"version": 1},
                             "rateLimits": {"version": 1},
                             "compaction": {"version": 1},
                             "sessionActivity": {"version": 1},
                             "subagentEvents": {"version": 1},
-                            "forkAtTurn": {"version": 1}
+                            "forkAtTurn": {"version": 1},
+                            "worktreeProject": {"version": 1}
                         }
                     }
                 }
             }
         })
+        # Verify client advertised subagentEvents v1
+        client_lody = ((params.get("clientCapabilities") or {}).get("_meta") or {}).get("lody") or {}
+        assert client_lody.get("subagentEvents") == {"version": 1}, f"missing client subagentEvents: {client_lody}"
     elif method == "session/new":
-        origin = ((params.get("_meta") or {}).get("lody") or {}).get("worktreeProject", {}).get("originProjectPath")
+        wp = ((params.get("_meta") or {}).get("lody") or {}).get("worktreeProject") or {}
+        assert wp.get("version") == 1, f"worktreeProject must carry version=1: {wp}"
+        origin = wp.get("originProjectPath")
         send({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {"sessionId": f"lody-sess:{origin or 'none'}"}
         })
     elif method == "session/fork":
-        up_to = params.get("upToTurnId") or "latest"
+        assert "upToTurnId" not in params, f"unexpected legacy upToTurnId in {params}"
+        fat = ((params.get("_meta") or {}).get("lody") or {}).get("forkAtTurn") or {}
+        assert fat.get("version") == 1, f"forkAtTurn must carry version=1: {fat}"
+        up_to = fat.get("turnId") or "latest"
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -81,88 +95,154 @@ for line in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "method": "_lody/session/activity_update",
-            "params": {"state": "requires_action", "backgroundTaskCount": 2}
+            "params": {
+                "version": 1,
+                "sessionId": "lody-sess:/repo/origin",
+                "state": "requires_action",
+                "backgroundTaskCount": 2
+            }
         })
         send({
             "jsonrpc": "2.0",
             "method": "_lody/session/usage_update",
             "params": {
+                "sessionId": "lody-sess:/repo/origin",
                 "usage": {
                     "inputTokens": 200,
                     "outputTokens": 50,
-                    "totalTokens": 250,
+                    "cacheReadInputTokens": 0,
                     "contextTokens": 1800
                 },
                 "modelUsage": {
-                    "kimi-k2": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250}
+                    "kimi-k2": {
+                        "inputTokens": 200,
+                        "outputTokens": 50,
+                        "cacheReadInputTokens": 0
+                    }
                 },
-                "delta": {"inputTokens": 20, "outputTokens": 5, "totalTokens": 25},
-                "scopeId": "main"
+                "delta": {
+                    "usage": {
+                        "inputTokens": 20,
+                        "outputTokens": 5,
+                        "cacheReadInputTokens": 0
+                    },
+                    "modelUsage": {
+                        "kimi-k2": {
+                            "inputTokens": 20,
+                            "outputTokens": 5,
+                            "cacheReadInputTokens": 0
+                        }
+                    }
+                },
+                "_meta": {"lody": {"usageScopeId": "scope-main"}}
             }
         })
         send({
             "jsonrpc": "2.0",
             "method": "_lody/rate_limits/update",
             "params": {
-                "windows": [
+                "rateLimits": [
                     {
-                        "windowId": "kimi:5h",
-                        "label": "5h",
-                        "usedPercent": 42.5,
-                        "remaining": 57,
-                        "limit": 100,
-                        "resetsAt": "2027-01-01T15:00:00Z",
-                        "status": "ok"
+                        "limitId": "kimi-quota",
+                        "scope": {"providerId": "kimi"},
+                        "windows": [
+                            {
+                                "label": "5h",
+                                "usedPercent": 42.5,
+                                "windowDurationSeconds": 18000,
+                                "resetsAtEpochSeconds": 1798815600
+                            }
+                        ]
                     }
-                ]
+                ],
+                "fetchedAtEpochSeconds": 1798800000
             }
         })
         send({
             "jsonrpc": "2.0",
             "method": "_lody/subagents/event",
             "params": {
+                "version": 1,
+                "sessionId": "lody-sess:/repo/origin",
                 "runId": "sub-1",
-                "kind": "progress",
-                "label": "researcher",
-                "status": "running",
-                "summary": "scanning files"
+                "type": "progress",
+                "progress": {
+                    "lastToolName": "researcher",
+                    "summary": "scanning files"
+                }
             }
         })
-        # started phase must NOT emit ContextCompacted
+        # in_progress compaction tool call must NOT emit ContextCompacted
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "_meta": {"lody": {"activity": {"type": "compaction", "phase": "started"}}},
-                "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "compacting"}}
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "compact-1",
+                    "title": "Compact context",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "_meta": {"lody": {"activity": {"version": 1, "kind": "context_compaction", "automatic": True}}}
+                }
             }
         })
-        # completed phase MUST emit ContextCompacted
+        # completed compaction tool call update MUST emit ContextCompacted once
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "_meta": {"lody": {"activity": {"type": "compaction", "phase": "completed", "reason": "auto"}}},
-                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "ready"}}
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "compact-1",
+                    "status": "completed",
+                    "_meta": {"lody": {"activity": {"version": 1, "kind": "context_compaction", "automatic": True}}}
+                }
             }
         })
-    elif method == "_lody/session/steer":
-        steer_text = params.get("text", "")
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"applied": True}})
+        # duplicate completed update for same toolCallId must be deduplicated
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "compact-1",
+                    "status": "completed",
+                    "_meta": {"lody": {"activity": {"version": 1, "kind": "context_compaction", "automatic": True}}}
+                }
+            }
+        })
+        # Empty agent_message_chunk carrying Pi-style _meta.lody.turnId boundary
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"text": f"steered:{steer_text}"}
+                    "content": {"type": "text", "text": ""},
+                    "_meta": {"lody": {"turnId": "lody-turn-7"}}
+                }
+            }
+        })
+    elif method == "_lody/session/steer":
+        assert params.get("steerId"), f"missing steerId: {params}"
+        steer_text = params["prompt"][0]["text"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": "injected"}})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"steered:{steer_text}"}
                 }
             }
         })
         if prompt_id is not None:
             pid = prompt_id
             prompt_id = None
-            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn", "turnId": "lody-turn-7"}})
+            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
 "#;
 
 #[tokio::test]
@@ -257,12 +337,13 @@ async fn lody_v1_agent_negotiates_capabilities_and_maps_all_extensions() {
                 assert_eq!(usage.total_tokens, 250);
                 assert!(model_usage.as_ref().is_some_and(|m| m.contains_key("kimi-k2")));
                 assert_eq!(delta.as_ref().map(|d| d.total_tokens), Some(25));
-                assert_eq!(scope_id.as_deref(), Some("main"));
+                assert_eq!(scope_id.as_deref(), Some("scope-main"));
                 saw_usage = true;
             }
             ProviderEvent::RateLimitsUpdated { windows, .. } => {
                 assert_eq!(windows.len(), 1);
-                assert_eq!(windows[0].window_id, "kimi:5h");
+                assert!(windows[0].window_id.starts_with("kimi:kimi-quota:5h:5h:"));
+                assert_eq!(windows[0].label.as_deref(), Some("5h"));
                 saw_rate_limit = true;
             }
             ProviderEvent::SubagentEvent {
@@ -277,7 +358,7 @@ async fn lody_v1_agent_negotiates_capabilities_and_maps_all_extensions() {
                 saw_subagent = true;
             }
             ProviderEvent::ContextCompacted { reason, .. } => {
-                assert_eq!(reason.as_deref(), Some("auto"));
+                assert_eq!(reason.as_deref(), Some("automatic"));
                 compaction_count += 1;
             }
             _ => {}
@@ -397,7 +478,12 @@ for line in sys.stdin:
                 "agentCapabilities": {
                     "_meta": {
                         "lody": {
-                            "steering": {"version": 1, "transport": "promptMeta"},
+                            "steering": {
+                                "version": 1,
+                                "transport": "prompt",
+                                "upstreamTurn": "handoff",
+                                "configPolicy": "apply"
+                            },
                             "usage": {"version": 2},
                             "rateLimits": {"version": "1"},
                             "compaction": {"version": 1.0},
@@ -416,7 +502,8 @@ for line in sys.stdin:
             "result": {"sessionId": "pm-sess-1"}
         }), flush=True)
     elif method == "session/prompt":
-        is_steer = bool(((params.get("_meta") or {}).get("lody") or {}).get("steer"))
+        steer_meta = ((params.get("_meta") or {}).get("lody") or {}).get("steer")
+        is_steer = isinstance(steer_meta, dict) and bool(steer_meta.get("id"))
         # Emit notifications for rejected v2 extensions; adapter must drop them.
         print(json.dumps({
             "jsonrpc": "2.0",
@@ -630,7 +717,14 @@ for line in sys.stdin:
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "_meta": {
-                        "lody": {"steering": {"version": 1, "transport": "method"}}
+                        "lody": {
+                            "steering": {
+                                "version": 1,
+                                "transport": "request",
+                                "upstreamTurn": "same",
+                                "configPolicy": "active"
+                            }
+                        }
                     }
                 }
             }
@@ -657,7 +751,7 @@ for line in sys.stdin:
         print(json.dumps({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"applied": False}
+            "result": {"outcome": "failed"}
         }), flush=True)
         if prompt_id is not None:
             print(json.dumps({
@@ -731,9 +825,9 @@ async fn lody_method_steer_rejects_applied_false() {
             },
         })
         .await
-        .expect_err("applied=false must return SteerFailed");
+        .expect_err("outcome=failed must return SteerFailed");
     assert!(
-        matches!(err, ProviderAdapterError::SteerFailed(ref msg) if msg.contains("applied=false")),
+        matches!(err, ProviderAdapterError::SteerFailed(ref msg) if msg.contains("outcome=failed")),
         "unexpected error: {err:?}"
     );
 

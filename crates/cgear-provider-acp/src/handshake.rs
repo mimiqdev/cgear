@@ -81,6 +81,13 @@ pub(crate) fn initialize_params() -> Value {
                 "writeTextFile": false,
             },
             "terminal": false,
+            "_meta": {
+                "lody": {
+                    "subagentEvents": {
+                        "version": 1,
+                    },
+                },
+            },
         },
         "clientInfo": {
             "name": CLIENT_INFO_NAME,
@@ -224,7 +231,11 @@ where
     let mut agent = initialize_agent(params.options, params.timeout, on_negotiated).await?;
     let origin_project_path =
         extract_origin_project_path(params.origin_project_path, params.merged_env);
-    let session_meta = build_session_meta(origin_project_path.as_deref());
+    let session_meta = if agent.lody.worktree_project {
+        build_session_meta(origin_project_path.as_deref())
+    } else {
+        None
+    };
     let mcp_servers = if params.is_lead {
         build_builtin_mcp_servers(params.merged_env, agent.mcp_capabilities)
     } else {
@@ -523,10 +534,11 @@ pub(crate) fn build_mcp_servers(
 pub(crate) fn build_session_meta(origin_project_path: Option<&str>) -> Option<Value> {
     let path = origin_project_path
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && !s.contains('\0') && std::path::Path::new(s).is_absolute())?;
     Some(json!({
         "lody": {
             "worktreeProject": {
+                "version": 1,
                 "originProjectPath": path,
             }
         }

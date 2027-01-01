@@ -373,6 +373,7 @@ pub fn parse_usage_object(value: &Value) -> Option<TokenUsage> {
         "cache_write_tokens",
         "cache_write",
     ]);
+    let reasoning_output = read(&["reasoningOutputTokens", "reasoning_output_tokens"]);
     let total = read(&["totalTokens", "total_tokens", "total"]);
 
     if used.is_none()
@@ -381,6 +382,7 @@ pub fn parse_usage_object(value: &Value) -> Option<TokenUsage> {
         && output.is_none()
         && cache_read.is_none()
         && cache_write.is_none()
+        && reasoning_output.is_none()
         && total.is_none()
     {
         return None;
@@ -390,13 +392,15 @@ pub fn parse_usage_object(value: &Value) -> Option<TokenUsage> {
     let output_tokens = output.unwrap_or(0);
     let cache_read_tokens = cache_read.unwrap_or(0);
     let cache_write_tokens = cache_write.unwrap_or(0);
+    let reasoning_tokens = reasoning_output.unwrap_or(0);
     let has_cumulative = input.is_some()
         || output.is_some()
         || cache_read.is_some()
         || cache_write.is_some()
+        || reasoning_output.is_some()
         || total.is_some();
     let total_tokens = total.unwrap_or(if has_cumulative {
-        input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
+        input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens
     } else {
         0
     });
@@ -477,9 +481,16 @@ pub fn parse_lody_usage_update(
             out
         })
         .filter(|m| !m.is_empty());
-    let delta = params.get("delta").and_then(parse_usage_object);
-    let scope_id = json_str(params, "scopeId")
-        .or_else(|| json_str(params, "scope_id"))
+    let delta = params.get("delta").and_then(|d| {
+        d.get("usage")
+            .and_then(parse_usage_object)
+            .or_else(|| parse_usage_object(d))
+    });
+    let scope_id = params
+        .pointer("/_meta/lody/usageScopeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
         .map(ToOwned::to_owned);
     let run_id = json_str(params, "runId")
         .or_else(|| json_str(params, "run_id"))
@@ -514,45 +525,88 @@ fn parse_reset_timestamp(value: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
-/// Parses `_lody/rate_limits/update` windows.
+fn format_window_duration(seconds: u64) -> String {
+    if seconds.is_multiple_of(86_400) {
+        format!("{}d", seconds / 86_400)
+    } else if seconds.is_multiple_of(3_600) {
+        format!("{}h", seconds / 3_600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Parses `_lody/rate_limits/update` (`rateLimits[].windows[]`) per `acp-extension-core/src/rate-limits.ts`.
 pub fn parse_lody_rate_limits_windows(params: &Value) -> Option<Vec<ProviderRateLimitWindow>> {
-    let entries = params
-        .get("windows")
-        .and_then(Value::as_array)
-        .or_else(|| params.as_array())?;
-    let mut windows = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(window_id) = json_str(entry, "windowId")
-            .or_else(|| json_str(entry, "window_id"))
-            .or_else(|| json_str(entry, "id"))
-            .map(ToOwned::to_owned)
+    let rate_limits = params.get("rateLimits")?.as_array()?;
+    let mut windows = Vec::new();
+    for limit in rate_limits {
+        let Some(limit_obj) = limit.as_object() else {
+            continue;
+        };
+        let Some(limit_id) = limit_obj
+            .get("limitId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             continue;
         };
-        let label = json_str(entry, "label")
-            .or_else(|| json_str(entry, "name"))
-            .map(ToOwned::to_owned);
-        let used_percent = entry
-            .get("usedPercent")
-            .or_else(|| entry.get("used_percent"))
-            .or_else(|| entry.get("usedPct"))
-            .and_then(Value::as_f64);
-        let remaining = entry.get("remaining").and_then(usage_u64);
-        let limit = entry.get("limit").and_then(usage_u64);
-        let resets_at = entry
-            .get("resetsAt")
-            .or_else(|| entry.get("resets_at"))
-            .and_then(parse_reset_timestamp);
-        let status = json_str(entry, "status").map(ToOwned::to_owned);
-        windows.push(ProviderRateLimitWindow {
-            window_id,
-            label,
-            used_percent,
-            remaining,
-            limit,
-            resets_at,
-            status,
-        });
+        let scope_prefix = limit_obj
+            .get("scope")
+            .and_then(Value::as_object)
+            .map(|s| {
+                let mut parts = Vec::with_capacity(3);
+                for key in ["providerId", "accountId", "modelId"] {
+                    if let Some(val) = s.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                        parts.push(val);
+                    }
+                }
+                parts.join(":")
+            })
+            .filter(|s| !s.is_empty());
+
+        let Some(entries) = limit_obj.get("windows").and_then(Value::as_array) else {
+            continue;
+        };
+        for (idx, entry) in entries.iter().enumerate() {
+            let Some(used_percent) = entry.get("usedPercent").and_then(Value::as_f64) else {
+                continue;
+            };
+            let label = json_str(entry, "label")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let duration_secs = entry.get("windowDurationSeconds").and_then(Value::as_u64);
+            let resets_at = entry
+                .get("resetsAtEpochSeconds")
+                .and_then(parse_reset_timestamp);
+
+            let suffix = match (&label, duration_secs) {
+                (Some(lbl), Some(secs)) => format!("{lbl}:{}", format_window_duration(secs)),
+                (Some(lbl), None) => lbl.clone(),
+                (None, Some(secs)) => format_window_duration(secs),
+                (None, None) => idx.to_string(),
+            };
+            let window_id = match &scope_prefix {
+                Some(scope) => format!("{scope}:{limit_id}:{suffix}:{idx}"),
+                None => format!("{limit_id}:{suffix}:{idx}"),
+            };
+            let display_label = label
+                .or_else(|| duration_secs.map(format_window_duration))
+                .or_else(|| json_str(limit, "limitName").map(ToOwned::to_owned));
+
+            windows.push(ProviderRateLimitWindow {
+                window_id,
+                label: display_label,
+                used_percent: Some(used_percent),
+                remaining: None,
+                limit: None,
+                resets_at,
+                status: None,
+            });
+        }
     }
     Some(windows)
 }
@@ -569,74 +623,163 @@ pub fn parse_lody_rate_limits_update(
     Some((windows, event))
 }
 
-/// Parses `_lody/subagents/event` into `ProviderEvent::SubagentEvent`.
+/// Parses `_lody/subagents/event` (version 1) per `acp-extension-core/src/subagent-events.ts`.
 pub fn parse_lody_subagent_event(
     session_id: SessionId,
     thread_id: ThreadId,
     params: &Value,
 ) -> Option<ProviderEvent> {
-    let run_id = json_str(params, "runId")
-        .or_else(|| json_str(params, "run_id"))
-        .or_else(|| json_str(params, "subagentId"))
-        .or_else(|| json_str(params, "id"))?
+    let obj = params.as_object()?;
+    if !obj
+        .get("version")
+        .is_some_and(|v| v.is_u64() && v.as_u64() == Some(1))
+    {
+        return None;
+    }
+    let _payload_session_id = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let run_id = obj
+        .get("runId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
         .to_owned();
-    let raw_kind = json_str(params, "kind")
-        .or_else(|| json_str(params, "type"))
-        .unwrap_or("progress");
-    let kind = match raw_kind {
-        "snapshot" => SubagentEventKind::Snapshot,
-        "progress" => SubagentEventKind::Progress,
-        "output" => SubagentEventKind::Output,
-        _ => return None,
-    };
-    let label = json_str(params, "label").map(ToOwned::to_owned);
-    let status = json_str(params, "status").map(ToOwned::to_owned);
-    let summary = json_str(params, "summary").map(ToOwned::to_owned);
-    let output = json_str(params, "output").map(ToOwned::to_owned);
 
-    Some(ProviderEvent::SubagentEvent {
-        session_id,
-        thread_id,
-        run_id,
-        kind,
-        label,
-        status,
-        summary,
-        output,
-    })
+    match obj.get("type").and_then(Value::as_str)? {
+        "snapshot" => {
+            let snap = obj.get("snapshot")?.as_object()?;
+            let status = snap
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)?;
+            let label = snap
+                .get("name")
+                .or_else(|| snap.get("description"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let summary = snap
+                .get("summary")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    snap.get("reason")
+                        .and_then(Value::as_object)
+                        .and_then(|r| r.get("message"))
+                        .and_then(Value::as_str)
+                })
+                .map(ToOwned::to_owned);
+            Some(ProviderEvent::SubagentEvent {
+                session_id,
+                thread_id,
+                run_id,
+                kind: SubagentEventKind::Snapshot,
+                label,
+                status: Some(status),
+                summary,
+                output: None,
+            })
+        }
+        "progress" => {
+            let progress = obj.get("progress")?.as_object()?;
+            let label = progress
+                .get("lastToolName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let summary = progress
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            Some(ProviderEvent::SubagentEvent {
+                session_id,
+                thread_id,
+                run_id,
+                kind: SubagentEventKind::Progress,
+                label,
+                status: None,
+                summary,
+                output: None,
+            })
+        }
+        "output" => {
+            let update = obj.get("update")?.as_object()?;
+            let session_update = update.get("sessionUpdate").and_then(Value::as_str)?;
+            let (label, status, summary, output) = match session_update {
+                "agent_message_chunk" | "agent_thought_chunk" => {
+                    let text = update.get("content").and_then(|c| {
+                        c.get("text").and_then(Value::as_str).or_else(|| c.as_str())
+                    });
+                    (None, None, None, text.map(ToOwned::to_owned))
+                }
+                "tool_call" | "tool_call_update" => {
+                    let lbl = update
+                        .get("title")
+                        .or_else(|| update.get("name"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let st = update
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let out = update.get("content").map(ToOwned::to_owned).map(|v| v.to_string());
+                    (lbl, st, None, out)
+                }
+                "plan" => {
+                    let out = update.get("entries").map(|v| v.to_string());
+                    (None, None, Some("plan".to_owned()), out)
+                }
+                _ => return None,
+            };
+            Some(ProviderEvent::SubagentEvent {
+                session_id,
+                thread_id,
+                run_id,
+                kind: SubagentEventKind::Output,
+                label,
+                status,
+                summary,
+                output,
+            })
+        }
+        _ => None,
+    }
 }
 
-/// Inspects a `_meta.lody.activity` payload for a completed compaction lifecycle event.
-/// Returns `Some(reason)` only when the activity represents completed compaction.
+/// Inspects an ACP tool call update's `status` and `_meta.lody.activity` for a completed
+/// `context_compaction` lifecycle event per `ContextCompactionMeta.ts` and `pi-connection.ts`.
 pub fn extract_compaction_reason(params_or_update: &Value) -> Option<Option<String>> {
-    let activity = params_or_update
+    let update = params_or_update.get("update").unwrap_or(params_or_update);
+    let kind_update = json_str(update, "sessionUpdate")?;
+    if !matches!(kind_update, "tool_call" | "tool_call_update") {
+        return None;
+    }
+    if json_str(update, "status") != Some("completed") {
+        return None;
+    }
+    let activity = update
         .pointer("/_meta/lody/activity")
-        .or_else(|| params_or_update.pointer("/update/_meta/lody/activity"))?;
+        .or_else(|| params_or_update.pointer("/_meta/lody/activity"))?;
     let obj = activity.as_object()?;
-    let kind = obj
-        .get("type")
-        .or_else(|| obj.get("kind"))
-        .or_else(|| obj.get("activity"))
-        .and_then(Value::as_str)?;
-    if !kind.to_ascii_lowercase().contains("compact") {
+    if !obj
+        .get("version")
+        .is_some_and(|v| v.is_u64() && v.as_u64() == Some(1))
+    {
         return None;
     }
-    let phase = obj
-        .get("phase")
-        .or_else(|| obj.get("state"))
-        .or_else(|| obj.get("status"))
-        .and_then(Value::as_str)?;
-    if !matches!(
-        phase.to_ascii_lowercase().as_str(),
-        "completed" | "done" | "finished" | "succeeded"
-    ) {
+    if obj.get("kind").and_then(Value::as_str) != Some("context_compaction") {
         return None;
     }
-    let reason = obj
-        .get("reason")
-        .or_else(|| obj.get("summary"))
+    if obj
+        .get("failureReason")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let reason = match obj.get("automatic").and_then(Value::as_bool) {
+        Some(true) => Some("automatic".to_owned()),
+        Some(false) => Some("manual".to_owned()),
+        None => None,
+    };
     Some(reason)
 }
 
@@ -681,15 +824,54 @@ mod tests {
             ThreadId::new("t"),
             None,
             &json!({
-                "usage": { "inputTokens": 300, "outputTokens": 70, "totalTokens": 370 },
-                "delta": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+                "sessionId": "sess-1",
+                "usage": {
+                    "inputTokens": 300,
+                    "outputTokens": 70,
+                    "cacheReadInputTokens": 50,
+                    "cacheCreationInputTokens": 10,
+                    "reasoningOutputTokens": 20
+                },
+                "modelUsage": {
+                    "claude-sonnet-4": {
+                        "inputTokens": 300,
+                        "outputTokens": 70,
+                        "cacheReadInputTokens": 50,
+                        "cacheCreationInputTokens": 10,
+                        "reasoningOutputTokens": 20
+                    }
+                },
+                "delta": {
+                    "usage": {
+                        "inputTokens": 100,
+                        "outputTokens": 20,
+                        "cacheReadInputTokens": 0
+                    },
+                    "modelUsage": {
+                        "claude-sonnet-4": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "cacheReadInputTokens": 0
+                        }
+                    }
+                },
+                "_meta": { "lody": { "usageScopeId": "scope-uuid-1" } }
             }),
         )
         .unwrap();
         match lody_delta {
-            ProviderEvent::UsageUpdated { usage, delta, .. } => {
+            ProviderEvent::UsageUpdated {
+                usage,
+                delta,
+                scope_id,
+                ..
+            } => {
+                assert_eq!(usage.total_tokens, 450);
                 assert_eq!(usage.context_tokens, None);
-                assert_eq!(delta.unwrap().context_tokens, None);
+                let d = delta.unwrap();
+                assert_eq!(d.total_tokens, 120);
+                assert_eq!(d.context_tokens, None);
+                assert_eq!(scope_id.as_deref(), Some("scope-uuid-1"));
             }
             other => panic!("expected UsageUpdated, got {other:?}"),
         }
@@ -697,49 +879,187 @@ mod tests {
 
     #[test]
     fn extract_compaction_reason_only_fires_on_completed_compaction() {
+        // in_progress must NOT emit ContextCompacted.
         assert_eq!(
             extract_compaction_reason(&json!({
-                "_meta": {
-                    "lody": {
-                        "activity": {
-                            "type": "compaction",
-                            "phase": "started"
-                        }
-                    }
-                }
-            })),
-            None
-        );
-        assert_eq!(
-            extract_compaction_reason(&json!({
-                "_meta": {
-                    "lody": {
-                        "activity": {
-                            "type": "compaction",
-                            "reason": "missing-phase"
-                        }
-                    }
-                }
-            })),
-            None
-        );
-        for phase in ["completed", "done", "finished", "succeeded"] {
-            assert_eq!(
-                extract_compaction_reason(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "compact-1",
+                    "title": "Compact context",
+                    "kind": "other",
+                    "status": "in_progress",
                     "_meta": {
                         "lody": {
                             "activity": {
-                                "type": "compaction",
-                                "phase": phase,
-                                "reason": "auto-threshold"
+                                "version": 1,
+                                "kind": "context_compaction",
+                                "automatic": true
                             }
                         }
                     }
-                })),
-                Some(Some("auto-threshold".to_owned())),
-                "phase={phase}"
-            );
-        }
+                }
+            })),
+            None
+        );
+        // failed must NOT emit ContextCompacted.
+        assert_eq!(
+            extract_compaction_reason(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "compact-1",
+                    "status": "failed",
+                    "_meta": {
+                        "lody": {
+                            "activity": {
+                                "version": 1,
+                                "kind": "context_compaction",
+                                "automatic": true,
+                                "failureReason": "timeout"
+                            }
+                        }
+                    }
+                }
+            })),
+            None
+        );
+        // completed WITHOUT inner phase MUST emit ContextCompacted (matches ContextCompactionMeta.ts).
+        assert_eq!(
+            extract_compaction_reason(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "compact-1",
+                    "status": "completed",
+                    "_meta": {
+                        "lody": {
+                            "activity": {
+                                "version": 1,
+                                "kind": "context_compaction",
+                                "automatic": true,
+                                "usedTokensBefore": 90000,
+                                "usedTokensAfter": 12000
+                            }
+                        }
+                    }
+                }
+            })),
+            Some(Some("automatic".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_lody_rate_limits_decodes_scoped_windows_without_dedup() {
+        let windows = parse_lody_rate_limits_windows(&json!({
+            "rateLimits": [
+                {
+                    "limitId": "quota-main",
+                    "scope": { "providerId": "openai", "accountId": "acct-1", "modelId": "gpt-5" },
+                    "windows": [
+                        {
+                            "label": "Fable",
+                            "usedPercent": 42.5,
+                            "windowDurationSeconds": 18000,
+                            "resetsAtEpochSeconds": 1798815600
+                        },
+                        {
+                            "label": "Standard",
+                            "usedPercent": 10.0,
+                            "windowDurationSeconds": 18000,
+                            "resetsAtEpochSeconds": 1798815600
+                        }
+                    ]
+                }
+            ],
+            "fetchedAtEpochSeconds": 1798800000
+        }))
+        .unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_ne!(windows[0].window_id, windows[1].window_id);
+        assert!(windows[0].window_id.contains("openai:acct-1:gpt-5:quota-main"));
+        assert_eq!(windows[0].label.as_deref(), Some("Fable"));
+        assert_eq!(windows[0].used_percent, Some(42.5));
+        assert!(windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn parse_lody_subagent_event_decodes_v1_variants() {
+        let sid = SessionId::new("s");
+        let tid = ThreadId::new("t");
+
+        let snap = parse_lody_subagent_event(
+            sid.clone(),
+            tid.clone(),
+            &json!({
+                "version": 1,
+                "sessionId": "acp-s1",
+                "runId": "sub-1",
+                "type": "snapshot",
+                "snapshot": {
+                    "state": "running",
+                    "name": "researcher",
+                    "summary": "starting",
+                    "support": { "stream": ["text"], "progress": true, "outputRead": "live_tail", "cancel": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            snap,
+            ProviderEvent::SubagentEvent {
+                kind: SubagentEventKind::Snapshot,
+                label: Some(ref l),
+                status: Some(ref st),
+                ..
+            } if l == "researcher" && st == "running"
+        ));
+
+        let prog = parse_lody_subagent_event(
+            sid.clone(),
+            tid.clone(),
+            &json!({
+                "version": 1,
+                "sessionId": "acp-s1",
+                "runId": "sub-1",
+                "type": "progress",
+                "progress": {
+                    "summary": "scanning",
+                    "lastToolName": "grep"
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            prog,
+            ProviderEvent::SubagentEvent {
+                kind: SubagentEventKind::Progress,
+                label: Some(ref l),
+                summary: Some(ref s),
+                ..
+            } if l == "grep" && s == "scanning"
+        ));
+
+        let out = parse_lody_subagent_event(
+            sid,
+            tid,
+            &json!({
+                "version": 1,
+                "sessionId": "acp-s1",
+                "runId": "sub-1",
+                "type": "output",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "found 3 matches" }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            out,
+            ProviderEvent::SubagentEvent {
+                kind: SubagentEventKind::Output,
+                output: Some(ref o),
+                ..
+            } if o == "found 3 matches"
+        ));
     }
 
     #[test]

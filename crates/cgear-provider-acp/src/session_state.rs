@@ -4,7 +4,7 @@
 //! lives inside [`SessionState`], protected by a single `std::sync::Mutex` owned by the
 //! session handle so locks are never held across `.await`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cgear_contracts::adapter::{
     LeadGatingPolicy, ProviderAdapterError, ProviderEvent, SessionActivityState,
@@ -54,6 +54,7 @@ pub(crate) struct ActiveTurn {
     pub current_stream: Option<(StreamKind, TurnItemId)>,
     pub plan_item_id: Option<TurnItemId>,
     pub open_tools: HashMap<String, OpenToolCall>,
+    pub emitted_compaction_ids: HashSet<String>,
     pub usage: Option<TokenUsage>,
     pub prompt_usage: Option<TokenUsage>,
 }
@@ -70,6 +71,7 @@ impl ActiveTurn {
             current_stream: None,
             plan_item_id: None,
             open_tools: HashMap::new(),
+            emitted_compaction_ids: HashSet::new(),
             usage: None,
             prompt_usage: None,
         }
@@ -1037,6 +1039,19 @@ impl SessionState {
         if let Some(opts) = config_options {
             self.update_config_options(opts);
         }
+    }
+
+    pub(crate) fn record_native_turn_id(&mut self, turn_id: String) {
+        if let TurnPhase::Active(turn) = &mut self.turn_phase {
+            turn.native_turn_id = Some(turn_id);
+        }
+    }
+
+    pub(crate) fn mark_compaction_emitted(&mut self, tool_call_id: &str) -> bool {
+        let TurnPhase::Active(turn) = &mut self.turn_phase else {
+            return true;
+        };
+        turn.emitted_compaction_ids.insert(tool_call_id.to_owned())
     }
 
     pub(crate) fn emit_stream_chunk(

@@ -236,13 +236,13 @@ async fn run_event_pump(
     handle.emit_session_closed_once(Some("process exited".into()));
 }
 
-fn emit_compaction_if_negotiated(handle: &Arc<AcpSessionHandle>, payload: &Value) {
-    let Some(reason) = extract_compaction_reason(payload) else {
+fn emit_compaction_if_negotiated(handle: &Arc<AcpSessionHandle>, params: &Value, tool_call_id: &str) {
+    let Some(reason) = extract_compaction_reason(params) else {
         return;
     };
     let event = {
-        let st = handle.lock_state();
-        if !st.lody().compaction {
+        let mut st = handle.lock_state();
+        if !st.lody().compaction || !st.mark_compaction_emitted(tool_call_id) {
             return;
         }
         ProviderEvent::ContextCompacted {
@@ -261,7 +261,6 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
         AcpIncomingEvent::Notification { method, params } => match method.as_str() {
             "session/update" => {
                 handle_session_update(handle, &params);
-                emit_compaction_if_negotiated(handle, &params);
             }
             "usage_update" => {
                 let update = params.get("update").unwrap_or(&params);
@@ -341,7 +340,6 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 }
             }
             _ => {
-                emit_compaction_if_negotiated(handle, &params);
                 debug!(method, "ignoring unhandled ACP notification");
             }
         },
@@ -417,6 +415,17 @@ fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
             }
         }
         "agent_message_chunk" | "agent_thought_chunk" => {
+            // Capture native turn boundary BEFORE filtering empty text chunks (pi-connection.ts emits empty turn-boundary chunks).
+            if kind == "agent_message_chunk"
+                && let Some(turn_id) = update
+                    .pointer("/_meta/lody/turnId")
+                    .or_else(|| params.pointer("/_meta/lody/turnId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                handle.lock_state().record_native_turn_id(turn_id.to_owned());
+            }
             let Some(delta) = extract_chunk_text(update).filter(|d| !d.is_empty()) else {
                 return;
             };
@@ -440,6 +449,7 @@ fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
             for ev in events {
                 let _ = handle.events.send(ev);
             }
+            emit_compaction_if_negotiated(handle, params, native_id);
         }
         "plan" => {
             let entries = update.get("entries").cloned().unwrap_or_else(|| json!([]));

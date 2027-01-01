@@ -605,14 +605,15 @@ for line in sys.stdin:
             "result":{
                 "protocolVersion":1,
                 "agentCapabilities":{
-                    "_meta":{"lody":{"steering":{"version":1,"transport":"promptMeta"}}}
+                    "_meta":{"lody":{"steering":{"version":1,"transport":"prompt","upstreamTurn":"handoff","configPolicy":"apply"}}}
                 }
             }
         })
     elif m == "session/new":
         send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ov-sess"}})
     elif m == "session/prompt":
-        is_steer = bool(((params.get("_meta") or {}).get("lody") or {}).get("steer"))
+        steer_meta = ((params.get("_meta") or {}).get("lody") or {}).get("steer")
+        is_steer = isinstance(steer_meta, dict) and bool(steer_meta.get("id"))
         if not is_steer:
             initial_pid = rid
             send({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"initial-ready"}}}})

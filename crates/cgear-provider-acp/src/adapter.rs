@@ -12,7 +12,7 @@ use cgear_contracts::adapter::{
     ProviderOpenSessionOutput, ProviderRateLimitWindow, ProviderRespondRequestInput,
     ProviderStartTurnInput, ProviderSteerTurnInput, SessionOpenDisposition,
 };
-use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, SessionId};
+use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RequestId, SessionId};
 use cgear_contracts::orchestration::ApprovalDecision;
 use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{
@@ -710,37 +710,39 @@ impl ProviderAdapter for AcpProviderAdapter {
         };
 
         match steering.transport {
-            LodySteeringTransport::Method => {
+            LodySteeringTransport::Request => {
+                let steer_id = RequestId::generate().as_str().to_owned();
                 let resp = handle
                     .conn
                     .request_with_timeout(
                         "_lody/session/steer",
                         json!({
                             "sessionId": native_session_id,
-                            "runId": input.run_id.as_str(),
-                            "text": input.message.text,
                             "prompt": [{ "type": "text", "text": input.message.text }],
+                            "steerId": steer_id,
                         }),
                         self.config.request_timeout,
                     )
                     .await
                     .map_err(|err| ProviderAdapterError::SteerFailed(err.to_string()))?;
-                if resp.get("applied") == Some(&Value::Bool(false))
-                    || resp.get("accepted") == Some(&Value::Bool(false))
-                {
-                    return Err(ProviderAdapterError::SteerFailed(
-                        "ACP agent rejected steer request (applied=false)".into(),
-                    ));
+                match resp.get("outcome").and_then(Value::as_str) {
+                    Some("injected") => Ok(()),
+                    Some("failed") => Err(ProviderAdapterError::SteerFailed(
+                        "ACP agent rejected steer request (outcome=failed)".into(),
+                    )),
+                    other => Err(ProviderAdapterError::SteerFailed(format!(
+                        "ACP agent returned unexpected steer outcome: {other:?}"
+                    ))),
                 }
-                Ok(())
             }
-            LodySteeringTransport::PromptMeta => {
+            LodySteeringTransport::Prompt => {
+                let steer_id = RequestId::generate().as_str().to_owned();
                 handle.lock_state().begin_prompt_steer(&input.run_id)?;
 
                 let prompt_params = json!({
                     "sessionId": native_session_id,
                     "prompt": [{ "type": "text", "text": input.message.text }],
-                    "_meta": { "lody": { "steer": true } },
+                    "_meta": { "lody": { "steer": { "id": steer_id } } },
                 });
 
                 let (key, rx) = match handle
@@ -846,12 +848,12 @@ impl ProviderAdapter for AcpProviderAdapter {
             "sessionId": req.source_native_thread_id,
             "cwd": cwd_str,
         });
-        if let Some(ref up_to_turn) = req.up_to_native_turn_id {
-            params["upToTurnId"] = json!(up_to_turn);
+        if let Some(ref turn_id) = req.up_to_native_turn_id {
             params["_meta"] = json!({
                 "lody": {
                     "forkAtTurn": {
-                        "upToTurnId": up_to_turn,
+                        "version": 1,
+                        "turnId": turn_id,
                     }
                 }
             });
