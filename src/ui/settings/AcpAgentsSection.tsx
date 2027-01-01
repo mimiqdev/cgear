@@ -45,6 +45,7 @@ import {
   validateAcpAgentDraft,
   type AcpAgentDraft,
   type AcpAgentValidationErrors,
+  type AcpAgentsUpdater,
   type AcpEnvEditMode,
 } from "./acpAgentsHelpers";
 
@@ -52,11 +53,14 @@ export interface AcpAgentsSectionProps {
   activeEnvironmentId: EnvironmentId | null;
   isAllMachinesScope?: boolean;
   acpAgents: readonly AcpAgentConfig[];
+  acpSettingsLoaded?: boolean;
+  settingsError?: string | null;
   providers: readonly ProviderInstanceDescriptor[];
   settingsLoading: boolean;
   highlightedTargetId: SettingsTargetId | null;
   onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
-  onSaveAcpAgents: (agents: AcpAgentConfig[]) => Promise<ServerSettings | null>;
+  onSaveAcpAgents: (update: AcpAgentsUpdater) => Promise<ServerSettings | null>;
+  onRetryLoadSettings?: () => void;
 }
 
 const ENV_MODE_OPTIONS: ReadonlyArray<{ value: AcpEnvEditMode; label: string }> = [
@@ -120,7 +124,9 @@ export function AcpAgentsSection(props: AcpAgentsSectionProps) {
     () =>
       props.isAllMachinesScope === true ||
       props.activeEnvironmentId === null ||
-      props.settingsLoading,
+      props.settingsLoading ||
+      props.acpSettingsLoaded === false ||
+      (props.settingsError ?? null) !== null,
   );
 
   const providerByInstanceId = computed(() => {
@@ -179,14 +185,15 @@ export function AcpAgentsSection(props: AcpAgentsSectionProps) {
       checked.parsedArgs,
       checked.parsedEnv,
     );
-    const nextList = buildAcpAgentListForUpsert(props.acpAgents, nextAgent, mode);
 
     formSaving.set(true);
     formError.set(null);
     sectionError.set(null);
     sectionSuccess.set(null);
     try {
-      const saved = await props.onSaveAcpAgents(nextList);
+      const saved = await props.onSaveAcpAgents((currentAgents) =>
+        buildAcpAgentListForUpsert(currentAgents, nextAgent, mode),
+      );
       if (isStale(envId, gen)) return;
       if (saved !== null) {
         formOpen.set(false);
@@ -211,13 +218,14 @@ export function AcpAgentsSection(props: AcpAgentsSectionProps) {
     if (envId === null || controlsDisabled()) return;
     if (togglingIds()[agent.instanceId]) return;
     const gen = sectionGen;
-    const nextList = buildAcpAgentListForToggle(props.acpAgents, agent.instanceId, enabled);
 
     togglingIds.update((prev) => ({ ...prev, [agent.instanceId]: true }));
     sectionError.set(null);
     sectionSuccess.set(null);
     try {
-      const saved = await props.onSaveAcpAgents(nextList);
+      const saved = await props.onSaveAcpAgents((currentAgents) =>
+        buildAcpAgentListForToggle(currentAgents, agent.instanceId, enabled),
+      );
       if (isStale(envId, gen)) return;
       if (saved !== null) {
         sectionSuccess.set(
@@ -256,14 +264,15 @@ export function AcpAgentsSection(props: AcpAgentsSectionProps) {
     const target = deleteTarget();
     if (envId === null || target === null || controlsDisabled() || deleting()) return;
     const gen = sectionGen;
-    const nextList = buildAcpAgentListForDelete(props.acpAgents, target.instanceId);
 
     deleting.set(true);
     deleteError.set(null);
     sectionError.set(null);
     sectionSuccess.set(null);
     try {
-      const saved = await props.onSaveAcpAgents(nextList);
+      const saved = await props.onSaveAcpAgents((currentAgents) =>
+        buildAcpAgentListForDelete(currentAgents, target.instanceId),
+      );
       if (isStale(envId, gen)) return;
       if (saved !== null) {
         deleteTarget.set(null);
@@ -318,6 +327,30 @@ export function AcpAgentsSection(props: AcpAgentsSectionProps) {
                   tone="info"
                   message="Applying persisted ACP agents via Refresh or startup requires --allow-provider-path-refresh with --max-permission full-access on the host server."
                 />
+                <If when={props.settingsError}>
+                  {(err) => (
+                    <ToneAlert
+                      tone="error"
+                      message={`Failed to load server settings: ${err()}. Reload before editing ACP agents.`}
+                      actionLabel={props.onRetryLoadSettings ? "Retry" : undefined}
+                      onAction={props.onRetryLoadSettings}
+                    />
+                  )}
+                </If>
+                <If
+                  when={
+                    !props.settingsError &&
+                    props.acpSettingsLoaded === false &&
+                    !props.settingsLoading
+                  }
+                >
+                  <ToneAlert
+                    tone="warning"
+                    message="Settings for this server are not loaded yet. Reload settings before modifying ACP agents."
+                    actionLabel={props.onRetryLoadSettings ? "Reload" : undefined}
+                    onAction={props.onRetryLoadSettings}
+                  />
+                </If>
                 <ToneAlert message={sectionError()} />
                 <ToneAlert message={sectionSuccess()} tone="success" />
               </View>

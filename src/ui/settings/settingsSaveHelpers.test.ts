@@ -423,4 +423,36 @@ describe("settingsSaveHelpers", () => {
     expect(saveCalls).toBe(0);
     expect(epochs.epochOf(ENV_B)).toBe(0);
   });
+
+  test("rejects single-environment save when target environment settings failed to reload", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    const settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-a/pi" },
+      [ENV_B]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-b/pi" },
+    };
+    let saveCalls = 0;
+
+    await expect(
+      enqueueSingleEnvironmentSettingsSave({
+        enqueue,
+        epochs,
+        registry: {
+          saveServerSettings: async (_envId, settings) => {
+            saveCalls += 1;
+            return settings;
+          },
+        },
+        environmentId: ENV_B,
+        getSettingsByEnv: () => settingsByEnv,
+        getLoadError: () => "connection reset",
+        patch: (baseline) => ({ ...baseline, autoTitleEnabled: false }),
+        onSaved: () => {
+          throw new Error("onSaved must not be called when settings load failed");
+        },
+      }),
+    ).rejects.toThrow("failed to load (connection reset)");
+    expect(saveCalls).toBe(0);
+    expect(epochs.epochOf(ENV_B)).toBe(0);
+  });
 });

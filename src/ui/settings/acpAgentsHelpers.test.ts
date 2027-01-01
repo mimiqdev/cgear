@@ -1,6 +1,6 @@
 import { describe, expect, test } from "nsh/test";
 
-import type { AcpAgentConfig } from "../../contracts";
+import type { AcpAgentConfig, EnvironmentId, ServerSettings } from "../../contracts";
 import {
   buildAcpAgentConfig,
   buildAcpAgentListForDelete,
@@ -12,9 +12,16 @@ import {
   hasValidationErrors,
   parseAcpArgsText,
   parseAcpEnvLines,
+  resolveScopedAcpAgentsState,
   validateAcpAgentDraft,
   validateAcpInstanceId,
 } from "./acpAgentsHelpers";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  createSettingsEpochTracker,
+  createSettingsWriteQueue,
+  enqueueSingleEnvironmentSettingsSave,
+} from "./settingsSaveHelpers";
 
 const EXISTING: AcpAgentConfig[] = [
   {
@@ -192,5 +199,147 @@ describe("acpAgentsHelpers", () => {
     expect(deleted.map((a) => a.instanceId)).toEqual(["acp-kimi", "acp-third"]);
     expect(formatAcpCommandPreview(added)).toBe("third-acp --stdio");
     expect(formatAcpCommandPreview(EXISTING[1]!)).toBe("kimi-acp");
+  });
+
+  test("preserves original args verbatim on edit when argsText is unchanged", () => {
+    const weirdArgsAgent: AcpAgentConfig = {
+      instanceId: "acp-weird",
+      displayName: "Weird Args",
+      command: "weird-acp",
+      args: ["  --flag  ", "", "trailing "],
+      enabled: true,
+    };
+    const draft = createAcpAgentDraftFromConfig(weirdArgsAgent);
+    const unchanged = validateAcpAgentDraft(
+      { ...draft, displayName: "Weird Args v2" },
+      [weirdArgsAgent],
+      "edit",
+    );
+    expect(hasValidationErrors(unchanged.errors)).toBe(false);
+    expect(unchanged.parsedArgs).toEqual(["  --flag  ", "", "trailing "]);
+
+    const changed = validateAcpAgentDraft(
+      { ...draft, argsText: " --next \n\n--arg" },
+      [weirdArgsAgent],
+      "edit",
+    );
+    expect(hasValidationErrors(changed.errors)).toBe(false);
+    expect(changed.parsedArgs).toEqual(["--next", "--arg"]);
+  });
+
+  test("back-to-back queued toggles with delayed saves preserve both changes", async () => {
+    const envA = "env-a" as EnvironmentId;
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [envA]: {
+        ...DEFAULT_SERVER_SETTINGS,
+        acpAgents: [
+          { ...EXISTING[0]!, enabled: true },
+          { ...EXISTING[1]!, enabled: true },
+        ],
+      },
+    };
+    const releases: Array<() => void> = [];
+    const entered: Array<() => void> = [];
+    const waitEntered = [
+      new Promise<void>((resolve) => {
+        entered.push(resolve);
+      }),
+      new Promise<void>((resolve) => {
+        entered.push(resolve);
+      }),
+    ];
+    const seenSaves: AcpAgentConfig[][] = [];
+
+    const registry = {
+      saveServerSettings: async (_envId: EnvironmentId, settings: ServerSettings) => {
+        const idx = seenSaves.length;
+        seenSaves.push(settings.acpAgents ?? []);
+        entered[idx]?.();
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        return settings;
+      },
+    };
+
+    const toggleA = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: envA,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: (baseline) => ({
+        acpAgents: buildAcpAgentListForToggle(baseline.acpAgents ?? [], "acp-omp", false),
+      }),
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [envA]: saved };
+      },
+    });
+
+    const toggleB = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: envA,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: (baseline) => ({
+        acpAgents: buildAcpAgentListForToggle(baseline.acpAgents ?? [], "acp-kimi", false),
+      }),
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [envA]: saved };
+      },
+    });
+
+    await waitEntered[0]!;
+    expect(releases).toHaveLength(1);
+    releases[0]!();
+
+    await waitEntered[1]!;
+    expect(releases).toHaveLength(2);
+    releases[1]!();
+
+    const [, savedB] = await Promise.all([toggleA, toggleB]);
+    expect(seenSaves[0]!.map((a) => [a.instanceId, a.enabled])).toEqual([
+      ["acp-omp", false],
+      ["acp-kimi", true],
+    ]);
+    expect(savedB?.acpAgents?.map((a) => [a.instanceId, a.enabled])).toEqual([
+      ["acp-omp", false],
+      ["acp-kimi", false],
+    ]);
+  });
+
+  test("never leaks env A agents into env B when B reload fails and blocks mutations", () => {
+    const envA = "env-a" as EnvironmentId;
+    const envB = "env-b" as EnvironmentId;
+    const settingsByEnv: Record<string, ServerSettings | null> = {
+      [envA]: { ...DEFAULT_SERVER_SETTINGS, acpAgents: [EXISTING[0]!] },
+      [envB]: { ...DEFAULT_SERVER_SETTINGS, acpAgents: [EXISTING[1]!] },
+    };
+
+    const failedB = resolveScopedAcpAgentsState({
+      environmentId: envB,
+      isAllMachinesScope: false,
+      settingsByEnv,
+      settingsError: "network timeout",
+      settingsLoading: false,
+    });
+    expect(failedB.acpAgents.map((a) => a.instanceId)).toEqual(["acp-kimi"]);
+    expect(failedB.hasBaseline).toBe(true);
+    expect(failedB.loadError).toBe("network timeout");
+    expect(failedB.canMutate).toBe(false);
+
+    const uncachedC = resolveScopedAcpAgentsState({
+      environmentId: "env-c" as EnvironmentId,
+      isAllMachinesScope: false,
+      settingsByEnv,
+      settingsError: "offline",
+      settingsLoading: false,
+    });
+    expect(uncachedC.acpAgents).toEqual([]);
+    expect(uncachedC.hasBaseline).toBe(false);
+    expect(uncachedC.canMutate).toBe(false);
   });
 });

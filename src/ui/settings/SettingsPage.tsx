@@ -1281,12 +1281,13 @@ export function SettingsPage(props: SettingsPageProps) {
     });
   };
 
-  const saveSingleEnvPatch = (patch: Partial<ServerSettings>, msg: string) => {
+  const activeEnvSettings = computed(() => { const id = activeEnvironmentId(); return id !== null && !isAllMachinesEffective() ? (settingsByEnv()[id] ?? null) : null; });
+  const saveSingleEnvPatch = (patch: Partial<ServerSettings> | ((b: ServerSettings) => Partial<ServerSettings>), msg: string) => {
     const envId = activeEnvironmentId();
     if (envId === null || isAllMachinesEffective()) return Promise.resolve(null);
     const gen = loadGeneration;
     clearSavedPill();
-    return enqueueSingleEnvironmentSettingsSave({ enqueue: enqueueSettingsWrite, epochs: settingsEpochs, registry: props.registry, environmentId: envId, getSettingsByEnv: () => settingsByEnv(), patch, onSaved: (saved) => { recordSavedEnvironmentSettings(envId, saved); if (isSameEnvironment(gen, envId)) { settingsBase.set(saved); flashSavedPill(); toast.success(msg); } } });
+    return enqueueSingleEnvironmentSettingsSave({ enqueue: enqueueSettingsWrite, epochs: settingsEpochs, registry: props.registry, environmentId: envId, getSettingsByEnv: () => settingsByEnv(), getLoadError: () => (activeEnvironmentId() === envId ? settingsError() : null), patch, onSaved: (saved) => { recordSavedEnvironmentSettings(envId, saved); if (isSameEnvironment(gen, envId)) { settingsBase.set(saved); flashSavedPill(); toast.success(msg); } } });
   };
 
   const renderSidebar = (fullWidth: boolean) => (
@@ -1508,8 +1509,11 @@ export function SettingsPage(props: SettingsPageProps) {
             registry={props.registry}
             activeEnvironmentId={activeEnvironmentId()}
             isAllMachinesScope={isAllMachinesEffective()}
-            acpAgents={settingsBase().acpAgents ?? []}
-            onSaveAcpAgents={(acpAgents) => saveSingleEnvPatch({ acpAgents }, "ACP agents saved")}
+            acpAgents={activeEnvSettings()?.acpAgents ?? []}
+            acpSettingsLoaded={activeEnvSettings() !== null}
+            settingsError={settingsError()}
+            onRetryLoadSettings={() => { const id = activeEnvironmentId(); if (id !== null) { resetPendingSettingsSaves(); void loadSettings(id, ++loadGeneration); } }}
+            onSaveAcpAgents={(update) => saveSingleEnvPatch((b) => ({ acpAgents: update(b.acpAgents ?? []) }), "ACP agents saved")}
             providers={providers()}
             providersRefreshingAll={providersRefreshingAll()}
             refreshingProviderId={refreshingProviderId()}

@@ -36,13 +36,19 @@ import {
 } from "../SettingsPrimitives";
 import type { SettingsTargetId } from "../settingsSearch";
 import { AcpAgentsSection } from "./AcpAgentsSection";
-import { providerStatusDetail, providerStatusMeta } from "./acpAgentsHelpers";
+import {
+  providerStatusDetail,
+  providerStatusMeta,
+  type AcpAgentsUpdater,
+} from "./acpAgentsHelpers";
 
 export interface ProvidersSectionProps {
   registry?: ClientRegistry;
   activeEnvironmentId: EnvironmentId | null;
   isAllMachinesScope?: boolean;
   acpAgents: readonly AcpAgentConfig[];
+  acpSettingsLoaded?: boolean;
+  settingsError?: string | null;
   providers: readonly ProviderInstanceDescriptor[];
   providersRefreshingAll: boolean;
   refreshingProviderId: string | null;
@@ -67,7 +73,8 @@ export interface ProvidersSectionProps {
   onChangeAgyBin: (value: string) => void;
   onChangeAgyGeminiDir: (value: string) => void;
   onSavePaths: () => void;
-  onSaveAcpAgents: (agents: AcpAgentConfig[]) => Promise<ServerSettings | null>;
+  onSaveAcpAgents: (update: AcpAgentsUpdater) => Promise<ServerSettings | null>;
+  onRetryLoadSettings?: () => void;
   onOpenPairing?: () => void;
 }
 
@@ -339,11 +346,14 @@ export function ProvidersSection(props: ProvidersSectionProps) {
             activeEnvironmentId={props.activeEnvironmentId}
             isAllMachinesScope={props.isAllMachinesScope}
             acpAgents={props.acpAgents}
+            acpSettingsLoaded={props.acpSettingsLoaded}
+            settingsError={props.settingsError}
             providers={props.providers}
             settingsLoading={props.settingsLoading}
             highlightedTargetId={props.highlightedTargetId}
             onTargetRef={props.onTargetRef}
             onSaveAcpAgents={props.onSaveAcpAgents}
+            onRetryLoadSettings={props.onRetryLoadSettings}
           />
         </View>
       </If>

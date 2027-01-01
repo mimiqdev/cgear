@@ -1,4 +1,4 @@
-import type { AcpAgentConfig, ProviderStatus } from "../../contracts";
+import type { AcpAgentConfig, EnvironmentId, ProviderStatus, ServerSettings } from "../../contracts";
 import type { StatusMeta } from "../logic";
 
 /**
@@ -17,11 +17,51 @@ const MAX_ACP_INSTANCE_ID_LEN = 64;
 
 export type AcpEnvEditMode = "keep" | "replace" | "clear";
 
+export type AcpAgentsUpdater = (currentAgents: readonly AcpAgentConfig[]) => AcpAgentConfig[];
+
+export interface ScopedAcpAgentsState {
+  readonly acpAgents: readonly AcpAgentConfig[];
+  readonly hasBaseline: boolean;
+  readonly loadError: string | null;
+  readonly canMutate: boolean;
+}
+
+/**
+ * Resolves ACP agents strictly from the target environment's cached settings map
+ * (never from a shared `settingsBase` fallback that could leak another machine's agents).
+ */
+export function resolveScopedAcpAgentsState(params: {
+  environmentId: EnvironmentId | null;
+  isAllMachinesScope: boolean;
+  settingsByEnv: Readonly<Record<string, ServerSettings | null>>;
+  settingsError: string | null;
+  settingsLoading: boolean;
+}): ScopedAcpAgentsState {
+  if (params.environmentId === null || params.isAllMachinesScope) {
+    return {
+      acpAgents: [],
+      hasBaseline: false,
+      loadError: null,
+      canMutate: false,
+    };
+  }
+  const cached = params.settingsByEnv[params.environmentId] ?? null;
+  const hasBaseline = cached !== null;
+  return {
+    acpAgents: cached?.acpAgents ?? [],
+    hasBaseline,
+    loadError: params.settingsError,
+    canMutate: hasBaseline && params.settingsError === null && !params.settingsLoading,
+  };
+}
+
 export interface AcpAgentDraft {
   instanceId: string;
   displayName: string;
   command: string;
   argsText: string;
+  initialArgsText?: string;
+  initialArgs?: readonly string[];
   defaultModel: string;
   enabled: boolean;
   envMode: AcpEnvEditMode;
@@ -83,11 +123,14 @@ export function createEmptyAcpAgentDraft(): AcpAgentDraft {
  * defaults `envMode` to `"keep"` so saving omits `env` unless the user opts in.
  */
 export function createAcpAgentDraftFromConfig(agent: AcpAgentConfig): AcpAgentDraft {
+  const argsText = agent.args.join("\n");
   return {
     instanceId: agent.instanceId,
     displayName: agent.displayName,
     command: agent.command,
-    argsText: agent.args.join("\n"),
+    argsText,
+    initialArgsText: argsText,
+    initialArgs: [...agent.args],
     defaultModel: agent.defaultModel ?? "",
     enabled: agent.enabled,
     envMode: "keep",
@@ -210,8 +253,19 @@ export function validateAcpAgentDraft(
     errors.command = "Command must not start with '-'.";
   }
 
-  const { args: parsedArgs, error: argsErr } = parseAcpArgsText(draft.argsText);
-  if (argsErr !== null) errors.argsText = argsErr;
+  let parsedArgs: string[];
+  if (
+    mode === "edit" &&
+    draft.initialArgs !== undefined &&
+    draft.initialArgsText !== undefined &&
+    draft.argsText === draft.initialArgsText
+  ) {
+    parsedArgs = [...draft.initialArgs];
+  } else {
+    const parsed = parseAcpArgsText(draft.argsText);
+    if (parsed.error !== null) errors.argsText = parsed.error;
+    parsedArgs = parsed.args;
+  }
 
   if (draft.defaultModel.includes("\0")) {
     errors.defaultModel = "Default model must not contain NUL bytes.";
