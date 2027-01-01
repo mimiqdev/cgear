@@ -227,6 +227,13 @@ pub struct ShellSnapshotData {
     pub pending_attention: Vec<cgear_contracts::PendingAttentionItem>,
 }
 
+/// Settlement restores the checkout only for the lifetime of the script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerfsRemount {
+    Rework,
+    Settlement,
+}
+
 /// Stateless SQLite projection reader and writer.
 ///
 /// All mutating methods accept a `&Transaction<'_>` so callers (`EventSink`) can
@@ -1279,6 +1286,7 @@ impl ProjectionStore {
         tx: &Transaction<'_>,
         old_handle: &str,
         workspace: &WorkspaceBinding,
+        purpose: LayerfsRemount,
     ) -> Result<()> {
         let meta = workspace.layerfs.as_ref().context("missing LayerFS metadata")?;
         tx.execute(
@@ -1287,10 +1295,12 @@ impl ProjectionStore {
             params![old_handle, serde_json::to_string(meta)?],
         )?;
         tx.execute("DELETE FROM layerfs_mount_lifecycle WHERE workspace_handle = ?1", [old_handle])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO layerfs_mount_lifecycle(workspace_handle, remounted_at)
-             VALUES (?1, ?2)", params![meta.workspace_handle, IsoDateTime::now().as_str()],
-        )?;
+        if purpose == LayerfsRemount::Rework {
+            tx.execute(
+                "INSERT OR REPLACE INTO layerfs_mount_lifecycle(workspace_handle, remounted_at)
+                 VALUES (?1, ?2)", params![meta.workspace_handle, IsoDateTime::now().as_str()],
+            )?;
+        }
         Ok(())
     }
 

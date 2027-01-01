@@ -1,5 +1,6 @@
 use super::*;
 use crate::effect_worker::layerfs_cargo_target_dir;
+use crate::projection::LayerfsRemount;
 
 impl Orchestrator {
     pub fn layerfs_sweep_notify(&self) -> Arc<tokio::sync::Notify> {
@@ -33,11 +34,38 @@ impl Orchestrator {
         binding: &WorkspaceBinding,
         backend: Arc<dyn WorkspaceBackend>,
     ) -> Result<()> {
-        let _mount = self.lock_layerfs_mount(&binding.root_path).await;
+        let (_mount, ws) = self
+            .acquire_layerfs_workspace(id, binding, backend.as_ref(), LayerfsRemount::Rework)
+            .await?;
+        tokio::task::spawn_blocking(move || backend.ensure_ready(&ws))
+            .await?
+            .map_err(|err| anyhow::anyhow!("{}: {err}", err.code()))
+    }
+
+    /// Hold the mount through readiness validation or PTY registration. An alias
+    /// may already have remounted it, so read the live binding under the lock.
+    pub async fn acquire_layerfs_workspace(
+        &self,
+        id: &ThreadId,
+        binding: &WorkspaceBinding,
+        backend: &dyn WorkspaceBackend,
+        purpose: LayerfsRemount,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, WorkspaceBinding)> {
+        let mount = self.lock_layerfs_mount(&binding.root_path).await;
         let (ws, caller) = self.with_read_connection(|conn| {
             let thread = ProjectionStore::get_thread_shell(conn, id)?.context("thread deleted")?;
             let ws = thread.workspace.as_ref().context("workspace removed")?;
             let meta = ws.layerfs.as_ref().context("missing LayerFS metadata")?;
+            anyhow::ensure!(
+                ws.root_path == binding.root_path,
+                "workspace changed during acquisition"
+            );
+            if purpose == LayerfsRemount::Settlement {
+                anyhow::ensure!(
+                    owns_layerfs_workspace(id, ws),
+                    "settlement requires an owned workspace"
+                );
+            }
             let warm: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM layerfs_mount_lifecycle
                  WHERE workspace_handle = ?1 AND remounted_at IS NULL)",
@@ -58,18 +86,15 @@ impl Orchestrator {
                 .remount_workspace(&ws, &caller)
                 .await
                 .map_err(|err| anyhow::anyhow!("{}: {err}", err.code()))?;
-            self.db
-                .lock()
-                .unwrap()
-                .transaction(|tx| ProjectionStore::record_layerfs_remount(tx, handle, &mounted))?;
-            tracing::info!(thread = %id, workspace = %handle, "remounted LayerFS workspace for turn");
+            self.db.lock().unwrap().transaction(|tx| {
+                ProjectionStore::record_layerfs_remount(tx, handle, &mounted, purpose)
+            })?;
+            tracing::info!(thread = %id, workspace = %handle, ?purpose, "remounted LayerFS workspace");
             mounted
         } else {
             ws
         };
-        tokio::task::spawn_blocking(move || backend.ensure_ready(&ws))
-            .await?
-            .map_err(|err| anyhow::anyhow!("{}: {err}", err.code()))
+        Ok((mount, ws))
     }
 
     /// Reap after the owner releases its binding. Retained aliases (including

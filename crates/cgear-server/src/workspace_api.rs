@@ -63,6 +63,13 @@ impl WorkspaceGates {
         self.gate(id).blocking_read_owned()
     }
 
+    pub(crate) async fn settlement_launch(
+        &self,
+        id: &ThreadId,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.gate(id).read_owned().await
+    }
+
     pub(crate) fn exclusive(
         &self,
         id: &ThreadId,
@@ -668,6 +675,7 @@ pub(crate) async fn post_thread_workspace_remount(
                 ProjectionStore::record_layerfs_remount(
                     tx, expected_handle.as_deref().ok_or_else(|| anyhow::anyhow!("missing LayerFS handle"))?,
                     &updated,
+                    cgear_core::projection::LayerfsRemount::Rework,
                 )?;
                 Ok(RemountPersistOutcome::Updated(updated.clone()))
             })
