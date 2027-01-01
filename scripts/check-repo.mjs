@@ -595,6 +595,74 @@ function rel(file) {
   }
 }
 
+// 16. Forbid new driver-identity behavioral branches in orchestration and UI logic (issue #451).
+//     Branch on declared/negotiated `ProviderCapabilities` instead of `ProviderDriverKind::X`,
+//     `driver === "x"`, or `instanceId === "x"`. Adapter registration modules and explicitly
+//     annotated display/default lines (`// driver-branch-ok:` or `// driver-display-only:`) are allowed.
+{
+  const allowAnnotation = /\/\/\s*(?:driver-branch-ok|driver-display-only):/;
+  const stripCfgTestTail = (content) => {
+    const idx = content.indexOf("#[cfg(test)]");
+    return idx === -1 ? content : content.slice(0, idx);
+  };
+  const isCommentLine = (line) => {
+    const trimmed = line.trimStart();
+    return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*");
+  };
+  const hasAllowAnnotation = (lines, idx) =>
+    allowAnnotation.test(lines[idx] ?? "") || allowAnnotation.test(lines[idx - 1] ?? "");
+
+  const rustAllowlistedFiles = new Set([
+    "crates/cgear-server/src/provider_config.rs",
+  ]);
+  const rustFiles = [
+    ...walkFiles(path.join(REPO_ROOT, "crates/cgear-core/src"), [".rs"]),
+    ...walkFiles(path.join(REPO_ROOT, "crates/cgear-server/src"), [".rs"]),
+  ].filter((file) => !rustAllowlistedFiles.has(rel(file).replaceAll(path.sep, "/")));
+  const rustBadRe =
+    /\bProviderDriverKind::(?:Pi|Codex|Antigravity|ClaudeAgent)\b|\bdriver\s*[!=]=\s*"(?:pi|codex|antigravity|claudeAgent|claude)"/;
+
+  for (const file of rustFiles) {
+    const content = stripCfgTestTail(fs.readFileSync(file, "utf8"));
+    const lines = content.split("\n");
+    lines.forEach((text, idx) => {
+      if (isCommentLine(text) || hasAllowAnnotation(lines, idx)) return;
+      const m = rustBadRe.exec(text);
+      if (m) {
+        fail(
+          "no-driver-behavior-branch",
+          rel(file),
+          idx + 1,
+          `Found driver-identity branch \`${m[0]}\` outside adapter registration.`,
+          "Branch on `ProviderCapabilities` (or add `// driver-branch-ok: <reason>` for non-behavioral display/default sites).",
+        );
+      }
+    });
+  }
+
+  const uiLogicFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".ts", ".tsx"]).filter(
+    (file) => !/\.test\.tsx?$/.test(file),
+  );
+  const tsBadRe =
+    /\bdriver\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude)["']|\binstanceId\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude)["']/;
+  for (const file of uiLogicFiles) {
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    lines.forEach((text, idx) => {
+      if (isCommentLine(text) || hasAllowAnnotation(lines, idx)) return;
+      const m = tsBadRe.exec(text);
+      if (m) {
+        fail(
+          "no-driver-behavior-branch",
+          rel(file),
+          idx + 1,
+          `Found driver/instanceId branch \`${m[0]}\` in UI code.`,
+          "Derive behavior from `ProviderCapabilities` / `ProviderModelInfo` (or annotate `// driver-display-only: <reason>` / `// driver-branch-ok: <reason>`).",
+        );
+      }
+    });
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -605,4 +673,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (15 structural checks, 0 violations)");
+console.log("✓ check-repo passed (16 structural checks, 0 violations)");

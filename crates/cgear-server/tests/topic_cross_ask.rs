@@ -854,6 +854,14 @@ impl cgear_contracts::ProviderAdapter for RecordingAskAdapter {
             },
             runtime_policy_enforcement: cgear_contracts::RuntimePolicyEnforcement::Native,
             lead_enforcement: self.enforcement,
+            emits_compaction_signal: false,
+            supports_checkpoint_rewind: false,
+            session_activity: false,
+            structured_usage: false,
+            rate_limits: false,
+            subagent_events: false,
+            native_fork_at_turn: false,
+            source: None,
         }
     }
     async fn list_models(

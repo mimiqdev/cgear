@@ -28,6 +28,13 @@ pub enum LeadEnforcementLevel {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderCapabilitiesSource {
+    Static,
+    Negotiated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSessionCapabilities {
@@ -81,6 +88,22 @@ pub struct ProviderCapabilities {
     pub runtime_policy_enforcement: RuntimePolicyEnforcement,
     #[serde(default)]
     pub lead_enforcement: LeadEnforcementLevel,
+    #[serde(default)]
+    pub emits_compaction_signal: bool,
+    #[serde(default)]
+    pub supports_checkpoint_rewind: bool,
+    #[serde(default)]
+    pub session_activity: bool,
+    #[serde(default)]
+    pub structured_usage: bool,
+    #[serde(default)]
+    pub rate_limits: bool,
+    #[serde(default)]
+    pub subagent_events: bool,
+    #[serde(default)]
+    pub native_fork_at_turn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ProviderCapabilitiesSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,4 +185,67 @@ pub struct ProviderInstanceDescriptor {
     pub capabilities: ProviderCapabilities,
     #[serde(default)]
     pub models: Vec<ProviderModelInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_capabilities_deserialize_defaults_new_fields_and_omit_none_source() {
+        let legacy = serde_json::json!({
+            "sessions": {
+                "supportsModelSwitchInSession": true,
+                "supportsRuntimeModeSwitchInSession": false,
+                "canResumeAfterRestart": true
+            },
+            "turns": {
+                "supportsInterrupt": true,
+                "supportsActiveSteering": false,
+                "supportsQueuedMessages": true,
+                "emitsTurnStarted": true,
+                "emitsTurnCompleted": true
+            },
+            "streaming": {
+                "streamsAssistantText": true,
+                "streamsReasoning": false,
+                "streamsToolOutput": true
+            },
+            "tools": {
+                "emitsToolStarted": true,
+                "emitsToolCompleted": true,
+                "supportsMcpTools": true
+            },
+            "approvals": {
+                "supportsCommandApproval": true,
+                "supportsFileChangeApproval": false,
+                "supportsStructuredQuestions": false
+            },
+            "runtimePolicyEnforcement": "native"
+        });
+
+        let caps: ProviderCapabilities = serde_json::from_value(legacy).unwrap();
+        assert_eq!(caps.lead_enforcement, LeadEnforcementLevel::Unsupported);
+        assert!(!caps.emits_compaction_signal);
+        assert!(!caps.supports_checkpoint_rewind);
+        assert!(!caps.session_activity);
+        assert!(!caps.structured_usage);
+        assert!(!caps.rate_limits);
+        assert!(!caps.subagent_events);
+        assert!(!caps.native_fork_at_turn);
+        assert_eq!(caps.source, None);
+
+        let serialized = serde_json::to_value(&caps).unwrap();
+        assert!(serialized.get("source").is_none());
+        assert_eq!(serialized.get("emitsCompactionSignal"), Some(&serde_json::json!(false)));
+        assert_eq!(serialized.get("supportsCheckpointRewind"), Some(&serde_json::json!(false)));
+
+        let mut negotiated = caps.clone();
+        negotiated.emits_compaction_signal = true;
+        negotiated.source = Some(ProviderCapabilitiesSource::Negotiated);
+        let negotiated_json = serde_json::to_value(&negotiated).unwrap();
+        assert_eq!(negotiated_json.get("source"), Some(&serde_json::json!("negotiated")));
+        let roundtrip: ProviderCapabilities = serde_json::from_value(negotiated_json).unwrap();
+        assert_eq!(roundtrip, negotiated);
+    }
 }

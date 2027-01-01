@@ -1,5 +1,16 @@
 import type { JSX } from "nsh";
-import { cleanup, colorScheme, computed, effect, Image, reduceMotion, signal, Text, View } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  Image,
+  keyboardFrame,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import type { TitleBarArea } from "nsh/desktop";
 
 import type { ClientRegistry } from "../runtime";
@@ -20,6 +31,7 @@ import { CGearHexButton } from "./CGearHexButton";
 import { HUD_FONT_FAMILY } from "./fonts";
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { CGearMark } from "./icons";
+import { isSoftwareKeyboardOpen } from "./keyboardInset";
 import { findModelInfoForSelection } from "./logic";
 import { UiTooltip } from "./primitives";
 import { nextTheme, themeIconName } from "./Sidebar";
@@ -126,7 +138,7 @@ export function CGearFrame(props: CGearFrameProps) {
             />
           </If>
           <View class="flex-1 min-h-0 flex-col">{props.children}</View>
-          <If when={active()}>
+          <If when={active() && !isSoftwareKeyboardOpen(keyboardFrame())}>
             <CGearBottomRow
               registry={props.registry}
               palette={palette()}

@@ -91,6 +91,8 @@ export interface ProviderApprovalCapabilities {
 
 export type LeadEnforcementLevel = "enforced" | "advisory" | "unsupported";
 
+export type ProviderCapabilitiesSource = "static" | "negotiated";
+
 export interface ProviderCapabilities {
   sessions: ProviderSessionCapabilities;
   turns: ProviderTurnCapabilities;
@@ -99,6 +101,14 @@ export interface ProviderCapabilities {
   approvals: ProviderApprovalCapabilities;
   runtimePolicyEnforcement: RuntimePolicyEnforcement;
   leadEnforcement?: LeadEnforcementLevel;
+  emitsCompactionSignal?: boolean;
+  supportsCheckpointRewind?: boolean;
+  sessionActivity?: boolean;
+  structuredUsage?: boolean;
+  rateLimits?: boolean;
+  subagentEvents?: boolean;
+  nativeForkAtTurn?: boolean;
+  source?: ProviderCapabilitiesSource;
 }
 
 export type ProviderOptionValue = string | boolean;

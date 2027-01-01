@@ -69,6 +69,14 @@ fn capabilities(supports_model_switch: bool, supports_steer: bool) -> ProviderCa
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
             lead_enforcement: Default::default(),
+            emits_compaction_signal: false,
+            supports_checkpoint_rewind: false,
+            session_activity: false,
+            structured_usage: false,
+            rate_limits: false,
+            subagent_events: false,
+            native_fork_at_turn: false,
+            source: None,
     }
 }
 

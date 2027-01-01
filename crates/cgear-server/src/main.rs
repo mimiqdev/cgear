@@ -398,10 +398,12 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     registry.register(pi_adapter, "Pi", true);
     registry.register(codex_adapter, "Codex", true);
     registry.register(agy_adapter, "Antigravity", true);
-    if let Some(binary) = args.claude_bin {
-        let adapter = cgear_provider_claude::ClaudeAdapter::new(ProviderInstanceId::new("claude"), binary);
+    let claude_spec = args.claude_bin.clone().map(|binary| {
+        let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
+        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id.clone(), binary.clone());
         registry.register(Arc::new(adapter), "Claude", true);
-    }
+        cgear_server::ClaudeLaunchSpec::from_startup(instance_id, Some(binary))
+    });
 
     // Never execute a previously stored path just because the host restarted.
     if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {
@@ -422,6 +424,9 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             .with_spec(ProviderLaunchSpec::Antigravity(
                 AntigravityLaunchSpec::from_startup(agy_instance_id, args.agy_bin, agy_override),
             ));
+        if let Some(spec) = claude_spec {
+            rebuilder.register(ProviderLaunchSpec::Claude(spec));
+        }
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }
 

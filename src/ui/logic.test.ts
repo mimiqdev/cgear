@@ -31,6 +31,8 @@ import {
   shortCommit,
   stripAnsi,
   thinkingLevelsForModel,
+  primaryEffortOption,
+  currentEffortValue,
   vcsChangeStatusLabel,
   vcsChangeStatusTone,
   vcsEntryRows,
@@ -130,6 +132,14 @@ test("model and thinking helpers preserve selections safely", () => {
   expect(defaultThinkingForModel(model)).toBe("high");
   expect(thinkingLevelsForModel({ id: "plain", options: [] })).toEqual([]);
   expect(thinkingLevelsForModel(null)).toBeNull();
+  expect(primaryEffortOption(null)).toBeNull();
+  expect(currentEffortValue(null, { instanceId: "pi", model: "unknown-model" })).toBeNull();
+  expect(currentEffortValue(model, { instanceId: "custom-instance", model: "acme/model-a" })).toEqual({
+    optionId: "thinking",
+    label: "Thinking",
+    value: "high",
+    values: ["off", "high", "xhigh"],
+  });
 
   const base = { instanceId: "pi", model: "acme/model-a" };
   expect(currentThinkingLevel(base)).toBe("off");

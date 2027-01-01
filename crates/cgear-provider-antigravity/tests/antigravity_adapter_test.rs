@@ -664,6 +664,32 @@ fn capabilities_and_mode_mapping_match_contract() {
     assert!(caps.approvals.supports_command_approval);
     assert!(caps.approvals.supports_file_change_approval);
     assert!(caps.approvals.supports_structured_questions);
+    assert!(!caps.emits_compaction_signal);
+    assert!(!caps.supports_checkpoint_rewind);
+    assert!(!caps.session_activity);
+    assert!(!caps.structured_usage);
+    assert!(!caps.rate_limits);
+    assert!(!caps.subagent_events);
+    assert!(!caps.native_fork_at_turn);
+    assert_eq!(
+        caps.source,
+        Some(cgear_contracts::ProviderCapabilitiesSource::Static)
+    );
+
+    let negotiated = cgear_provider_antigravity::antigravity_capabilities_from_initialize(
+        &serde_json::json!({
+            "agentInfo": { "version": "1.5.26" },
+            "agentCapabilities": { "promptCapabilities": { "image": true } }
+        }),
+        None,
+    );
+    assert!(negotiated.turns.supports_active_steering);
+    assert!(!negotiated.emits_compaction_signal);
+    assert!(!negotiated.supports_checkpoint_rewind);
+    assert_eq!(
+        negotiated.source,
+        Some(cgear_contracts::ProviderCapabilitiesSource::Negotiated)
+    );
 
     assert_eq!(antigravity_permission_mode(RuntimeMode::FullAccess), "yolo");
     assert_eq!(

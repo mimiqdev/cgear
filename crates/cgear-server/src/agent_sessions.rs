@@ -20,7 +20,7 @@ use cgear_contracts::{
     AuthScope, CommandId, CommandReceiptStatus, CreationSource, ExternalAgentProvider,
     ExternalAgentSessionSummary, ImportAgentSessionTarget, ImportAgentSessionsRequest,
     ImportAgentSessionsResponse, ImportedAgentSessionEntry, InteractionMode, IsoDateTime,
-    ModelSelection, OrchestrationCommand, ProjectId, ProjectShell, ProviderDriverKind,
+    ModelSelection, OrchestrationCommand, ProjectId, ProjectShell,
     ProviderInstanceDescriptor, ProviderInstanceId, RuntimeMode, ScanAgentSessionsResponse,
     SkippedAgentSessionEntry, ThreadId,
 };
@@ -977,16 +977,25 @@ fn normalize_path_key(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn descriptor_matches_external_provider(
+    desc: &ProviderInstanceDescriptor,
+    provider: ExternalAgentProvider,
+) -> bool {
+    let source = provider.as_str();
+    let driver_name = serde_json::to_value(desc.driver)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let driver_matches = driver_name
+        .as_deref()
+        .is_some_and(|name| name == source || name.strip_suffix("Agent") == Some(source));
+    driver_matches || desc.instance_id.as_str() == source
+}
+
 fn choose_model_selection(
     provider: ExternalAgentProvider,
     descriptors: &[ProviderInstanceDescriptor],
     project: Option<&ProjectShell>,
 ) -> ModelSelection {
-    let preferred_driver = match provider {
-        ExternalAgentProvider::Codex => ProviderDriverKind::Codex,
-        ExternalAgentProvider::Claude => ProviderDriverKind::ClaudeAgent,
-        ExternalAgentProvider::Antigravity => ProviderDriverKind::Antigravity,
-    };
     let pick_model = |desc: &ProviderInstanceDescriptor| {
         desc.models
             .iter()
@@ -997,7 +1006,7 @@ fn choose_model_selection(
     };
     if let Some(desc) = descriptors
         .iter()
-        .find(|d| d.enabled && d.driver == preferred_driver)
+        .find(|d| d.enabled && descriptor_matches_external_provider(d, provider))
     {
         return ModelSelection {
             instance_id: desc.instance_id.clone(),
