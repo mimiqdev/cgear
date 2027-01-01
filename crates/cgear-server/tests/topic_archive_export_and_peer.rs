@@ -967,6 +967,23 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
         assert_eq!(r_att.len(), 1);
         assert_eq!(r_att[0].topic_id.as_ref(), Some(&topic_id));
     }
+    // Background relay must surface the request without a task_status call.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let attention = local_orch
+                .with_read_connection(cgear_core::ProjectionStore::list_pending_attention)
+                .unwrap();
+            if attention
+                .iter()
+                .any(|item| item.request_id == "req_remote_cmd_1")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("remote attention was not pushed");
     let (_, status_res) = mcp_call(
         &local_app,
         &lead_token,

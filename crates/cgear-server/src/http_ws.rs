@@ -78,6 +78,7 @@ pub struct AppState {
     pub tickets: Arc<WsTicketStore>,
     pub(crate) auth_cache: Arc<AuthCache>,
     pub(crate) cors_cache: Arc<crate::cors::CorsOriginCache>,
+    broadcast_frames: Arc<BroadcastFrames>,
     pub(crate) session_revocations: tokio::sync::broadcast::Sender<SessionId>,
     pub(crate) workspace_gates: crate::workspace_api::WorkspaceGates,
     pub(crate) layerfs_prewarm: crate::workspace_api::LayerfsPrewarmTracker,
@@ -99,10 +100,11 @@ pub struct AppState {
     pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
     pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, WsServerFrame)>,
     pub(crate) review_previews: crate::workspace_api::ReviewPreviews,
-    vcs_streams: crate::vcs_stream::Streams,
+    pub(crate) vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
     pub(crate) web_asset_cache:
         Arc<std::sync::RwLock<std::collections::HashMap<(String, [Option<PrecompressedEncoding>; 2]), CachedWebAsset>>>,
+    pub(crate) peer_attention: crate::peer_attention::Relays,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
@@ -273,6 +275,7 @@ impl AppState {
             registry,
             mcp_registry,
             tickets: Arc::new(WsTicketStore::new()),
+            broadcast_frames: Default::default(),
             auth_cache: Arc::new(AuthCache::new()),
             cors_cache: Arc::new(crate::cors::CorsOriginCache::new()),
             session_revocations,
@@ -301,6 +304,7 @@ impl AppState {
             vcs_streams: Default::default(),
             web_dir: None,
             web_asset_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            peer_attention: Default::default(),
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1096,15 +1100,24 @@ async fn post_rpc_dispatch(
     Ok(Json(receipt))
 }
 
+async fn blocking_api<T: Send + 'static>(
+    work: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+}
+
 async fn get_projects(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Vec<ProjectShell>> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let db = state.db();
-    let projects = ProjectionStore::list_projects(db.connection(), false)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(Json(projects))
+    blocking_api(move || {
+        let projects = state.orchestrator.with_read_connection(|conn| ProjectionStore::list_projects(conn, false))
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok(Json(projects))
+    }).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1120,11 +1133,13 @@ async fn get_topics(
     Query(query): Query<ListTopicsQuery>,
 ) -> ApiResult<Vec<cgear_contracts::TopicShell>> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let topics = state
-        .orchestrator
-        .list_topics(query.include_archived)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(Json(topics))
+    blocking_api(move || {
+        let topics = state
+            .orchestrator
+            .list_topics(query.include_archived)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok(Json(topics))
+    }).await
 }
 
 async fn get_topic_detail(
@@ -1133,13 +1148,15 @@ async fn get_topic_detail(
     Path(topic_id): Path<String>,
 ) -> ApiResult<cgear_contracts::TopicDetail> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let tid = cgear_contracts::TopicId::new(topic_id);
-    let detail = state
-        .orchestrator
-        .get_topic_detail(&tid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
-    Ok(Json(detail))
+    blocking_api(move || {
+        let tid = cgear_contracts::TopicId::new(topic_id);
+        let detail = state
+            .orchestrator
+            .get_topic_detail(&tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
+        Ok(Json(detail))
+    }).await
 }
 
 async fn post_topic_starter_suggestions(
@@ -1219,6 +1236,14 @@ async fn export_topic_markdown(
     body: Option<Json<ExportTopicRequest>>,
 ) -> ApiResult<serde_json::Value> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    blocking_api(move || write_topic_markdown(state, topic_id, body)).await
+}
+
+fn write_topic_markdown(
+    state: AppState,
+    topic_id: String,
+    body: Option<Json<ExportTopicRequest>>,
+) -> ApiResult<serde_json::Value> {
     let tid = cgear_contracts::TopicId::new(topic_id);
     let detail = state
         .orchestrator
@@ -1474,13 +1499,15 @@ async fn get_thread_detail(
     Path(thread_id): Path<String>,
 ) -> ApiResult<ThreadDetail> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let tid = ThreadId::new(thread_id);
-    let detail = state
-        .orchestrator
-        .get_thread_detail(&tid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
-    Ok(Json(detail))
+    blocking_api(move || {
+        let tid = ThreadId::new(thread_id);
+        let detail = state
+            .orchestrator
+            .get_thread_detail(&tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+        Ok(Json(detail))
+    }).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1505,6 +1532,14 @@ async fn get_thread_items(
     Query(query): Query<ThreadItemsQuery>,
 ) -> ApiResult<ThreadItemsPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    blocking_api(move || read_thread_items(state, thread_id, query)).await
+}
+
+fn read_thread_items(
+    state: AppState,
+    thread_id: String,
+    query: ThreadItemsQuery,
+) -> ApiResult<ThreadItemsPage> {
     let tid = ThreadId::new(thread_id);
     let before = query
         .before_item_id
@@ -1553,16 +1588,18 @@ async fn get_thread_item(
     Path((thread_id, item_id)): Path<(String, String)>,
 ) -> ApiResult<cgear_contracts::TurnItem> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let tid = ThreadId::new(thread_id);
-    let iid = TurnItemId::new(item_id);
-    let item = state
-        .orchestrator
-        .get_turn_item(&tid, &iid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("Turn item {iid} not found in thread {tid}."))
-        })?;
-    Ok(Json(item))
+    blocking_api(move || {
+        let tid = ThreadId::new(thread_id);
+        let iid = TurnItemId::new(item_id);
+        let item = state
+            .orchestrator
+            .get_turn_item(&tid, &iid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("Turn item {iid} not found in thread {tid}."))
+            })?;
+        Ok(Json(item))
+    }).await
 }
 
 async fn get_providers(
@@ -1838,6 +1875,61 @@ fn encode_frame(frame: &WsServerFrame) -> Option<Message> {
         .map(|text| Message::Text(text.into()))
 }
 
+/// Core subscriptions each own their replay cursor. Only share the final
+/// plaintext after each socket has applied its own ordering and flush barriers.
+/// Text frames clone axum's reference-counted UTF-8 bytes, never the ciphertext.
+#[derive(Default)]
+struct BroadcastFrames {
+    shell: BroadcastSlot,
+    thread: BroadcastSlot,
+    delta: BroadcastSlot,
+}
+
+type BroadcastSlot = std::sync::Mutex<Option<(Box<WsServerFrame>, Message)>>;
+
+impl BroadcastFrames {
+    fn encode(&self, frame: Box<WsServerFrame>) -> Option<Message> {
+        use cgear_contracts::{ShellStreamMessage, ThreadStreamMessage};
+        let slot = match &*frame {
+            WsServerFrame::ShellEvent { message: ShellStreamMessage::Snapshot { .. } }
+            | WsServerFrame::ThreadEvent { message: ThreadStreamMessage::Snapshot { .. }, .. } =>
+                return encode_frame(&frame),
+            WsServerFrame::ShellEvent { .. } => &self.shell,
+            WsServerFrame::ThreadEvent { message: ThreadStreamMessage::TextDelta { .. }, .. } => &self.delta,
+            WsServerFrame::ThreadEvent { .. } => &self.thread,
+            _ => return encode_frame(&frame),
+        };
+        let mut cached = slot.lock().unwrap();
+        if let Some((previous, encoded)) = cached.as_ref()
+            && previous == &frame
+        {
+            return Some(encoded.clone());
+        }
+        let encoded = encode_frame(&frame)?;
+        if matches!(&encoded, Message::Text(text) if text.len() <= crate::ws_coalesce::WS_COALESCE_MAX_BYTES) {
+            *cached = Some((frame, encoded.clone()));
+        }
+        Some(encoded)
+    }
+}
+
+#[test]
+fn identical_deltas_share_plaintext_but_equal_sequence_is_not_identity() {
+    use cgear_contracts::ThreadStreamMessage;
+    let cache = BroadcastFrames::default();
+    let frame = |text: &str| Box::new(WsServerFrame::ThreadEvent {
+        thread_id: ThreadId::new("thread"),
+        message: ThreadStreamMessage::TextDelta {
+            seq: 10, thread_id: ThreadId::new("thread"), run_id: None,
+            item_id: TurnItemId::new("item"), delta: text.to_owned(), is_reasoning: false,
+        },
+    });
+    let first = cache.encode(frame("a")).unwrap().into_text().unwrap();
+    let second = cache.encode(frame("a")).unwrap().into_text().unwrap();
+    assert_eq!(first.as_str().as_ptr(), second.as_str().as_ptr());
+    assert_ne!(first, cache.encode(frame("b")).unwrap().into_text().unwrap());
+}
+
 async fn flush_ws_items(
     socket: &mut WebSocket,
     state: &AppState,
@@ -1861,7 +1953,11 @@ async fn flush_ws_items(
     for item in items.drain(..) {
         let message = match item {
             WsOutItem::Raw(msg) => msg,
-            WsOutItem::Frame(frame) => match encode_frame(&frame) {
+            WsOutItem::Frame(frame) => match if state.session_revocations.receiver_count() > 1 {
+                state.broadcast_frames.encode(frame)
+            } else {
+                encode_frame(&frame)
+            } {
                 Some(msg) => msg,
                 None => continue,
             },
@@ -2086,7 +2182,10 @@ async fn ws_loop(
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
                                         let after = after_seq.and_then(|v| i64::try_from(v).ok());
-                                        match state.orchestrator.subscribe_shell(after) {
+                                        let orch = state.orchestrator.clone();
+                                        let subscription = tokio::task::spawn_blocking(move || orch.subscribe_shell(after))
+                                            .await.map_err(anyhow::Error::from).and_then(|result| result);
+                                        match subscription {
                                             Ok(mut sub) => {
                                                 if let Some(handle) = shell_task.take() {
                                                     handle.abort();
@@ -2114,7 +2213,11 @@ async fn ws_loop(
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
                                         let after = after_seq.and_then(|v| i64::try_from(v).ok());
-                                        match state.orchestrator.subscribe_thread(&thread_id, after) {
+                                        let orch = state.orchestrator.clone();
+                                        let tid = thread_id.clone();
+                                        let subscription = tokio::task::spawn_blocking(move || orch.subscribe_thread(&tid, after))
+                                            .await.map_err(anyhow::Error::from).and_then(|result| result);
+                                        match subscription {
                                             Ok(Some(mut sub)) => {
                                                 if let Some(handle) = thread_tasks.remove(&thread_id) {
                                                     handle.abort();
@@ -3354,7 +3457,7 @@ pub fn build_router(state: AppState) -> Router {
     let inner_router = build_inner_router(state.clone());
     // Apply CompressionLayer only to non-E2E routes so:
     // 1. `/api/e2e` skips outer brotli/gzip on incompressible ciphertext.
-    // 2. `inner_router` dispatched inside `post_e2e` stays uncompressed for wire parity.
+    // 2. Only the authenticated inner request can negotiate its own compression.
     let compressed_inner = inner_router
         .clone()
         .layer(tower_http::compression::CompressionLayer::new());
@@ -3406,7 +3509,7 @@ impl PrecompressedEncoding {
     }
 }
 
-fn parse_accept_encoding_q(headers: &HeaderMap, target: &str) -> f32 {
+pub(crate) fn parse_accept_encoding_q(headers: &HeaderMap, target: &str) -> f32 {
     let mut exact: Option<f32> = None;
     let mut wildcard: Option<f32> = None;
     for value in headers.get_all(header::ACCEPT_ENCODING) {
@@ -3522,35 +3625,28 @@ async fn serve_web_asset(
             .ok()
             .and_then(|cache| cache.get(&cache_key).cloned());
         if let Some(cached) = maybe_cached {
-            if cached.is_html {
+            let valid = match tokio::fs::metadata(&cached.source_path).await {
+                Ok(meta) if meta.is_file() => {
+                    let mtime_ok = meta.modified().ok() == Some(cached.modified);
+                    let len_ok = meta.len() == cached.len;
+                    #[cfg(unix)]
+                    let ino_ok = {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino() == cached.ino
+                    };
+                    #[cfg(not(unix))]
+                    let ino_ok = true;
+                    mtime_ok && len_ok && ino_ok
+                }
+                _ => false,
+            };
+            if valid {
+                Some(cached)
+            } else {
                 if let Ok(mut cache) = state.web_asset_cache.write() {
                     cache.remove(&cache_key);
                 }
                 None
-            } else {
-                let valid = match tokio::fs::metadata(&cached.source_path).await {
-                    Ok(meta) if meta.is_file() => {
-                        let mtime_ok = meta.modified().ok() == Some(cached.modified);
-                        let len_ok = meta.len() == cached.len;
-                        #[cfg(unix)]
-                        let ino_ok = {
-                            use std::os::unix::fs::MetadataExt;
-                            meta.ino() == cached.ino
-                        };
-                        #[cfg(not(unix))]
-                        let ino_ok = true;
-                        mtime_ok && len_ok && ino_ok
-                    }
-                    _ => false,
-                };
-                if valid {
-                    Some(cached)
-                } else {
-                    if let Ok(mut cache) = state.web_asset_cache.write() {
-                        cache.remove(&cache_key);
-                    }
-                    None
-                }
             }
         } else {
             None
@@ -3561,13 +3657,13 @@ async fn serve_web_asset(
     } else {
         let candidate = web_dir.join(rel);
         let resolved = match tokio::fs::canonicalize(&candidate).await {
-            Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+            Ok(path) if path.starts_with(web_dir) && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) => path,
             _ => {
                 // SPA fallback for client routes without a file extension
                 if !rel.contains('.') {
                     let index = web_dir.join("index.html");
                     match tokio::fs::canonicalize(&index).await {
-                        Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+                        Ok(path) if path.starts_with(web_dir) && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) => path,
                         _ => return StatusCode::NOT_FOUND.into_response(),
                     }
                 } else {
@@ -3590,7 +3686,7 @@ async fn serve_web_asset(
                 let sidecar = PathBuf::from(sidecar_os);
                 if let Ok(real) = tokio::fs::canonicalize(&sidecar).await
                     && real.starts_with(web_dir)
-                    && real.is_file()
+                    && tokio::fs::metadata(&real).await.is_ok_and(|m| m.is_file())
                 {
                     served_path = real;
                     content_encoding = Some(enc);
@@ -3624,7 +3720,9 @@ async fn serve_web_asset(
                 meta.ino()
             },
         };
-        if !is_html
+        // Cache the direct index only. SPA routes must resolve again if a real
+        // file appears, and symlinks must follow repackaging of their targets.
+        if (!is_html || (rel == "index.html" && candidate == resolved))
             && let Ok(mut cache) = state.web_asset_cache.write()
             && cache.len() < 256
         {

@@ -18,6 +18,7 @@ use cgear_core::{
 use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
 use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
 use cgear_provider_pi::{PI_INHERIT_MODEL_SLUG, PiAdapterConfig, PiProviderAdapter};
+use cgear_server::provider_stream::streaming_provider;
 use cgear_server::auth::{
     create_invite, default_scopes, revoke_session, runtime_mode_from_str, runtime_mode_to_str,
 };
@@ -421,9 +422,9 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         .unwrap_or(true);
 
     let registry = ProviderRegistry::new();
-    registry.register(pi_adapter, "Pi", pi_enabled);
-    registry.register(codex_adapter, "Codex", codex_enabled);
-    registry.register(agy_adapter, "Antigravity", agy_enabled);
+    registry.register(streaming_provider(pi_adapter), "Pi", pi_enabled);
+    registry.register(streaming_provider(codex_adapter), "Codex", codex_enabled);
+    registry.register(streaming_provider(agy_adapter), "Antigravity", agy_enabled);
     let mut claude_is_persisted = false;
     let claude_spec = if let Some(binary) = args.claude_bin.clone() {
         let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
@@ -433,7 +434,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             .map(|e| e.enabled)
             .unwrap_or(true);
         let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id.clone(), binary.clone());
-        registry.register(Arc::new(adapter), "Claude", claude_enabled);
+        registry.register(streaming_provider(Arc::new(adapter)), "Claude", claude_enabled);
         Some(cgear_server::ClaudeLaunchSpec::from_startup(
             instance_id,
             Some(binary),
@@ -458,7 +459,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id, binary)
             .with_extra_args(extra_args)
             .with_extra_env(env);
-        registry.register(Arc::new(adapter), display_name, claude_entry.enabled);
+        registry.register(streaming_provider(Arc::new(adapter)), display_name, claude_entry.enabled);
         Some(spec)
     } else {
         None
@@ -496,7 +497,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         let spec = cgear_server::AcpLaunchSpec::from_entry(id, entry)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let adapter = cgear_provider_acp::AcpProviderAdapter::new(spec.to_adapter_config());
-        registry.register(Arc::new(adapter), spec.display_name.clone(), entry.enabled);
+        registry.register(streaming_provider(Arc::new(adapter)), spec.display_name.clone(), entry.enabled);
         if cli_acp_ids.contains(spec.instance_id.as_str()) {
             cli_acp_specs.push(spec);
         } else {

@@ -526,3 +526,30 @@ print(json.dumps({"type":"result","subtype":"success","result":"Done","usage":{"
     let model_map = final_models.as_ref().expect("expected model_usage");
     assert_eq!(model_map["claude-sonnet-4"].total_tokens, 22);
 }
+
+#[tokio::test]
+async fn streaming_reuses_the_line_buffer_across_large_and_small_records() {
+    let mut lab = Lab::new(r#"#!/usr/bin/env python3
+import json,sys
+input()
+for text in ("a"*70000 + "中", "tail"):
+    line = json.dumps({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"text":text}}},ensure_ascii=False)
+    sys.stdout.buffer.write(line.encode()+b'\r\n')
+sys.stdout.buffer.write(b'{"type":"result","subtype":"success"}')
+"#).await;
+    lab.adapter.start_turn(lab.turn("stream")).await.unwrap();
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnStarted { .. }
+    ));
+    for expected in [format!("{}中", "a".repeat(70000)), "tail".to_owned()] {
+        let ProviderEvent::TextDelta { delta, .. } = lab.next().await else {
+            panic!("missing delta")
+        };
+        assert_eq!(delta, expected);
+    }
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnSettled { .. }
+    ));
+}

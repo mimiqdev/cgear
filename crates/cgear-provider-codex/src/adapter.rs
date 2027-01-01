@@ -40,6 +40,7 @@ use crate::revert::{
     revert_codex_thread_from_known_turns,
 };
 use crate::rpc::{
+    AdapterEvent,
     CodexRpcConnection, CodexRpcError, CodexRpcIncoming, CodexRpcSpawnOptions,
     DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, build_extra_mcp_config_args,
     build_mcp_config_args,
@@ -1101,7 +1102,7 @@ impl ProviderAdapter for CodexProviderAdapter {
         opts.cwd = input.runtime_policy.cwd.as_deref().map(PathBuf::from);
         opts.env = merged_env;
 
-        let (conn, incoming_rx) = CodexRpcConnection::spawn(opts)
+        let (conn, incoming_rx) = CodexRpcConnection::spawn_for(opts)
             .await
             .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
         let conn = Arc::new(conn);
@@ -1635,15 +1636,18 @@ impl ProviderAdapter for CodexProviderAdapter {
 
 async fn run_event_pump(
     handle: Arc<CodexSessionHandle>,
-    mut incoming_rx: mpsc::UnboundedReceiver<CodexRpcIncoming>,
+    mut incoming_rx: mpsc::UnboundedReceiver<AdapterEvent>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<CodexSessionHandle>>>>,
 ) {
     while let Some(msg) = incoming_rx.recv().await {
         match msg {
-            CodexRpcIncoming::Notification { method, params } => {
+            AdapterEvent::Delta { item_id, reasoning, delta } => {
+                emit_chunk(&handle, item_id, reasoning, delta).await;
+            }
+            AdapterEvent::Other(CodexRpcIncoming::Notification { method, params }) => {
                 handle_notification(&handle, &method, &params).await;
             }
-            CodexRpcIncoming::Request { id, method, params } => {
+            AdapterEvent::Other(CodexRpcIncoming::Request { id, method, params }) => {
                 handle_server_request(&handle, id, &method, &params).await;
             }
         }
@@ -1661,6 +1665,22 @@ async fn run_event_pump(
 
     let session_id = handle.state.lock().await.session_id.clone();
     sessions.lock().await.remove(&session_id);
+}
+
+async fn emit_chunk(handle: &CodexSessionHandle, native_item_id: String, reasoning: bool, delta: String) {
+    if delta.is_empty() { return; }
+    let mut st = handle.state.lock().await;
+    let Some(turn) = st.active_turn.as_mut() else { return };
+    let item_id = turn.item_id_for(&native_item_id);
+    turn.delta_items.insert(native_item_id);
+    let thread_id = turn.thread_id.clone();
+    let run_id = turn.run_id.clone();
+    let event = if reasoning {
+        ProviderEvent::ReasoningDelta { thread_id, run_id, item_id, delta }
+    } else {
+        ProviderEvent::TextDelta { thread_id, run_id, item_id, delta }
+    };
+    let _ = handle.events.send(event);
 }
 
 async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: &Value) {
@@ -1694,59 +1714,12 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
                 let _ = handle.events.send(event);
             }
         }
-        "item/agentMessage/delta" => {
-            let Some(delta) = params.get("delta").and_then(Value::as_str) else {
-                return;
-            };
-            if delta.is_empty() {
-                return;
-            }
-            let native_item_id = params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .unwrap_or("agent_message");
-            let event = {
-                let mut st = handle.state.lock().await;
-                let Some(turn) = st.active_turn.as_mut() else {
-                    return;
-                };
-                let item_id = turn.item_id_for(native_item_id);
-                turn.delta_items.insert(native_item_id.to_owned());
-                ProviderEvent::TextDelta {
-                    thread_id: turn.thread_id.clone(),
-                    run_id: turn.run_id.clone(),
-                    item_id,
-                    delta: delta.to_owned(),
-                }
-            };
-            let _ = handle.events.send(event);
-        }
-        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
-            let Some(delta) = params.get("delta").and_then(Value::as_str) else {
-                return;
-            };
-            if delta.is_empty() {
-                return;
-            }
-            let native_item_id = params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .unwrap_or("reasoning");
-            let event = {
-                let mut st = handle.state.lock().await;
-                let Some(turn) = st.active_turn.as_mut() else {
-                    return;
-                };
-                let item_id = turn.item_id_for(native_item_id);
-                turn.delta_items.insert(native_item_id.to_owned());
-                ProviderEvent::ReasoningDelta {
-                    thread_id: turn.thread_id.clone(),
-                    run_id: turn.run_id.clone(),
-                    item_id,
-                    delta: delta.to_owned(),
-                }
-            };
-            let _ = handle.events.send(event);
+        "item/agentMessage/delta" | "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            let Some(delta) = params.get("delta").and_then(Value::as_str) else { return };
+            let reasoning = method != "item/agentMessage/delta";
+            let item_id = params.get("itemId").and_then(Value::as_str)
+                .unwrap_or(if reasoning { "reasoning" } else { "agent_message" });
+            emit_chunk(handle, item_id.to_owned(), reasoning, delta.to_owned()).await;
         }
         "item/started" => {
             let Some(item) = params.get("item") else {

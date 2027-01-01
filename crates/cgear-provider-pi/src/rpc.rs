@@ -237,10 +237,76 @@ pub struct PiRpcConnection {
     terminated: Arc<Mutex<bool>>,
 }
 
+// Public RPC users receive the complete original record. The adapter only
+// consumes these fields on the token path; other messages use normal routing.
+pub(crate) trait Incoming: From<Value> + Send + 'static {
+    fn parse_delta(_line: &[u8]) -> Option<Self> {
+        None
+    }
+}
+impl Incoming for Value {}
+
+pub(crate) enum AdapterEvent {
+    Delta {
+        index: u64,
+        reasoning: bool,
+        delta: String,
+    },
+    Other(Value),
+}
+
+impl From<Value> for AdapterEvent {
+    fn from(value: Value) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl Incoming for AdapterEvent {
+    fn parse_delta(line: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Update<'a> {
+            r#type: &'a str,
+            #[serde(borrow)]
+            assistant_message_event: Chunk<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Chunk<'a> {
+            r#type: &'a str,
+            #[serde(default)]
+            content_index: u64,
+            delta: String,
+        }
+
+        let update: Update = serde_json::from_slice(line).ok()?;
+        if update.r#type != "message_update" {
+            return None;
+        }
+        let chunk = update.assistant_message_event;
+        let reasoning = match chunk.r#type {
+            "text_delta" => false,
+            "thinking_delta" => true,
+            _ => return None,
+        };
+        Some(Self::Delta {
+            index: chunk.content_index,
+            reasoning,
+            delta: chunk.delta,
+        })
+    }
+}
+
 impl PiRpcConnection {
     pub async fn spawn(
         options: PiRpcSpawnOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), PiRpcError> {
+        Self::spawn_for(options).await
+    }
+
+    pub(crate) async fn spawn_for<T: Incoming>(
+        options: PiRpcSpawnOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<T>), PiRpcError> {
         let spawn_command = if has_path_separator(&options.command) {
             PathBuf::from(&options.command)
         } else {
@@ -301,7 +367,7 @@ impl PiRpcConnection {
             .ok_or_else(|| PiRpcError::Spawn("missing child stderr pipe".into()))?;
 
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<Value>();
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<T>();
         let (down_tx, down_rx) = watch::channel::<Option<PiRpcError>>(None);
         let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
 
@@ -558,13 +624,13 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
     }
 }
 
-async fn read_stdout(
+async fn read_stdout<T: Incoming>(
     mut stdout: tokio::process::ChildStdout,
     max_line_bytes: usize,
     state: Arc<Mutex<TransportState>>,
     down_tx: watch::Sender<Option<PiRpcError>>,
     mut exit_rx: watch::Receiver<Option<Option<i32>>>,
-    events_tx: mpsc::UnboundedSender<Value>,
+    events_tx: mpsc::UnboundedSender<T>,
 ) {
     let mut framer = JsonlFramer::new(max_line_bytes);
     let mut buf = [0u8; 16 * 1024];
@@ -624,11 +690,11 @@ async fn read_stdout(
     }
 }
 
-async fn route_batch(
+async fn route_batch<T: Incoming>(
     batch: FramedBatch,
     max_line_bytes: usize,
     state: &Arc<Mutex<TransportState>>,
-    events_tx: &mpsc::UnboundedSender<Value>,
+    events_tx: &mpsc::UnboundedSender<T>,
 ) {
     for dropped in batch.dropped {
         debug!(
@@ -648,6 +714,10 @@ async fn route_batch(
     }
 
     for line in batch.lines {
+        if let Some(event) = T::parse_delta(line.as_bytes()) {
+            let _ = events_tx.send(event);
+            continue;
+        }
         let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
             debug!(line_len = line.len(), "dropping non-JSON pi stdout line");
             continue;
@@ -679,7 +749,7 @@ async fn route_batch(
                 continue;
             }
         }
-        let _ = events_tx.send(record);
+        let _ = events_tx.send(record.into());
     }
 }
 
@@ -712,4 +782,14 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 fn process_group_alive(pid: u32) -> bool {
     signal_process_group(pid, 0)
+}
+
+#[test]
+fn typed_message_update_skips_growing_assistant_history() {
+    let event = AdapterEvent::parse_delta(br#"{"type":"message_update","message":{"content":[{"text":"history"}]},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":2,"delta":"a\nb"}}"#);
+    assert!(
+        matches!(event, Some(AdapterEvent::Delta { index: 2, reasoning: true, delta }) if delta == "a
+b")
+    );
+    assert!(AdapterEvent::parse_delta(br#"{"type":"response","id":"1"}"#).is_none());
 }

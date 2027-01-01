@@ -38,6 +38,7 @@ use crate::models::{
     is_pi_thinking_level, parse_available_models, pi_capabilities, resolve_pi_model_slug,
 };
 use crate::rpc::{
+    AdapterEvent,
     DEFAULT_REQUEST_TIMEOUT, PiRpcConnection, PiRpcError, PiRpcSpawnOptions, pi_record_bool,
     pi_record_i64, pi_record_str, summarize_pi_error,
 };
@@ -984,7 +985,7 @@ impl ProviderAdapter for PiProviderAdapter {
         opts.cwd = cwd.map(PathBuf::from);
         opts.env = launch.env;
 
-        let (conn, events_rx) = PiRpcConnection::spawn(opts)
+        let (conn, events_rx) = PiRpcConnection::spawn_for(opts)
             .await
             .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
         let conn = Arc::new(conn);
@@ -1360,11 +1361,16 @@ impl ProviderAdapter for PiProviderAdapter {
 
 async fn run_event_pump(
     handle: Arc<PiSessionHandle>,
-    mut events_rx: mpsc::UnboundedReceiver<Value>,
+    mut events_rx: mpsc::UnboundedReceiver<AdapterEvent>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<PiSessionHandle>>>>,
 ) {
     while let Some(record) = events_rx.recv().await {
-        handle_rpc_record(&handle, record).await;
+        match record {
+            AdapterEvent::Other(value) => handle_rpc_record(&handle, value).await,
+            AdapterEvent::Delta { index, reasoning, delta } => {
+                emit_chunk(&handle, index, Some(reasoning), delta).await;
+            }
+        }
     }
 
     let exit_code = handle.conn.exit_code().await;
@@ -1390,6 +1396,23 @@ async fn run_event_pump(
     {
         map.remove(&session_id);
     }
+}
+
+async fn emit_chunk(handle: &PiSessionHandle, index: u64, reasoning: Option<bool>, delta: String) {
+    let mut st = handle.state.lock().await;
+    if st.closed_emitted { return; }
+    let Some(turn) = st.active_turn.as_mut() else { return };
+    turn.saw_agent_activity = true;
+    let Some(reasoning) = reasoning.filter(|_| !delta.is_empty()) else { return };
+    let item_id = turn.stream_item_id(index, reasoning);
+    let thread_id = turn.thread_id.clone();
+    let run_id = turn.run_id.clone();
+    let event = if reasoning {
+        ProviderEvent::ReasoningDelta { thread_id, run_id, item_id, delta }
+    } else {
+        ProviderEvent::TextDelta { thread_id, run_id, item_id, delta }
+    };
+    let _ = handle.events.send(event);
 }
 
 async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
@@ -1474,39 +1497,13 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 .get("contentIndex")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let delta_text = pi_record_str(delta_obj, "delta").unwrap_or("");
-
-            let event = {
-                let mut st = handle.state.lock().await;
-                let Some(turn) = st.active_turn.as_mut() else {
-                    return;
-                };
-                turn.saw_agent_activity = true;
-                match delta_type {
-                    Some("text_delta") if !delta_text.is_empty() => {
-                        let item_id = turn.stream_item_id(content_index, false);
-                        Some(ProviderEvent::TextDelta {
-                            thread_id: turn.thread_id.clone(),
-                            run_id: turn.run_id.clone(),
-                            item_id,
-                            delta: delta_text.to_owned(),
-                        })
-                    }
-                    Some("thinking_delta") if !delta_text.is_empty() => {
-                        let item_id = turn.stream_item_id(content_index, true);
-                        Some(ProviderEvent::ReasoningDelta {
-                            thread_id: turn.thread_id.clone(),
-                            run_id: turn.run_id.clone(),
-                            item_id,
-                            delta: delta_text.to_owned(),
-                        })
-                    }
-                    _ => None,
-                }
+            let reasoning = match delta_type {
+                Some("text_delta") => Some(false),
+                Some("thinking_delta") => Some(true),
+                _ => None,
             };
-            if let Some(ev) = event {
-                let _ = handle.events.send(ev);
-            }
+            let delta = pi_record_str(delta_obj, "delta").unwrap_or_default();
+            emit_chunk(handle, content_index, reasoning, delta.to_owned()).await;
         }
         "message_end" => {
             let Some(message) = record.get("message") else {

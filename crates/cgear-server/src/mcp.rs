@@ -1655,6 +1655,7 @@ pub struct OrchestratorMcpService {
     orchestrator: Orchestrator,
     registry: ProviderRegistry,
     scope: McpRunScope,
+    peer_attention: crate::peer_attention::Relays,
     http_client: crate::peer_http::PeerHttpClient,
     pr_watcher: crate::pr_watcher::PrWatcher,
     workspace_gates: crate::workspace_api::WorkspaceGates,
@@ -1672,6 +1673,7 @@ impl OrchestratorMcpService {
             orchestrator,
             registry,
             scope,
+            peer_attention: Default::default(),
             http_client: crate::peer::build_http_client(),
             pr_watcher: crate::pr_watcher::PrWatcher::new(),
             workspace_gates: crate::workspace_api::WorkspaceGates::default(),
@@ -1712,6 +1714,11 @@ impl OrchestratorMcpService {
         secret_requests: crate::secret_requests::SecretRequestManager,
     ) -> Self {
         self.secret_requests = Some(secret_requests);
+        self
+    }
+
+    fn with_peer_attention(mut self, relays: crate::peer_attention::Relays) -> Self {
+        self.peer_attention = relays;
         self
     }
 
@@ -3707,49 +3714,13 @@ impl OrchestratorMcpService {
             PeerStore::upsert_remote_delegation(db.connection(), &record)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
-        // Spawn a lightweight background attention sync loop for this active remote delegation
-        // so pending remote approvals and secret requests appear in local Needs You automatically
-        // (and recover after disconnect/reconnect) without waiting for explicit `task_status`.
-        {
-            let bg_orch = self.orchestrator.clone();
-            let bg_client = self.http_client.clone();
-            let bg_peer_id = peer_link.id.clone();
-            let bg_peer_env = peer_link.peer_environment_id.clone();
-            let bg_base_url = peer_link.peer_base_url.clone();
-            let bg_token = peer_token.clone();
-            let bg_task_id = task_id.clone();
-            let bg_parent_tid = self.scope.parent_thread_id.clone();
-            let bg_remote_tid = remote_thread_id.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-                for _ in 0..7200 {
-                    interval.tick().await;
-                    let current = {
-                        let Ok(db) = bg_orch.db().lock() else { break };
-                        PeerStore::get_remote_delegation(db.connection(), &bg_task_id)
-                            .ok()
-                            .flatten()
-                    };
-                    let Some(rec) = current else { break };
-                    if rec.status.is_terminal() {
-                        break;
-                    }
-                    if let Ok(detail) =
-                        peer_get_thread_detail(&bg_client, &bg_base_url, &bg_token, &bg_remote_tid)
-                            .await
-                    {
-                        let _ = record_peer_health(bg_orch.db(), &bg_peer_id, true, None);
-                        sync_remote_attention_to_local(
-                            &bg_orch,
-                            &bg_task_id,
-                            &bg_parent_tid,
-                            &bg_peer_env,
-                            &detail,
-                        );
-                    }
-                }
-            });
-        }
+        self.peer_attention.track(
+            self.orchestrator.clone(),
+            self.http_client.clone(),
+            peer_link,
+            peer_token,
+            persisted.clone(),
+        );
         Ok(remote_delegation_json(&persisted))
     }
 
@@ -5490,7 +5461,7 @@ fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, McpToolError> {
     })
 }
 
-fn sync_remote_attention_to_local(
+pub(crate) fn sync_remote_attention_to_local(
     orchestrator: &Orchestrator,
     task_id: &DelegatedTaskId,
     parent_thread_id: &ThreadId,
@@ -6658,6 +6629,7 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
                 scope,
             )
             .with_http_client(state.http_client.clone())
+            .with_peer_attention(state.peer_attention.clone())
             .with_pr_watcher(state.pr_watcher.clone())
             .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
             .with_secret_requests(state.secret_requests.clone())
@@ -6686,6 +6658,7 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
                 scope,
             )
             .with_http_client(state.http_client.clone())
+            .with_peer_attention(state.peer_attention.clone())
             .with_pr_watcher(state.pr_watcher.clone())
             .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
             .with_secret_requests(state.secret_requests.clone())

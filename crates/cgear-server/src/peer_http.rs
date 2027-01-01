@@ -4,15 +4,59 @@
 //! zero new crate downloads beyond the workspace lockfile. Refuses `https://`
 //! cleanly instead of ever downgrading to plaintext.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+pub(crate) mod gzip;
+
+#[derive(Debug)]
+struct Idle {
+    authority: String,
+    since: Instant,
+    socket: TcpStream,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Pool(Arc<Mutex<Vec<Idle>>>);
+
+impl Pool {
+    fn take(&self, authority: &str) -> Option<TcpStream> {
+        let mut idle = self.0.lock().unwrap();
+        idle.retain(|entry| entry.since.elapsed() < Duration::from_secs(30));
+        while let Some(index) = idle.iter().rposition(|entry| entry.authority == authority) {
+            let socket = idle.swap_remove(index).socket;
+            // An idle HTTP socket has no unread bytes. Discard FINs and any
+            // surplus response data before sending another request.
+            if socket
+                .try_read(&mut [0])
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return Some(socket);
+            }
+        }
+        None
+    }
+
+    fn put(&self, authority: String, socket: TcpStream) {
+        let mut idle = self.0.lock().unwrap();
+        if idle.len() < 32 {
+            idle.push(Idle {
+                authority,
+                since: Instant::now(),
+                socket,
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerHttpClient {
+    pool: Pool,
     default_timeout: Duration,
 }
 
@@ -24,11 +68,15 @@ impl Default for PeerHttpClient {
 
 impl PeerHttpClient {
     pub fn new(default_timeout: Duration) -> Self {
-        Self { default_timeout }
+        Self {
+            default_timeout,
+            pool: Pool::default(),
+        }
     }
 
     pub fn request(&self, method: &str, url: &str) -> PeerRequestBuilder {
         PeerRequestBuilder {
+            pool: self.pool.clone(),
             method: method.to_owned(),
             url: url.to_owned(),
             headers: Vec::new(),
@@ -51,6 +99,7 @@ impl PeerHttpClient {
 }
 
 pub struct PeerRequestBuilder {
+    pool: Pool,
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -89,11 +138,6 @@ impl PeerRequestBuilder {
 
     async fn send_inner(self) -> Result<PeerHttpResponse> {
         let parsed = parse_http_url(&self.url)?;
-        let stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-            .await
-            .with_context(|| format!("failed to connect to {}:{}", parsed.host, parsed.port))?;
-        let (read_half, mut write_half) = stream.into_split();
-
         let host_header = if parsed.host.contains(':') {
             format!("[{}]:{}", parsed.host, parsed.port)
         } else {
@@ -101,7 +145,7 @@ impl PeerRequestBuilder {
         };
 
         let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n",
             self.method, parsed.path_and_query
         );
         for (name, value) in &self.headers {
@@ -115,15 +159,35 @@ impl PeerRequestBuilder {
         }
         head.push_str("\r\n");
 
-        write_half.write_all(head.as_bytes()).await?;
-        if !self.body.is_empty() {
-            write_half.write_all(&self.body).await?;
-        }
-        write_half.flush().await?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line).await?;
+        let mut pooled = self.pool.take(&host_header);
+        let (mut reader, status_line) = loop {
+            let reused = pooled.is_some();
+            let socket = match pooled.take() {
+                Some(stream) => stream,
+                None => {
+                    let stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+                        .await
+                        .with_context(|| format!("failed to connect to {host_header}"))?;
+                    stream.set_nodelay(true)?;
+                    stream
+                }
+            };
+            let mut reader = BufReader::new(socket);
+            let mut status = String::new();
+            let result = async {
+                reader.write_all(head.as_bytes()).await?;
+                reader.write_all(&self.body).await?;
+                reader.read_line(&mut status).await
+            }
+            .await;
+            // A peer may close an idle socket just as we check it out. Never
+            // retry a mutation after bytes could have reached the peer.
+            if reused && self.method == "GET" && status.is_empty() {
+                continue;
+            }
+            result?;
+            break (reader, status);
+        };
         let status_code = status_line
             .split_whitespace()
             .nth(1)
@@ -132,16 +196,27 @@ impl PeerRequestBuilder {
 
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
+        let mut gzip = false;
+        let mut reusable = status_line.starts_with("HTTP/1.1 ");
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line).await?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            if n == 0 {
+                bail!("peer closed during HTTP headers");
+            }
+            if line == "\r\n" || line == "\n" {
                 break;
             }
             if let Some((name, value)) = line.split_once(':') {
                 let name = name.trim();
                 let value = value.trim();
-                if name.eq_ignore_ascii_case("content-length") {
+                if name.eq_ignore_ascii_case("connection") {
+                    reusable &= !value
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("close"));
+                } else if name.eq_ignore_ascii_case("content-encoding") {
+                    gzip = value.eq_ignore_ascii_case("gzip");
+                } else if name.eq_ignore_ascii_case("content-length") {
                     content_length = value.parse::<usize>().ok();
                 } else if name.eq_ignore_ascii_case("transfer-encoding")
                     && value.to_ascii_lowercase().contains("chunked")
@@ -151,18 +226,29 @@ impl PeerRequestBuilder {
             }
         }
 
-        let body = if chunked {
+        let body = if self.method == "HEAD" || matches!(status_code, 204 | 304) {
+            Vec::new()
+        } else if chunked {
             read_chunked_body(&mut reader).await?
         } else if let Some(len) = content_length {
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf).await?;
             buf
         } else {
+            reusable = false;
             let mut buf = Vec::new();
             reader.read_to_end(&mut buf).await?;
             buf
         };
 
+        if reusable && reader.buffer().is_empty() {
+            self.pool.put(host_header, reader.into_inner());
+        }
+        let body = if gzip && !body.is_empty() {
+            tokio::task::spawn_blocking(move || gzip::decode(&body)).await??
+        } else {
+            body
+        };
         Ok(PeerHttpResponse {
             status: status_code,
             body,
@@ -271,14 +357,9 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
         let mut size_line = String::new();
         let n = reader.read_line(&mut size_line).await?;
         if n == 0 {
-            break;
+            bail!("peer closed during chunked response");
         }
-        let hex = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         if hex.is_empty() {
             continue;
         }
@@ -290,18 +371,67 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
             loop {
                 trailer.clear();
                 let r = reader.read_line(&mut trailer).await?;
-                if r == 0 || trailer == "\r\n" || trailer == "\n" {
+                if r == 0 {
+                    bail!("peer closed during chunk trailers");
+                }
+                if trailer == "\r\n" || trailer == "\n" {
                     break;
                 }
             }
             break;
         }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk).await?;
-        out.extend_from_slice(&chunk);
+        let offset = out.len();
+        out.try_reserve(size).context("invalid HTTP chunk size")?;
+        out.resize(offset + size, 0);
+        reader.read_exact(&mut out[offset..]).await?;
         // Consume CRLF after chunk payload.
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            bail!("invalid HTTP chunk delimiter");
+        }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn cloned_clients_share_a_socket_and_decode_chunked_gzip() {
+        use axum::serve::ListenerExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/data", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let accepts = count.clone();
+        let listener = listener.tap_io(move |_| {
+            accepts.fetch_add(1, Ordering::Relaxed);
+        });
+        let app = Router::new()
+            .route(
+                "/data",
+                get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["accept-encoding"], "gzip");
+                    "payload".repeat(1000)
+                }),
+            )
+            .layer(tower_http::compression::CompressionLayer::new());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = PeerHttpClient::default();
+        for _ in 0..3 {
+            let response = client.clone().get(&url).send().await.unwrap();
+            assert_eq!(response.text(), "payload".repeat(1000));
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn incomplete_or_invalid_gzip_is_not_returned_as_json() {
+        assert!(gzip::decode(&[]).is_err());
+        assert!(gzip::decode(&[0; 24]).is_err());
+    }
 }

@@ -1263,14 +1263,13 @@ impl PrWatcher {
 
     /// Polls all due SQLite-persisted watches (or all active watches when `force` is true).
     pub async fn poll_once(&self, orchestrator: &Orchestrator, force: bool) -> usize {
-        let active = {
-            let Ok(db) = orchestrator.db().lock() else {
-                return 0;
-            };
-            match ProjectionStore::list_active_watched_pull_requests(db.connection()) {
-                Ok(rows) => rows,
-                Err(_) => return 0,
-            }
+        let reader = orchestrator.clone();
+        let Ok(Ok(active)) = tokio::task::spawn_blocking(move || {
+            reader.with_read_connection(ProjectionStore::list_active_watched_pull_requests)
+        })
+        .await
+        else {
+            return 0;
         };
 
         let active_keys: HashSet<WatchKey> = active.iter().map(WatchKey::from_link).collect();
@@ -1293,56 +1292,74 @@ impl PrWatcher {
                 .collect()
         };
 
-        let mut prepared = Vec::new();
-        for link in due {
-            let Some(watch) = link.watch.clone() else {
-                continue;
-            };
-            let key = WatchKey::from_link(&link);
-            {
-                let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");
-                guard
-                    .next_poll_at
-                    .insert(key.clone(), Instant::now() + DEFAULT_POLL_INTERVAL);
-            }
-
-            let Some(workspace_root) = resolve_thread_workspace_root(orchestrator, &link.thread_id)
-            else {
-                continue;
-            };
-            prepared.push((link, watch, key, workspace_root));
+        if due.is_empty() {
+            return 0;
         }
+        let reader = orchestrator.clone();
+        let watcher = self.clone();
+        let Ok(Ok(prepared)) = tokio::task::spawn_blocking(move || {
+            reader.with_read_connection(|conn| {
+                // Forge reads depend on checkout-local configuration. Share only
+                // identical (checkout, URL) reads, keeping each watch's own watermark.
+                let mut prepared = HashMap::<_, Vec<_>>::new();
+                for link in due {
+                    let Some(watch) = link.watch.clone() else {
+                        continue;
+                    };
+                    let key = WatchKey::from_link(&link);
+                    {
+                        let mut guard = watcher.state.lock().expect("pr_watcher mutex poisoned");
+                        guard
+                            .next_poll_at
+                            .insert(key.clone(), Instant::now() + DEFAULT_POLL_INTERVAL);
+                    }
+
+                    let Some(workspace_root) = resolve_thread_workspace_root(conn, &link.thread_id)
+                    else {
+                        continue;
+                    };
+                    prepared
+                        .entry((workspace_root, link.url.clone()))
+                        .or_default()
+                        .push((link, watch, key));
+                }
+
+                Ok(prepared)
+            })
+        })
+        .await
+        else {
+            return 0;
+        };
 
         let fetches = stream::iter(prepared)
-            .map(|(link, watch, key, workspace_root)| {
-                let url_for_fetch = link.url.clone();
-                async move {
-                    let live = tokio::task::spawn_blocking(move || {
-                        fetch_live_watch_snapshot(Path::new(&workspace_root), &url_for_fetch)
-                    })
-                    .await;
-                    (link, watch, key, live)
-                }
+            .map(|((root, url), watches)| async move {
+                let live = tokio::task::spawn_blocking(move || {
+                    fetch_live_watch_snapshot(Path::new(&root), &url)
+                })
+                .await
+                .ok()?
+                .ok()?;
+                let snapshot = PrWatchSnapshot::from_pr_info(
+                    &live.info,
+                    live.mergeable.into(),
+                    live.remarks,
+                    live.merge_commit_sha,
+                    live.merged_by,
+                );
+                Some((watches, Arc::new((live.info, snapshot))))
             })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
 
         let mut triggered_count = 0usize;
-        for (link, watch, key, live) in fetches {
-            let live = match live {
-                Ok(Ok(read)) => read,
-                _ => continue,
-            };
-
-            let pr_snapshot = PrWatchSnapshot::from_pr_info(
-                &live.info,
-                live.mergeable.into(),
-                live.remarks,
-                live.merge_commit_sha,
-                live.merged_by,
-            );
-            let eval = evaluate_pull_request_watch(&watch, &pr_snapshot);
+        let results = fetches.into_iter().flatten().flat_map(|(watches, live)| {
+            watches.into_iter().map(move |watch| (watch, live.clone()))
+        });
+        for ((link, watch, key), live) in results {
+            let (info, pr_snapshot) = &*live;
+            let eval = evaluate_pull_request_watch(&watch, pr_snapshot);
 
             let wake_message = if let Some(terminal) = eval.terminal {
                 Some(format_watch_end_message(
@@ -1399,7 +1416,7 @@ impl PrWatcher {
                         &link.host,
                         &link.repository,
                         link.number,
-                        &live.info,
+                        info,
                     );
                     false
                 } else {
@@ -1412,7 +1429,7 @@ impl PrWatcher {
                             link.number,
                             None,
                             Some(Some(&eval.next)),
-                            Some(&live.info),
+                            Some(info),
                         );
                     } else {
                         let _ = ProjectionStore::update_thread_pull_request_watch(
@@ -1423,7 +1440,7 @@ impl PrWatcher {
                             link.number,
                             Some(&eval.next),
                             None,
-                            Some(&live.info),
+                            Some(info),
                         );
                     }
                     true
@@ -1514,9 +1531,10 @@ fn fetch_live_watch_snapshot(root: &Path, url: &str) -> anyhow::Result<LiveWatch
     })
 }
 
-fn resolve_thread_workspace_root(orchestrator: &Orchestrator, thread_id: &ThreadId) -> Option<String> {
-    let db = orchestrator.db().lock().ok()?;
-    let conn = db.connection();
+fn resolve_thread_workspace_root(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> Option<String> {
     let thread = ProjectionStore::get_thread_shell(conn, thread_id).ok()??;
     if let Some(root) = thread
         .workspace

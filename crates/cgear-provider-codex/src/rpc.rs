@@ -319,10 +319,70 @@ pub struct CodexRpcConnection {
     terminated: Arc<AtomicBool>,
 }
 
+// Public RPC users receive the complete original record. The adapter only
+// consumes these fields on the token path; other messages use normal routing.
+pub(crate) trait Incoming: From<CodexRpcIncoming> + Send + 'static {
+    fn parse_delta(_line: &[u8]) -> Option<Self> {
+        None
+    }
+}
+impl Incoming for CodexRpcIncoming {}
+
+pub(crate) enum AdapterEvent {
+    Delta {
+        item_id: String,
+        reasoning: bool,
+        delta: String,
+    },
+    Other(CodexRpcIncoming),
+}
+
+impl From<CodexRpcIncoming> for AdapterEvent {
+    fn from(value: CodexRpcIncoming) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl Incoming for AdapterEvent {
+    fn parse_delta(line: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Notification<'a> {
+            method: &'a str,
+            // A non-null id belongs to a request, never a notification.
+            id: Option<()>,
+            params: Chunk,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Chunk {
+            item_id: String,
+            delta: String,
+        }
+        let notification: Notification = serde_json::from_slice(line).ok()?;
+        let reasoning = match (notification.id, notification.method) {
+            (None, "item/agentMessage/delta") => false,
+            (None, "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta") => true,
+            _ => return None,
+        };
+        let Chunk { item_id, delta } = notification.params;
+        Some(Self::Delta {
+            item_id,
+            reasoning,
+            delta,
+        })
+    }
+}
+
 impl CodexRpcConnection {
     pub async fn spawn(
         options: CodexRpcSpawnOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<CodexRpcIncoming>), CodexRpcError> {
+        Self::spawn_for(options).await
+    }
+
+    pub(crate) async fn spawn_for<T: Incoming>(
+        options: CodexRpcSpawnOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<T>), CodexRpcError> {
         let mut cmd = Command::new(&options.command);
         cmd.args(&options.args)
             .stdin(Stdio::piped())
@@ -359,7 +419,7 @@ impl CodexRpcConnection {
             .ok_or_else(|| CodexRpcError::Spawn("missing child stderr pipe".into()))?;
 
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<CodexRpcIncoming>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<T>();
         let (down_tx, down_rx) = watch::channel::<Option<CodexRpcError>>(None);
         let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
 
@@ -664,13 +724,13 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
     }
 }
 
-async fn read_stdout(
+async fn read_stdout<T: Incoming>(
     mut stdout: tokio::process::ChildStdout,
     max_line_bytes: usize,
     state: Arc<Mutex<TransportState>>,
     down_tx: watch::Sender<Option<CodexRpcError>>,
     mut exit_rx: watch::Receiver<Option<Option<i32>>>,
-    incoming_tx: mpsc::UnboundedSender<CodexRpcIncoming>,
+    incoming_tx: mpsc::UnboundedSender<T>,
 ) {
     let mut framer = JsonlFramer::new(max_line_bytes);
     let mut buf = [0u8; 16 * 1024];
@@ -729,12 +789,16 @@ async fn read_stdout(
     }
 }
 
-async fn route_lines(
+async fn route_lines<T: Incoming>(
     lines: Vec<String>,
     state: &Arc<Mutex<TransportState>>,
-    incoming_tx: &mpsc::UnboundedSender<CodexRpcIncoming>,
+    incoming_tx: &mpsc::UnboundedSender<T>,
 ) {
     for line in lines {
+        if let Some(event) = T::parse_delta(line.as_bytes()) {
+            let _ = incoming_tx.send(event);
+            continue;
+        }
         let Ok(mut record) = serde_json::from_slice::<Value>(line.as_bytes()) else {
             debug!(line_len = line.len(), "dropping non-JSON codex stdout line");
             continue;
@@ -756,7 +820,7 @@ async fn route_lines(
                 };
                 let id = obj.remove("id").unwrap_or(Value::Null);
                 let params = obj.remove("params").unwrap_or(Value::Null);
-                let _ = incoming_tx.send(CodexRpcIncoming::Request { id, method, params });
+                let _ = incoming_tx.send(CodexRpcIncoming::Request { id, method, params }.into());
             }
             // Incoming server notification
             (true, false) => {
@@ -764,7 +828,7 @@ async fn route_lines(
                     continue;
                 };
                 let params = obj.remove("params").unwrap_or(Value::Null);
-                let _ = incoming_tx.send(CodexRpcIncoming::Notification { method, params });
+                let _ = incoming_tx.send(CodexRpcIncoming::Notification { method, params }.into());
             }
             // Response to a client request
             (false, true) => {
@@ -818,4 +882,20 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 fn process_group_alive(pid: u32) -> bool {
     signal_process_group(pid, 0)
+}
+
+#[test]
+fn typed_notifications_keep_request_ids_on_the_rpc_path() {
+    let event = AdapterEvent::parse_delta(
+        br#"{"method":"item/agentMessage/delta","params":{"itemId":"x","delta":"a\nb"}}"#,
+    );
+    assert!(
+        matches!(event, Some(AdapterEvent::Delta { item_id, reasoning: false, delta }) if item_id == "x" && delta == "a\nb")
+    );
+    assert!(
+        AdapterEvent::parse_delta(
+            br#"{"id":3,"method":"item/agentMessage/delta","params":{"itemId":"x","delta":"hi"}}"#
+        )
+        .is_none()
+    );
 }

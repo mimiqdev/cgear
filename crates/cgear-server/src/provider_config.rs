@@ -1227,7 +1227,11 @@ impl ConfiguredProviderRebuilder {
                     // Newly registered built-in (e.g. persisted-only `claude` added via Settings).
                     match build_builtin_adapter_unprobed(spec, settings) {
                         Ok(adapter) => {
-                            registry.register(adapter, desired_display, desired_enabled);
+                            registry.register(
+                                crate::provider_stream::streaming_provider(adapter),
+                                desired_display,
+                                desired_enabled,
+                            );
                             applied_builtins.insert(id.clone(), entry.cloned());
                             changed_ids.push(id.clone());
                         }
@@ -1399,6 +1403,7 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
             }
         };
 
+        let adapter = crate::provider_stream::streaming_provider(adapter);
         let models = adapter.list_models().await.map_err(|err| {
             ProviderRefreshError::ProbeFailed {
                 instance_id: instance_id.clone(),
