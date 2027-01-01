@@ -7,28 +7,29 @@
 </p>
 
 <p align="center">
-  Self-hosted, direct-IP multi-agent orchestration for Pi, Codex, Antigravity, and Claude Code — no cloud relays.
+  Self-hosted, direct-IP multi-agent orchestration for Pi, Codex, Antigravity, Claude Code, and ACP agents — no cloud relays.
 </p>
 
 <p align="center">
   <a href="https://github.com/mimiqdev/cgear/releases">Releases</a> ·
   <a href="docs/desktop-release.md">Packaging</a> ·
-  <a href="docs/topic-lead.md">Topics &amp; Lead Spec</a> ·
+  <a href="docs/t3/architecture.md">Architecture</a> ·
+  <a href="docs/topic-lead.md">Topics &amp; Lead</a> ·
   <a href="AGENTS.md">Contributor Guide</a>
 </p>
 
 ---
 
-Built in Rust and [NSH 0.12.0](https://nsh.dev) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
+Built in Rust and [NSH 0.12.0](https://nsh.dev) (`nsh-shadcn` 0.1.9) as a direct-IP port of [T3 Code](https://github.com/pingdotgg/t3code), C-Gear runs coding agents on your own machines.
 
 ## Features
 
-- **Topics & Lead/Worker orchestration** — Persistent Lead agent per Topic, parallel Workers with Git worktree isolation, `/goal` continuation, `/compact` carry-over, and **Needs You** approvals.
-- **Multi-provider runtime** — Adapters for **Pi** (`pi --mode rpc`), **Codex** (`codex app-server`), **Antigravity** (`agy acp`), and optional **Claude Code** (`--claude-bin`), with model discovery, reasoning controls, attachments, MCP injection, and usage tracking.
-- **Direct-IP & peer-to-peer** — Single-use invites, scoped sessions, `PeerLinks`, cross-machine `delegate_task`, and `ThreadHandoff` with no cloud relay.
-- **Git & terminal workspace** — Worktrees (default), optional **LayerFS** (`v2.0.2+`, opt-in multi-agent execution substrate with Git-native branch export, remount, and base refresh when installed on a supported host), unified/split diffs, branches, hidden-ref checkpoints, GitHub/Forgejo PRs and CI, jailed files, and native PTY terminals.
-- **Web + Mac app** — Single NSH client for browsers and macOS with Clean and C-Gear styles, command palette, shortcuts, and local notifications.
-- **Automation & recovery** — 5-field cron scheduler, transactional SQLite event log, and restart recovery for eligible goals and delegated tasks.
+- **Topics & Lead/Worker orchestration** — Persistent Lead agent per Topic, parallel Workers with isolated workspaces, versioned Topic Brief & Memory, `/goal` continuation, `/compact` carry-over, **Needs You** approvals, and **Orchestrator v2** (`orchestratorMode: "v2"` with LayerFS `fromSnapshot` handoff).
+- **Multi-provider runtime** — First-class adapters for **Pi** (`pi --mode rpc`), **Codex** (`codex app-server`), **Antigravity** (`agy acp`), **Claude Code** (`claude`), and **Generic ACP v1** (`cgear-provider-acp` with `_meta.lody` v1 extensions), all configured through unified `ServerSettings.providers` cards with capability-driven controls, attachments, MCP injection, and usage tracking.
+- **Direct-IP & peer-to-peer** — Single-use invites, X25519 + AES-256-GCM E2E encryption over plain HTTP/WS, scoped sessions, `PeerLinks`, cross-machine `delegate_task`, and `ThreadHandoff` with no cloud relay.
+- **Git & LayerFS workspaces** — Git worktrees (default) and optional **LayerFS** (`v2.0.2+`, CoW snapshots, turn-boundary Timeline fork, Side-Chat COW sandboxes, Git-native branch export, and external Cargo build cache via `CARGO_BUILD_TARGET_DIR`), plus unified/split diffs, hidden-ref checkpoints, GitHub/Forgejo PRs and CI, jailed files, and native PTY terminals.
+- **Web + Mac app** — Single NSH client for browsers and Apple Silicon macOS with Clean and C-Gear themes, command palette, keyboard shortcuts, and local notifications.
+- **Automation & recovery** — 5-field cron scheduler, transactional SQLite WAL event log, and restart recovery for eligible goals and delegated tasks.
 
 ## Quick Start
 
@@ -45,13 +46,12 @@ The installer verifies `SHA256SUMS`, installs `cgear` to `~/.local/bin/cgear`, a
 
 ### Download the Mac app
 
-Grab `C-Gear-<ver>-arm64.dmg` (Apple Silicon) from [GitHub Releases](https://github.com/mimiqdev/cgear/releases) and drag **c-gear** into **Applications**. The app bundles the Apple Silicon `cgear` server sidecar for out-of-the-box local use.
+Download `C-Gear-<ver>-arm64.dmg` (Apple Silicon) from [GitHub Releases](https://github.com/mimiqdev/cgear/releases) and drag **c-gear** into **Applications**. The app bundles the Apple Silicon `cgear` server sidecar for out-of-the-box local use.
 
 ### Start, pair & link peers
 
 ```sh
-# Start the server (listens on 127.0.0.1:7319; auto-detects bundled web/ when installed via install.sh)
-# Add projects in the UI after pairing.
+# Start the server (listens on 127.0.0.1:7319; add projects in the UI after pairing)
 cgear serve
 # Optional: expose on LAN
 cgear serve --host 0.0.0.0
@@ -63,11 +63,13 @@ cgear invite --host 192.0.2.10
 # Optional: emit JSON for scripts (pass --host / --port / --tls as needed)
 cgear invite --host 192.0.2.10 --port 7319 --json
 
-# Link another cgear server for cross-machine delegation and handoff
+# Optional: link another cgear server for cross-machine delegation and handoff
+cgear peer-pair --host 192.168.1.20
+# Optional: specify a non-default peer port
 cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
-Open `http://<HOST>:7319` in a browser (or launch the Mac app), choose **Pair a server → Paste Invite**, paste the pairing link (or `--json` payload), and pair with E2E encryption pinned over plain HTTP/WS. If you omit `--host` when the server is bound to `0.0.0.0`, `cgear invite` never emits `0.0.0.0` (it uses the single detected LAN IPv4 when unambiguous, or asks you to pass `--host`).
+Open `http://<HOST>:7319` in a browser (or launch the Mac app), choose **Pair a server → Paste Invite**, and paste the pairing link (or optional `--json` payload). When `--host` is omitted on a server bound to `0.0.0.0`, `cgear invite` never emits `0.0.0.0` (it selects the single detected LAN IPv4 when unambiguous, or asks you to pass `--host`).
 
 ### Self-update
 
@@ -93,7 +95,7 @@ Packaging the Web UI requires `rustup target add wasm32-unknown-unknown` and LLV
 
 ### Run locally
 
-The examples assume Cargo's default `target/` directory. In a LayerFS agent session, C-Gear sets `CARGO_BUILD_TARGET_DIR` outside the mount so Cargo outputs stay out of snapshots. Use the resulting `release/cgear` binary there. An explicit `CARGO_TARGET_DIR` takes precedence. For a separate terminal inside a LayerFS mount, set `CARGO_TARGET_DIR` to an external directory before building.
+The examples assume Cargo's default `target/` directory. Inside a LayerFS agent session, C-Gear automatically sets `CARGO_BUILD_TARGET_DIR` outside the mount so Cargo outputs stay out of snapshots; an explicit `CARGO_TARGET_DIR` takes precedence. For a separate terminal inside a LayerFS mount, set `CARGO_TARGET_DIR` to an external directory before building.
 
 ```sh
 ./target/release/cgear serve
@@ -101,7 +103,7 @@ The examples assume Cargo's default `target/` directory. In a LayerFS agent sess
 ./target/release/cgear serve --web-dir .nsh/out/web/c-gear
 ```
 
-Pass `--claude-bin "$(command -v claude)"` to enable Claude Code, or `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authenticated Antigravity profile. When running under `systemd --user`, rebuild and restart cleanly with `./scripts/restart-server.sh`.
+Optional CLI flags for provider overrides include `--claude-bin "$(command -v claude)"`, `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`), and `--acp-agent <SPEC>`. Built-in and custom ACP providers can also be managed per environment in **Settings → Providers** (`ServerSettings.providers`). When running under `systemd --user`, rebuild and restart cleanly with `./scripts/restart-server.sh`.
 
 ### Verify
 
@@ -115,26 +117,29 @@ For isolated end-to-end UI and server verification, see [.agents/skills/verify/S
 
 ## Repository Layout
 
-- `crates/cgear-contracts` — Shared domain IDs, permissions, orchestration types, `ProviderAdapter` trait, and wire schemas (`src/contracts.ts` mirrors these verbatim).
-- `crates/cgear-core` — SQLite persistence (`schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`, and restart recovery.
-- `crates/cgear-workspace` — Git worktrees, diffs, branches, hidden-ref checkpoints, GitHub/Forgejo integration, jailed FS, and Unix PTY.
-- `crates/cgear-provider-{pi,codex,antigravity,claude}` — Provider adapters for Pi, Codex, Antigravity, and optional Claude Code.
-- `crates/cgear-server` — Axum HTTP/WS server (`cgear` CLI), pairing auth, `/mcp` orchestrator, cron scheduler, and static Web UI hosting.
+- `crates/cgear-contracts` — Shared domain IDs, permissions, settings, orchestration types, `ProviderAdapter` trait, and wire schemas (`src/contracts.ts` mirrors these verbatim).
+- `crates/cgear-core` — SQLite WAL persistence (`src/persistence/schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `ProjectionStore`, `SettingsStore`, and restart recovery.
+- `crates/cgear-workspace` — `WorkspaceBackendRouter`, Git worktrees, optional LayerFS backend, VCS/diffs/branches, hidden-ref checkpoints, GitHub/Forgejo integration, jailed FS, and Unix PTY.
+- `crates/cgear-acp-rpc` — Shared JSON-RPC 2.0 stdio JSONL transport for ACP providers.
+- `crates/cgear-provider-{pi,codex,antigravity,claude,acp}` — Provider adapters for Pi, Codex, Antigravity, Claude Code, and Generic ACP v1 (`_meta.lody` v1).
+- `crates/cgear-server` — Axum HTTP/WS server (`cgear` CLI), direct-IP pairing & E2E tunnel, `/mcp` orchestrator, peer links, cron scheduler, and static Web UI hosting.
 - `src/` — NSH client runtime (`src/runtime/`) and workspace UI (`src/ui/`).
 - `assets/c-gear-icon-kit/` — Brand SVGs, web/PWA favicons, and macOS/iOS app icons.
 
-## Security & Docs
+## Security & Documentation
 
-- **Direct-IP pairing** — Single-use invites (default TTL 600s). Pass `--json` to include `serverPublicKey` for encrypted sessions over plain HTTP/WS.
-- **Scoped sessions & revocation** — Pair and PeerLink sessions stay separate with explicit permission ceilings; clients store credentials locally, so pair only trusted devices. Inspect or revoke access with `cgear status` (optional `--json`), `cgear doctor` (optional `--json`, `--strict`), and `cgear revoke <SESSION_ID>`.
-- **Host-controlled provider paths** — Persisted ACP instances require both `--allow-provider-path-refresh` and `--max-permission full-access` to auto-load at startup, while built-in providers continue using CLI flags/defaults until an explicit full-access admin refresh (which also requires both flags).
+- **Direct-IP pairing & E2E** — Single-use invites (default TTL 600s) with X25519 + AES-256-GCM tunnel support over plain HTTP/WS.
+- **Scoped sessions & revocation** — Pair and PeerLink sessions stay separate with explicit permission ceilings; inspect or revoke access with `cgear status`, `cgear doctor`, and `cgear revoke <SESSION_ID>` (optional `--json` / `--strict` flags available).
+- **Host-controlled provider paths** — Loading persisted provider path overrides or custom ACP agents (at startup or via admin refresh) requires both `--allow-provider-path-refresh` and `--max-permission full-access`.
 
-Docs:
+Documentation:
+- [docs/t3/architecture.md](docs/t3/architecture.md) — Current system architecture, workspace crates, LayerFS, ACP, and performance architecture.
+- [docs/t3/orchestration.md](docs/t3/orchestration.md) — Agent orchestration, MCP tools, Orchestrator v2 Phase A, and Peer Links.
+- [docs/topic-lead.md](docs/topic-lead.md) — Topic + Lead Agent specification.
+- [docs/t3/coverage.md](docs/t3/coverage.md) — Active NSH `DELAY` items and current roadmap gaps.
+- [docs/t3/layerfs-benchmark.md](docs/t3/layerfs-benchmark.md) — Repeatable Git Worktree vs LayerFS (`2.0.2`) benchmark results.
 - [docs/desktop-release.md](docs/desktop-release.md) — Release tarballs, macOS `.dmg` signing, notarization, and auto-update.
-- [docs/topic-lead.md](docs/topic-lead.md) — Topic + Lead Agent design spec.
-- [T3_CODE_SCOPE.md](T3_CODE_SCOPE.md) — T3 Code port scope.
-- [docs/t3/architecture.md](docs/t3/architecture.md) · [docs/t3/coverage.md](docs/t3/coverage.md) · [docs/t3/orchestration.md](docs/t3/orchestration.md) — Design notes, parity matrix, and MCP orchestration.
-- [AGENTS.md](AGENTS.md) — Conventions, enforced checks, and contributor workflow.
+- [AGENTS.md](AGENTS.md) — Contributor conventions, commands, and enforced structural checks.
 
 ## License
 
