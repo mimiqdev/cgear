@@ -125,7 +125,7 @@ For isolated end-to-end UI and server verification, see [.agents/skills/verify/S
 
 - **Direct-IP pairing** — Single-use invites (default TTL 600s). Pass `--json` to include `serverPublicKey` for encrypted sessions over plain HTTP/WS.
 - **Scoped sessions & revocation** — Pair and PeerLink sessions stay separate with explicit permission ceilings; clients store credentials locally, so pair only trusted devices. Inspect or revoke access with `cgear status` (optional `--json`), `cgear doctor` (optional `--json`, `--strict`), and `cgear revoke <SESSION_ID>`.
-- **Host-controlled provider paths** — Saved binary paths and persisted ACP agents are ignored unless started with `--allow-provider-path-refresh` and `--max-permission full-access` (or refreshed explicitly by a full-access admin).
+- **Host-controlled provider paths** — Saved binary paths and persisted ACP agents require both `--allow-provider-path-refresh` and `--max-permission full-access` for startup loading and explicit full-access admin refresh.
 
 Docs:
 - [docs/desktop-release.md](docs/desktop-release.md) — Release tarballs, macOS `.dmg` signing, notarization, and auto-update.

@@ -512,13 +512,26 @@ pub struct AcpAdapterConfig {
     pub request_timeout: Duration,
 }
 
+fn resolve_command_path(command: String) -> String {
+    let trimmed = command.trim();
+    let path = Path::new(trimmed);
+    if !trimmed.is_empty()
+        && !path.is_absolute()
+        && trimmed.chars().any(std::path::is_separator)
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path).to_string_lossy().into_owned();
+    }
+    trimmed.to_owned()
+}
+
 impl AcpAdapterConfig {
     pub fn new(instance_id: ProviderInstanceId, command: impl Into<String>) -> Self {
         let display_name = instance_id.as_str().to_owned();
         Self {
             instance_id,
             display_name,
-            command: command.into(),
+            command: resolve_command_path(command.into()),
             args: Vec::new(),
             env: BTreeMap::new(),
             default_model: None,
@@ -722,107 +735,108 @@ impl AcpSessionHandle {
         }
     }
 
-    async fn settle_active_turn(
-        &self,
+    fn take_settled_turn_events(
+        st: &mut SessionState,
         expected_run_id: Option<&RunId>,
         failure: Option<String>,
         code: Option<String>,
-        cancel_pending_on_wire: bool,
-    ) {
-        let (to_emit, cancel_ids) = {
-            let mut st = self.state.lock().await;
-            let matches = match (&st.active_turn, expected_run_id) {
-                (Some(turn), Some(run_id)) => &turn.run_id == run_id,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if !matches {
-                return;
-            }
-            let Some(mut turn) = st.active_turn.take() else {
-                return;
-            };
-            let now = IsoDateTime::now();
-            let interrupted = turn.interrupted;
-            let tool_status = if interrupted {
-                ToolCallStatus::Cancelled
-            } else if failure.is_some() {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
-
-            let mut out = Vec::new();
-            for (_, open) in turn.open_tools.drain() {
-                out.push(ProviderEvent::ToolCallCompleted {
-                    thread_id: turn.thread_id.clone(),
-                    run_id: turn.run_id.clone(),
-                    item_id: open.item_id,
-                    output: open.output,
-                    exit_code: open.exit_code,
-                    status: tool_status,
-                    completed_at: now.clone(),
-                });
-            }
-
-            if let Some(plan_id) = turn.plan_item_id.take() {
-                out.push(ProviderEvent::ToolCallCompleted {
-                    thread_id: turn.thread_id.clone(),
-                    run_id: turn.run_id.clone(),
-                    item_id: plan_id,
-                    output: None,
-                    exit_code: None,
-                    status: tool_status,
-                    completed_at: now.clone(),
-                });
-            }
-
-            let cancel_ids: Vec<Value> = st
-                .pending_requests
-                .drain()
-                .map(|(_, req)| req.native_id)
-                .collect();
-
-            if let Some(message) = failure
-                && !interrupted
-            {
-                out.push(ProviderEvent::TurnFailed {
-                    thread_id: turn.thread_id,
-                    run_id: turn.run_id,
-                    native_turn_id: turn.native_turn_id,
-                    message,
-                    code,
-                    retryable: false,
-                    failed_at: now,
-                });
-            } else {
-                let latest_context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
-                let usage = match turn.prompt_usage.take() {
-                    Some(mut prompt_usage) => {
-                        if latest_context_tokens.is_some() {
-                            prompt_usage.context_tokens = latest_context_tokens;
-                        }
-                        Some(prompt_usage)
-                    }
-                    None => turn.usage.take(),
-                };
-                out.push(ProviderEvent::TurnSettled {
-                    thread_id: turn.thread_id,
-                    run_id: turn.run_id,
-                    native_turn_id: turn.native_turn_id,
-                    summary: if interrupted {
-                        Some("Interrupted".to_owned())
-                    } else {
-                        None
-                    },
-                    usage,
-                    completed_at: now,
-                });
-            }
-
-            (out, cancel_ids)
+    ) -> Option<(Vec<ProviderEvent>, Vec<Value>)> {
+        let matches = match (&st.active_turn, expected_run_id) {
+            (Some(turn), Some(run_id)) => &turn.run_id == run_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !matches {
+            return None;
+        }
+        let mut turn = st.active_turn.take()?;
+        let now = IsoDateTime::now();
+        let interrupted = turn.interrupted;
+        let tool_status = if interrupted {
+            ToolCallStatus::Cancelled
+        } else if failure.is_some() {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
         };
 
+        let mut out = Vec::new();
+        for (_, open) in turn.open_tools.drain() {
+            out.push(ProviderEvent::ToolCallCompleted {
+                thread_id: turn.thread_id.clone(),
+                run_id: turn.run_id.clone(),
+                item_id: open.item_id,
+                output: open.output,
+                exit_code: open.exit_code,
+                status: tool_status,
+                completed_at: now.clone(),
+            });
+        }
+
+        if let Some(plan_id) = turn.plan_item_id.take() {
+            out.push(ProviderEvent::ToolCallCompleted {
+                thread_id: turn.thread_id.clone(),
+                run_id: turn.run_id.clone(),
+                item_id: plan_id,
+                output: None,
+                exit_code: None,
+                status: tool_status,
+                completed_at: now.clone(),
+            });
+        }
+
+        let cancel_ids: Vec<Value> = st
+            .pending_requests
+            .drain()
+            .map(|(_, req)| req.native_id)
+            .collect();
+
+        if let Some(message) = failure
+            && !interrupted
+        {
+            out.push(ProviderEvent::TurnFailed {
+                thread_id: turn.thread_id,
+                run_id: turn.run_id,
+                native_turn_id: turn.native_turn_id,
+                message,
+                code,
+                retryable: false,
+                failed_at: now,
+            });
+        } else {
+            let latest_context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
+            let usage = match turn.prompt_usage.take() {
+                Some(mut prompt_usage) => {
+                    if latest_context_tokens.is_some() {
+                        prompt_usage.context_tokens = latest_context_tokens;
+                    }
+                    Some(prompt_usage)
+                }
+                None => turn.usage.take(),
+            };
+            out.push(ProviderEvent::TurnSettled {
+                thread_id: turn.thread_id,
+                run_id: turn.run_id,
+                native_turn_id: turn.native_turn_id,
+                summary: if interrupted {
+                    Some("Interrupted".to_owned())
+                } else {
+                    None
+                },
+                usage,
+                completed_at: now,
+            });
+        }
+
+        Some((out, cancel_ids))
+    }
+
+    async fn dispatch_settled_events(
+        &self,
+        to_emit: Vec<ProviderEvent>,
+        cancel_ids: Vec<Value>,
+        cancel_pending_on_wire: bool,
+    ) {
         if cancel_pending_on_wire {
             for native_id in cancel_ids {
                 let _ = self
@@ -831,9 +845,25 @@ impl AcpSessionHandle {
                     .await;
             }
         }
-
         for event in to_emit {
             let _ = self.events.send(event);
+        }
+    }
+
+    async fn settle_active_turn(
+        &self,
+        expected_run_id: Option<&RunId>,
+        failure: Option<String>,
+        code: Option<String>,
+        cancel_pending_on_wire: bool,
+    ) {
+        let taken = {
+            let mut st = self.state.lock().await;
+            Self::take_settled_turn_events(&mut st, expected_run_id, failure, code)
+        };
+        if let Some((to_emit, cancel_ids)) = taken {
+            self.dispatch_settled_events(to_emit, cancel_ids, cancel_pending_on_wire)
+                .await;
         }
     }
 
@@ -874,9 +904,45 @@ fn add_token_usage(existing: Option<TokenUsage>, next: TokenUsage) -> TokenUsage
     }
 }
 
-fn record_usage_update(turn: &mut ActiveTurnState, mut usage: TokenUsage) {
-    if usage.context_tokens.is_none() {
-        usage.context_tokens = turn.usage.as_ref().and_then(|u| u.context_tokens);
+fn payload_has_explicit_context(value: &Value) -> bool {
+    let target = value.get("usage").unwrap_or(value);
+    target.as_object().is_some_and(|obj| {
+        [
+            "used",
+            "contextUsed",
+            "context_used",
+            "contextTokens",
+            "context_tokens",
+        ]
+        .iter()
+        .any(|k| {
+            obj.get(*k)
+                .is_some_and(|v| v.as_u64().is_some() || v.as_f64().is_some_and(|f| f >= 0.0))
+        })
+    })
+}
+
+fn record_usage_update(
+    turn: &mut ActiveTurnState,
+    mut usage: TokenUsage,
+    has_explicit_context: bool,
+) {
+    if let Some(prev) = turn.usage {
+        let has_cumulative = usage.input_tokens > 0
+            || usage.output_tokens > 0
+            || usage.cache_read_tokens > 0
+            || usage.cache_write_tokens > 0
+            || usage.total_tokens > 0;
+        if !has_cumulative {
+            usage.input_tokens = prev.input_tokens;
+            usage.output_tokens = prev.output_tokens;
+            usage.cache_read_tokens = prev.cache_read_tokens;
+            usage.cache_write_tokens = prev.cache_write_tokens;
+            usage.total_tokens = prev.total_tokens;
+        }
+        if !has_explicit_context || usage.context_tokens.is_none() {
+            usage.context_tokens = prev.context_tokens.or(usage.context_tokens);
+        }
     }
     turn.usage = Some(usage);
 }
@@ -902,7 +968,7 @@ fn spawn_prompt_completion(
         let result = prompt_handle.conn.await_response(&key, rx).await;
         prompt_handle.flush_event_pump().await;
 
-        let settle_args = {
+        let taken = {
             let mut st = prompt_handle.state.lock().await;
             let Some(turn) = st.active_turn.as_mut() else {
                 return;
@@ -939,21 +1005,22 @@ fn spawn_prompt_completion(
             }
 
             if turn.in_flight_prompts == 0 || settle_now {
-                if turn.interrupted {
-                    Some((None, None))
+                let (failure, code) = if turn.interrupted {
+                    (None, None)
                 } else if let Some((message, code)) = turn.pending_failure.take() {
-                    Some((Some(message), code))
+                    (Some(message), code)
                 } else {
-                    Some((None, None))
-                }
+                    (None, None)
+                };
+                AcpSessionHandle::take_settled_turn_events(&mut st, Some(&run_id), failure, code)
             } else {
                 None
             }
         };
 
-        if let Some((failure, code)) = settle_args {
+        if let Some((to_emit, cancel_ids)) = taken {
             prompt_handle
-                .settle_active_turn(Some(&run_id), failure, code, true)
+                .dispatch_settled_events(to_emit, cancel_ids, true)
                 .await;
         }
     });
@@ -1272,22 +1339,13 @@ impl AcpProviderAdapter {
         handle: &Arc<AcpSessionHandle>,
         selection: &ModelSelection,
     ) -> Result<(), ProviderAdapterError> {
-        let (
-            native_session_id,
-            model_config_id,
-            thinking_config_id,
-            initial_model_id,
-            applied_model,
-            applied_thought,
-        ) = {
+        let (native_session_id, model_config_id, initial_model_id, applied_model) = {
             let st = handle.state.lock().await;
             (
                 st.native_session_id.clone(),
                 find_model_config_option_id(&st.config_options),
-                find_thinking_config_option(&st.config_options).map(|(id, _)| id),
                 st.initial_model_id.clone(),
                 st.applied_model.clone(),
-                st.applied_thought_level.clone(),
             )
         };
 
@@ -1346,6 +1404,8 @@ impl AcpProviderAdapter {
                     st.applied_model = Some(model_to_apply);
                     if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
                         st.config_options = opts.clone();
+                        st.applied_thought_level = find_thinking_config_option(&st.config_options)
+                            .and_then(|(_, opt)| json_str(opt, "currentValue").map(ToOwned::to_owned));
                     }
                 }
                 Err(err) => {
@@ -1355,6 +1415,17 @@ impl AcpProviderAdapter {
                 }
             }
         }
+
+        // Recompute thinking/reasoning option ID and current value after any model switch.
+        let (thinking_config_id, current_thought) = {
+            let st = handle.state.lock().await;
+            let opt = find_thinking_config_option(&st.config_options);
+            let id = opt.as_ref().map(|(id, _)| id.clone());
+            let current = opt
+                .and_then(|(_, opt)| json_str(opt, "currentValue").map(ToOwned::to_owned))
+                .or_else(|| st.applied_thought_level.clone());
+            (id, current)
+        };
 
         let requested_thought = selection.options.iter().find_map(|opt| {
             let matches_id = thinking_config_id
@@ -1375,7 +1446,7 @@ impl AcpProviderAdapter {
         });
 
         if let Some(level) = requested_thought
-            && applied_thought.as_deref() != Some(level.as_str())
+            && current_thought.as_deref() != Some(level.as_str())
         {
             let config_id = thinking_config_id.unwrap_or_else(|| "thought_level".to_owned());
             let resp = handle
@@ -1400,7 +1471,9 @@ impl AcpProviderAdapter {
                     }
                 }
                 Err(err) => {
-                    debug!(error = %err, "ignoring unsupported thought_level config option");
+                    return Err(ProviderAdapterError::TurnStartFailed(format!(
+                        "failed to set ACP reasoning option `{config_id}` to `{level}`: {err}"
+                    )));
                 }
             }
         }
@@ -1480,6 +1553,11 @@ impl ProviderAdapter for AcpProviderAdapter {
         conn.terminate().await;
 
         let session_resp = result?;
+        if json_str(&session_resp, "sessionId").is_none_or(|s| s.trim().is_empty()) {
+            return Err(ProviderAdapterError::SessionOpenFailed(
+                "session/new response missing sessionId".into(),
+            ));
+        }
         let catalog = extract_model_catalog(&session_resp, self.config.default_model.as_deref());
         if catalog.is_empty() {
             Ok(default_model_catalog(self.config.default_model.as_deref()))
@@ -1718,8 +1796,17 @@ impl ProviderAdapter for AcpProviderAdapter {
         });
 
         let pump_handle = Arc::clone(&handle);
+        let pump_sessions = Arc::downgrade(&self.sessions);
+        let pump_session_id = input.session_id.clone();
         tokio::spawn(async move {
-            run_event_pump(pump_handle, incoming_rx, flush_rx).await;
+            run_event_pump(
+                pump_handle,
+                incoming_rx,
+                flush_rx,
+                pump_sessions,
+                pump_session_id,
+            )
+            .await;
         });
 
         if let Err(err) = self
@@ -1952,20 +2039,29 @@ impl ProviderAdapter for AcpProviderAdapter {
                 {
                     Ok(registered) => registered,
                     Err(err) => {
-                        let settle = {
+                        let taken = {
                             let mut st = handle.state.lock().await;
                             if let Some(turn) = st.active_turn.as_mut()
                                 && turn.run_id == input.run_id
                             {
                                 turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
-                                turn.in_flight_prompts == 0
+                                if turn.in_flight_prompts == 0 {
+                                    AcpSessionHandle::take_settled_turn_events(
+                                        &mut st,
+                                        Some(&input.run_id),
+                                        None,
+                                        None,
+                                    )
+                                } else {
+                                    None
+                                }
                             } else {
-                                false
+                                None
                             }
                         };
-                        if settle {
+                        if let Some((to_emit, cancel_ids)) = taken {
                             handle
-                                .settle_active_turn(Some(&input.run_id), None, None, true)
+                                .dispatch_settled_events(to_emit, cancel_ids, true)
                                 .await;
                         }
                         return Err(ProviderAdapterError::SteerFailed(err.to_string()));
@@ -2176,6 +2272,8 @@ async fn run_event_pump(
     handle: Arc<AcpSessionHandle>,
     mut incoming_rx: mpsc::UnboundedReceiver<AcpIncomingEvent>,
     mut flush_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    sessions: std::sync::Weak<Mutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>,
+    session_id: SessionId,
 ) {
     loop {
         tokio::select! {
@@ -2196,6 +2294,16 @@ async fn run_event_pump(
                     break;
                 }
             }
+        }
+    }
+
+    if let Some(sessions) = sessions.upgrade() {
+        let mut map = sessions.lock().await;
+        if map
+            .get(&session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &handle))
+        {
+            map.remove(&session_id);
         }
     }
 
@@ -2237,11 +2345,12 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
             "usage_update" => {
                 let update = params.get("update").unwrap_or(&params);
                 if let Some(usage) = parse_usage(update) {
+                    let has_explicit_context = payload_has_explicit_context(update);
                     let event = {
                         let mut st = handle.state.lock().await;
                         let session_id = st.session_id.clone();
                         if let Some(turn) = st.active_turn.as_mut() {
-                            record_usage_update(turn, usage);
+                            record_usage_update(turn, usage, has_explicit_context);
                             turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
                                 session_id,
                                 thread_id: turn.thread_id.clone(),
@@ -2285,11 +2394,15 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                     let session_id = st.session_id.clone();
                     let thread_id = st.thread_id.clone();
                     let active_run_id = st.active_turn.as_ref().map(|t| t.run_id.clone());
-                    let ev = parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
-                    if let Some(ProviderEvent::UsageUpdated { usage, .. }) = ev.as_ref()
+                    let has_explicit_context = payload_has_explicit_context(&params);
+                    let mut ev = parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
+                    if let Some(ProviderEvent::UsageUpdated { usage, .. }) = ev.as_mut()
                         && let Some(turn) = st.active_turn.as_mut()
                     {
-                        record_usage_update(turn, *usage);
+                        record_usage_update(turn, *usage, has_explicit_context);
+                        if let Some(merged) = turn.usage {
+                            *usage = merged;
+                        }
                     }
                     ev
                 };
@@ -2558,12 +2671,13 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
     match kind {
         "usage_update" => {
             let parsed_usage = parse_usage(update);
+            let has_explicit_context = payload_has_explicit_context(update);
             let event = {
                 let mut st = handle.state.lock().await;
                 let session_id = st.session_id.clone();
                 if let Some(turn) = st.active_turn.as_mut() {
                     parsed_usage.and_then(|usage| {
-                        record_usage_update(turn, usage);
+                        record_usage_update(turn, usage, has_explicit_context);
                         turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
                             session_id,
                             thread_id: turn.thread_id.clone(),

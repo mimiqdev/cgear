@@ -604,6 +604,19 @@ pub struct AcpLaunchSpec {
     pub probe_timeout: Duration,
 }
 
+fn resolve_acp_command_path(command: &str) -> String {
+    let trimmed = command.trim();
+    let path = Path::new(trimmed);
+    if !trimmed.is_empty()
+        && !path.is_absolute()
+        && trimmed.chars().any(std::path::is_separator)
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path).to_string_lossy().into_owned();
+    }
+    trimmed.to_owned()
+}
+
 impl AcpLaunchSpec {
     pub fn from_config(config: &AcpAgentConfig) -> Result<Self, ProviderRefreshError> {
         validate_acp_agent_configs(std::slice::from_ref(config)).map_err(|reason| {
@@ -615,7 +628,7 @@ impl AcpLaunchSpec {
         Ok(Self {
             instance_id: ProviderInstanceId::new(config.instance_id.trim()),
             display_name: config.display_name.trim().to_owned(),
-            command: config.command.trim().to_owned(),
+            command: resolve_acp_command_path(&config.command),
             args: config.args.clone(),
             env: config.env.clone(),
             default_model: config
@@ -634,10 +647,11 @@ impl AcpLaunchSpec {
         display_name: impl Into<String>,
         command: impl Into<String>,
     ) -> Self {
+        let cmd = command.into();
         Self {
             instance_id,
             display_name: display_name.into(),
-            command: command.into(),
+            command: resolve_acp_command_path(&cmd),
             args: Vec::new(),
             env: BTreeMap::new(),
             default_model: None,
@@ -2039,5 +2053,23 @@ for line in sys.stdin:
             false
         );
         assert!(registry.get(&id).is_none());
+    }
+
+    #[test]
+    fn acp_launch_spec_resolves_relative_command_against_cwd() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let spec = AcpLaunchSpec::from_startup(
+            ProviderInstanceId::new("acp-rel"),
+            "Rel ACP",
+            "./bin/my-acp",
+        );
+        assert_eq!(Path::new(&spec.command), cwd.join("./bin/my-acp"));
+
+        let bare = AcpLaunchSpec::from_startup(
+            ProviderInstanceId::new("acp-bare"),
+            "Bare ACP",
+            "my-acp",
+        );
+        assert_eq!(bare.command, "my-acp");
     }
 }
