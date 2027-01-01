@@ -124,6 +124,11 @@ pub fn extract_origin_project_path(
         .map(ToOwned::to_owned)
 }
 
+pub fn is_mode_config_option(option: &Value) -> bool {
+    (json_str(option, "category") == Some("mode") || json_str(option, "id") == Some("mode"))
+        && json_str(option, "type") == Some("select")
+}
+
 pub fn parse_available_modes(session_response: &Value) -> Vec<String> {
     if let Some(modes) = session_response
         .get("modes")
@@ -142,9 +147,7 @@ pub fn parse_available_modes(session_response: &Value) -> Vec<String> {
         .and_then(Value::as_array)
     {
         for option in config_options {
-            if json_str(option, "category") == Some("mode")
-                && json_str(option, "type") == Some("select")
-            {
+            if is_mode_config_option(option) {
                 return flatten_select_option_values(option)
                     .into_iter()
                     .map(|(value, _, _)| value)
@@ -158,9 +161,7 @@ pub fn parse_available_modes(session_response: &Value) -> Vec<String> {
 
 pub fn find_mode_config_option_id(config_options: &[Value]) -> Option<String> {
     config_options.iter().find_map(|option| {
-        if json_str(option, "category") == Some("mode")
-            && json_str(option, "type") == Some("select")
-        {
+        if is_mode_config_option(option) {
             json_str(option, "id").map(ToOwned::to_owned)
         } else {
             None

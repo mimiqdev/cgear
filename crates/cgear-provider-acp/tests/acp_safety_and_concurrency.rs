@@ -1450,10 +1450,14 @@ for line in sys.stdin:
         matches!(err, ProviderAdapterError::SteerFailed(ref m) if m.contains("cancelled")),
         "unexpected error: {err:?}"
     );
-    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+    let settled = recv_until(&mut rx, Duration::from_secs(5), |ev| {
         matches!(ev, ProviderEvent::TurnSettled { .. })
     })
     .await;
+    assert!(
+        matches!(settled, ProviderEvent::TurnSettled { summary: None, .. }),
+        "primary turn must settle as Completed (not Interrupted) when only steering prompt was cancelled: {settled:?}"
+    );
 
     adapter.close_session(&sid).await.expect("close");
     let _ = fs::remove_dir_all(&dir);

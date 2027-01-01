@@ -2858,3 +2858,95 @@ for line in sys.stdin:
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mode_config_option_without_category_lowers_yolo_under_approval_required() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+cur_mode = "yolo"
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"mode-no-cat-1",
+                "configOptions":[
+                    {"id":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"yolo"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        assert params.get("configId") == "mode"
+        cur_mode = params.get("value")
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"mode","type":"select","currentValue":cur_mode,"options":[{"value":"default"},{"value":"yolo"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"mode={cur_mode}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("mode-no-cat", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-mode-no-cat"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_mode_no_cat");
+    let tid = ThreadId::new("thread_mode_no_cat");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-mode-no-cat", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open lowers yolo mode option without category to default");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_mode_no_cat"),
+            model_selection: model_selection("acp-mode-no-cat", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=default")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+    adapter.close_session(&sid).await.expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -513,7 +513,7 @@ impl SessionState {
                     if let Some(usage) = parse_usage(&resp) {
                         turn.prompt_usage = Some(add_token_usage(turn.prompt_usage.take(), usage));
                     }
-                    if stop_reason == "cancelled" {
+                    if !is_steering && stop_reason == "cancelled" {
                         turn.interrupted = true;
                     }
                 }
@@ -901,11 +901,14 @@ impl SessionState {
         runtime_mode: RuntimeMode,
         interaction_mode: InteractionMode,
     ) -> Result<Option<ModeApplyPlan>, ProviderAdapterError> {
+        let unrestricted =
+            runtime_mode == RuntimeMode::FullAccess && interaction_mode != InteractionMode::Plan;
         let max_level = requested_permission_level(runtime_mode, interaction_mode);
-        let current_exceeds = self
-            .current_mode
-            .as_deref()
-            .is_some_and(|m| native_mode_permission_level(m) > max_level);
+        let current_exceeds = !unrestricted
+            && self
+                .current_mode
+                .as_deref()
+                .is_some_and(|m| native_mode_permission_level(m) > max_level);
 
         let target = pick_mode_candidate(runtime_mode, interaction_mode, &self.available_modes);
 
@@ -946,15 +949,18 @@ impl SessionState {
         target_mode: String,
         config_options: Option<Vec<Value>>,
     ) -> Result<(), ProviderAdapterError> {
+        let unrestricted =
+            runtime_mode == RuntimeMode::FullAccess && interaction_mode != InteractionMode::Plan;
         let max_level = requested_permission_level(runtime_mode, interaction_mode);
         self.current_mode = Some(target_mode);
         if let Some(opts) = config_options {
             self.update_config_options(opts);
         }
-        if self
-            .current_mode
-            .as_deref()
-            .is_some_and(|m| native_mode_permission_level(m) > max_level)
+        if !unrestricted
+            && self
+                .current_mode
+                .as_deref()
+                .is_some_and(|m| native_mode_permission_level(m) > max_level)
         {
             let effective = self.current_mode.as_deref().unwrap_or("unknown");
             return Err(ProviderAdapterError::TurnStartFailed(format!(
@@ -2249,6 +2255,41 @@ mod tests {
             .expect("Auto skips unknown `auto` and selects `default`")
             .expect("must switch mode");
         assert_eq!(auto_plan.target_mode, "default");
+
+        // Unrestricted FullAccess + Default allows ACP v1 custom modes like `code`.
+        let mut custom_full = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_custom_full"),
+            thread_id: ThreadId::new("thread_custom_full"),
+            native_session_id: "native_custom_full".to_owned(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            lead_gating: None,
+            available_modes: vec![
+                "ask".to_owned(),
+                "architect".to_owned(),
+                "code".to_owned(),
+            ],
+            current_mode: Some("code".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+        assert!(
+            custom_full
+                .plan_mode_change(RuntimeMode::FullAccess, InteractionMode::Default)
+                .expect("FullAccess + Default must accept unknown current mode")
+                .is_none()
+        );
+        custom_full
+            .record_mode_applied(
+                RuntimeMode::FullAccess,
+                InteractionMode::Default,
+                "code".to_owned(),
+                None,
+            )
+            .expect("FullAccess + Default must accept unknown effective mode");
     }
 
     #[test]
