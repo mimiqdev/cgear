@@ -1830,23 +1830,29 @@ impl ProjectionStore {
         Ok(pending_effect.is_some())
     }
 
+    pub fn get_latest_completed_run_id(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Option<RunId>> {
+        conn.query_row(
+            "SELECT id FROM runs
+             WHERE thread_id = ?1 AND status = 'completed'
+             ORDER BY ordinal DESC, completed_at DESC, rowid DESC
+             LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query latest completed run")
+        .map(|opt| opt.map(RunId::new))
+    }
+
     pub fn is_latest_completed_run_layerfs_capture_pending(
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<bool> {
-        let latest_run_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM runs
-                 WHERE thread_id = ?1 AND status = 'completed'
-                 ORDER BY ordinal DESC, rowid DESC
-                 LIMIT 1",
-                [thread_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("failed to query latest completed run")?;
-        match latest_run_id {
-            Some(rid) => Self::is_run_layerfs_capture_pending(conn, thread_id, &RunId::new(rid)),
+        match Self::get_latest_completed_run_id(conn, thread_id)? {
+            Some(rid) => Self::is_run_layerfs_capture_pending(conn, thread_id, &rid),
             None => Ok(false),
         }
     }

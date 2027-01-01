@@ -8602,38 +8602,51 @@ fn resolve_from_snapshot_fork(
         }
         explicit_commit.to_owned()
     } else {
-        if ProjectionStore::is_latest_completed_run_layerfs_capture_pending(
-            conn,
-            &source_thread_id,
-        )
-        .map_err(|e| e.to_string())?
+        if let Some(latest_run_id) =
+            ProjectionStore::get_latest_completed_run_id(conn, &source_thread_id)
+                .map_err(|e| e.to_string())?
         {
-            return Err(
-                "source thread's latest LayerFS snapshot is still being captured; retry shortly or specify an explicit checkpointId/layerfsCommitId"
-                    .to_owned(),
-            );
-        }
-        ProjectionStore::get_latest_thread_layerfs_commit(conn, &source_thread_id)
+            if ProjectionStore::is_run_layerfs_capture_pending(
+                conn,
+                &source_thread_id,
+                &latest_run_id,
+            )
             .map_err(|e| e.to_string())?
-            .or_else(|| {
-                source_meta
-                    .last_commit_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .or_else(|| {
-                source_meta
-                    .base_layerfs_commit
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
+            {
+                return Err(
+                    "source thread's latest LayerFS snapshot is still being captured; retry shortly or specify an explicit checkpointId/layerfsCommitId"
+                        .to_owned(),
+                );
+            }
+            ProjectionStore::get_captured_run_layerfs_commit(
+                conn,
+                &source_thread_id,
+                &latest_run_id,
+            )
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| {
-                format!("fromSnapshot thread {source_thread_id} has no recorded LayerFS commit")
+                "source thread's latest completed run has no captured LayerFS snapshot; specify an explicit checkpointId or layerfsCommitId to fork an earlier state"
+                    .to_owned()
             })?
+        } else {
+            source_meta
+                .last_commit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    source_meta
+                        .base_layerfs_commit
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .ok_or_else(|| {
+                    format!("fromSnapshot thread {source_thread_id} has no recorded LayerFS commit")
+                })?
+        }
     };
     let child_seg = crate::projection::sanitize_layerfs_caller_segment(child_thread_id.as_str());
     let caller = if let Some(ref topic_id) = parent_topic_id {
@@ -17718,6 +17731,20 @@ fn find_ready_sibling_delegated_notifications(
         ) || !ProjectionStore::should_wake_for_result(tx, &task)?
         {
             continue;
+        }
+        if let Some(ref child_run_id) = task.child_run_id {
+            let child_is_layerfs = ProjectionStore::get_thread_shell(tx, &task.child_thread_id)?
+                .and_then(|t| t.workspace)
+                .is_some_and(|w| w.backend == WorkspaceBackendKind::Layerfs);
+            if child_is_layerfs
+                && ProjectionStore::is_run_layerfs_capture_pending(
+                    tx,
+                    &task.child_thread_id,
+                    child_run_id,
+                )?
+            {
+                continue;
+            }
         }
         out.push((entry, task));
     }
