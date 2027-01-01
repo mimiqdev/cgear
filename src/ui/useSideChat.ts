@@ -12,6 +12,7 @@ import type {
 import { CommandRejectedError, type ClientRegistry } from "../runtime";
 import type { AssistantCitation } from "./assistantCitations";
 import { describeError } from "./logic";
+import { buildSideChatForkOptions } from "./layerfsWorkspaceLogic";
 import {
   createUnconfirmedSideChatForks,
   isSideChatUnused,
@@ -34,11 +35,13 @@ export interface SideChatOpenInput {
   readonly turnKey?: string;
   readonly initialDraft?: string;
   readonly initialCitation?: AssistantCitation;
+  readonly sandbox?: boolean;
 }
 
 export interface SideChatDraftInput {
   readonly draft?: string;
   readonly citation?: AssistantCitation;
+  readonly sandbox?: boolean;
 }
 
 export interface CreateSideChatControllerOptions {
@@ -134,17 +137,18 @@ export function createSideChatController(
         }))
       : undefined;
 
+    const sandbox = Boolean(input.sandbox);
     const readShell = (targetId: ThreadId) =>
       findThreadShell(registry, parentRef.environmentId, targetId);
 
     const reused = reuseUnconfirmed
-      ? unconfirmedForks.readReusable(parentRef, readShell, turnKey)
+      ? unconfirmedForks.readReusable(parentRef, readShell, turnKey, sandbox)
       : null;
 
     if (reused?.messageId !== undefined) {
       const existingShell = readShell(reused.targetThreadId);
       if (existingShell !== null && sideChatHasStarted(existingShell)) {
-        unconfirmedForks.clear(parentRef, reused.commandId, turnKey);
+        unconfirmedForks.clear(parentRef, reused.commandId, turnKey, sandbox);
         notifyTabOpen(reused.targetThreadId, input.initialDraft, input.initialCitation);
         return true;
       }
@@ -154,7 +158,14 @@ export function createSideChatController(
     const forkCommandId = reused?.commandId ?? makeUuid();
 
     // Persist before sending so a reload/disconnect while the fork is in flight reuses its IDs.
-    unconfirmedForks.write(parentRef, { targetThreadId, commandId: forkCommandId });
+    unconfirmedForks.write(
+      parentRef,
+      sandbox
+        ? { targetThreadId, commandId: forkCommandId, sandbox: true }
+        : { targetThreadId, commandId: forkCommandId },
+      undefined,
+      sandbox,
+    );
 
     try {
       const forkReceipt = await registry.dispatchCommand(parentRef.environmentId, {
@@ -162,23 +173,23 @@ export function createSideChatController(
         commandId: forkCommandId,
         sourceThreadId: parentRef.threadId,
         newThreadId: targetThreadId,
-        title: "Side chat",
-        sideChat: true,
+        title: sandbox ? "Side chat (sandbox)" : "Side chat",
+        ...buildSideChatForkOptions(sandbox ? "sandbox" : "shared"),
       });
       if (forkReceipt.status !== "accepted") {
-        unconfirmedForks.clear(parentRef, forkCommandId);
+        unconfirmedForks.clear(parentRef, forkCommandId, undefined, sandbox);
         options.onError?.(forkReceipt.error ?? "Could not start a side chat.");
         return false;
       }
     } catch (error) {
       if (isDefiniteRejection(error)) {
-        unconfirmedForks.clear(parentRef, forkCommandId);
+        unconfirmedForks.clear(parentRef, forkCommandId, undefined, sandbox);
       }
       options.onError?.(describeError(error) || "Could not start a side chat.");
       return false;
     }
 
-    unconfirmedForks.clear(parentRef, forkCommandId);
+    unconfirmedForks.clear(parentRef, forkCommandId, undefined, sandbox);
 
     const forkedShell = readShell(targetThreadId);
     if (forkedShell !== null && forkedShell.archivedAt !== null) {
@@ -228,8 +239,11 @@ export function createSideChatController(
       const runId = makeUuid();
       unconfirmedForks.write(
         parentRef,
-        { targetThreadId, commandId: turnCommandId, messageId: runId, turnKey },
+        sandbox
+          ? { targetThreadId, commandId: turnCommandId, messageId: runId, turnKey, sandbox: true }
+          : { targetThreadId, commandId: turnCommandId, messageId: runId, turnKey },
         turnKey,
+        sandbox,
       );
       try {
         const sendReceipt = await registry.dispatchCommand(parentRef.environmentId, {
@@ -245,20 +259,20 @@ export function createSideChatController(
           ...(hasAttachments ? { attachments: input.attachments } : {}),
         });
         if (sendReceipt.status !== "accepted") {
-          unconfirmedForks.clear(parentRef, turnCommandId, turnKey);
+          unconfirmedForks.clear(parentRef, turnCommandId, turnKey, sandbox);
           discardUnused();
           options.onError?.(sendReceipt.error ?? "Could not send the side chat message.");
           return false;
         }
       } catch (error) {
         if (isDefiniteRejection(error)) {
-          unconfirmedForks.clear(parentRef, turnCommandId, turnKey);
+          unconfirmedForks.clear(parentRef, turnCommandId, turnKey, sandbox);
           discardUnused();
         }
         options.onError?.(describeError(error) || "Could not send the side chat message.");
         return false;
       }
-      unconfirmedForks.clear(parentRef, turnCommandId, turnKey);
+      unconfirmedForks.clear(parentRef, turnCommandId, turnKey, sandbox);
     } else if (input.initialDraft !== undefined && input.initialDraft !== "") {
       if (registry.getDraft(parentRef.environmentId, targetThreadId) === "") {
         registry.setDraft(parentRef.environmentId, targetThreadId, input.initialDraft);
@@ -286,6 +300,7 @@ export function createSideChatController(
     begin({
       ...(input.draft !== undefined ? { initialDraft: input.draft } : {}),
       ...(input.citation !== undefined ? { initialCitation: input.citation } : {}),
+      ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
     });
 
   const closeUnusedSideChat = async (

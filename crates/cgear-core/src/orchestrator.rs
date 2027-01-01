@@ -365,6 +365,7 @@ struct ThreadLifecycleCleanup {
     interrupt_run_id: Option<RunId>,
     session_ids: Vec<cgear_contracts::SessionId>,
     force_close_any: bool,
+    remove_workspace: Option<WorkspaceBinding>,
 }
 
 type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
@@ -2915,18 +2916,48 @@ impl Orchestrator {
                 }
             });
         }
-        if !cleanup.is_empty()
-            && let Some(closer) = self.session_closer()
-        {
-            for entry in cleanup {
-                closer
-                    .interrupt_and_close_thread(
-                        &entry.thread_id,
-                        entry.interrupt_run_id.as_ref(),
-                        &entry.session_ids,
-                        entry.force_close_any,
-                    )
-                    .await;
+        if !cleanup.is_empty() {
+            if let Some(closer) = self.session_closer() {
+                for entry in &cleanup {
+                    closer
+                        .interrupt_and_close_thread(
+                            &entry.thread_id,
+                            entry.interrupt_run_id.as_ref(),
+                            &entry.session_ids,
+                            entry.force_close_any,
+                        )
+                        .await;
+                }
+            }
+            if let Some(backend) = self.workspace_backend() {
+                for entry in cleanup {
+                    let Some(ws) = entry.remove_workspace else {
+                        continue;
+                    };
+                    let handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str());
+                    let still_referenced = self
+                        .with_read_connection(|conn| {
+                            let count: i64 = conn.query_row(
+                                "SELECT COUNT(*) FROM threads
+                                 WHERE json_extract(workspace_json, '$.rootPath') = ?1
+                                    OR (?2 IS NOT NULL AND json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2)",
+                                rusqlite::params![ws.root_path.as_str(), handle],
+                                |row| row.get(0),
+                            )?;
+                            Ok(count > 0)
+                        })
+                        .unwrap_or(true);
+                    if !still_referenced
+                        && let Err(err) = backend.remove_worktree(&ws).await
+                    {
+                        tracing::warn!(
+                            thread_id = %entry.thread_id,
+                            worktree = %ws.root_path,
+                            error = %err,
+                            "failed to clean up deleted side-chat sandbox workspace"
+                        );
+                    }
+                }
             }
         }
         Ok(outcome.receipt)
@@ -3046,10 +3077,12 @@ impl Orchestrator {
                 source_thread_id,
                 new_thread_id,
                 workspace_mode,
-                side_chat: false,
+                side_chat,
                 ..
-            } if effective_workspace_mode_for_backend(*workspace_mode, explicit_backend)
-                == Some(WorkspaceMode::Worktree) =>
+            } if (!*side_chat
+                || is_side_chat_cow_sandbox(*side_chat, *workspace_mode, explicit_backend))
+                && effective_workspace_mode_for_backend(*workspace_mode, explicit_backend)
+                    == Some(WorkspaceMode::Worktree) =>
             {
                 let Some(root) = self.with_read_connection(|conn| {
                     if ProjectionStore::get_command_receipt(conn, command_id)
@@ -3277,9 +3310,12 @@ impl Orchestrator {
                     source_thread_id,
                     new_thread_id,
                     up_to_run_id,
-                    side_chat: false,
+                    side_chat,
+                    workspace_mode,
+                    workspace_backend,
                     ..
-                } => {
+                } if !*side_chat
+                    || is_side_chat_cow_sandbox(*side_chat, *workspace_mode, *workspace_backend) => {
                     let Some(source) = ProjectionStore::get_thread_shell(conn, source_thread_id)? else {
                         return Ok(None);
                     };
@@ -3366,7 +3402,8 @@ impl Orchestrator {
                     workspace_mode,
                     side_chat,
                     ..
-                } if *side_chat || *workspace_mode == Some(WorkspaceMode::Shared) => {
+                } if (*side_chat && *workspace_mode != Some(WorkspaceMode::Worktree))
+                    || *workspace_mode == Some(WorkspaceMode::Shared) => {
                     return Err((
                         new_thread_id.to_string(),
                         "layerfs workspace backend requires isolated workspace mode".to_owned(),
@@ -8051,6 +8088,75 @@ fn check_thread_not_archived(thread: &ThreadShell) -> Option<String> {
         .map(|_| format!("thread {} is archived", thread.id))
 }
 
+fn is_side_chat_cow_sandbox(
+    side_chat: bool,
+    workspace_mode: Option<WorkspaceMode>,
+    workspace_backend: Option<WorkspaceBackendKind>,
+) -> bool {
+    side_chat
+        && workspace_mode == Some(WorkspaceMode::Worktree)
+        && workspace_backend == Some(WorkspaceBackendKind::Layerfs)
+}
+
+fn sanitized_thread_dir_name(thread_id: &ThreadId) -> Option<String> {
+    let sanitized: String = thread_id
+        .as_str()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+fn isolated_layerfs_side_chat_workspace(
+    thread: &ThreadShell,
+    parent: Option<&ThreadShell>,
+) -> Option<WorkspaceBinding> {
+    if !thread.side_chat {
+        return None;
+    }
+    let ws = thread.workspace.as_ref()?;
+    if ws.backend != WorkspaceBackendKind::Layerfs || ws.mode != WorkspaceMode::Worktree {
+        return None;
+    }
+    let meta = ws.layerfs.as_ref()?;
+    if meta.workspace_handle.trim().is_empty() {
+        return None;
+    }
+    // Only auto-remove a workspace provisioned for this specific Side-Chat thread.
+    // A handed-off workspace (e.g. via `cgear_worktree_handoff`) or a shared parent
+    // workspace keeps its original owner's mount directory name and must never be
+    // deleted when this Side-Chat closes. `meta.caller` is provenance only and is
+    // intentionally not used for ownership checks.
+    let expected_dir = sanitized_thread_dir_name(&thread.id)?;
+    let actual_dir = std::path::Path::new(&ws.root_path)
+        .file_name()
+        .and_then(|name| name.to_str())?;
+    if actual_dir != expected_dir {
+        return None;
+    }
+    if let Some(parent_ws) = parent.and_then(|p| p.workspace.as_ref()) {
+        if parent_ws.root_path == ws.root_path {
+            return None;
+        }
+        if let Some(ph) = parent_ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str())
+            && ph == meta.workspace_handle
+        {
+            return None;
+        }
+    }
+    Some(ws.clone())
+}
+
 fn effective_workspace_mode_for_backend(
     mode: Option<WorkspaceMode>,
     explicit_backend: Option<WorkspaceBackendKind>,
@@ -8172,6 +8278,7 @@ fn archive_single_thread(
         interrupt_run_id,
         session_ids,
         force_close_any: false,
+        remove_workspace: None,
     });
     Ok(())
 }
@@ -8232,10 +8339,13 @@ fn unarchive_single_thread(
 fn delete_single_thread(
     tx: &Transaction<'_>,
     thread: ThreadShell,
+    parent_for_side_chat_check: Option<&ThreadShell>,
     now: &IsoDateTime,
     events: &mut Vec<PendingEvent>,
     lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
 ) -> Result<()> {
+    let remove_workspace =
+        isolated_layerfs_side_chat_workspace(&thread, parent_for_side_chat_check);
     let thread_id = thread.id;
     // ProjectionStore::delete_thread performs a hard DELETE with ON DELETE CASCADE,
     // so emit cancellation updates BEFORE ThreadDeleted and close live provider
@@ -8296,6 +8406,7 @@ fn delete_single_thread(
         interrupt_run_id,
         session_ids,
         force_close_any: true,
+        remove_workspace,
     });
     Ok(())
 }
@@ -9641,7 +9752,10 @@ fn build_command(
                     error: format!("thread {new_thread_id} already exists"),
                 });
             }
-            if side_chat && workspace_backend == Some(WorkspaceBackendKind::Layerfs) {
+            if side_chat
+                && workspace_backend == Some(WorkspaceBackendKind::Layerfs)
+                && workspace_mode != Some(WorkspaceMode::Worktree)
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: source_thread_id.to_string(),
@@ -10634,10 +10748,32 @@ fn build_command(
             let mut events = Vec::new();
             for side_chat_id in ProjectionStore::list_live_side_chat_ids(tx, &thread_id)? {
                 if let Some(side_chat) = ProjectionStore::get_thread_shell(tx, &side_chat_id)? {
-                    delete_single_thread(tx, side_chat, &now, &mut events, lifecycle_cleanup)?;
+                    delete_single_thread(
+                        tx,
+                        side_chat,
+                        Some(&thread),
+                        &now,
+                        &mut events,
+                        lifecycle_cleanup,
+                    )?;
                 }
             }
-            delete_single_thread(tx, thread, &now, &mut events, lifecycle_cleanup)?;
+            let parent_for_side_chat_check = if thread.side_chat {
+                match thread.lineage.parent_thread_id.as_ref() {
+                    Some(pid) => ProjectionStore::get_thread_shell(tx, pid)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            delete_single_thread(
+                tx,
+                thread,
+                parent_for_side_chat_check.as_ref(),
+                &now,
+                &mut events,
+                lifecycle_cleanup,
+            )?;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,

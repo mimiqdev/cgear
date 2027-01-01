@@ -114,7 +114,7 @@ export interface RightPanelProps {
   /** The pending jump for this panel's thread. Call `onJumpHandled` once it ran. */
   jumpRequest?: JumpRequest<RightPanelJumpTarget> | null;
   onJumpHandled?: (nonce: number) => void;
-  onAddSideChat?: () => void;
+  onAddSideChat?: (options?: { sandbox?: boolean }) => void;
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onAddSideChatToParent?: (thread: ThreadShell) => void;
@@ -307,6 +307,30 @@ export function RightPanel(props: RightPanelProps) {
       : ADD_MENU_MAX_HEIGHT;
   });
   const tabMenuId = signal<string | null>(null);
+  const layerfsAvailable = signal(false);
+  let layerfsProbeSeq = 0;
+  let lastLayerfsProbeEnvId: string | null = null;
+  effect(() => {
+    const envId = environmentId();
+    if (envId === lastLayerfsProbeEnvId) return;
+    lastLayerfsProbeEnvId = envId;
+    const seq = ++layerfsProbeSeq;
+    layerfsAvailable.set(false);
+    if (envId === null || typeof props.registry.getWorkspaceBackends !== "function") return;
+    void props.registry
+      .getWorkspaceBackends(envId)
+      .then((caps) => {
+        if (seq !== layerfsProbeSeq || environmentId() !== envId) return;
+        layerfsAvailable.set(caps?.layerfs?.available === true);
+      })
+      .catch(() => {
+        if (seq !== layerfsProbeSeq || environmentId() !== envId) return;
+        layerfsAvailable.set(false);
+      });
+  });
+  const canAddSandboxSideChat = computed(
+    () => layerfsAvailable() && (activeThread()?.projectId ?? null) !== null,
+  );
   const panelWidth = signal(0);
   const dragState = signal<{
     targetId: string;
@@ -1503,6 +1527,28 @@ export function RightPanel(props: RightPanelProps) {
                             </Text>
                           </If>
                         </MenuItem>
+                        <If when={canAddSandboxSideChat()}>
+                          <MenuItem
+                            class={ADD_MENU_ITEM_CLASS}
+                            disabled={
+                              props.sideChatAvailable === false ||
+                              Boolean(props.sideChatDisabledReason)
+                            }
+                            accessibilityLabel={
+                              props.sideChatDisabledReason ?? "New side chat in LayerFS sandbox"
+                            }
+                            testID="right-panel-add-side-chat-sandbox"
+                            onSelect={() => props.onAddSideChat?.({ sandbox: true })}
+                          >
+                            <UiIcon
+                              name="hardDrive"
+                              class="size-3 shrink-0 tint-sky-600 dark:tint-sky-400"
+                            />
+                            <Text class="min-w-0 truncate text-xs text-popover-foreground">
+                              New side chat (Sandbox · LayerFS)
+                            </Text>
+                          </MenuItem>
+                        </If>
                         <MenuSeparator class={ADD_MENU_SEPARATOR_CLASS} />
                       </If>
                       <View class={ADD_MENU_LABEL_CLASS}>

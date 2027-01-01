@@ -2843,6 +2843,7 @@ struct RecordingChildForkBackend {
     prewarm_calls: Arc<Mutex<Vec<String>>>,
     prepare_calls: Arc<Mutex<Vec<String>>>,
     child_fork_calls: Arc<Mutex<Vec<(WorkspaceBinding, String, Option<String>, String, Option<String>)>>>,
+    removed_handles: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -2926,8 +2927,14 @@ impl WorkspaceBackend for RecordingChildForkBackend {
 
     async fn remove_worktree(
         &self,
-        _binding: &WorkspaceBinding,
+        binding: &WorkspaceBinding,
     ) -> Result<(), WorkspaceBackendError> {
+        let key = binding
+            .layerfs
+            .as_ref()
+            .map(|m| m.workspace_handle.clone())
+            .unwrap_or_else(|| binding.root_path.clone());
+        self.removed_handles.lock().unwrap().push(key);
         Ok(())
     }
 
@@ -3609,4 +3616,396 @@ async fn thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit(
     assert_eq!(calls[0].2.as_deref(), Some("lfs-commit-latest"));
     let db = orch.db().lock().unwrap();
     assert_eq!(ProjectionStore::list_runs(db.connection(), &forked_id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn side_chat_default_inherits_parent_workspace_and_never_removes_parent_mount() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_sc_shared", "/repo/sc-shared").await;
+    let parent_id = ThreadId::new("thr_sc_parent_shared");
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            project_id: Some(project_id),
+            title: "Parent".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create parent");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted);
+    let parent_ws = orch
+        .get_thread_shell(&parent_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("parent workspace");
+    backend.prewarm_calls.lock().unwrap().clear();
+    backend.prepare_calls.lock().unwrap().clear();
+
+    // Default side_chat (workspace_mode: None) shares parent workspace verbatim.
+    let side_id = ThreadId::new("thr_sc_shared_child");
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: true,
+        })
+        .await
+        .expect("fork shared side chat");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+    assert!(backend.prewarm_calls.lock().unwrap().is_empty());
+    assert!(backend.prepare_calls.lock().unwrap().is_empty());
+    assert!(backend.child_fork_calls.lock().unwrap().is_empty());
+
+    let side_ws = orch
+        .get_thread_shell(&side_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("side chat workspace");
+    assert_eq!(side_ws, parent_ws);
+
+    // Deleting the shared side-chat must NOT remove the parent's workspace.
+    let del_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: side_id,
+            only_if_unused: false,
+        })
+        .await
+        .expect("delete shared side chat");
+    assert_eq!(del_receipt.status, CommandReceiptStatus::Accepted);
+    assert!(backend.removed_handles.lock().unwrap().is_empty());
+
+    // Even cascading parent deletion with a shared side-chat must NOT remove the parent's workspace.
+    let side_id_2 = ThreadId::new("thr_sc_shared_child_2");
+    let fork_receipt_2 = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: side_id_2,
+            up_to_run_id: None,
+            title: Some("Side chat 2".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: true,
+        })
+        .await
+        .expect("fork shared side chat 2");
+    assert_eq!(fork_receipt_2.status, CommandReceiptStatus::Accepted);
+    let del_parent = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: parent_id,
+            only_if_unused: false,
+        })
+        .await
+        .expect("delete parent");
+    assert_eq!(del_parent.status, CommandReceiptStatus::Accepted);
+    assert!(backend.removed_handles.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn side_chat_cow_sandbox_from_layerfs_parent_isolates_and_cleans_up_on_delete() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_sc_sandbox", "/repo/sc-sandbox").await;
+    let parent_id = ThreadId::new("thr_sc_parent_lfs");
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            project_id: Some(project_id),
+            title: "Parent".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create parent");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted);
+    let parent_ws_before = orch
+        .get_thread_shell(&parent_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("parent workspace");
+    let parent_meta_before = parent_ws_before.layerfs.clone().expect("parent layerfs meta");
+    backend.prewarm_calls.lock().unwrap().clear();
+    backend.prepare_calls.lock().unwrap().clear();
+
+    let side_id = ThreadId::new("thr_sc_sandbox_child");
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat (sandbox)".to_owned()),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            side_chat: true,
+        })
+        .await
+        .expect("fork sandbox side chat");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+    assert!(backend.prewarm_calls.lock().unwrap().is_empty());
+    assert!(backend.prepare_calls.lock().unwrap().is_empty());
+
+    let calls = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "thr_sc_sandbox_child");
+    assert_eq!(calls[0].2.as_deref(), Some("lfs-lead-c42"));
+    assert_eq!(calls[0].3, "thread:thr_sc_sandbox_child");
+
+    let side_shell = orch.get_thread_shell(&side_id).unwrap().unwrap();
+    assert!(side_shell.side_chat);
+    let side_ws = side_shell.workspace.expect("sandbox workspace");
+    let side_meta = side_ws.layerfs.expect("sandbox layerfs meta");
+    assert_ne!(side_meta.workspace_handle, parent_meta_before.workspace_handle);
+    assert_eq!(side_meta.parent_branch.as_deref(), Some(parent_meta_before.branch.as_str()));
+    assert_eq!(
+        orch.get_thread_shell(&parent_id).unwrap().unwrap().workspace,
+        Some(parent_ws_before.clone()),
+        "parent workspace binding must remain untouched"
+    );
+
+    // Archiving a sandbox side-chat keeps its isolated workspace intact for unarchive.
+    let archive_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: side_id.clone(),
+        })
+        .await
+        .expect("archive sandbox side chat");
+    assert_eq!(archive_receipt.status, CommandReceiptStatus::Accepted);
+    assert!(backend.removed_handles.lock().unwrap().is_empty());
+
+    // Deleting the sandbox side-chat removes ONLY its isolated handle, never the parent's.
+    let del_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: side_id,
+            only_if_unused: false,
+        })
+        .await
+        .expect("delete sandbox side chat");
+    assert_eq!(del_receipt.status, CommandReceiptStatus::Accepted);
+    assert_eq!(
+        backend.removed_handles.lock().unwrap().as_slice(),
+        &[side_meta.workspace_handle]
+    );
+    assert_eq!(
+        orch.get_thread_shell(&parent_id).unwrap().unwrap().workspace,
+        Some(parent_ws_before)
+    );
+}
+
+#[tokio::test]
+async fn side_chat_cow_sandbox_from_shared_parent_prepares_from_project_base() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_sc_from_shared", "/repo/sc-from-shared").await;
+    let parent_id = ThreadId::new("thr_sc_parent_plain");
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            project_id: Some(project_id),
+            title: "Shared Parent".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create shared parent");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted);
+
+    let side_id = ThreadId::new("thr_sc_sandbox_from_shared");
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat (sandbox)".to_owned()),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            side_chat: true,
+        })
+        .await
+        .expect("fork sandbox from shared parent");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+    assert_eq!(backend.prewarm_calls.lock().unwrap().as_slice(), &["/repo/sc-from-shared"]);
+    assert_eq!(backend.prepare_calls.lock().unwrap().as_slice(), &["thr_sc_sandbox_from_shared"]);
+    assert!(backend.child_fork_calls.lock().unwrap().is_empty());
+
+    let side_ws = orch
+        .get_thread_shell(&side_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("sandbox workspace");
+    assert_eq!(side_ws.backend, WorkspaceBackendKind::Layerfs);
+    assert_eq!(side_ws.mode, WorkspaceMode::Worktree);
+    assert_eq!(side_ws.layerfs.unwrap().workspace_handle, "host:thr_sc_sandbox_from_shared");
+    assert_eq!(
+        orch.get_thread_shell(&parent_id).unwrap().unwrap().workspace.map(|w| w.mode),
+        Some(WorkspaceMode::Shared)
+    );
+}
+
+#[tokio::test]
+async fn side_chat_deleting_handed_off_layerfs_workspace_never_removes_it() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_sc_handoff", "/repo/sc-handoff").await;
+    let parent_id = ThreadId::new("thr_sc_handoff_parent");
+    let worker_id = ThreadId::new("thr_sc_handoff_worker");
+
+    // Parent thread uses shared workspace.
+    let create_parent = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            project_id: Some(project_id.clone()),
+            title: "Parent".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create parent");
+    assert_eq!(create_parent.status, CommandReceiptStatus::Accepted);
+
+    // Worker thread owns an isolated LayerFS workspace.
+    let create_worker = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: worker_id.clone(),
+            project_id: Some(project_id),
+            title: "Worker".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create worker");
+    assert_eq!(create_worker.status, CommandReceiptStatus::Accepted);
+    let worker_ws = orch
+        .get_thread_shell(&worker_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("worker workspace");
+
+    // Ordinary shared Side-Chat starts with no worktree.
+    let side_id = ThreadId::new("thr_sc_handoff_target");
+    let fork_side = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id,
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: true,
+        })
+        .await
+        .expect("fork shared side chat");
+    assert_eq!(fork_side.status, CommandReceiptStatus::Accepted);
+
+    // Hand off the worker's LayerFS workspace into the shared Side-Chat.
+    let handed_off = orch
+        .handoff_worktree(&worker_id, &side_id, None)
+        .expect("handoff worktree to side chat");
+    assert_eq!(handed_off, worker_ws);
+
+    // Closing/deleting the unused Side-Chat must NOT delete the handed-off workspace.
+    let del_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: side_id,
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete side chat");
+    assert_eq!(del_receipt.status, CommandReceiptStatus::Accepted);
+    assert!(
+        backend.removed_handles.lock().unwrap().is_empty(),
+        "deleting a side-chat with a handed-off LayerFS workspace must not call remove_worktree"
+    );
 }

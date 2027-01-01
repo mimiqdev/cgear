@@ -35,6 +35,7 @@ export interface UnconfirmedSideChatFork {
   readonly commandId: CommandId;
   readonly messageId?: string;
   readonly turnKey?: string;
+  readonly sandbox?: boolean;
 }
 
 /** Key-value storage that outlives a reload or restart; any call may throw. */
@@ -242,6 +243,7 @@ function parseUnconfirmedSideChatFork(raw: string): UnconfirmedSideChatFork | nu
       commandId: CommandId;
       messageId?: string;
       turnKey?: string;
+      sandbox?: boolean;
     } = {
       targetThreadId: record.targetThreadId,
       commandId: record.commandId,
@@ -251,6 +253,9 @@ function parseUnconfirmedSideChatFork(raw: string): UnconfirmedSideChatFork | nu
     }
     if (typeof record.turnKey === "string" && record.turnKey !== "") {
       result.turnKey = record.turnKey;
+    }
+    if (typeof record.sandbox === "boolean") {
+      result.sandbox = record.sandbox;
     }
     return result;
   } catch {
@@ -263,20 +268,24 @@ export interface UnconfirmedSideChatForksStore {
     parent: ScopedThreadRefLike,
     fork: UnconfirmedSideChatFork | null,
     turnKey?: string,
+    sandbox?: boolean,
   ) => void;
   readonly read: (
     parent: ScopedThreadRefLike,
     turnKey?: string,
+    sandbox?: boolean,
   ) => UnconfirmedSideChatFork | null;
   readonly clear: (
     parent: ScopedThreadRefLike,
     commandId: CommandId,
     turnKey?: string,
+    sandbox?: boolean,
   ) => void;
   readonly readReusable: (
     parent: ScopedThreadRefLike,
     readShell: (targetThreadId: ThreadId) => SideChatStartedCheck | null | undefined,
     turnKey?: string,
+    sandbox?: boolean,
   ) => UnconfirmedSideChatFork | null;
 }
 
@@ -295,8 +304,9 @@ export function createUnconfirmedSideChatForks(
   };
 
   const written = new Map<string, UnconfirmedSideChatFork | null>();
-  const keyOf = (parent: ScopedThreadRefLike, turnKey?: string): string => {
-    const base = `${UNCONFIRMED_FORK_KEY_PREFIX}.${parent.environmentId}.${parent.threadId}`;
+  const keyOf = (parent: ScopedThreadRefLike, turnKey?: string, sandbox = false): string => {
+    const mode = sandbox ? ".sandbox" : "";
+    const base = `${UNCONFIRMED_FORK_KEY_PREFIX}.${parent.environmentId}.${parent.threadId}${mode}`;
     return turnKey === undefined ? base : `${base}.${turnKey}`;
   };
 
@@ -304,13 +314,20 @@ export function createUnconfirmedSideChatForks(
     parent: ScopedThreadRefLike,
     fork: UnconfirmedSideChatFork | null,
     turnKey?: string,
+    sandbox = false,
   ): void => {
-    const key = keyOf(parent, turnKey);
+    const normalizedSandbox = Boolean(sandbox);
+    const key = keyOf(parent, turnKey, normalizedSandbox);
     written.set(key, fork);
     try {
       if (fork !== null) {
-        const stored: UnconfirmedSideChatFork =
-          turnKey !== undefined && fork.turnKey === undefined ? { ...fork, turnKey } : fork;
+        const stored: UnconfirmedSideChatFork = {
+          ...fork,
+          ...(turnKey !== undefined && fork.turnKey === undefined ? { turnKey } : {}),
+          ...(normalizedSandbox || fork.sandbox !== undefined
+            ? { sandbox: normalizedSandbox }
+            : {}),
+        };
         written.set(key, stored);
         getStorage().setItem(key, JSON.stringify(stored));
         return;
@@ -330,8 +347,9 @@ export function createUnconfirmedSideChatForks(
   const read = (
     parent: ScopedThreadRefLike,
     turnKey?: string,
+    sandbox = false,
   ): UnconfirmedSideChatFork | null => {
-    const key = keyOf(parent, turnKey);
+    const key = keyOf(parent, turnKey, Boolean(sandbox));
     if (written.has(key)) return written.get(key) ?? null;
     try {
       const stored = getStorage().getItem(key);
@@ -345,9 +363,11 @@ export function createUnconfirmedSideChatForks(
     parent: ScopedThreadRefLike,
     commandId: CommandId,
     turnKey?: string,
+    sandbox = false,
   ): void => {
-    if (read(parent, turnKey)?.commandId === commandId) {
-      write(parent, null, turnKey);
+    const normalizedSandbox = Boolean(sandbox);
+    if (read(parent, turnKey, normalizedSandbox)?.commandId === commandId) {
+      write(parent, null, turnKey, normalizedSandbox);
     }
   };
 
@@ -355,18 +375,30 @@ export function createUnconfirmedSideChatForks(
     parent: ScopedThreadRefLike,
     readShell: (targetThreadId: ThreadId) => SideChatStartedCheck | null | undefined,
     turnKey?: string,
+    sandbox = false,
   ): UnconfirmedSideChatFork | null => {
+    const normalizedSandbox = Boolean(sandbox);
     if (turnKey !== undefined) {
-      const turn = read(parent, turnKey);
-      if (turn !== null && turn.messageId !== undefined) return turn;
+      const turn = read(parent, turnKey, normalizedSandbox);
+      if (
+        turn !== null &&
+        turn.messageId !== undefined &&
+        Boolean(turn.sandbox) === normalizedSandbox
+      ) {
+        return turn;
+      }
     }
-    const stored = read(parent);
+    const stored = read(parent, undefined, normalizedSandbox);
     if (stored === null) return null;
+    if (Boolean(stored.sandbox) !== normalizedSandbox) {
+      write(parent, null, undefined, normalizedSandbox);
+      return null;
+    }
     const shell = readShell(stored.targetThreadId);
     if (shell === null || shell === undefined || !sideChatHasStarted(shell)) {
       return stored;
     }
-    write(parent, null);
+    write(parent, null, undefined, normalizedSandbox);
     return null;
   };
 
