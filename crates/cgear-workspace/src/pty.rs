@@ -1012,4 +1012,184 @@ mod replay_tests {
         assert_eq!(snapshot(&state, None, 0).data, "");
         assert!(!snapshot(&state, Some(100), 0).replace);
     }
+
+    #[test]
+    fn burst_output_coalesces_after_attach() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let manager = PtyManager::new();
+        let thread_id = ThreadId::new("thread_pty_coalesce");
+        let cwd = std::env::temp_dir();
+        let payload = std::env::temp_dir().join(format!(
+            "cgear-pty-coalesce-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        let total_expected = 1024 * 1024usize;
+        {
+            let mut file = std::fs::File::create(&payload).expect("create payload");
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..(total_expected / chunk.len()) {
+                file.write_all(&chunk).expect("write payload");
+            }
+        }
+        // Gate the burst until after `attach()` has subscribed so no output can be missed.
+        let quoted_payload = format!("'{}'", payload.to_string_lossy().replace('\'', "'\\''"));
+        let command = format!(
+            "printf 'READY\\n'; IFS= read -r _; printf 'START:'; cat {quoted_payload}; printf ':END'"
+        );
+        let info = manager
+            .run_script_if(
+                &thread_id,
+                &PtyLocation {
+                    cwd: cwd.clone(),
+                    project_root: cwd.clone(),
+                    is_worktree: false,
+                },
+                &command,
+                false,
+                || Ok(true),
+            )
+            .expect("run_script_if")
+            .expect("session created");
+        let (snapshot, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
+        let (burst_frames, burst_bytes) = rt.block_on(async {
+            let mut pre = snapshot.data;
+            while !pre.contains("READY") {
+                match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("ready timeout")
+                {
+                    Ok(PtyEvent::Output { data, .. }) => pre.push_str(&data),
+                    Ok(_) => {}
+                    Err(err) => panic!("unexpected error waiting for READY: {err}"),
+                }
+            }
+            manager
+                .write_input(&info.id, info.id.as_str(), "\n")
+                .expect("release burst");
+
+            let mut collected = String::new();
+            let mut frames_during_burst = 0usize;
+            let mut in_burst = false;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                    .await
+                    .expect("pty receive timeout")
+                {
+                    Ok(PtyEvent::Output { data, .. }) => {
+                        let prev_len = collected.len();
+                        collected.push_str(&data);
+                        let has_start = collected.contains("START:");
+                        let has_end = collected.contains(":END");
+                        if has_start && !in_burst {
+                            in_burst = true;
+                            frames_during_burst += 1;
+                        } else if in_burst && (!has_end || collected.len() > prev_len) {
+                            frames_during_burst += 1;
+                        }
+                        if has_end {
+                            in_burst = false;
+                        }
+                    }
+                    Ok(PtyEvent::Exit(code)) => {
+                        assert_eq!(code, Some(0));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        panic!("unexpected broadcast lag: {skipped}");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            let start = collected.find("START:").expect("START marker") + "START:".len();
+            let end = collected[start..].find(":END").expect("END marker") + start;
+            let payload_str = &collected[start..end];
+            assert!(
+                payload_str.bytes().all(|b| b == b'A'),
+                "unexpected byte inside burst payload"
+            );
+            (frames_during_burst, payload_str.len())
+        });
+        let _ = std::fs::remove_file(&payload);
+        assert_eq!(burst_bytes, total_expected);
+        // Verify genuine coalescing (strictly fewer frames than 4 KiB uncoalesced pipe reads)
+        // without imposing a brittle ceiling that could flake under CI scheduling load.
+        let uncoalesced_4k_frames = total_expected / 4096;
+        assert!(
+            burst_frames > 0 && burst_frames < uncoalesced_4k_frames,
+            "expected coalesced PTY frames for 1 MiB burst (< {uncoalesced_4k_frames}), got {burst_frames}"
+        );
+    }
+
+    #[test]
+    fn wait_until_exited_blocks_until_condvar_wakeup() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let manager = PtyManager::new();
+        let thread_id = ThreadId::new("thread_pty_condvar_wait");
+        let cwd = std::env::temp_dir();
+        let info = manager
+            .run_script_if(
+                &thread_id,
+                &PtyLocation {
+                    cwd: cwd.clone(),
+                    project_root: cwd.clone(),
+                    is_worktree: false,
+                },
+                "printf 'WAITING\\n'; IFS= read -r _; exit 0",
+                false,
+                || Ok(true),
+            )
+            .expect("run_script_if")
+            .expect("session created");
+        let session = manager.get_session(&info.id).expect("session lookup");
+        let (snapshot, mut rx) = manager.attach(&info.id, None, usize::MAX).expect("attach");
+        rt.block_on(async {
+            let mut seen = snapshot.data;
+            while !seen.contains("WAITING") {
+                match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("waiting marker timeout")
+                {
+                    Ok(PtyEvent::Output { data, .. }) => seen.push_str(&data),
+                    Ok(_) => {}
+                    Err(err) => panic!("unexpected error waiting for WAITING: {err}"),
+                }
+            }
+        });
+        assert!(session.info().running, "child should still be running");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter_session = Arc::clone(&session);
+        let waiter = std::thread::spawn(move || {
+            let exited = wait_until_exited(&waiter_session, Duration::from_secs(10));
+            let _ = done_tx.send(exited);
+        });
+
+        // Confirm the waiter stays blocked while the child is still alive.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "wait_until_exited returned while child was still running"
+        );
+        assert!(session.info().running);
+
+        // Signal the child to exit and confirm the blocked waiter wakes up cleanly.
+        manager
+            .write_input(&info.id, info.id.as_str(), "\n")
+            .expect("release child");
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter should wake on exit"),
+            true
+        );
+        waiter.join().expect("waiter thread");
+        assert!(!session.info().running);
+    }
 }
