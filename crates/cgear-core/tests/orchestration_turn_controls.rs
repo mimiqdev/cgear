@@ -1602,8 +1602,7 @@ async fn usage_window_keeps_utc_boundaries_fallbacks_and_unbounded_unknowns() {
     assert!(all.daily.iter().any(|day| day.date == "unknown"));
 }
 
-#[tokio::test]
-async fn settlement_flushes_tool_output_even_without_start_or_completion() {
+async fn run_with_buffered_tool_output() -> (Orchestrator, ThreadId, RunId) {
     let orch = make_orchestrator();
     let project = create_project(&orch, "mock").await;
     let thread_id = create_thread(&orch, &project, "mock", "Incomplete tool").await;
@@ -1622,6 +1621,66 @@ async fn settlement_flushes_tool_output_even_without_start_or_completion() {
         .await
         .unwrap();
     }
+    (orch, thread_id, run_id)
+}
+
+#[tokio::test]
+async fn secret_start_survives_a_failed_tool_flush_and_redacts_inline_completion() {
+    let (orch, thread_id, run_id) = run_with_buffered_tool_output().await;
+    let item_id = TurnItemId::generate();
+    let sql = |query| {
+        orch.db()
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch(query)
+            .unwrap()
+    };
+    sql(
+        "CREATE TEMP TRIGGER fail_flush BEFORE UPDATE ON turn_items BEGIN
+             SELECT RAISE(ABORT, 'preceding tool write failed');
+         END;",
+    );
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        native_item_id: None,
+        tool_name: "request_secret".into(),
+        input: serde_json::json!({"label": "Token"}),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    sql("DROP TRIGGER fail_flush");
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: Some(serde_json::json!({"delivery": "inline", "value": "test-inline-value"})),
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        orch.get_turn_item(&thread_id, &item_id).unwrap(),
+        Some(TurnItem::ToolCall {
+            tool_name, status: ToolCallStatus::Completed, output: Some(output), ..
+        }) if tool_name == "request_secret" && output["value"] == "[REDACTED]"
+    ));
+    let leaked: bool = orch.db().lock().unwrap().connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE instr(payload_json, 'test-inline-value') > 0)",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(!leaked);
+}
+
+#[tokio::test]
+async fn settlement_flushes_tool_output_even_without_start_or_completion() {
+    let (orch, thread_id, run_id) = run_with_buffered_tool_output().await;
     orch.ingest_provider_event(ProviderEvent::TurnSettled {
         thread_id: thread_id.clone(),
         run_id,
