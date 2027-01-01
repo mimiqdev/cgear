@@ -6056,3 +6056,177 @@ async fn coalesced_topic_delivery_skips_sibling_with_pending_layerfs_capture() {
         "expected B wake to include captured layerfsCommitId `lfs-sib-b`"
     );
 }
+
+#[tokio::test]
+async fn from_snapshot_serializes_same_child_retries_and_never_prepares_under_lock() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    {
+        let db = orch.db().lock().unwrap();
+        let mut settings = cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap();
+        settings.orchestrator_mode = cgear_contracts::OrchestratorMode::V2;
+        cgear_core::SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    }
+
+    let project_id = create_project(&orch, "proj_snap_ser", "/repo/snap-ser").await;
+    let lead_id = ThreadId::new("thr_snap_ser_lead");
+    let lead_run_id = RunId::new("run_snap_ser_lead");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        project_id: Some(project_id.clone()),
+        title: "Lead".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Shared),
+        workspace_backend: None,
+        link_origin: None,
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_id.clone(),
+        run_id: lead_run_id.clone(),
+        text: "go".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    let lead_ws = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: "/tmp/lfs-ser/lead".to_owned(),
+        branch: Some("lead-ser-git".to_owned()),
+        base_commit: Some("git-0".to_owned()),
+        repositories: Vec::new(),
+        layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+            project: "cgear/proj_snap_ser".to_owned(),
+            branch: "lead-ser-branch".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:ser-lead".to_owned(),
+            workspace_id: None,
+            caller: Some("thread:thr_snap_ser_lead".to_owned()),
+            base_layerfs_commit: Some("lfs-base".to_owned()),
+            last_commit_id: Some("lfs-ser-c1".to_owned()),
+        }),
+    };
+    {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &lead_id, &lead_ws).unwrap();
+    }
+
+    // Two concurrent identical retries targeting the same command_id and child_thread_id
+    // must serialize on the per-child lock and invoke prepare_child_from_parent_for only once.
+    let shared_cmd = CommandId::new("cmd_snap_ser_retry");
+    let shared_task = cgear_contracts::DelegatedTaskId::new("task_snap_ser_retry");
+    let shared_child = ThreadId::new("thr_snap_ser_child");
+    let shared_run = RunId::new("run_snap_ser_child");
+    let make_cmd = || OrchestrationCommand::DelegatedTaskCreate {
+        command_id: shared_cmd.clone(),
+        task_id: shared_task.clone(),
+        parent_thread_id: lead_id.clone(),
+        parent_run_id: lead_run_id.clone(),
+        child_thread_id: shared_child.clone(),
+        child_run_id: shared_run.clone(),
+        title: "Serialized".to_owned(),
+        task: "work".to_owned(),
+        role: None,
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        client_request_id: Some("req-ser-1".to_owned()),
+        isolation: Some(WorkspaceMode::Worktree),
+        workspace_backend: None,
+        wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+        target_project_id: Some(project_id.clone()),
+        target_thread_id: None,
+        context_policy: None,
+        preset: None,
+        acceptance: None,
+        reviews_task_id: None,
+        from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+            thread_id: lead_id.clone(),
+            checkpoint_id: None,
+            layerfs_commit_id: Some("lfs-ser-c1".to_owned()),
+        }),
+    };
+    let (r1, r2) = tokio::join!(orch.dispatch(make_cmd()), orch.dispatch(make_cmd()));
+    let r1 = r1.expect("first concurrent dispatch");
+    let r2 = r2.expect("second concurrent dispatch");
+    assert_eq!(r1.status, CommandReceiptStatus::Accepted, "{:?}", r1.error);
+    assert_eq!(r2.status, CommandReceiptStatus::Accepted, "{:?}", r2.error);
+    assert_eq!(
+        backend.child_fork_calls.lock().unwrap().len(),
+        1,
+        "concurrent same-child fromSnapshot retries must prepare workspace exactly once"
+    );
+
+    // Pre-lock failure must reject directly without ever invoking prepare_child_from_parent_for under lock.
+    let bad = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_snap_ser_bad"),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run_id,
+            child_thread_id: ThreadId::new("thr_snap_ser_bad"),
+            child_run_id: RunId::new("run_snap_ser_bad"),
+            title: "Bad".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+            from_snapshot: Some(cgear_contracts::WorkspaceSnapshotRef {
+                thread_id: lead_id,
+                checkpoint_id: None,
+                layerfs_commit_id: Some("lfs-not-recorded".to_owned()),
+            }),
+        })
+        .await
+        .expect("dispatch bad snapshot");
+    assert_eq!(bad.status, CommandReceiptStatus::Rejected);
+    assert!(
+        bad.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("is not recorded"),
+        "expected preserved pre-lock error, got: {:?}",
+        bad.error
+    );
+    assert_eq!(
+        backend.child_fork_calls.lock().unwrap().len(),
+        1,
+        "rejected fromSnapshot must never invoke prepare_child_from_parent_for"
+    );
+}

@@ -397,6 +397,7 @@ pub struct Orchestrator {
     shell_stream: ShellStream,
     thread_stream: ThreadStream,
     command_lock: Arc<AsyncMutex<()>>,
+    snapshot_prep_locks: Arc<StdMutex<HashMap<ThreadId, std::sync::Weak<AsyncMutex<()>>>>>,
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
@@ -436,6 +437,7 @@ impl Orchestrator {
             shell_stream,
             thread_stream,
             command_lock: Arc::new(AsyncMutex::new(())),
+            snapshot_prep_locks: Arc::new(StdMutex::new(HashMap::new())),
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
             workspace_backend: Arc::new(RwLock::new(None)),
             checkpoint_engine: Arc::new(RwLock::new(None)),
@@ -2600,9 +2602,11 @@ impl Orchestrator {
         } else {
             None
         };
+        let mut _snapshot_prep_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
         let pre_prepared_snapshot = if let OrchestrationCommand::DelegatedTaskCreate {
             command_id,
             parent_thread_id,
+            child_thread_id,
             isolation,
             workspace_backend,
             target_thread_id: None,
@@ -2613,6 +2617,8 @@ impl Orchestrator {
             && *workspace_backend != Some(WorkspaceBackendKind::GitWorktree)
             && let Some(backend) = self.workspace_backend()
         {
+            let prep_lock = self.snapshot_prep_lock_for(child_thread_id);
+            _snapshot_prep_guard = Some(prep_lock.lock_owned().await);
             if let Some(existing) = self.with_read_connection(|conn| {
                 if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
                     verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
@@ -2654,7 +2660,8 @@ impl Orchestrator {
                                 });
                             Some(result)
                         }
-                        _ => None,
+                        Ok(None) => None,
+                        Err(err) => Some(Err((parent_thread_id.to_string(), err.to_string()))),
                     }
                 }
                 _ => None,
@@ -3504,6 +3511,20 @@ impl Orchestrator {
         })
     }
 
+    fn snapshot_prep_lock_for(&self, child_thread_id: &ThreadId) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .snapshot_prep_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(child_thread_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        map.insert(child_thread_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn cleanup_unused_prepared_workspace(&self, ws: &WorkspaceBinding) {
         let Some(backend) = self.workspace_backend() else {
             return;
@@ -3687,6 +3708,19 @@ impl Orchestrator {
                 ));
             }
             return Ok(Some((ws, created_fresh)));
+        }
+        if matches!(
+            command,
+            OrchestrationCommand::DelegatedTaskCreate {
+                from_snapshot: Some(_),
+                ..
+            }
+        ) {
+            return Err((
+                receipt_aggregate_id,
+                "fromSnapshot workspace must be prepared outside command_lock; retry delegation"
+                    .to_owned(),
+            ));
         }
         if parent_fork.is_none()
             && requested_backend == WorkspaceBackendKind::Layerfs
