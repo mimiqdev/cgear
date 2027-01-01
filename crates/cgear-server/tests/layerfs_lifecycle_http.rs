@@ -1615,3 +1615,345 @@ async fn layerfs_async_prewarm_compact_and_unmount_http_endpoints() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn layerfs_unmount_concurrency_race_and_stale_status_probe() {
+    use std::sync::{Arc, Mutex};
+
+    struct RaceStubBackend {
+        commit_started: Arc<tokio::sync::Notify>,
+        commit_release: Arc<tokio::sync::Notify>,
+        unmounted: Arc<Mutex<Vec<String>>>,
+        probe_started: Arc<tokio::sync::Notify>,
+        probe_release: Arc<tokio::sync::Notify>,
+        probe_should_return_stale: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cgear_contracts::WorkspaceBackend for RaceStubBackend {
+        fn kind(&self) -> WorkspaceBackendKind {
+            WorkspaceBackendKind::Layerfs
+        }
+
+        async fn prewarm_project(
+            &self,
+            _repo_root: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            // Keep prewarm pending briefly via tokio::time::sleep so status stays `initializing`.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(())
+        }
+
+        async fn get_project_base_status(
+            &self,
+            _repo_root: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            self.probe_started.notify_one();
+            self.probe_release.notified().await;
+            if *self.probe_should_return_stale.lock().unwrap() {
+                return Ok(Some("old-stale-commit".to_owned()));
+            }
+            Ok(None)
+        }
+
+        async fn commit_workspace_state(
+            &self,
+            binding: &WorkspaceBinding,
+            _message: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            self.commit_started.notify_one();
+            self.commit_release.notified().await;
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            Ok(Some(format!("committed-{handle}")))
+        }
+
+        async fn unmount_workspace(
+            &self,
+            binding: &WorkspaceBinding,
+            _caller: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            self.unmounted.lock().unwrap().push(handle);
+            Ok(())
+        }
+
+        async fn prepare_worktree(
+            &self,
+            _repo_root: &str,
+            _thread_id: &ThreadId,
+            _base_ref: Option<&str>,
+            _new_branch: Option<&str>,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+
+        async fn remove_worktree(
+            &self,
+            _binding: &WorkspaceBinding,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            Ok(())
+        }
+
+        async fn inspect_workspace(
+            &self,
+            _path: &str,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TempDir::new("cgear-lfs-race-http");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+
+    let commit_started = Arc::new(tokio::sync::Notify::new());
+    let commit_release = Arc::new(tokio::sync::Notify::new());
+    let unmounted = Arc::new(Mutex::new(Vec::new()));
+    let probe_started = Arc::new(tokio::sync::Notify::new());
+    let probe_release = Arc::new(tokio::sync::Notify::new());
+    let probe_should_return_stale = Arc::new(Mutex::new(true));
+
+    let stub = Arc::new(RaceStubBackend {
+        commit_started: commit_started.clone(),
+        commit_release: commit_release.clone(),
+        unmounted: unmounted.clone(),
+        probe_started: probe_started.clone(),
+        probe_release: probe_release.clone(),
+        probe_should_return_stale,
+    });
+    let git_backend = Arc::new(cgear_workspace::GitWorktreeBackend::new(temp.path().join("worktrees")));
+    state.workspace_router = Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(stub)),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let read_token = exchange_token(addr, &orchestrator, vec![AuthScope::OrchestrationRead], None).await;
+
+    let project_id = ProjectId::new("proj_race_http");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Race HTTP".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    // --- 1. Uncached stale status probe must not overwrite concurrent POST /init ---
+    let read_tok_probe = read_token.clone();
+    let probe_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "GET",
+            "/api/projects/proj_race_http/layerfs/status",
+            Some(&read_tok_probe),
+            None,
+        )
+        .await
+    });
+    probe_started.notified().await;
+
+    // While uncached status probe is in flight, kick off POST /init.
+    let (init_code, init_body) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_race_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(init_code, 202, "{init_body}");
+    assert_eq!(init_body["state"], "initializing");
+
+    // Release the stale probe returning Ok(Some("old-stale-commit")).
+    probe_release.notify_one();
+    let (probe_code, probe_body) = probe_task.await.unwrap();
+    assert_eq!(probe_code, 200, "{probe_body}");
+    assert_eq!(
+        probe_body["state"], "initializing",
+        "stale uncached probe must not overwrite concurrent init: {probe_body}"
+    );
+    let (_, cached_after) = http_request(
+        addr,
+        "GET",
+        "/api/projects/proj_race_http/layerfs/status",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(cached_after["state"], "initializing");
+
+    // --- 2. Single-thread unmount holds exclusive lock (blocks terminal create) and aborts on post-commit activity ---
+    let tid = ThreadId::new("thr_race_unmount");
+    let worker_tid = ThreadId::new("thr_race_idle_worker");
+    for t in [&tid, &worker_tid] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: t.clone(),
+                project_id: Some(project_id.clone()),
+                title: t.as_str().to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    {
+        let db = orchestrator.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        for (t, handle) in [
+            (&tid, "host:cgear-race-u1"),
+            (&worker_tid, "host:cgear-race-idle-w"),
+        ] {
+            let ws = WorkspaceBinding {
+                mode: WorkspaceMode::Worktree,
+                backend: WorkspaceBackendKind::Layerfs,
+                root_path: temp.path().join("mnt").join(t.as_str()).to_string_lossy().into_owned(),
+                branch: Some(format!("feat/{t}")),
+                base_commit: None,
+                repositories: Vec::new(),
+                layerfs: Some(LayerfsBindingMeta {
+                    store: "cgear".to_owned(),
+                    store_kind: Some(LayerfsStoreKind::Sqlite),
+                    project: "cgear/race".to_owned(),
+                    branch: format!("branch-{t}"),
+                    parent_branch: Some("main".to_owned()),
+                    workspace_handle: handle.to_owned(),
+                    workspace_id: Some(format!("id-{t}")),
+                    caller: Some(format!("thread:{t}")),
+                    base_layerfs_commit: None,
+                    last_commit_id: None,
+                }),
+            };
+            ProjectionStore::update_thread_workspace(&tx, t, &ws).unwrap();
+        }
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_race_idle_worker'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_race_idle_worker', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let op_tok_unmount = op_token.clone();
+    let unmount_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/threads/thr_race_unmount/workspace/unmount",
+            Some(&op_tok_unmount),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+
+    // While unmount is paused inside commit_workspace_state, terminal creation must be blocked by exclusive lock.
+    let (term_code, term_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_race_unmount/terminals",
+        Some(&op_token),
+        Some(&json!({ "cols": 80, "rows": 24 })),
+    )
+    .await;
+    assert_eq!(term_code, 409, "terminal creation must be blocked during unmount: {term_body}");
+
+    // Simulate a run becoming active while commit was in flight.
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET status = 'running', active_run_id = 'run_race_1' WHERE id = 'thr_race_unmount'",
+                [],
+            )
+            .unwrap();
+    }
+    commit_release.notify_one();
+
+    let (u_code, u_body) = unmount_task.await.unwrap();
+    assert_eq!(u_code, 409, "{u_body}");
+    assert_eq!(u_body["code"], "workspace_busy");
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called when activity appeared during commit"
+    );
+
+    // --- 3. unmount-idle also aborts cleanly with skipped_busy if activity starts during commit ---
+    let op_tok_idle = op_token.clone();
+    let idle_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/workspace/layerfs/unmount-idle",
+            Some(&op_tok_idle),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET status = 'running', active_run_id = 'run_race_2' WHERE id = 'thr_race_idle_worker'",
+                [],
+            )
+            .unwrap();
+    }
+    commit_release.notify_one();
+
+    let (idle_code, idle_body) = idle_task.await.unwrap();
+    assert_eq!(idle_code, 200, "{idle_body}");
+    assert_eq!(idle_body["unmountedCount"], 0, "{idle_body}");
+    assert!(
+        idle_body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["threadId"] == "thr_race_idle_worker" && v["reason"] == "skipped_busy"),
+        "expected skipped_busy for thr_race_idle_worker: {idle_body}"
+    );
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called for idle worker that became busy during commit"
+    );
+
+    server.abort();
+}

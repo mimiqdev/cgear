@@ -91,12 +91,18 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
   let sectionGen = 0;
   let lastScopeKey: string | null = null;
   const pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pollFailuresByProject = new Map<string, number>();
+
+  const STATUS_POLL_INTERVAL_MS = 2000;
+  const STATUS_POLL_RETRY_MS = 3000;
+  const MAX_STATUS_POLL_FAILURES = 5;
 
   const clearPollTimers = () => {
     for (const timer of pollTimers.values()) {
       clearTimeout(timer);
     }
     pollTimers.clear();
+    pollFailuresByProject.clear();
   };
 
   cleanup(() => {
@@ -109,7 +115,12 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
     props.isAllMachinesScope === true ||
     props.activeEnvironmentId !== envId;
 
-  const scheduleStatusPoll = (envId: EnvironmentId, projectId: ProjectId, gen: number) => {
+  const scheduleStatusPoll = (
+    envId: EnvironmentId,
+    projectId: ProjectId,
+    gen: number,
+    delayMs = STATUS_POLL_INTERVAL_MS,
+  ) => {
     const existing = pollTimers.get(projectId);
     if (existing !== undefined) {
       clearTimeout(existing);
@@ -118,7 +129,7 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       pollTimers.delete(projectId);
       if (isStale(envId, gen)) return;
       void loadProjectStatus(envId, projectId, gen);
-    }, 2000);
+    }, delayMs);
     pollTimers.set(projectId, timer);
   };
 
@@ -133,12 +144,30 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
     try {
       const status = await fn.call(props.registry, envId, projectId);
       if (isStale(envId, gen)) return;
+      pollFailuresByProject.delete(projectId);
       projectStatusById.update((prev) => ({ ...prev, [projectId]: status }));
       if (status.state === "initializing") {
-        scheduleStatusPoll(envId, projectId, gen);
+        scheduleStatusPoll(envId, projectId, gen, STATUS_POLL_INTERVAL_MS);
       }
-    } catch {
-      // Leave status unchanged if the transient status poll fails.
+    } catch (error) {
+      if (isStale(envId, gen)) return;
+      if (projectStatusById()[projectId]?.state === "initializing") {
+        const failures = (pollFailuresByProject.get(projectId) ?? 0) + 1;
+        if (failures < MAX_STATUS_POLL_FAILURES) {
+          pollFailuresByProject.set(projectId, failures);
+          scheduleStatusPoll(envId, projectId, gen, STATUS_POLL_RETRY_MS);
+        } else {
+          pollFailuresByProject.delete(projectId);
+          projectStatusById.update((prev) => ({
+            ...prev,
+            [projectId]: {
+              projectId,
+              state: "failed",
+              error: `Lost connection while checking initialization status: ${describeError(error)}`,
+            },
+          }));
+        }
+      }
     } finally {
       if (!isStale(envId, gen)) {
         projectStatusLoadingById.update((prev) => {
@@ -329,7 +358,8 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       if (isStale(envId, gen)) return;
       projectStatusById.update((prev) => ({ ...prev, [project.id]: status }));
       if (status.state === "initializing") {
-        scheduleStatusPoll(envId, project.id, gen);
+        pollFailuresByProject.delete(project.id);
+        scheduleStatusPoll(envId, project.id, gen, STATUS_POLL_INTERVAL_MS);
       } else if (status.state === "ready") {
         const shortSha = shortLayerfsCommit(status.commit);
         refreshFeedbackByProject.update((prev) => ({
