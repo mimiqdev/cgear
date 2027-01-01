@@ -1,5 +1,11 @@
 # 移植差距与验收矩阵
 
+> **2027-01-01 Timeline 按回合时间旅行分叉（`layerfs_commit_id`，关联 #471；注意任务指令编号误写为 #470）**：
+>
+> **已实现**：`CheckpointRecord` 新增可选 `layerfs_commit_id`（TS `layerfsCommitId`）并在 `list_checkpoints` / `list_recent_checkpoints` / `get_checkpoint` 查询中透出；`ProjectionStore::get_run_layerfs_commit` 按 `(thread_id, run_id)` 解析回合边界 LayerFS 快照提交。`Orchestrator` 的 `ThreadFork` 在源线程为 `Layerfs` 且 `side_chat: false` 时自动继承隔离后端（即使请求省略 `workspaceBackend`/`workspaceMode`），并按 `up_to_run_id` 精确传入对应回合的 `layerfs_commit_id`（无快照时回退至父线程 `last_commit_id`/`base_layerfs_commit`），同时截断新线程运行/消息至该回合并保持源线程与快照不变。Timeline `Fork from here` 按钮在存在 `layerfsCommitId` 时展示 LayerFS 快照提示与短提交徽章，并在请求中显式传入 `workspaceMode: "worktree"` 与 `workspaceBackend: "layerfs"`。
+>
+> **验证**：`crates/cgear-core/tests/workspace_and_peer_state.rs`（`thread_fork_at_turn_uses_historical_layerfs_commit_and_truncates_history`、`thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit`）、`src/ui/layerfsWorkspaceLogic.test.ts`（`resolveForkTurnActionMeta` / `buildForkThreadOptions`）。真实宿主机 `layerfs` 守护进程端到端时间旅行 UI 实测仍待后续。
+
 > **2027-01-01 通用 ACP Agents Settings 管理 UI 与 `cgear doctor` 检查（#467）**：
 >
 > **已实现**：（1）`src/ui/settings/AcpAgentsSection.tsx`（挂载于 `ProvidersSection.tsx`）与纯逻辑模块 `src/ui/settings/acpAgentsHelpers.ts`，提供单机作用域下的 `acpAgents` 列表（含按 `instanceId` 匹配的实时注册状态徽章）、新增/编辑/启停/删除、`--allow-provider-path-refresh` + `--max-permission full-access` 宿主策略提示，以及严格对齐后端的只写 `env` 语义（编辑默认 `Keep existing` 省略 `env`，可选 `Replace` 或 `Clear` 发送对象/`{}`）；经 `enqueueSingleEnvironmentSettingsSave` 串行保存并在作用域切换时丢弃过期回调。（2）`crates/cgear-server/src/cli/doctor.rs` 在 `ServerSettings.acp_agents` 非空时报告 `acp_agents` 检查（逐项输出 `instanceId`、`displayName`、`command`、`enabled`、`found`、`resolvedPath`，绝不输出 `env` 键值），仅启用项缺失二进制时发出 `warn`。（3）单元测试见 `src/ui/settings/acpAgentsHelpers.test.ts`、`crates/cgear-server/src/cli/doctor.rs` 与集成测试 `crates/cgear-server/tests/cli_headless.rs::doctor_json_reports_acp_agents_availability_and_redacts_env`。
@@ -443,7 +449,7 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 | B 多模型与目标 | composer、thread-sidebar、milestones | 缺口 | 后台新建、同题多模型隔离、计划确认、目标进度与中途停止能追溯到各运行 |
 | B 上下文 | ContextHandoffService、BackgroundCompaction | 局部 会话续接与跨机文本已有，缺换模型预算和回读 | 长线程换 provider 时保留当前请求和关键结果，能回读省略内容，不复制私有推理 |
 | B 委派 | orchestrator、subagents、NotificationMailbox | 局部 受管工具 已接入共享与隔离委派，详见[编排审查](orchestration.md) | Pi 与 Codex 互派、隔离工作区、审批回送、级联停止、离线结果补投 |
-| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复；可选 LayerFS 后端（`>= 2.0.2`）及设置/徽章/Remount/Export UI 已实现（#432） | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。可选 LayerFS fail-closed 且导出走 Git 原生（基准记录见 [layerfs-benchmark.md](layerfs-benchmark.md)） |
+| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复；可选 LayerFS 后端（`>= 2.0.2`）、设置/徽章/Remount/Export UI（#432）及 Timeline 按回合 `layerfs_commit_id` 分叉（#471）已实现 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。可选 LayerFS fail-closed、导出走 Git 原生且支持按回合快照分叉（基准记录见 [layerfs-benchmark.md](layerfs-benchmark.md)） |
 | C 文件 | filesystem、projects.searchContents、review | 原型 文件读写 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
 | C 终端 | terminal.attach、terminal-ghostty | 原型 PTY、面板 | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
 | C 变更 | vcs、review、diffs | 局部 ChangesPanel 已接入服务端审查，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |

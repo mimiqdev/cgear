@@ -2,8 +2,10 @@ import type {
   LayerfsCapability,
   LayerfsCompactResult,
   LayerfsProjectStatus,
+  RunId,
   WorkspaceBackendKind,
   WorkspaceBinding,
+  WorkspaceMode,
 } from "../contracts";
 
 export const LAYERFS_MOUNT_ERROR_CODES = [
@@ -307,4 +309,58 @@ export function formatLayerfsCompactSummary(result: LayerfsCompactResult): strin
     return `Store ${result.store} is already compact${sizeSuffix}.`;
   }
   return `Compacted ${result.store}: 0 B freed${sizeSuffix}.`;
+}
+
+export interface ForkTurnActionMeta {
+  readonly label: string;
+  readonly tooltip: string;
+  readonly toastSuccess: string;
+  readonly layerfsCommitId: string | null;
+  readonly shortCommit: string | null;
+  readonly hasLayerfsSnapshot: boolean;
+}
+
+export function resolveForkTurnActionMeta(
+  workspace: WorkspaceBinding | null | undefined,
+  layerfsCommitId: string | null | undefined,
+): ForkTurnActionMeta {
+  const normalizedCommit =
+    typeof layerfsCommitId === "string" && layerfsCommitId.trim() !== ""
+      ? layerfsCommitId.trim()
+      : null;
+  const isLayerfs = isLayerfsWorkspace(workspace);
+  const shortCommit = isLayerfs ? shortLayerfsCommit(normalizedCommit) : null;
+  if (isLayerfs && shortCommit !== null) {
+    const label = `Fork from this turn (LayerFS snapshot ${shortCommit})`;
+    return {
+      label,
+      tooltip: label,
+      toastSuccess: `Forked thread from LayerFS snapshot ${shortCommit}`,
+      layerfsCommitId: normalizedCommit,
+      shortCommit,
+      hasLayerfsSnapshot: true,
+    };
+  }
+  return {
+    label: "Fork from here",
+    tooltip: "Fork from here",
+    toastSuccess: "Forked thread created",
+    layerfsCommitId: null,
+    shortCommit: null,
+    hasLayerfsSnapshot: false,
+  };
+}
+
+export function buildForkThreadOptions(
+  workspace: WorkspaceBinding | null | undefined,
+  runId: RunId,
+): { upToRunId: RunId; workspaceMode?: WorkspaceMode; workspaceBackend?: WorkspaceBackendKind } {
+  if (isLayerfsWorkspace(workspace)) {
+    return {
+      upToRunId: runId,
+      workspaceMode: "worktree",
+      workspaceBackend: "layerfs",
+    };
+  }
+  return { upToRunId: runId };
 }

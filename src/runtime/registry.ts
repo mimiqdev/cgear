@@ -156,6 +156,7 @@ import type {
   LayerfsCompactResult,
   LayerfsProjectStatus,
   WorkspaceBackendCapabilities,
+  WorkspaceBackendKind,
   WorkspaceMode,
 } from "../contracts";
 import {
@@ -555,6 +556,7 @@ export interface ForkThreadOptions {
   upToRunId?: RunId;
   title?: string;
   workspaceMode?: WorkspaceMode;
+  workspaceBackend?: WorkspaceBackendKind;
   sideChat?: boolean;
 }
 
@@ -5167,6 +5169,9 @@ export class ClientRegistry {
     if (options?.title !== undefined) command.title = options.title;
     if (options?.workspaceMode !== undefined) {
       command.workspaceMode = options.workspaceMode;
+    }
+    if (options?.workspaceBackend !== undefined) {
+      command.workspaceBackend = options.workspaceBackend;
     }
     if (options?.sideChat !== undefined) {
       command.sideChat = options.sideChat;

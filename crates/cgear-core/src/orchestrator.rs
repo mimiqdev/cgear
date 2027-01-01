@@ -2553,7 +2553,7 @@ impl Orchestrator {
                 }
                 _ => None,
             };
-            let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
+            let requested_backend = self.resolve_command_workspace_backend(&command, explicit_backend);
             if requested_backend == WorkspaceBackendKind::Layerfs {
                 let command_id = command.command_id();
                 if let Some(existing) = self.with_read_connection(|conn| {
@@ -2945,6 +2945,46 @@ impl Orchestrator {
         .unwrap_or(WorkspaceBackendKind::GitWorktree)
     }
 
+    fn thread_fork_inherits_layerfs(&self, command: &OrchestrationCommand) -> bool {
+        let OrchestrationCommand::ThreadFork {
+            source_thread_id,
+            workspace_mode,
+            workspace_backend: None,
+            side_chat: false,
+            ..
+        } = command
+        else {
+            return false;
+        };
+        if *workspace_mode == Some(WorkspaceMode::Shared) {
+            return false;
+        }
+        self.with_read_connection(|conn| {
+            Ok(ProjectionStore::get_thread_shell(conn, source_thread_id)?.is_some_and(|source| {
+                source.project_id.is_some()
+                    && source
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|w| w.backend == WorkspaceBackendKind::Layerfs)
+            }))
+        })
+        .unwrap_or(false)
+    }
+
+    fn resolve_command_workspace_backend(
+        &self,
+        command: &OrchestrationCommand,
+        explicit: Option<WorkspaceBackendKind>,
+    ) -> WorkspaceBackendKind {
+        if let Some(kind) = explicit {
+            return kind;
+        }
+        if self.thread_fork_inherits_layerfs(command) {
+            return WorkspaceBackendKind::Layerfs;
+        }
+        self.resolve_requested_workspace_backend(None)
+    }
+
     fn resolve_workspace_target(
         &self,
         command: &OrchestrationCommand,
@@ -2963,7 +3003,8 @@ impl Orchestrator {
                 workspace_backend, ..
             } => *workspace_backend,
             _ => None,
-        };
+        }
+        .or_else(|| self.thread_fork_inherits_layerfs(command).then_some(WorkspaceBackendKind::Layerfs));
         let target = match command {
             OrchestrationCommand::ThreadCreate {
                 command_id,
@@ -3235,6 +3276,7 @@ impl Orchestrator {
                 OrchestrationCommand::ThreadFork {
                     source_thread_id,
                     new_thread_id,
+                    up_to_run_id,
                     side_chat: false,
                     ..
                 } => {
@@ -3265,10 +3307,20 @@ impl Orchestrator {
                     } else {
                         format!("thread:{child_seg}")
                     };
-                    let at_commit = parent_meta
-                        .last_commit_id
-                        .clone()
-                        .or_else(|| parent_meta.base_layerfs_commit.clone());
+                    let at_commit = if let Some(run_id) = up_to_run_id {
+                        ProjectionStore::get_run_layerfs_commit(conn, source_thread_id, run_id)?
+                            .or_else(|| {
+                                parent_meta
+                                    .last_commit_id
+                                    .clone()
+                                    .or_else(|| parent_meta.base_layerfs_commit.clone())
+                            })
+                    } else {
+                        parent_meta
+                            .last_commit_id
+                            .clone()
+                            .or_else(|| parent_meta.base_layerfs_commit.clone())
+                    };
                     Ok(Some((parent_binding.clone(), at_commit, caller)))
                 }
                 _ => Ok(None),
@@ -3336,7 +3388,7 @@ impl Orchestrator {
         let Some(backend) = self.workspace_backend() else {
             return Ok(None);
         };
-        let requested_backend = self.resolve_requested_workspace_backend(explicit_backend);
+        let requested_backend = self.resolve_command_workspace_backend(command, explicit_backend);
 
         let Some((target_thread_id, repo_root)) =
             self.resolve_workspace_target(command, fencing_origin, max_mode, caller_session_id)?
@@ -6358,6 +6410,7 @@ impl Orchestrator {
                             run_id: run_id.clone(),
                             git_ref: String::new(),
                             tree_sha: None,
+                            layerfs_commit_id: None,
                             status: CheckpointStatus::Pending,
                             error: None,
                             created_at: completed_at.clone(),

@@ -1095,6 +1095,8 @@ pub struct CheckpointRecord {
     pub git_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layerfs_commit_id: Option<String>,
     pub status: CheckpointStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
