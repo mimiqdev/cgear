@@ -20,7 +20,7 @@ use crate::protocol::{
     find_mode_config_option_id, find_model_config_option_id, parse_available_modes,
     parse_lody_rate_limits_update, session_id_matches_params,
 };
-use crate::rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcSpawnOptions, json_str};
+use cgear_acp_rpc::{AcpIncomingEvent, AcpRpcConnection, AcpRpcSpawnOptions, json_str};
 
 pub(crate) const CLIENT_INFO_NAME: &str = "c-gear";
 pub(crate) const CLIENT_INFO_VERSION: &str = "0.1.0";
@@ -93,6 +93,20 @@ pub(crate) fn initialize_params() -> Value {
             "name": CLIENT_INFO_NAME,
             "version": CLIENT_INFO_VERSION,
         },
+    })
+}
+
+fn mode_from_config_options(config_options: &[Value]) -> Option<String> {
+    find_mode_config_option_id(config_options).and_then(|id| {
+        config_options.iter().find_map(|opt| {
+            if json_str(opt, "id") == Some(id.as_str()) {
+                json_str(opt, "currentValue")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        })
     })
 }
 
@@ -246,8 +260,14 @@ where
         )
     };
 
-    let (native_session_id, session_response, disposition) =
+    let (native_session_id, session_response, disposition, load_response_seq) =
         if let Some(requested_id) = params.requested_native_id.filter(|s| !s.trim().is_empty()) {
+            if !agent.capabilities.sessions.can_resume_after_restart {
+                agent.conn.terminate().await;
+                return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                    "cannot resume ACP session `{requested_id}`: agent does not support session/load"
+                )));
+            }
             let mut load_params = json!({
                 "sessionId": requested_id,
                 "cwd": params.cwd,
@@ -258,10 +278,10 @@ where
             }
             match agent
                 .conn
-                .request_with_timeout("session/load", load_params, params.timeout)
+                .request_with_timeout_and_seq("session/load", load_params, params.timeout)
                 .await
             {
-                Ok(resp) => {
+                Ok((resp, resp_seq)) => {
                     let sid = match resp.get("sessionId") {
                         None | Some(Value::Null) => requested_id.to_owned(),
                         Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
@@ -272,7 +292,7 @@ where
                             )));
                         }
                     };
-                    (sid, resp, SessionOpenDisposition::Resumed)
+                    (sid, resp, SessionOpenDisposition::Resumed, Some(resp_seq))
                 }
                 Err(err) => {
                     agent.conn.terminate().await;
@@ -295,7 +315,7 @@ where
                 .await
             {
                 Ok(resp) => match extract_non_empty_session_id(&resp) {
-                    Some(sid) => (sid, resp, SessionOpenDisposition::Created),
+                    Some(sid) => (sid, resp, SessionOpenDisposition::Created, None),
                     None => {
                         agent.conn.terminate().await;
                         return Err(ProviderAdapterError::SessionOpenFailed(
@@ -313,41 +333,60 @@ where
         };
 
     let available_modes = parse_available_modes(&session_response);
-    let mut config_options = session_response
+    let response_config_options = session_response
         .get("configOptions")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .cloned();
+    let response_has_config_options = response_config_options.is_some();
+    let mut config_options = response_config_options.unwrap_or_default();
     let mut current_mode = session_response
         .get("modes")
         .and_then(|m| json_str(m, "currentModeId"))
         .map(ToOwned::to_owned);
+    let response_has_current_mode = current_mode.is_some()
+        || (response_has_config_options && mode_from_config_options(&config_options).is_some());
     let mut replay_rate_limits = None;
 
     // Drain any replay frames emitted during `session/load` before starting the live event pump
-    // so historical chunks never contaminate a subsequent turn.
+    // so historical chunks never contaminate a subsequent turn. Frames with `seq > load_response_seq`
+    // arrived AFTER the `session/load` response on stdout and are authoritative live updates.
     if disposition == SessionOpenDisposition::Resumed {
+        let load_seq = load_response_seq.unwrap_or(u64::MAX);
         let mut cancel_replay_reqs = Vec::new();
         while let Ok(ev) = agent.incoming_rx.try_recv() {
             match ev {
-                AcpIncomingEvent::Notification { method, params: ev_params } => {
+                AcpIncomingEvent::Notification {
+                    seq,
+                    method,
+                    params: ev_params,
+                } => {
                     if !session_id_matches_params(&native_session_id, &ev_params) {
                         debug!(method, "ignoring replay notification with mismatched sessionId");
                         continue;
                     }
+                    let is_live = seq > load_seq;
                     if method == "session/update"
                         && let Some(update) = ev_params.get("update")
                     {
                         match json_str(update, "sessionUpdate") {
                             Some("config_option_update") => {
-                                if let Some(opts) =
-                                    update.get("configOptions").and_then(Value::as_array)
+                                if (is_live || !response_has_config_options)
+                                    && let Some(opts) =
+                                        update.get("configOptions").and_then(Value::as_array)
                                 {
                                     config_options = opts.clone();
+                                    if is_live
+                                        && let Some(mode_id) =
+                                            mode_from_config_options(&config_options)
+                                    {
+                                        current_mode = Some(mode_id);
+                                    }
                                 }
                             }
                             Some("current_mode_update") => {
-                                if let Some(mode_id) = json_str(update, "currentModeId") {
+                                if (is_live || !response_has_current_mode)
+                                    && let Some(mode_id) = json_str(update, "currentModeId")
+                                {
                                     current_mode = Some(mode_id.to_owned());
                                 }
                             }
@@ -361,7 +400,12 @@ where
                         replay_rate_limits = Some(windows);
                     }
                 }
-                AcpIncomingEvent::Request { id, method, params: req_params } => {
+                AcpIncomingEvent::Request {
+                    id,
+                    method,
+                    params: req_params,
+                    ..
+                } => {
                     if method == "session/request_permission" {
                         let _ = &req_params;
                         cancel_replay_reqs.push(id);
@@ -378,17 +422,7 @@ where
     }
 
     if current_mode.is_none() {
-        current_mode = find_mode_config_option_id(&config_options).and_then(|id| {
-            config_options.iter().find_map(|opt| {
-                if json_str(opt, "id") == Some(id.as_str()) {
-                    json_str(opt, "currentValue")
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToOwned::to_owned)
-                } else {
-                    None
-                }
-            })
-        });
+        current_mode = mode_from_config_options(&config_options);
     }
 
     let initial_model_id = find_model_config_option_id(&config_options)

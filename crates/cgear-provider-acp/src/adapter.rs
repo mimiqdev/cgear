@@ -32,7 +32,7 @@ use crate::handshake::{
     open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
-use crate::rpc::{AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
+use cgear_acp_rpc::{AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
 use crate::session_state::{PromoteOutcome, SessionState, SessionStateInit};
 
 /// Bounded wait for `_lody/session/steer_applied` or immediate `session/prompt` response
@@ -198,12 +198,17 @@ pub async fn probe_status_with_timeout(
     }
 }
 
+#[derive(Debug, Clone)]
+struct NegotiatedState {
+    capabilities: ProviderCapabilities,
+    lody: LodyCapabilities,
+}
+
 pub struct AcpProviderAdapter {
     config: AcpAdapterConfig,
     sessions: SessionRegistry,
-    negotiated_capabilities: Arc<RwLock<Option<ProviderCapabilities>>>,
+    negotiated: Arc<RwLock<Option<NegotiatedState>>>,
     cwd_caps: Arc<RwLock<HashMap<PathBuf, ProviderCapabilities>>>,
-    negotiated_lody: Arc<RwLock<LodyCapabilities>>,
     cached_rate_limits: Arc<RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
 }
 
@@ -212,9 +217,8 @@ impl AcpProviderAdapter {
         Self {
             config,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
-            negotiated_capabilities: Arc::new(RwLock::new(None)),
+            negotiated: Arc::new(RwLock::new(None)),
             cwd_caps: Arc::new(RwLock::new(HashMap::new())),
-            negotiated_lody: Arc::new(RwLock::new(LodyCapabilities::default())),
             cached_rate_limits: Arc::new(RwLock::new(None)),
         }
     }
@@ -224,18 +228,30 @@ impl AcpProviderAdapter {
     }
 
     pub fn negotiated_lody(&self) -> LodyCapabilities {
-        self.negotiated_lody
+        self.negotiated
             .read()
-            .map(|g| *g)
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.lody))
             .unwrap_or_default()
     }
 
     fn record_negotiated(&self, caps: &ProviderCapabilities, lody: LodyCapabilities) {
-        if let Ok(mut guard) = self.negotiated_capabilities.write() {
-            *guard = Some(caps.clone());
+        if let Ok(mut guard) = self.negotiated.write() {
+            *guard = Some(NegotiatedState {
+                capabilities: caps.clone(),
+                lody,
+            });
         }
-        if let Ok(mut guard) = self.negotiated_lody.write() {
-            *guard = lody;
+    }
+
+    fn record_probe_negotiated(&self, caps: &ProviderCapabilities, lody: LodyCapabilities) {
+        if let Ok(mut guard) = self.negotiated.write()
+            && guard.is_none()
+        {
+            *guard = Some(NegotiatedState {
+                capabilities: caps.clone(),
+                lody,
+            });
         }
     }
 
@@ -447,10 +463,10 @@ impl ProviderAdapter for AcpProviderAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        if let Ok(guard) = self.negotiated_capabilities.read()
-            && let Some(caps) = guard.as_ref()
+        if let Ok(guard) = self.negotiated.read()
+            && let Some(state) = guard.as_ref()
         {
-            return caps.clone();
+            return state.capabilities.clone();
         }
         base_acp_capabilities()
     }
@@ -487,7 +503,7 @@ impl ProviderAdapter for AcpProviderAdapter {
             options,
             &probe_cwd_str,
             self.config.default_model.as_deref(),
-            |caps, lody| self.record_negotiated(caps, lody),
+            |caps, lody| self.record_probe_negotiated(caps, lody),
         )
         .await
     }

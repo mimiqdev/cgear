@@ -2,10 +2,14 @@
 
 pub mod adapter;
 pub mod models;
-pub mod rpc;
+pub mod spawn;
 pub mod status;
 
 pub use adapter::{AntigravityAdapterConfig, AntigravityProviderAdapter};
+pub use cgear_acp_rpc::{
+    AcpIncomingEvent, AcpRpcConnection, AcpRpcError, AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT,
+    DroppedAcpRecord, FramedBatch, JsonlFramer, MAX_ACP_RECORD_BYTES,
+};
 pub use models::{
     ANTIGRAVITY_DEFAULT_MODEL, CGEAR_MCP_BEARER_TOKEN_ENV, CGEAR_MCP_URL_ENV, PermissionDisposition,
     antigravity_capabilities, antigravity_capabilities_for_version,
@@ -15,11 +19,7 @@ pub use models::{
     is_antigravity_user_input_request, legacy_antigravity_family, parse_available_modes,
     permission_response_for_decision, user_input_response_for_answers,
 };
-pub use rpc::{
-    AcpIncomingEvent, AcpRpcConnection, AcpRpcError, AcpRpcSpawnOptions,
-    DEFAULT_REQUEST_TIMEOUT, DroppedAcpRecord, FramedBatch, JsonlFramer, MAX_ACP_RECORD_BYTES,
-    build_antigravity_acp_spawn_options,
-};
+pub use spawn::build_antigravity_acp_spawn_options;
 pub use status::{
     DEFAULT_VERSION_PROBE_TIMEOUT, OPEN_MODEL_ACCESS_RELEASE, PROMPT_STEERING_RELEASE,
     antigravity_serves_t3_code, antigravity_steers_with_prompt, parse_antigravity_version,

@@ -9,7 +9,7 @@ use cgear_contracts::provider::{
 };
 use serde_json::{Value, json};
 
-use crate::rpc::json_str;
+use cgear_acp_rpc::json_str;
 
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
 pub const CGEAR_MCP_URL_ENV: &str = "CGEAR_MCP_URL";
@@ -527,13 +527,12 @@ pub fn option_id_for_kind(options: &[Value], kind: &str) -> Option<String> {
 /// Maps an `ApprovalDecision` to the ACP `session/request_permission` response body.
 pub fn permission_response_for_decision(options: &[Value], decision: ApprovalDecision) -> Value {
     let selected = match decision {
-        ApprovalDecision::Accept => option_id_for_kind(options, "allow_once"),
-        ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => {
-            option_id_for_kind(options, "allow_always")
-                .or_else(|| option_id_for_kind(options, "allow_once"))
+        ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => {
+            option_id_for_kind(options, "allow_once")
         }
-        ApprovalDecision::Decline => option_id_for_kind(options, "reject_once")
-            .or_else(|| option_id_for_kind(options, "reject_always")),
+        ApprovalDecision::AcceptAlways => option_id_for_kind(options, "allow_always")
+            .or_else(|| option_id_for_kind(options, "allow_once")),
+        ApprovalDecision::Decline => option_id_for_kind(options, "reject_once"),
         ApprovalDecision::Cancel => None,
     };
 
@@ -602,5 +601,45 @@ pub fn user_input_response_for_answers(
         json!({ "outcome": { "outcome": "selected", "optionId": matching[0] } })
     } else {
         json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_response_for_decision_does_not_escalate_scope() {
+        let always_only = vec![
+            json!({ "optionId": "aa", "kind": "allow_always" }),
+            json!({ "optionId": "ra", "kind": "reject_always" }),
+        ];
+        assert_eq!(
+            permission_response_for_decision(&always_only, ApprovalDecision::AcceptForSession),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&always_only, ApprovalDecision::Decline),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&always_only, ApprovalDecision::AcceptAlways),
+            json!({ "outcome": { "outcome": "selected", "optionId": "aa" } })
+        );
+
+        let all_opts = vec![
+            json!({ "optionId": "ao", "kind": "allow_once" }),
+            json!({ "optionId": "aa", "kind": "allow_always" }),
+            json!({ "optionId": "ro", "kind": "reject_once" }),
+            json!({ "optionId": "ra", "kind": "reject_always" }),
+        ];
+        assert_eq!(
+            permission_response_for_decision(&all_opts, ApprovalDecision::AcceptForSession),
+            json!({ "outcome": { "outcome": "selected", "optionId": "ao" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&all_opts, ApprovalDecision::Decline),
+            json!({ "outcome": { "outcome": "selected", "optionId": "ro" } })
+        );
     }
 }

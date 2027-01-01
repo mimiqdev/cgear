@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cgear-acp-rpc",
     "crates/cgear-contracts",
     "crates/cgear-core",
     "crates/cgear-provider-acp",
@@ -42,6 +43,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 zeroize = "1"
 
+cgear-acp-rpc = { path = "crates/cgear-acp-rpc" }
 cgear-contracts = { path = "crates/cgear-contracts" }
 cgear-core = { path = "crates/cgear-core" }
 cgear-provider-acp = { path = "crates/cgear-provider-acp" }

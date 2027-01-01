@@ -38,10 +38,10 @@ use crate::models::{
     option_id_for_kind, parse_available_modes, permission_response_for_decision,
     user_input_response_for_answers,
 };
-use crate::rpc::{
-    AcpIncomingEvent, AcpRpcConnection, AcpRpcError, DEFAULT_REQUEST_TIMEOUT,
-    build_antigravity_acp_spawn_options, json_i32, json_str,
+use cgear_acp_rpc::{
+    AcpIncomingEvent, AcpRpcConnection, AcpRpcError, DEFAULT_REQUEST_TIMEOUT, json_i32, json_str,
 };
+use crate::spawn::build_antigravity_acp_spawn_options;
 use crate::status::{antigravity_steers_with_prompt, parse_antigravity_version, probe_version};
 
 const CLIENT_INFO_NAME: &str = "c-gear";
@@ -2143,7 +2143,7 @@ async fn run_event_pump(
 
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
     match event {
-        AcpIncomingEvent::Notification { method, params } => {
+        AcpIncomingEvent::Notification { method, params, .. } => {
             if method == "session/update" {
                 handle_session_update(handle, &params).await;
             } else if method == "usage_update" {
@@ -2175,7 +2175,7 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 debug!(method, "ignoring unhandled ACP notification");
             }
         }
-        AcpIncomingEvent::Request { id, method, params } => {
+        AcpIncomingEvent::Request { id, method, params, .. } => {
             if method == "session/request_permission" {
                 handle_permission_request(handle, id, &params).await;
             } else {
