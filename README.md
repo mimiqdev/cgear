@@ -64,8 +64,6 @@ cgear invite --host 192.0.2.10
 cgear invite --host 192.0.2.10 --port 7319 --json
 
 # Optional: link another cgear server for cross-machine delegation and handoff
-cgear peer-pair --host 192.168.1.20
-# Optional: specify a non-default peer port
 cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
