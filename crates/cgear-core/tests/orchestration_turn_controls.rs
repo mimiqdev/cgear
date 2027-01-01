@@ -1602,7 +1602,7 @@ async fn usage_window_keeps_utc_boundaries_fallbacks_and_unbounded_unknowns() {
     assert!(all.daily.iter().any(|day| day.date == "unknown"));
 }
 
-async fn run_with_buffered_tool_output() -> (Orchestrator, ThreadId, RunId) {
+async fn run_with_buffered_tool_output() -> (Orchestrator, ThreadId, RunId, TurnItemId) {
     let orch = make_orchestrator();
     let project = create_project(&orch, "mock").await;
     let thread_id = create_thread(&orch, &project, "mock", "Incomplete tool").await;
@@ -1621,12 +1621,12 @@ async fn run_with_buffered_tool_output() -> (Orchestrator, ThreadId, RunId) {
         .await
         .unwrap();
     }
-    (orch, thread_id, run_id)
+    (orch, thread_id, run_id, item_id)
 }
 
 #[tokio::test]
 async fn secret_start_survives_a_failed_tool_flush_and_redacts_inline_completion() {
-    let (orch, thread_id, run_id) = run_with_buffered_tool_output().await;
+    let (orch, thread_id, run_id, _) = run_with_buffered_tool_output().await;
     let item_id = TurnItemId::generate();
     let sql = |query| {
         orch.db()
@@ -1680,7 +1680,7 @@ async fn secret_start_survives_a_failed_tool_flush_and_redacts_inline_completion
 
 #[tokio::test]
 async fn settlement_flushes_tool_output_even_without_start_or_completion() {
-    let (orch, thread_id, run_id) = run_with_buffered_tool_output().await;
+    let (orch, thread_id, run_id, _) = run_with_buffered_tool_output().await;
     orch.ingest_provider_event(ProviderEvent::TurnSettled {
         thread_id: thread_id.clone(),
         run_id,
@@ -1763,22 +1763,7 @@ async fn settlement_survives_partial_tool_flush_failure_and_retries_only_uncommi
 
 #[tokio::test]
 async fn completion_without_output_keeps_the_snapshot_after_a_failed_tool_timer() {
-    let orch = make_orchestrator();
-    let project = create_project(&orch, "mock").await;
-    let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
-    let run_id = RunId::generate();
-    send_message(&orch, &thread_id, run_id.clone(), "run", false).await;
-    let item_id = TurnItemId::generate();
-    let update = |output: &str| ProviderEvent::ToolCallUpdated {
-        thread_id: thread_id.clone(),
-        run_id: run_id.clone(),
-        item_id: item_id.clone(),
-        output: Some(output.into()),
-        status: ToolCallStatus::InProgress,
-        updated_at: IsoDateTime::now(),
-    };
-    orch.ingest_provider_event(update("first")).await.unwrap();
-    orch.ingest_provider_event(update("last")).await.unwrap();
+    let (orch, thread_id, run_id, item_id) = run_with_buffered_tool_output().await;
 
     // SQLite counts the trigger's insert in total_changes even after rollback.
     // Wait for the timer to actually attempt the write before completing the call.
@@ -1813,4 +1798,41 @@ async fn completion_without_output_keeps_the_snapshot_after_a_failed_tool_timer(
             status: ToolCallStatus::Completed, output: Some(v), ..
         }) if v == "last"
     ));
+}
+
+#[tokio::test]
+async fn failed_tool_completion_retries_with_the_buffered_output() {
+    let (orch, thread_id, run_id, item_id) = run_with_buffered_tool_output().await;
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TRIGGER fail_completion BEFORE UPDATE ON turn_items BEGIN
+             SELECT RAISE(ABORT, 'completion write failed');
+         END;");
+    let err = orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: None,
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("completion write failed"));
+    sql("DROP TRIGGER fail_completion");
+
+    // No second provider event: the window retries the merged completion itself.
+    wait_until(Duration::from_secs(2), || {
+        matches!(
+            orch.get_turn_item(&thread_id, &item_id).unwrap(),
+            Some(TurnItem::ToolCall {
+                status: ToolCallStatus::Completed,
+                output: Some(v),
+                exit_code: Some(0),
+                completed_at: Some(_),
+                ..
+            }) if v == "last"
+        )
+    })
+    .await;
 }

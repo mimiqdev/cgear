@@ -27,44 +27,62 @@ impl Orchestrator {
     /// field between writes, including when completion carries no output.
     pub(super) async fn ingest_tool_update(&self, key: Key, mut update: ToolUpdate) -> Result<()> {
         let _guard = self.command_lock.thread(&key.0).await;
-        let now = Instant::now();
-        let streaming = !update.completed && crate::activity::is_active_tool_status(update.status);
-        {
-            let mut windows = self.tool_windows.lock().expect("tool windows poisoned");
-            if let Some(window) = windows.get_mut(&key) {
-                let previous = window.pending.take();
-                let timer_running = previous.is_some();
-                if update.output.is_none() {
-                    update.output = previous.and_then(|u| u.output);
-                }
-                if streaming && window.status == update.status && now < window.deadline {
-                    window.pending = Some(update);
-                    if !timer_running {
-                        self.schedule_tool_flush(key, window.deadline);
-                    }
-                    return Ok(());
-                }
-                windows.remove(&key);
+        let mut windows = self.tool_windows.lock().expect("tool windows poisoned");
+        let Some(window) = windows.get_mut(&key) else {
+            // First frames and secret tool calls are never buffered.
+            drop(windows);
+            return self.write_tool_frame(&key, update);
+        };
+        let timer_running = window.pending.is_some();
+        if update.output.is_none() {
+            update.output = window.pending.as_mut().and_then(|u| u.output.take());
+        }
+        if !update.completed && window.status == update.status && Instant::now() < window.deadline {
+            window.pending = Some(update);
+            if !timer_running {
+                self.schedule_tool_flush(key, window.deadline);
             }
+            return Ok(());
         }
 
-        // First frame, status changes and completion are always synchronous.
+        // Keep the merged frame for the existing timer if the synchronous write fails.
+        window.pending = Some(update.clone());
+        drop(windows);
+        let result = self.write_tool_frame(&key, update);
+        if result.is_err() && !timer_running {
+            self.retry_tool_flush(key);
+        }
+        result
+    }
+
+    // Both synchronous writes and timer retries advance the window only on commit.
+    fn write_tool_frame(&self, key: &Key, update: ToolUpdate) -> Result<()> {
         let status = update.status;
-        let can_buffer = self.persist_tool_update(&key, update)?;
+        let streaming = !update.completed && crate::activity::is_active_tool_status(status);
+        let can_buffer = self.persist_tool_update(key, update)?;
+        let mut windows = self.tool_windows.lock().expect("tool windows poisoned");
         if streaming && can_buffer {
-            self.tool_windows
-                .lock()
-                .expect("tool windows poisoned")
-                .insert(
-                    key,
-                    Window {
-                        deadline: Instant::now() + UPDATE_INTERVAL,
-                        status,
-                        pending: None,
-                    },
-                );
+            windows.insert(
+                key.clone(),
+                Window {
+                    deadline: Instant::now() + UPDATE_INTERVAL,
+                    status,
+                    pending: None,
+                },
+            );
+        } else {
+            windows.remove(key);
         }
         Ok(())
+    }
+
+    fn retry_tool_flush(&self, key: Key) {
+        if !self.is_shutting_down() {
+            let mut windows = self.tool_windows.lock().expect("tool windows poisoned");
+            let window = windows.get_mut(&key).expect("locked tool window");
+            window.deadline = Instant::now() + UPDATE_INTERVAL;
+            self.schedule_tool_flush(key, window.deadline);
+        }
     }
 
     fn schedule_tool_flush(&self, key: Key, deadline: Instant) {
@@ -72,29 +90,18 @@ impl Orchestrator {
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             let _guard = orch.command_lock.thread(&key.0).await;
-            let pending = {
-                let mut windows = orch.tool_windows.lock().expect("tool windows poisoned");
-                // A completion removes the window. A synchronous write after the
-                // deadline starts a new one and owns its own timer.
-                let Some(window) = windows.get_mut(&key).filter(|w| w.deadline == deadline) else {
-                    return;
-                };
-                window.deadline = Instant::now() + UPDATE_INTERVAL;
-                window.pending.take()
-            };
+            let pending = orch
+                .tool_windows
+                .lock()
+                .expect("tool windows poisoned")
+                .get(&key)
+                .filter(|w| w.deadline == deadline)
+                .and_then(|w| w.pending.clone());
             if let Some(update) = pending
-                && let Err(error) = orch.persist_tool_update(&key, update.clone())
+                && let Err(error) = orch.write_tool_frame(&key, update)
             {
                 tracing::warn!(%error, "failed to flush streaming tool output");
-                // The thread lock keeps completion and newer snapshots out until
-                // the pending update and its retry timer are back in sync.
-                let mut windows = orch.tool_windows.lock().expect("tool windows poisoned");
-                let window = windows.get_mut(&key).expect("locked tool window");
-                window.pending = Some(update);
-                if !orch.is_shutting_down() {
-                    window.deadline = Instant::now() + UPDATE_INTERVAL;
-                    orch.schedule_tool_flush(key, window.deadline);
-                }
+                orch.retry_tool_flush(key);
             }
         });
     }
