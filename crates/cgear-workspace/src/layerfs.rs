@@ -1,4 +1,4 @@
-//! Optional LayerFS execution workspace backend backed by the `layerfs` CLI (`>= 2.0.1`).
+//! Optional LayerFS execution workspace backend backed by the `layerfs` CLI (`>= 2.0.2`).
 //!
 //! Design invariants:
 //! - Git remains the durable delivery/PR authority; this backend never invokes
@@ -231,9 +231,9 @@ impl LayerfsCliError {
             return WorkspaceBackendError::MountBroken {
                 path: mount_path.unwrap_or("<unknown>").to_owned(),
                 reason: self.message,
-                remediation: self.fix.or_else(|| {
-                    Some("unmount with --discard --force and remount the workspace".to_owned())
-                }),
+                remediation: self
+                    .fix
+                    .or_else(|| Some("unmount and remount the workspace".to_owned())),
             };
         }
         if let Some(path) = mount_path
@@ -342,9 +342,7 @@ pub fn classify_workspace_status(
                         .get("fix")
                         .and_then(|v| v.as_str())
                         .map(str::to_owned)
-                        .or_else(|| {
-                            Some("unmount with --discard --force and remount the workspace".to_owned())
-                        }),
+                        .or_else(|| Some("unmount and remount the workspace".to_owned())),
                 },
                 Some("idle") | Some("stopped") | Some("unmounted") => {
                     LayerfsWorkspaceHealth::IdleOrUnmounted {
@@ -561,9 +559,7 @@ impl LayerfsBackend {
         {
             return LayerfsWorkspaceHealth::Broken {
                 reason: format!("mountpoint returned OS error: {io_err}"),
-                remediation: Some(
-                    "unmount with --discard --force and remount the workspace".to_owned(),
-                ),
+                remediation: Some("unmount and remount the workspace".to_owned()),
             };
         }
         let res = self.run_json_command(
@@ -846,7 +842,7 @@ impl LayerfsBackend {
         let sys_caller = "system:cgear";
         if let Some(handle) = workspace_handle {
             let _ = self.run_raw_cli(
-                &["workspace", "unmount", handle, "--discard", "--force"],
+                &["workspace", "unmount", handle],
                 sys_caller,
                 self.config.command_timeout,
             );
@@ -1325,14 +1321,14 @@ impl LayerfsBackend {
             }
             LayerfsWorkspaceHealth::Broken { .. } => {
                 if let Err(err) = self.run_raw_cli(
-                    &["workspace", "unmount", &meta.workspace_handle, "--force"],
+                    &["workspace", "unmount", &meta.workspace_handle],
                     &caller,
                     self.config.command_timeout,
                 ) {
                     tracing::warn!(
                         workspace = %meta.workspace_handle,
                         error = %err.formatted_message(),
-                        "best-effort force unmount of broken LayerFS workspace failed before remount"
+                        "best-effort unmount of broken LayerFS workspace failed before remount"
                     );
                 }
             }
@@ -1710,13 +1706,7 @@ impl LayerfsBackend {
         let sys_caller = LayerfsCaller::System.as_caller_string()?;
 
         match self.run_raw_cli(
-            &[
-                "workspace",
-                "unmount",
-                &meta.workspace_handle,
-                "--discard",
-                "--force",
-            ],
+            &["workspace", "unmount", &meta.workspace_handle],
             &sys_caller,
             self.config.command_timeout,
         ) {
@@ -3339,6 +3329,21 @@ else:
         }
         assert!(calls.contains("--at c2"), "expected --at c2 in worker fork");
         assert!(calls.contains("--traversal provenance"), "expected provenance traversal");
+        let unmount_lines: Vec<&str> = calls
+            .lines()
+            .filter(|line| line.starts_with("workspace unmount "))
+            .collect();
+        assert_eq!(unmount_lines.len(), 2, "expected 2 unmount calls, got:\n{calls}");
+        for line in unmount_lines {
+            assert!(
+                line.contains("--caller system:cgear --json --detail"),
+                "expected standard provenance/json flags in unmount: {line}"
+            );
+            assert!(
+                !line.contains("--discard") && !line.contains("--force"),
+                "v2.0.2 unmount must not pass --discard or --force: {line}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3572,9 +3577,19 @@ else:
             .unwrap_err();
         assert!(err.to_string().contains("invalid JSON"), "got: {err}");
         let calls = fs::read_to_string(&log).unwrap();
+        let unmount_line = calls
+            .lines()
+            .find(|line| line.starts_with("workspace unmount host:"))
+            .unwrap_or_else(|| {
+                panic!("expected best-effort unmount on malformed mount JSON, got:\n{calls}")
+            });
         assert!(
-            calls.contains("workspace unmount host:"),
-            "expected best-effort unmount on malformed mount JSON, got:\n{calls}"
+            unmount_line.contains("--caller system:cgear --json --detail"),
+            "expected standard provenance/json flags in unmount: {unmount_line}"
+        );
+        assert!(
+            !unmount_line.contains("--discard") && !unmount_line.contains("--force"),
+            "v2.0.2 unmount must not pass --discard or --force: {unmount_line}"
         );
 
         let dummy_binding = WorkspaceBinding {
@@ -4150,11 +4165,16 @@ else:
         assert!(mount_path.is_dir(), "mount dir should be recreated");
 
         let calls = fs::read_to_string(&log).unwrap();
-        let unmount_pos = calls.find("workspace unmount host:cgear-t1 --force").expect("force unmount");
+        let unmount_pos = calls
+            .find("workspace unmount host:cgear-t1 --caller thread:t1 --json --detail")
+            .expect("broken workspace unmount");
         let mount_pos = calls.find("workspace mount cgear/p1 thread-b1").expect("mount after unmount");
         let list_pos = calls.find("workspace list --project cgear/p1").expect("verify live binding");
         assert!(unmount_pos < mount_pos && mount_pos < list_pos, "wrong call order:\n{calls}");
-        assert!(!calls.contains("--discard"), "recovery unmount must not pass --discard:\n{calls}");
+        assert!(
+            !calls.contains("--discard") && !calls.contains("--force"),
+            "v2.0.2 recovery unmount must not pass --discard or --force:\n{calls}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4247,7 +4267,18 @@ else:
         assert!(calls.contains("--at c-main-0"), "expected fork --at c-main-0:\n{calls}");
         assert!(calls.contains("branch publish"), "expected branch publish:\n{calls}");
         assert!(calls.contains("--at c-refresh-1 --expected c-main-0"), "expected optimistic publish:\n{calls}");
-        assert!(calls.contains("workspace unmount host:cgear-refresh-"), "expected temp unmount:\n{calls}");
+        let unmount_line = calls
+            .lines()
+            .find(|line| line.starts_with("workspace unmount host:cgear-refresh-"))
+            .unwrap_or_else(|| panic!("expected temp unmount:\n{calls}"));
+        assert!(
+            unmount_line.contains("--caller system:cgear --json --detail"),
+            "expected standard provenance/json flags in temp unmount: {unmount_line}"
+        );
+        assert!(
+            !unmount_line.contains("--discard") && !unmount_line.contains("--force"),
+            "v2.0.2 temp unmount must not pass --discard or --force: {unmount_line}"
+        );
         assert!(calls.contains("branch remove "), "expected temp branch removal:\n{calls}");
 
         let _ = fs::remove_dir_all(&base);

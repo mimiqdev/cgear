@@ -108,7 +108,7 @@ fn write_fake_layerfs(dir: &Path, state_dir: &Path, mode_file: &Path) -> PathBuf
 import json, os, sys
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("layerfs 2.0.1")
+    print("layerfs 2.0.2")
     sys.exit(0)
 mode = ""
 mode_file = {mode_file:?}
