@@ -1035,9 +1035,9 @@ mod replay_tests {
             }
         }
         // Gate the burst until after `attach()` has subscribed so no output can be missed.
+        let quoted_payload = format!("'{}'", payload.to_string_lossy().replace('\'', "'\\''"));
         let command = format!(
-            "printf 'READY\\n'; IFS= read -r _; printf 'START:'; cat {}; printf ':END'",
-            payload.display()
+            "printf 'READY\\n'; IFS= read -r _; printf 'START:'; cat {quoted_payload}; printf ':END'"
         );
         let info = manager
             .run_script_if(

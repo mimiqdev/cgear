@@ -143,6 +143,12 @@ fn has_valid_head_file(head_path: &Path) -> bool {
     }
 }
 
+fn is_searchable_dir(path: &Path) -> bool {
+    // Resolving `/.` requires directory search permission (`X_OK`), matching Git's
+    // `is_git_directory()` check against non-searchable `objects` / `refs` directories.
+    fs::metadata(path.join(".")).is_ok_and(|meta| meta.is_dir())
+}
+
 fn is_standard_git_dir(git_dir: &Path, common_dir: &Path) -> bool {
     // Reftable repos must always go through `git`.
     if git_dir.join("reftable").exists() || common_dir.join("reftable").exists() {
@@ -155,8 +161,8 @@ fn is_standard_git_dir(git_dir: &Path, common_dir: &Path) -> bool {
     if !has_valid_head_file(&git_dir.join("HEAD")) {
         return false;
     }
-    // A valid files-backend git dir always has an `objects` dir and `refs` dir.
-    common_dir.join("objects").is_dir() && common_dir.join("refs").is_dir()
+    // A valid files-backend git dir always has searchable `objects` and `refs` directories.
+    is_searchable_dir(&common_dir.join("objects")) && is_searchable_dir(&common_dir.join("refs"))
 }
 
 /// Discover the standard `.git` layout for `root` without spawning `git`.

@@ -2196,4 +2196,48 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_repositories_falls_back_on_unsearchable_nested_objects_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory `X_OK` permission checks.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cgear-unsearchable-nested-objects-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("README.md"), "outer\n").unwrap();
+        git_ok(&root, &["add", "README.md"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+
+        let nested_git = root.join("nested/.git");
+        let objects_dir = nested_git.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        fs::create_dir_all(nested_git.join("refs")).unwrap();
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::set_permissions(&objects_dir, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let discover_res = fast_refs::discover_layout(&root.join("nested"));
+        let ckpt_res = checkpoint_repositories(&root);
+
+        // Always restore searchable permissions before cleaning up the tempdir.
+        let _ = fs::set_permissions(&objects_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            matches!(discover_res, fast_refs::FastLookup::Fallback),
+            "discover_layout must fall back when objects/ lacks X_OK"
+        );
+        let err = ckpt_res.unwrap_err().to_string();
+        assert!(
+            err.contains("shares checkpoint refs with another checkout"),
+            "unexpected error: {err}"
+        );
+    }
 }
