@@ -1060,7 +1060,17 @@ pub fn diff_checkpoint_refs_with_excludes(
 
     let output = if let Some(target_raw) = to_ref {
         let target = target_raw.trim();
-        if target.is_empty() || target.starts_with('-') || target.contains(['\n', '\r']) {
+        let target_syntax_ok =
+            !target.is_empty() && !target.starts_with('-') && !target.contains(['\n', '\r']);
+        if !target_syntax_ok {
+            // Preserve prior error precedence: report a missing `from_ref` before invalid `to_ref`.
+            let from_tree_spec = format!("{from}^{{tree}}");
+            if !git_succeeds(
+                &root,
+                &["rev-parse", "--verify", "--quiet", &from_tree_spec],
+            ) {
+                bail!("checkpoint ref {from} does not exist");
+            }
             bail!("invalid to checkpoint ref: {target_raw}");
         }
         let specs = [
@@ -2121,6 +2131,52 @@ mod tests {
         assert!(
             diff_checkpoint_refs_with_excludes(&root, "refs/heads/nope", None, false, &[]).is_err()
         );
+        // Missing `from_ref` takes precedence over invalid `to_ref`.
+        for bad_to in ["", "-bad", "missing\nref"] {
+            let err =
+                diff_checkpoint_refs_with_excludes(&root, "refs/heads/nope", Some(bad_to), false, &[])
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                err.contains("checkpoint ref refs/heads/nope does not exist"),
+                "expected missing from_ref error for to={bad_to:?}, got: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_repositories_falls_back_on_malformed_nested_head() {
+        let root = std::env::temp_dir().join(format!(
+            "cgear-malformed-nested-head-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("README.md"), "outer\n").unwrap();
+        git_ok(&root, &["add", "README.md"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+
+        // Create a nested `.git` directory with `objects` + `refs` but a malformed `HEAD`.
+        // Git ignores it and resolves back to the outer repository, so `checkpoint_repositories`
+        // must not trust `fast_refs::discover_layout` and must flag the shared checkout.
+        let nested_git = root.join("nested/.git");
+        fs::create_dir_all(nested_git.join("objects")).unwrap();
+        fs::create_dir_all(nested_git.join("refs")).unwrap();
+        fs::write(nested_git.join("HEAD"), "not a valid head\n").unwrap();
+
+        assert!(
+            matches!(
+                fast_refs::discover_layout(&root.join("nested")),
+                fast_refs::FastLookup::Fallback
+            ),
+            "discover_layout must fall back on malformed HEAD"
+        );
+        let err = checkpoint_repositories(&root).unwrap_err().to_string();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            err.contains("shares checkpoint refs with another checkout"),
+            "unexpected error: {err}"
+        );
     }
 }

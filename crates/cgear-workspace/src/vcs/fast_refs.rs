@@ -103,6 +103,22 @@ fn is_git_true(value: &str) -> bool {
     )
 }
 
+fn is_hex_oid(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn has_valid_head_file(head_path: &Path) -> bool {
+    let Some(content) = read_small_text(head_path, MAX_REF_FILE_BYTES) else {
+        return false;
+    };
+    let trimmed = trim_eol(&content);
+    if let Some(target) = trimmed.strip_prefix("ref: ") {
+        is_safe_ref_name(target)
+    } else {
+        is_hex_oid(trimmed)
+    }
+}
+
 fn is_standard_git_dir(git_dir: &Path, common_dir: &Path) -> bool {
     // Reftable repos must always go through `git`.
     if git_dir.join("reftable").exists() || common_dir.join("reftable").exists() {
@@ -112,7 +128,7 @@ fn is_standard_git_dir(git_dir: &Path, common_dir: &Path) -> bool {
     if git_dir.join("config.worktree").exists() || common_dir.join("config.worktree").exists() {
         return false;
     }
-    if !git_dir.join("HEAD").is_file() {
+    if !has_valid_head_file(&git_dir.join("HEAD")) {
         return false;
     }
     // A valid files-backend git dir always has an `objects` dir and `refs` dir.
