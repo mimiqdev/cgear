@@ -125,3 +125,77 @@ export function resolveVisibleTurnItemRange(
   }
   return { start: minIdx, end: maxIdx };
 }
+
+function shallowEqualSegment(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i]!;
+    const va = a[key];
+    const vb = b[key];
+    if (va === vb) continue;
+    if (Array.isArray(va) && Array.isArray(vb)) {
+      if (va.length !== vb.length) return false;
+      for (let j = 0; j < va.length; j += 1) {
+        if (va[j] !== vb[j]) return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Reuses unchanged segment object references (and the previous array itself
+ * when every slot matches) across Timeline recomputations.
+ */
+export function shareTimelineSegments<T extends TimelineSegmentLocator>(
+  prev: readonly T[],
+  next: T[],
+): T[] {
+  if (prev.length === 0) return next;
+  let prevByKey: Map<string, T> | null = null;
+  let allSame = prev.length === next.length;
+  let out: T[] | null = null;
+
+  for (let i = 0; i < next.length; i += 1) {
+    const candidate = next[i]!;
+    let previous: T | undefined = prev[i];
+    if (previous === undefined || previous.key !== candidate.key) {
+      if (prevByKey === null) {
+        prevByKey = new Map<string, T>();
+        for (let j = 0; j < prev.length; j += 1) {
+          const entry = prev[j]!;
+          prevByKey.set(entry.key, entry);
+        }
+      }
+      previous = prevByKey.get(candidate.key);
+    }
+
+    if (
+      previous !== undefined &&
+      shallowEqualSegment(
+        previous as unknown as Record<string, unknown>,
+        candidate as unknown as Record<string, unknown>,
+      )
+    ) {
+      if (previous !== prev[i]) allSame = false;
+      if (out !== null) out.push(previous);
+      else if (previous !== candidate) {
+        out = next.slice(0, i);
+        out.push(previous);
+      }
+    } else {
+      allSame = false;
+      if (out !== null) out.push(candidate);
+    }
+  }
+
+  if (allSame) return prev as T[];
+  return out ?? next;
+}

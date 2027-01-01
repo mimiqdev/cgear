@@ -3747,20 +3747,23 @@ export function Sidebar(props: SidebarProps) {
             </UiButton>
           </View>
           <If when={unifiedArchivedExpanded()}>
-            <Scroll
+            <List
               testID="sidebar-archived-scroll"
               smoothWheel
               style={{ maxHeight: 220 }}
-              contentClass="px-2 pb-1.5 gap-0.5"
+              contentStyle={{ paddingHorizontal: 8, paddingBottom: 6, alignItems: "stretch" }}
+              each={archivedDockEntries()}
+              keyExtractor={(entry) => entry.key}
+              estimatedItemSize={38}
             >
-              <Each of={archivedDockEntries()} key={(entry) => entry.key}>
-                {(entry) => {
-                  const treeRow = computed<ThreadTreeRow>(() => ({
-                    thread: entry().thread,
-                    depth: 0,
-                    childCount: 0,
-                  }));
-                  return (
+              {(entry) => {
+                const treeRow = computed<ThreadTreeRow>(() => ({
+                  thread: entry().thread,
+                  depth: 0,
+                  childCount: 0,
+                }));
+                return (
+                  <View class="w-full pb-0.5">
                     <ThreadRow
                       registry={props.registry}
                       environmentId={computed(() => entry().environmentId)}
@@ -3781,10 +3784,10 @@ export function Sidebar(props: SidebarProps) {
                       snooze={snoozeContext}
                       onOpenSideChat={props.onOpenSideChat}
                     />
-                  );
-                }}
-              </Each>
-            </Scroll>
+                  </View>
+                );
+              }}
+            </List>
           </If>
         </View>
       </If>

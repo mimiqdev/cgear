@@ -57,7 +57,13 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
   const connect = signal<ConnectPhase>({ phase: "idle" });
   const viaStore = computed(() => props.registry.getStore(props.state.target.viaEnvironmentId));
   const key = computed(() => peerThreadKey(props.state.target.linkId, props.state.target.remoteThreadId));
-  const detail = computed(() => viaStore()?.peerThreadDetails()[key()] ?? null);
+  const detail = computed(
+    () =>
+      viaStore()?.getPeerThreadDetail(
+        props.state.target.linkId,
+        props.state.target.remoteThreadId,
+      ) ?? null,
+  );
   const relayError = computed(() => viaStore()?.peerThreadErrors()[key()] ?? null);
   const linkRevoked = computed(() => viaStore()?.isPeerLinkRevoked(props.state.target.linkId) ?? true);
   const pendingRequests = computed(() =>

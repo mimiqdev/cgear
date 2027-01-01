@@ -9,6 +9,7 @@ import {
   E2E_WS_C2S_INFO,
   E2E_WS_HELLO_INFO,
   E2E_WS_S2C_INFO,
+  HttpE2eClientSession,
   WsE2eClientSession,
   base64UrlDecode,
   base64UrlEncode,
@@ -24,10 +25,13 @@ import {
 } from "./e2eCrypto";
 import {
   aes256GcmDecrypt,
+  aes256GcmDecryptPrepared,
   aes256GcmEncrypt,
+  aes256GcmEncryptPrepared,
   constantTimeEqual,
   hkdfExtract,
   hkdfExpand,
+  prepareAes256GcmKey,
   hkdfSha256,
   hmacSha256,
   sha256,
@@ -1003,4 +1007,75 @@ test("simulated plain-HTTP LAN IP (crypto.subtle undefined) supports pairing and
     globalThis.fetch = originalFetch;
     clearAllRegisteredServerPublicKeys();
   }
+});
+
+test("prepared AES-256-GCM key matches one-shot output, rejects tampering, and zeroes on dispose", async () => {
+  const key = new Uint8Array(32).map((_, i) => (i * 19 + 5) & 0xff);
+  const iv = new Uint8Array(12).map((_, i) => (i * 11 + 2) & 0xff);
+  const aad = encoder.encode("cgear-e2e-v1:ws:c2s:42");
+  const prepared = prepareAes256GcmKey(key);
+
+  for (const len of [0, 1, 15, 16, 17, 64, 257, 1024]) {
+    const pt = new Uint8Array(len).map((_, i) => (i * 31 + len) & 0xff);
+    const ctOneShot = aes256GcmEncrypt(key, iv, pt, aad);
+    const ctPrepared = aes256GcmEncryptPrepared(prepared, iv, pt, aad);
+    expect(ctPrepared).toEqual(ctOneShot);
+    expect(aes256GcmDecryptPrepared(prepared, iv, ctPrepared, aad)).toEqual(pt);
+
+    const tampered = ctPrepared.slice();
+    tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0x01;
+    expect(() => aes256GcmDecryptPrepared(prepared, iv, tampered, aad)).toThrow();
+  }
+
+  prepared.dispose();
+  expect(prepared.disposed).toBe(true);
+  expect(prepared.rk.every((w) => w === 0)).toBe(true);
+  expect(prepared.h.every((w) => w === 0)).toBe(true);
+  expect(prepared.ghashTable.every((w) => w === 0)).toBe(true);
+  expect(() => aes256GcmEncryptPrepared(prepared, iv, new Uint8Array(4), aad)).toThrow();
+
+  // HttpE2eClientSession defers key zeroing until in-flight decryptResponse finishes.
+  const reqKey = new Uint8Array(32).fill(0x21);
+  const respKey = new Uint8Array(32).fill(0x42);
+  const session = new HttpE2eClientSession("sess-1", reqKey, respKey);
+  const tx = await session.encryptRequest({
+    method: "GET",
+    path: "/api/health",
+    headers: {},
+    body: "",
+    bodyEncoding: "utf8",
+  });
+  expect(tx).not.toBeNull();
+  session.dispose();
+  expect(session.isUsable()).toBe(false);
+  expect(await session.encryptRequest({
+    method: "GET",
+    path: "/api/health",
+    headers: {},
+    body: "",
+    bodyEncoding: "utf8",
+  })).toBeNull();
+
+  const respAad = encoder.encode("cgear-e2e-v2:http:resp:sess-1:0:GET:/api/health");
+  const respBody = JSON.stringify({
+    status: 200,
+    headers: {},
+    body: "ok",
+    bodyEncoding: "utf8",
+  } satisfies E2eHttpResponse);
+  const respCt = aes256GcmEncrypt(
+    new Uint8Array(32).fill(0x42),
+    buildWsSeqNonce(0),
+    encoder.encode(respBody),
+    respAad,
+  );
+  const decrypted = await tx!.decryptResponse({
+    e2e: 2,
+    sessionId: "sess-1",
+    seq: 0,
+    ciphertext: base64UrlEncode(respCt),
+  });
+  expect(decrypted.body).toBe("ok");
+  expect(reqKey.every((b) => b === 0)).toBe(true);
+  expect(respKey.every((b) => b === 0)).toBe(true);
 });

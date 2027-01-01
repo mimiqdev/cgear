@@ -1,3 +1,4 @@
+import { batch } from "nsh";
 import { connect, type WebSocketConnection } from "websocket";
 
 import { AUTH_SCOPES, PROTOCOL_VERSION, type AuthScope } from "../contracts";
@@ -207,9 +208,10 @@ function httpE2eSessionCacheKey(origin: string, serverPublicKey: string): string
 
 function clearHttpE2eSessionsForOrigin(origin: string): void {
   const prefix = `${canonicalizeOrigin(origin)}\n`;
-  for (const key of httpE2eSessionsByKey.keys()) {
+  for (const [key, session] of httpE2eSessionsByKey.entries()) {
     if (key.startsWith(prefix)) {
       httpE2eSessionsByKey.delete(key);
+      session.dispose();
     }
   }
 }
@@ -251,6 +253,9 @@ export function clearRegisteredServerPublicKey(baseUrl: string): void {
 
 export function clearAllRegisteredServerPublicKeys(): void {
   serverPublicKeysByBaseUrl.clear();
+  for (const session of httpE2eSessionsByKey.values()) {
+    session.dispose();
+  }
   httpE2eSessionsByKey.clear();
 }
 
@@ -709,6 +714,7 @@ async function requestE2eTunnel(
         const httpErr = buildHttpError(response.status, response.statusText, outerText);
         if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
           httpE2eSessionsByKey.delete(cacheKey);
+          cachedSession.dispose();
         }
         if (
           allowSessionRetry &&
@@ -729,6 +735,7 @@ async function requestE2eTunnel(
     }
     if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
       httpE2eSessionsByKey.delete(cacheKey);
+      cachedSession.dispose();
     }
   }
 
@@ -763,6 +770,10 @@ async function requestE2eTunnel(
   }
   const result = await tx.decryptResponse(outerJson);
   if (result.session !== null) {
+    const previous = httpE2eSessionsByKey.get(cacheKey);
+    if (previous !== undefined && previous !== result.session) {
+      previous.dispose();
+    }
     httpE2eSessionsByKey.set(cacheKey, result.session);
   }
   return result.response;
@@ -4481,7 +4492,9 @@ export class RpcWebSocket {
 
   private safeDispatchServerFrame(frame: WsServerFrame): void {
     try {
-      this.dispatchServerFrame(frame);
+      batch(() => {
+        this.dispatchServerFrame(frame);
+      });
     } catch (error) {
       console.error(`WebSocket frame handler failed for "${frame.type}":`, error);
     }
@@ -4547,6 +4560,7 @@ export class RpcWebSocket {
     while (this.pendingE2eSends.length > 0) {
       this.pendingE2eSends.shift()!.reject(rejectError);
     }
+    this.e2eSession?.dispose();
     try {
       this.connection.dispose();
     } catch {

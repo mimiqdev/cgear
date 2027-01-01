@@ -1378,3 +1378,191 @@ test("getThreadById and isThreadUnread stay consistent across shell updates and 
   store.setActiveThread("t1");
   expect(store.isThreadUnread("t1")).toBe(false);
 });
+
+test("streaming textDelta isolates per-item signals and skips thread structure wakes", () => {
+  const store = new EnvironmentStore("env-1");
+  const tA = makeThread("tA");
+  const tB = makeThread("tB");
+  const history = Array.from({ length: 200 }, (_, i) => ({
+    type: "assistant_message" as const,
+    id: `hist-${i}`,
+    threadId: "tA",
+    runId: "r0",
+    text: `msg ${i}`,
+    streaming: false,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  }));
+  const liveItem = {
+    type: "assistant_message" as const,
+    id: "live-1",
+    threadId: "tA",
+    runId: "r1",
+    text: "start:",
+    streaming: true,
+    createdAt: "2026-01-01T00:00:01Z",
+    updatedAt: "2026-01-01T00:00:01Z",
+  };
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [tA, tB] });
+  store.applyThreadMessage("tA", {
+    type: "snapshot",
+    seq: 1,
+    detail: { ...makeDetail(tA), items: [...history, liveItem] },
+  });
+  store.applyThreadMessage("tB", { type: "snapshot", seq: 1, detail: makeDetail(tB) });
+
+  let structureRuns = 0;
+  let lifecycleRuns = 0;
+  let threadBRuns = 0;
+  let otherItemRuns = 0;
+  let liveItemRuns = 0;
+
+  const structureView = computed(() => {
+    structureRuns += 1;
+    return store.getThreadDetailForStructure("tA")?.items.length ?? 0;
+  });
+  const lifecycleView = computed(() => {
+    lifecycleRuns += 1;
+    return store.getThreadDetailForLifecycle("tA")?.items.length ?? 0;
+  });
+  const threadBView = computed(() => {
+    threadBRuns += 1;
+    return store.getThreadDetail("tB")?.items.length ?? 0;
+  });
+  const otherItemView = computed(() => {
+    otherItemRuns += 1;
+    return store.getStreamingItemText("tA", "hist-0", "msg 0");
+  });
+  const liveItemView = computed(() => {
+    liveItemRuns += 1;
+    return store.getStreamingItemText("tA", "live-1", "start:");
+  });
+
+  expect(structureView()).toBe(201);
+  expect(lifecycleView()).toBe(201);
+  expect(threadBView()).toBe(0);
+  expect(otherItemView()).toBe("msg 0");
+  expect(liveItemView()).toBe("start:");
+
+  for (let i = 0; i < 1000; i += 1) {
+    store.enqueueThreadMessage("tA", {
+      type: "textDelta",
+      seq: 1,
+      threadId: "tA",
+      runId: "r1",
+      itemId: "live-1",
+      delta: "x",
+      isReasoning: false,
+    });
+  }
+  store.flushPendingTextDeltas();
+
+  expect(liveItemView()).toBe(`start:${"x".repeat(1000)}`);
+  expect(structureView()).toBe(201);
+  expect(lifecycleView()).toBe(201);
+  expect(threadBView()).toBe(0);
+  expect(otherItemView()).toBe("msg 0");
+  expect(structureRuns).toBe(1);
+  expect(lifecycleRuns).toBe(1);
+  expect(threadBRuns).toBe(1);
+  expect(otherItemRuns).toBe(1);
+  expect(liveItemRuns).toBe(2);
+
+  // Completing the item bumps structure once and delivers final text.
+  store.enqueueThreadMessage("tA", {
+    type: "itemUpserted",
+    seq: 2,
+    item: { ...liveItem, text: "done", streaming: false },
+  });
+  expect(structureView()).toBe(201);
+  expect(structureRuns).toBe(2);
+  expect(store.getThreadDetailForStructure("tA")?.items[200]?.type).toBe("assistant_message");
+});
+
+test("terminal buffers and peer thread details isolate per-key signals and coalesce PTY bursts", () => {
+  const store = new EnvironmentStore("env-1");
+  let term1Runs = 0;
+  let term2Runs = 0;
+  const term1View = computed(() => {
+    term1Runs += 1;
+    return store.getTerminalBuffer("term-1")?.sequence ?? 0;
+  });
+  const term2View = computed(() => {
+    term2Runs += 1;
+    return store.getTerminalBuffer("term-2")?.sequence ?? 0;
+  });
+  expect(term1View()).toBe(0);
+  expect(term2View()).toBe(0);
+
+  expect(
+    store.enqueueTerminalOutput({
+      type: "terminalOutput",
+      terminalId: "term-1",
+      sessionGeneration: "gen-1",
+      data: "seed",
+      sequence: 4,
+      replace: true,
+    }),
+  ).toBe(true);
+  expect(term1View()).toBe(4);
+  expect(term2View()).toBe(0);
+  expect(term1Runs).toBe(2);
+  expect(term2Runs).toBe(1);
+
+  // Rapid contiguous PTY chunks past 256 KiB coalesce until flushed without waking term-2.
+  const chunk = "a".repeat(512);
+  let seq = 4;
+  for (let i = 0; i < 1000; i += 1) {
+    seq += chunk.length;
+    expect(
+      store.enqueueTerminalOutput({
+        type: "terminalOutput",
+        terminalId: "term-1",
+        sessionGeneration: "gen-1",
+        data: chunk,
+        sequence: seq,
+        replace: false,
+      }),
+    ).toBe(true);
+  }
+  expect(term1Runs).toBe(2);
+
+  // Gap detection runs synchronously against the pending buffer before flush.
+  expect(
+    store.enqueueTerminalOutput({
+      type: "terminalOutput",
+      terminalId: "term-1",
+      sessionGeneration: "gen-1",
+      data: "gap",
+      sequence: seq + 99,
+      replace: false,
+    }),
+  ).toBe(false);
+
+  store.flushPendingTerminalOutputs();
+  expect(term1View()).toBe(seq);
+  expect(term1Runs).toBe(3);
+  expect(term2Runs).toBe(1);
+
+  // Peer thread detail signals are isolated per (linkId, remoteThreadId).
+  const peerA: ThreadShell = { ...makeThread("rt-1"), title: "Peer A" };
+  const peerB: ThreadShell = { ...makeThread("rt-2"), title: "Peer B" };
+  store.applyPeerThreadMessage("link-b", "rt-2", { type: "snapshot", seq: 1, detail: makeDetail(peerB) });
+  let peerARuns = 0;
+  let peerBRuns = 0;
+  const peerAView = computed(() => {
+    peerARuns += 1;
+    return store.getPeerThreadDetail("link-a", "rt-1")?.thread.title ?? null;
+  });
+  const peerBView = computed(() => {
+    peerBRuns += 1;
+    return store.getPeerThreadDetail("link-b", "rt-2")?.thread.title ?? null;
+  });
+  expect(peerAView()).toBeNull();
+  expect(peerBView()).toBe("Peer B");
+  store.applyPeerThreadMessage("link-a", "rt-1", { type: "snapshot", seq: 1, detail: makeDetail(peerA) });
+  expect(peerAView()).toBe("Peer A");
+  expect(peerBView()).toBe("Peer B");
+  expect(peerARuns).toBe(2);
+  expect(peerBRuns).toBe(1);
+});

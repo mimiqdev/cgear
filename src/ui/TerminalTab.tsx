@@ -128,7 +128,7 @@ export function TerminalTab(props: TerminalTabProps) {
   const activeBuffer = computed(() => {
     const id = activeId();
     if (id === null) return null;
-    return store()?.terminalBuffers()[id] ?? null;
+    return store()?.getTerminalBuffer(id) ?? null;
   });
 
   const activeSession = computed(
@@ -160,7 +160,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const id = activeId();
     if (env === null || id === null || id !== pending.id) return;
-    const generation = store()?.terminalBuffers()[id]?.sessionGeneration ?? null;
+    const generation = store()?.getTerminalBuffer(id)?.sessionGeneration ?? null;
     if (generation === null) return;
     const key = `${id}:${generation}:${pending.cols}x${pending.rows}`;
     if (key === lastSentResizeKey) return;
