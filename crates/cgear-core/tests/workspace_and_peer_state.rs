@@ -3902,3 +3902,110 @@ async fn side_chat_cow_sandbox_from_shared_parent_prepares_from_project_base() {
         Some(WorkspaceMode::Shared)
     );
 }
+
+#[tokio::test]
+async fn side_chat_deleting_handed_off_layerfs_workspace_never_removes_it() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_sc_handoff", "/repo/sc-handoff").await;
+    let parent_id = ThreadId::new("thr_sc_handoff_parent");
+    let worker_id = ThreadId::new("thr_sc_handoff_worker");
+
+    // Parent thread uses shared workspace.
+    let create_parent = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            project_id: Some(project_id.clone()),
+            title: "Parent".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create parent");
+    assert_eq!(create_parent.status, CommandReceiptStatus::Accepted);
+
+    // Worker thread owns an isolated LayerFS workspace.
+    let create_worker = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: worker_id.clone(),
+            project_id: Some(project_id),
+            title: "Worker".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create worker");
+    assert_eq!(create_worker.status, CommandReceiptStatus::Accepted);
+    let worker_ws = orch
+        .get_thread_shell(&worker_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("worker workspace");
+
+    // Ordinary shared Side-Chat starts with no worktree.
+    let side_id = ThreadId::new("thr_sc_handoff_target");
+    let fork_side = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id,
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: Some("Side chat".to_owned()),
+            workspace_mode: None,
+            workspace_backend: None,
+            side_chat: true,
+        })
+        .await
+        .expect("fork shared side chat");
+    assert_eq!(fork_side.status, CommandReceiptStatus::Accepted);
+
+    // Hand off the worker's LayerFS workspace into the shared Side-Chat.
+    let handed_off = orch
+        .handoff_worktree(&worker_id, &side_id, None)
+        .expect("handoff worktree to side chat");
+    assert_eq!(handed_off, worker_ws);
+
+    // Closing/deleting the unused Side-Chat must NOT delete the handed-off workspace.
+    let del_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: side_id,
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete side chat");
+    assert_eq!(del_receipt.status, CommandReceiptStatus::Accepted);
+    assert!(
+        backend.removed_handles.lock().unwrap().is_empty(),
+        "deleting a side-chat with a handed-off LayerFS workspace must not call remove_worktree"
+    );
+}

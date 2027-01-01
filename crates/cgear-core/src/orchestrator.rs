@@ -8098,6 +8098,25 @@ fn is_side_chat_cow_sandbox(
         && workspace_backend == Some(WorkspaceBackendKind::Layerfs)
 }
 
+fn sanitized_thread_dir_name(thread_id: &ThreadId) -> Option<String> {
+    let sanitized: String = thread_id
+        .as_str()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
 fn isolated_layerfs_side_chat_workspace(
     thread: &ThreadShell,
     parent: Option<&ThreadShell>,
@@ -8109,14 +8128,28 @@ fn isolated_layerfs_side_chat_workspace(
     if ws.backend != WorkspaceBackendKind::Layerfs || ws.mode != WorkspaceMode::Worktree {
         return None;
     }
+    let meta = ws.layerfs.as_ref()?;
+    if meta.workspace_handle.trim().is_empty() {
+        return None;
+    }
+    // Only auto-remove a workspace provisioned for this specific Side-Chat thread.
+    // A handed-off workspace (e.g. via `cgear_worktree_handoff`) or a shared parent
+    // workspace keeps its original owner's mount directory name and must never be
+    // deleted when this Side-Chat closes. `meta.caller` is provenance only and is
+    // intentionally not used for ownership checks.
+    let expected_dir = sanitized_thread_dir_name(&thread.id)?;
+    let actual_dir = std::path::Path::new(&ws.root_path)
+        .file_name()
+        .and_then(|name| name.to_str())?;
+    if actual_dir != expected_dir {
+        return None;
+    }
     if let Some(parent_ws) = parent.and_then(|p| p.workspace.as_ref()) {
         if parent_ws.root_path == ws.root_path {
             return None;
         }
-        if let (Some(ch), Some(ph)) = (
-            ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str()),
-            parent_ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str()),
-        ) && ch == ph
+        if let Some(ph) = parent_ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str())
+            && ph == meta.workspace_handle
         {
             return None;
         }
