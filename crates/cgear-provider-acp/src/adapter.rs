@@ -1544,46 +1544,10 @@ impl ProviderAdapter for AcpProviderAdapter {
                         .to_owned();
                     (sid, resp, SessionOpenDisposition::Resumed)
                 }
-                Err(AcpRpcError::Remote {
-                    code: Some(-32002 | -32601),
-                    ..
-                }) => {
-                    let mut new_params = json!({
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_servers,
-                    });
-                    if let Some(meta) = &session_meta {
-                        new_params["_meta"] = meta.clone();
-                    }
-                    match conn
-                        .request_with_timeout(
-                            "session/new",
-                            new_params,
-                            self.config.request_timeout,
-                        )
-                        .await
-                    {
-                        Ok(resp) => match json_str(&resp, "sessionId").map(ToOwned::to_owned) {
-                            Some(sid) => (sid, resp, SessionOpenDisposition::Created),
-                            None => {
-                                conn.terminate().await;
-                                return Err(ProviderAdapterError::SessionOpenFailed(
-                                    "session/new response missing sessionId".into(),
-                                ));
-                            }
-                        },
-                        Err(new_err) => {
-                            conn.terminate().await;
-                            return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                                "session/new failed: {new_err}"
-                            )));
-                        }
-                    }
-                }
                 Err(err) => {
                     conn.terminate().await;
                     return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "session/load failed: {err}"
+                        "session/load failed for `{requested_id}`: {err}"
                     )));
                 }
             }
@@ -2380,9 +2344,7 @@ async fn handle_permission_request(
 
     match permission_disposition(runtime_mode, lead_gating, params) {
         PermissionDisposition::Allow => {
-            if let Some(opt_id) = option_id_for_kind(&options, "allow_once")
-                .or_else(|| option_id_for_kind(&options, "allow_always"))
-            {
+            if let Some(opt_id) = option_id_for_kind(&options, "allow_once") {
                 let _ = handle
                     .conn
                     .respond(

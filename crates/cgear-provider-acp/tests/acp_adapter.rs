@@ -1975,3 +1975,199 @@ async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+const AUTO_APPROVE_ONLY_ALLOW_ALWAYS_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys, threading
+
+perm_event = threading.Event()
+perm_result = {}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "perm-sess"}
+        })
+    elif method == "session/prompt":
+        def run_turn(pid):
+            send({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "perm-sess",
+                    "toolCall": {
+                        "toolCallId": "tc-edit-1",
+                        "kind": "edit",
+                        "title": "Edit file"
+                    },
+                    "options": [
+                        {"optionId": "always_1", "kind": "allow_always", "name": "Always allow"},
+                        {"optionId": "reject_1", "kind": "reject_once", "name": "Reject once"}
+                    ]
+                }
+            })
+            perm_event.wait(timeout=5)
+            send({
+                "jsonrpc": "2.0",
+                "id": pid,
+                "result": {"stopReason": "end_turn"}
+            })
+        threading.Thread(target=run_turn, args=(req_id,), daemon=True).start()
+    elif method is None and req_id == 42:
+        perm_result["value"] = msg.get("result")
+        perm_event.set()
+"#;
+
+#[tokio::test]
+async fn auto_accept_edits_does_not_auto_approve_allow_always_only() {
+    let (dir, script) =
+        write_fake_acp_script("allow-always-only", AUTO_APPROVE_ONLY_ALLOW_ALWAYS_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-perm"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_perm");
+    let tid = ThreadId::new("thread_perm");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-perm", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::AutoAcceptEdits),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_perm"),
+            model_selection: model_selection("acp-perm", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::AutoAcceptEdits),
+            message: ProviderTurnMessage {
+                text: "edit".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    // Must surface to the user instead of auto-selecting allow_always.
+    let ev = recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::RuntimeRequestOpened { .. })
+    })
+    .await;
+    let req_id = match ev {
+        ProviderEvent::RuntimeRequestOpened { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    adapter
+        .respond_to_request(ProviderRespondRequestInput {
+            session_id: sid.clone(),
+            request_id: req_id,
+            native_request_id: None,
+            decision: Some(ApprovalDecision::Decline),
+            feedback: None,
+            answers: None,
+        })
+        .await
+        .expect("decline request");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const FAILED_SESSION_LOAD_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        }), flush=True)
+    elif method == "session/load":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32002, "message": "session not found"}
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "unexpected-fresh-session"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn failed_session_load_returns_error_instead_of_silent_session_new() {
+    let (dir, script) =
+        write_fake_acp_script("load-fail", FAILED_SESSION_LOAD_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-load-fail"),
+        script.to_string_lossy(),
+    ));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let err = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_load_fail"),
+                thread_id: ThreadId::new("thread_load_fail"),
+                model_selection: model_selection("acp-load-fail", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: Some("missing-native-id".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("failed session/load must return error instead of falling back to session/new");
+    assert!(
+        matches!(err, ProviderAdapterError::SessionOpenFailed(ref msg) if msg.contains("session/load failed")),
+        "unexpected error: {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
