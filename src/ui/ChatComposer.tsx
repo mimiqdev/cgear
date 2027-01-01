@@ -1081,34 +1081,6 @@ export function ChatComposer(props: ChatComposerProps) {
               )}
             </Each>
 
-            <ComposerToolbar
-              registry={props.registry}
-              attachments={attachmentsCtrl}
-              stash={stashCtrl}
-              queue={queueCtrl}
-              send={sendCtrl}
-              draft={draft()}
-              isCGear={isCGear()}
-              composerKeycapChamfer={composerKeycapChamfer()}
-              showRuntimeWarning={
-                activeTopicInfo() === null || activeTopicInfo()!.topic.leadMode === "full"
-              }
-              runtimeWarningLabel={runtimeWarningLabel()}
-              modelSelection={modelSelection()}
-              modelPickerDisabled={activeThread() === null}
-              effortOptionId={effortState()?.optionId}
-              effortValues={effortState()?.values}
-              effortValue={effortState()?.value}
-              modelOptions={modelOptions().length > 0 ? modelOptions() : undefined}
-              selectedOptions={selectedOptionsMap()}
-              runtimeMode={runtimeValue()}
-              allowedRuntimeModes={allowedRuntimeModes()}
-              onSelectModel={sendCtrl.changeModel}
-              onSelectEffort={sendCtrl.changeThinking}
-              onChangeModelOption={sendCtrl.changeModelOption}
-              onSelectRuntimeMode={sendCtrl.changeRuntimeMode}
-            />
-
             <If when={sendCtrl.promptLengthValidation().message !== null}>
               <If when={sendCtrl.promptLengthValidation().level === "error"}>
                 <Alert
@@ -1140,7 +1112,7 @@ export function ChatComposer(props: ChatComposerProps) {
               <View
                 role="status"
                 testID="composer-preparing-worktree"
-                class="mt-1 flex-row items-center gap-1.5"
+                class="mt-1.5 flex-row items-center gap-1.5"
               >
                 <Spinner class="size-3 shrink-0 text-muted-foreground" />
                 <Text class="text-xs text-muted-foreground">Preparing worktree…</Text>
@@ -1150,22 +1122,43 @@ export function ChatComposer(props: ChatComposerProps) {
             <If
               when={
                 sendCtrl.promptLengthValidation().level !== "error" &&
-                (sendCtrl.sendHint().blockedReason !== null ||
-                  sendCtrl.sendHint().modeHint !== null)
+                sendCtrl.sendHint().blockedReason !== null
               }
             >
-              <View testID="composer-send-hint" class="mt-1 flex-row items-center gap-1.5">
-                <Text
-                  class={
-                    sendCtrl.sendHint().blockedReason !== null
-                      ? "text-xs text-amber-800 dark:text-amber-300"
-                      : "text-xs text-muted-foreground"
-                  }
-                >
-                  {sendCtrl.sendHint().blockedReason ?? sendCtrl.sendHint().modeHint ?? ""}
+              <View testID="composer-send-hint" class="mt-1.5 flex-row items-center gap-1.5">
+                <Text class="text-xs text-amber-800 dark:text-amber-300">
+                  {sendCtrl.sendHint().blockedReason ?? ""}
                 </Text>
               </View>
             </If>
+
+            <ComposerToolbar
+              registry={props.registry}
+              attachments={attachmentsCtrl}
+              stash={stashCtrl}
+              queue={queueCtrl}
+              send={sendCtrl}
+              draft={draft()}
+              isCGear={isCGear()}
+              composerKeycapChamfer={composerKeycapChamfer()}
+              showRuntimeWarning={
+                activeTopicInfo() === null || activeTopicInfo()!.topic.leadMode === "full"
+              }
+              runtimeWarningLabel={runtimeWarningLabel()}
+              modelSelection={modelSelection()}
+              modelPickerDisabled={activeThread() === null}
+              effortOptionId={effortState()?.optionId}
+              effortValues={effortState()?.values}
+              effortValue={effortState()?.value}
+              modelOptions={modelOptions().length > 0 ? modelOptions() : undefined}
+              selectedOptions={selectedOptionsMap()}
+              runtimeMode={runtimeValue()}
+              allowedRuntimeModes={allowedRuntimeModes()}
+              onSelectModel={sendCtrl.changeModel}
+              onSelectEffort={sendCtrl.changeThinking}
+              onChangeModelOption={sendCtrl.changeModelOption}
+              onSelectRuntimeMode={sendCtrl.changeRuntimeMode}
+            />
           </View>
         </View>
 
