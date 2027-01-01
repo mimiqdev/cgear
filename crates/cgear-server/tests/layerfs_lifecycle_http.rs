@@ -1571,7 +1571,25 @@ async fn layerfs_async_prewarm_compact_and_unmount_http_endpoints() {
     assert_eq!(ud_body["discarded"], true);
     assert!(committed.lock().unwrap().is_empty(), "discard must skip commit");
 
-    // unmount-idle unmounts settled & archived workers, skips already-unmounted & non-worker threads.
+    // Single-thread unmount with discard == false must NOT unmount when commit fails with MountUnavailable.
+    unmounted.lock().unwrap().clear();
+    let (fail_u_code, fail_u_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_w_already/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(fail_u_code, 503, "{fail_u_body}");
+    assert_eq!(fail_u_body["code"], "workspace_mount_unavailable");
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called after commit_workspace_state fails with MountUnavailable"
+    );
+
+    // unmount-idle unmounts settled & archived workers, skips non-worker threads,
+    // and records commit failures without calling unmount_workspace.
     assert_eq!(
         http_request(addr, "POST", "/api/workspace/layerfs/unmount-idle", Some(&read_token), Some(&json!({}))).await.0,
         403
@@ -1597,11 +1615,12 @@ async fn layerfs_async_prewarm_compact_and_unmount_http_endpoints() {
     assert!(!unmounted_ids.contains(&"thr_w_already"));
     assert!(!unmounted_ids.contains(&"thr_lead_settled"));
     assert!(
-        idle_body["skipped"]
+        idle_body["errors"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["threadId"] == "thr_w_already" && v["reason"] == "already_unmounted")
+            .any(|v| v["threadId"] == "thr_w_already"),
+        "expected commit failure on thr_w_already to be reported in errors: {idle_body}"
     );
     assert!(
         orchestrator

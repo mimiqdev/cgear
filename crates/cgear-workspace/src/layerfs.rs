@@ -673,11 +673,20 @@ impl LayerfsBackend {
         let label = format!("layerfs {}", args.join(" "));
         let output =
             run_command_with_timeout(&mut cmd, timeout, MAX_CLI_OUTPUT_BYTES, &label).map_err(
-                |message| LayerfsCliError {
-                    code: Some("Unavailable".to_owned()),
-                    message,
-                    fix: None,
-                    exit_code: None,
+                |message| {
+                    let is_timeout = message.to_ascii_lowercase().contains("timed out");
+                    LayerfsCliError {
+                        // Do not map CLI timeouts to `Unavailable`/`MountUnavailable`:
+                        // a timed-out commit must never be mistaken for an unmounted workspace.
+                        code: if is_timeout {
+                            None
+                        } else {
+                            Some("Unavailable".to_owned())
+                        },
+                        message,
+                        fix: None,
+                        exit_code: None,
+                    }
                 },
             )?;
 
@@ -4953,6 +4962,23 @@ else:
         fs::write(base.join("ws-missing"), "1").unwrap();
         rt.block_on(backend.unmount_workspace(&binding, "topic:top1:worker:w1"))
             .unwrap();
+
+        // 6. commit_workspace timeout maps to CommandFailed (never MountUnavailable).
+        let timeout_bin = write_script(
+            &base,
+            "layerfs-commit-timeout",
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        );
+        let mut timeout_cfg = LayerfsBackendConfig::new(&timeout_bin, &lfs_root, &mounts_root);
+        timeout_cfg.command_timeout = Duration::from_millis(120);
+        let timeout_backend = LayerfsBackend::new(timeout_cfg);
+        let err = rt
+            .block_on(timeout_backend.commit_workspace_state(&binding, "save", "topic:top1:worker:w1"))
+            .expect_err("timed-out commit must fail");
+        assert!(
+            matches!(err, WorkspaceBackendError::CommandFailed(_)),
+            "expected CommandFailed on commit timeout, got: {err:?}"
+        );
 
         let calls = fs::read_to_string(&log).unwrap();
         assert!(

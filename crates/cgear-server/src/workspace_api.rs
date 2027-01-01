@@ -1242,9 +1242,8 @@ pub(crate) async fn post_thread_workspace_unmount(
                 committed_id = Some(cid);
             }
             Ok(None) => {}
-            Err(cgear_contracts::WorkspaceBackendError::MountUnavailable { .. }) => {
-                // Already unmounted; proceed to idempotent unmount call.
-            }
+            // Fail closed on ANY commit error (including MountUnavailable / timeout):
+            // never unmount a potentially dirty workspace without discard: true.
             Err(err) => return Err(map_workspace_backend_err(err)),
         }
     }
@@ -1384,10 +1383,8 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
                 }
             }
             Ok(None) => {}
-            Err(cgear_contracts::WorkspaceBackendError::MountUnavailable { .. }) => {
-                skipped.push(json!({ "threadId": tid.as_str(), "reason": "already_unmounted" }));
-                continue;
-            }
+            // Fail closed on ANY commit error (including MountUnavailable / timeout):
+            // never unmount a potentially dirty worker workspace after commit failed.
             Err(err) => {
                 errors.push(json!({ "threadId": tid.as_str(), "error": err.to_string() }));
                 continue;
