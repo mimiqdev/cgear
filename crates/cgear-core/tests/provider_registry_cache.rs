@@ -96,6 +96,7 @@ impl ProviderAdapter for StubAdapter {
             turns: ProviderTurnCapabilities {
                 supports_interrupt: false,
                 supports_active_steering: false,
+                steering_applied_ack: false,
                 supports_queued_messages: false,
                 emits_turn_started: false,
                 emits_turn_completed: false,

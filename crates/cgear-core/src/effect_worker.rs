@@ -11,8 +11,8 @@ use cgear_contracts::{
     IsoDateTime, ModelSelection, OrchestrationCommand, OrchestrationEvent, OutboxEffect,
     ProviderAdapter, ProviderDriverKind, ProviderEvent, ProviderInstanceDescriptor,
     ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOptionValue,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput, ProviderStatus,
-    ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus, RuntimeMode,
+    ProviderRateLimitWindow, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus, RuntimeMode,
     RuntimeRequest, SessionId, SystemNoteLevel, ThreadGoalStatus, ThreadHandoffStatus, ThreadId,
     ThreadRelationship, ThreadStatus, TurnItem, TurnItemId, WorkspaceBackend,
 };
@@ -186,6 +186,52 @@ pub fn classify_usage_limit_retry_secs_at(
     code: Option<&str>,
     now_epoch_secs: i64,
 ) -> Option<u64> {
+    classify_usage_limit_retry_secs_with_rate_limits(message, code, None, now_epoch_secs)
+}
+
+/// Computes the retry delay in seconds from structured `ProviderRateLimitWindow` snapshots.
+/// Prefers the latest future `resets_at` among exhausted/rejected windows; otherwise returns
+/// the earliest future `resets_at`.
+pub fn rate_limit_reset_secs_from_windows(
+    windows: &[ProviderRateLimitWindow],
+    now_epoch_secs: i64,
+) -> Option<u64> {
+    let mut exhausted_latest: Option<i64> = None;
+    let mut any_earliest: Option<i64> = None;
+    for window in windows {
+        let Some(reset_at) = window.resets_at else {
+            continue;
+        };
+        let reset_epoch = reset_at.timestamp();
+        if reset_epoch <= now_epoch_secs {
+            continue;
+        }
+        let is_exhausted = window.remaining == Some(0)
+            || window.used_percent.is_some_and(|p| p >= 100.0)
+            || window.status.as_deref().is_some_and(|s| {
+                let lower = s.to_ascii_lowercase();
+                lower.contains("exhausted")
+                    || lower.contains("rejected")
+                    || lower.contains("limit")
+                    || lower.contains("exceeded")
+            });
+        if is_exhausted {
+            exhausted_latest = Some(exhausted_latest.map_or(reset_epoch, |cur| cur.max(reset_epoch)));
+        }
+        any_earliest = Some(any_earliest.map_or(reset_epoch, |cur| cur.min(reset_epoch)));
+    }
+    let chosen = exhausted_latest.or(any_earliest)?;
+    Some(((chosen - now_epoch_secs) as u64).max(5))
+}
+
+/// Classifies a rate/usage-limit error and computes the retry delay, preferring structured
+/// `rateLimits` `resets_at` when available and falling back to error-text parsing otherwise.
+pub fn classify_usage_limit_retry_secs_with_rate_limits(
+    message: &str,
+    code: Option<&str>,
+    windows: Option<&[ProviderRateLimitWindow]>,
+    now_epoch_secs: i64,
+) -> Option<u64> {
     let combined = match code {
         Some(c) if !c.trim().is_empty() => format!("{c} {message}"),
         _ => message.to_owned(),
@@ -204,6 +250,11 @@ pub fn classify_usage_limit_retry_secs_at(
         || lower.contains("too many requests");
     if !is_rate_limit {
         return None;
+    }
+    if let Some(wins) = windows
+        && let Some(secs) = rate_limit_reset_secs_from_windows(wins, now_epoch_secs)
+    {
+        return Some(secs);
     }
     // A retry-after timestamp also starts with digits. Never treat the year as seconds.
     if let Some(reset_epoch_secs) = extract_reset_at_epoch_secs(&lower) {
@@ -2199,12 +2250,35 @@ impl ProviderEventIngestor {
                 if let Some((failed_thread_id, failed_run_id, message, code)) =
                     failed_retry_candidate
                 {
-                    maybe_schedule_usage_limit_retry(
+                    let (instance_id, adapter_opt) = {
+                        let map = sessions.lock().await;
+                        match map.get(&thread_id) {
+                            Some(active) => (
+                                Some(active.provider_instance_id.clone()),
+                                Some(Arc::clone(&active.adapter)),
+                            ),
+                            None => (None, None),
+                        }
+                    };
+                    let mut rate_limit_windows = instance_id
+                        .as_ref()
+                        .and_then(|id| orchestrator.rate_limits(id));
+                    if rate_limit_windows.is_none()
+                        && let Some(ref id) = instance_id
+                        && let Some(adapter) = adapter_opt
+                        && adapter.capabilities().rate_limits
+                        && let Ok(Some(fetched)) = adapter.query_rate_limits().await
+                    {
+                        orchestrator.record_rate_limits(id.clone(), fetched.clone());
+                        rate_limit_windows = Some(fetched);
+                    }
+                    maybe_schedule_usage_limit_retry_with_rate_limits(
                         orchestrator.clone(),
                         failed_thread_id,
                         failed_run_id,
                         message,
                         code,
+                        rate_limit_windows.as_deref(),
                     );
                 }
 
@@ -2785,6 +2859,7 @@ impl EffectWorker {
     pub fn start(orchestrator: Orchestrator, registry: ProviderRegistry) -> Self {
         let session_manager = ProviderSessionManager::new(registry.clone(), orchestrator.clone());
         orchestrator.set_session_closer(session_manager.thread_closer());
+        orchestrator.set_provider_registry(registry.clone());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let busy_threads = Arc::new(StdMutex::new(HashMap::<EffectLane, Vec<ThreadId>>::new()));
 
@@ -4879,6 +4954,7 @@ async fn run_limit_recovery_loop(
     }
 }
 
+#[allow(dead_code)]
 fn maybe_schedule_usage_limit_retry(
     orchestrator: Orchestrator,
     thread_id: ThreadId,
@@ -4886,7 +4962,34 @@ fn maybe_schedule_usage_limit_retry(
     message: String,
     code: Option<String>,
 ) {
-    let Some(retry_secs) = classify_usage_limit_retry_secs(&message, code.as_deref()) else {
+    maybe_schedule_usage_limit_retry_with_rate_limits(
+        orchestrator,
+        thread_id,
+        failed_run_id,
+        message,
+        code,
+        None,
+    );
+}
+
+fn maybe_schedule_usage_limit_retry_with_rate_limits(
+    orchestrator: Orchestrator,
+    thread_id: ThreadId,
+    failed_run_id: RunId,
+    message: String,
+    code: Option<String>,
+    rate_limit_windows: Option<&[ProviderRateLimitWindow]>,
+) {
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let Some(retry_secs) = classify_usage_limit_retry_secs_with_rate_limits(
+        &message,
+        code.as_deref(),
+        rate_limit_windows,
+        now_epoch_secs,
+    ) else {
         return;
     };
 

@@ -1,0 +1,453 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use cgear_contracts::{
+    Actor, CommandId, CreationSource, InteractionMode, IsoDateTime, ModelSelection,
+    NativeForkAtTurnRequest, NativeForkAtTurnResult, OrchestrationCommand,
+    ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities, ProviderCapabilities,
+    ProviderDriverKind, ProviderEvent, ProviderInstanceId, ProviderInterruptTurnInput,
+    ProviderModelInfo, ProviderOpenSessionInput, ProviderOpenSessionOutput,
+    ProviderRateLimitWindow, ProviderRespondRequestInput, ProviderSessionCapabilities,
+    ProviderStartTurnInput, ProviderSteerTurnInput, ProviderStreamingCapabilities,
+    ProviderToolCapabilities, ProviderTurnCapabilities, RunId, RuntimeMode,
+    RuntimePolicyEnforcement, SessionActivityState, SessionId, SubagentEventKind, ThreadId,
+    TokenUsage, WorkspaceMode,
+};
+use cgear_core::{
+    Database, Orchestrator, OrchestratorConfig, ProjectionStore, ProviderRegistry,
+    ProviderSessionRecord, classify_usage_limit_retry_secs_with_rate_limits,
+};
+use chrono::{DateTime, Utc};
+use tokio::sync::mpsc::UnboundedSender;
+
+fn mock_capabilities(native_fork_at_turn: bool) -> ProviderCapabilities {
+    ProviderCapabilities {
+        sessions: ProviderSessionCapabilities {
+            supports_model_switch_in_session: true,
+            supports_runtime_mode_switch_in_session: true,
+            can_resume_after_restart: true,
+        },
+        turns: ProviderTurnCapabilities {
+            supports_interrupt: true,
+            supports_active_steering: false,
+            steering_applied_ack: false,
+            supports_queued_messages: true,
+            emits_turn_started: true,
+            emits_turn_completed: true,
+        },
+        streaming: ProviderStreamingCapabilities {
+            streams_assistant_text: true,
+            streams_reasoning: false,
+            streams_tool_output: false,
+        },
+        tools: ProviderToolCapabilities {
+            emits_tool_started: true,
+            emits_tool_completed: true,
+            supports_mcp_tools: false,
+        },
+        approvals: ProviderApprovalCapabilities {
+            supports_command_approval: false,
+            supports_file_change_approval: false,
+            supports_structured_questions: false,
+        },
+        runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+        lead_enforcement: cgear_contracts::LeadEnforcementLevel::Unsupported,
+        emits_compaction_signal: false,
+        supports_checkpoint_rewind: false,
+        session_activity: false,
+        structured_usage: false,
+        rate_limits: false,
+        subagent_events: false,
+        native_fork_at_turn,
+        source: Some(cgear_contracts::ProviderCapabilitiesSource::Static),
+    }
+}
+
+struct ForkMockAdapter {
+    instance_id: ProviderInstanceId,
+    supports_native_fork: bool,
+    fork_calls: Arc<Mutex<Vec<NativeForkAtTurnRequest>>>,
+}
+
+#[async_trait]
+impl ProviderAdapter for ForkMockAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Codex
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        mock_capabilities(self.supports_native_fork)
+    }
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        Ok(Vec::new())
+    }
+    async fn open_session(
+        &self,
+        _input: ProviderOpenSessionInput,
+        _events: UnboundedSender<ProviderEvent>,
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        Ok(ProviderOpenSessionOutput::created("native-src"))
+    }
+    async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn interrupt_turn(
+        &self,
+        _input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn respond_to_request(
+        &self,
+        _input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn native_fork_at_turn(
+        &self,
+        req: NativeForkAtTurnRequest,
+    ) -> Result<NativeForkAtTurnResult, ProviderAdapterError> {
+        self.fork_calls.lock().unwrap().push(req);
+        Ok(NativeForkAtTurnResult {
+            native_thread_id: "native-forked-42".to_owned(),
+        })
+    }
+    async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+}
+
+fn new_orchestrator() -> Orchestrator {
+    let db = Database::open_in_memory().expect("open in-memory db");
+    Orchestrator::new(db, OrchestratorConfig::default())
+}
+
+async fn create_thread(orch: &Orchestrator, instance_id: &ProviderInstanceId) -> ThreadId {
+    let thread_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id: None,
+            title: "Test".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: instance_id.clone(),
+                model: "default".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("dispatch ThreadCreate");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    thread_id
+}
+
+#[test]
+fn usage_limit_retry_prefers_structured_rate_limits_and_falls_back_to_text() {
+    let now = DateTime::parse_from_rfc3339("2027-01-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let now_epoch = now.timestamp();
+    let structured_reset = DateTime::parse_from_rfc3339("2027-01-01T10:02:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let expired_reset = DateTime::parse_from_rfc3339("2027-01-01T09:58:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let windows = vec![ProviderRateLimitWindow {
+        window_id: "primary".to_owned(),
+        label: Some("5h".to_owned()),
+        used_percent: Some(100.0),
+        remaining: Some(0),
+        limit: Some(100),
+        resets_at: Some(structured_reset),
+        status: Some("rejected".to_owned()),
+    }];
+
+    // Structured resets_at (120s) overrides error text (999s).
+    assert_eq!(
+        classify_usage_limit_retry_secs_with_rate_limits(
+            "HTTP 429 rate_limit retry after 999s",
+            Some("429"),
+            Some(&windows),
+            now_epoch,
+        ),
+        Some(120)
+    );
+
+    // Non-rate-limit errors never retry even when rate limits exist.
+    assert_eq!(
+        classify_usage_limit_retry_secs_with_rate_limits(
+            "syntax error in main.rs",
+            None,
+            Some(&windows),
+            now_epoch,
+        ),
+        None
+    );
+
+    // Expired structured reset falls back cleanly to error-text parsing.
+    let expired = vec![ProviderRateLimitWindow {
+        window_id: "primary".to_owned(),
+        label: None,
+        used_percent: Some(100.0),
+        remaining: Some(0),
+        limit: Some(100),
+        resets_at: Some(expired_reset),
+        status: Some("rejected".to_owned()),
+    }];
+    assert_eq!(
+        classify_usage_limit_retry_secs_with_rate_limits(
+            "HTTP 429 rate_limit retry after 42s",
+            None,
+            Some(&expired),
+            now_epoch,
+        ),
+        Some(42)
+    );
+    assert_eq!(
+        classify_usage_limit_retry_secs_with_rate_limits(
+            "rate_limit exceeded",
+            None,
+            None,
+            now_epoch,
+        ),
+        Some(30)
+    );
+}
+
+#[tokio::test]
+async fn session_activity_usage_and_subagent_events_are_tracked_cleanly() {
+    let orch = new_orchestrator();
+    let instance_id = ProviderInstanceId::new("prov-test");
+    let thread_id = create_thread(&orch, &instance_id).await;
+    let session_id = SessionId::generate();
+    let run_id = RunId::generate();
+
+    orch.ingest_provider_event(ProviderEvent::SessionActivityChanged {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        state: SessionActivityState::Running,
+        background_task_count: 3,
+    })
+    .await
+    .unwrap();
+    let snap = orch.session_activity(&thread_id).expect("activity snapshot");
+    assert_eq!(snap.state, SessionActivityState::Running);
+    assert_eq!(snap.background_task_count, 3);
+
+    // Full replacement.
+    orch.ingest_provider_event(ProviderEvent::SessionActivityChanged {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        state: SessionActivityState::RequiresAction,
+        background_task_count: 1,
+    })
+    .await
+    .unwrap();
+    let snap = orch.session_activity(&thread_id).expect("updated snapshot");
+    assert_eq!(snap.state, SessionActivityState::RequiresAction);
+    assert_eq!(snap.background_task_count, 1);
+
+    // Live usage accumulates step deltas without summing context_tokens.
+    let mut model_usage = BTreeMap::new();
+    model_usage.insert(
+        "model-a".to_owned(),
+        TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 15,
+            context_tokens: None,
+        },
+    );
+    orch.ingest_provider_event(ProviderEvent::UsageUpdated {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        usage: TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 15,
+            context_tokens: Some(15),
+        },
+        model_usage: Some(model_usage),
+        delta: Some(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 15,
+            context_tokens: Some(15),
+        }),
+        scope_id: Some("turn-scope".to_owned()),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::UsageUpdated {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        usage: TokenUsage {
+            input_tokens: 30,
+            output_tokens: 15,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 45,
+            context_tokens: Some(25),
+        },
+        model_usage: None,
+        delta: Some(TokenUsage {
+            input_tokens: 20,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 30,
+            context_tokens: Some(25),
+        }),
+        scope_id: None,
+    })
+    .await
+    .unwrap();
+    let live = orch.live_usage(&thread_id).expect("live usage");
+    assert_eq!(live.run_usage[&run_id].total_tokens, 45);
+    assert_eq!(live.run_usage[&run_id].context_tokens, Some(25));
+    assert_eq!(live.model_usage["model-a"].total_tokens, 15);
+    assert_eq!(live.scope_id.as_deref(), Some("turn-scope"));
+
+    // Provider-native subagent event does not create Topic Worker threads.
+    let threads_before: i64 = orch
+        .with_read_connection(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    orch.ingest_provider_event(ProviderEvent::SubagentEvent {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: "toolu_opaque_123".to_owned(),
+        kind: SubagentEventKind::Progress,
+        label: Some("Grep".to_owned()),
+        status: Some("running".to_owned()),
+        summary: Some("searching".to_owned()),
+        output: None,
+    })
+    .await
+    .unwrap();
+    let threads_after: i64 = orch
+        .with_read_connection(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(threads_after, threads_before);
+    let subagents = orch.subagent_events(&thread_id);
+    assert_eq!(subagents.len(), 1);
+    assert_eq!(subagents[0].run_id, "toolu_opaque_123");
+
+    // Provider process exit resets session activity to Idle + 0 background tasks.
+    orch.ingest_provider_event(ProviderEvent::SessionClosed {
+        session_id,
+        thread_id: thread_id.clone(),
+        reason: Some("exit".to_owned()),
+        closed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let after_exit = orch.session_activity(&thread_id).expect("reset snapshot");
+    assert_eq!(after_exit.state, SessionActivityState::Idle);
+    assert_eq!(after_exit.background_task_count, 0);
+}
+
+#[tokio::test]
+async fn native_fork_at_turn_binds_session_only_when_supported() {
+    for supports_native in [true, false] {
+        let orch = new_orchestrator();
+        let instance_id = ProviderInstanceId::new("fork-prov");
+        let fork_calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = ProviderRegistry::new();
+        registry.register(
+            Arc::new(ForkMockAdapter {
+                instance_id: instance_id.clone(),
+                supports_native_fork: supports_native,
+                fork_calls: Arc::clone(&fork_calls),
+            }),
+            "Fork Mock",
+            true,
+        );
+        orch.set_provider_registry(registry);
+
+        let src_thread = create_thread(&orch, &instance_id).await;
+        let now = IsoDateTime::now();
+        orch.event_sink()
+            .write_internal_with(|tx| {
+                ProjectionStore::upsert_provider_session(
+                    tx,
+                    &ProviderSessionRecord {
+                        session_id: SessionId::generate(),
+                        thread_id: src_thread.clone(),
+                        session_epoch: 1,
+                        provider_instance_id: instance_id.clone(),
+                        driver: ProviderDriverKind::Codex,
+                        native_thread_id: Some("native-src-99".to_owned()),
+                        status: "ready".to_owned(),
+                        runtime_mode: RuntimeMode::FullAccess,
+                        interaction_mode: InteractionMode::Default,
+                        model_selection: None,
+                        cwd: None,
+                        lead_gating: None,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        closed_at: None,
+                    },
+                )?;
+                Ok(cgear_core::InternalWrite::default())
+            })
+            .unwrap();
+
+        let forked = orch
+            .fork_thread(src_thread, None, Some("Forked".to_owned()), None)
+            .await
+            .expect("fork_thread");
+
+        let bound_session = orch
+            .with_read_connection(|conn| {
+                ProjectionStore::get_latest_provider_session(conn, &forked.thread_id)
+            })
+            .unwrap();
+
+        if supports_native {
+            let calls = fork_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].source_native_thread_id, "native-src-99");
+            assert_eq!(
+                bound_session.and_then(|s| s.native_thread_id),
+                Some("native-forked-42".to_owned())
+            );
+        } else {
+            assert!(fork_calls.lock().unwrap().is_empty());
+            assert!(bound_session.is_none());
+        }
+    }
+}

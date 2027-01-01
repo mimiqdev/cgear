@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use anyhow::{Context, Result};
@@ -8,15 +8,17 @@ use cgear_contracts::{
     DelegatedAcceptor, DelegatedReviewTarget, DelegatedTaskWorkState, DelegatedWakePolicy,
     EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId,
-    ProjectShell, ProviderEvent, RequestId, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
-    RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride,
-    SystemNoteLevel, ThreadContextPolicy, ThreadDetail, ThreadGoal, ThreadGoalAction,
-    ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
-    ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
-    ThreadStatus, ToolCallStatus, TopicDetail, TopicId, TopicMemoryEntryId,
-    TopicMemoryHistoryRecord, TopicShell, TurnItem, TurnItemId, WorkspaceBackend,
-    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreeBranch, narrow_runtime_mode,
+    NativeForkAtTurnRequest, OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId,
+    ProjectId, ProjectShell, ProviderEvent, ProviderInstanceId, ProviderRateLimitWindow,
+    ProviderRuntimePolicy, RequestId, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
+    RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionActivityState, SessionId,
+    SettlementOverride, SubagentEventKind, SystemNoteLevel, ThreadContextPolicy, ThreadDetail,
+    ThreadGoal, ThreadGoalAction, ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord,
+    ThreadHandoffStatus, ThreadId, ThreadItemsPage, ThreadLineage, ThreadRelationship,
+    ThreadSearchResult, ThreadShell, ThreadStatus, TokenUsage, ToolCallStatus, TopicDetail,
+    TopicId, TopicMemoryEntryId, TopicMemoryHistoryRecord, TopicShell, TurnItem, TurnItemId,
+    WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreeBranch,
+    narrow_runtime_mode,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
@@ -42,6 +44,48 @@ use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
 const MAX_PORTABLE_ITEMS: usize = 100;
 const MAX_PORTABLE_BYTES: usize = 32_000;
+const MAX_SUBAGENT_EVENTS_PER_THREAD: usize = 200;
+
+/// Latest provider-reported session activity state for a thread (full-state replacement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivitySnapshot {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub state: SessionActivityState,
+    pub background_task_count: u32,
+}
+
+/// In-memory live usage snapshot reported via `ProviderEvent::UsageUpdated`.
+/// Keeps per-request `context_tokens` strictly separate from cumulative totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveUsageSnapshot {
+    pub latest_run_id: Option<RunId>,
+    pub run_usage: HashMap<RunId, TokenUsage>,
+    pub thread_usage: Option<TokenUsage>,
+    pub model_usage: BTreeMap<String, TokenUsage>,
+    pub scope_id: Option<String>,
+}
+
+/// Provider-native subagent event retained separately from C-Gear Topic Worker threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSubagentEvent {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub run_id: String,
+    pub kind: SubagentEventKind,
+    pub label: Option<String>,
+    pub status: Option<String>,
+    pub summary: Option<String>,
+    pub output: Option<String>,
+}
+
+#[derive(Default)]
+struct RuntimeTelemetry {
+    session_activity: HashMap<ThreadId, SessionActivitySnapshot>,
+    rate_limits: HashMap<ProviderInstanceId, Vec<ProviderRateLimitWindow>>,
+    live_usage: HashMap<ThreadId, LiveUsageSnapshot>,
+    subagent_events: HashMap<ThreadId, Vec<StoredSubagentEvent>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
@@ -175,6 +219,8 @@ pub struct Orchestrator {
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
+    provider_registry: Arc<RwLock<Option<crate::effect_worker::ProviderRegistry>>>,
+    runtime_telemetry: Arc<RwLock<RuntimeTelemetry>>,
     topic_cwd_root: Arc<RwLock<Option<std::path::PathBuf>>>,
     session_active_check: Arc<RwLock<Option<Arc<SessionActiveCheck>>>>,
     secret_answers: Arc<StdMutex<HashMap<RequestId, PendingSecretAnswer>>>,
@@ -212,10 +258,203 @@ impl Orchestrator {
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
+            provider_registry: Arc::new(RwLock::new(None)),
+            runtime_telemetry: Arc::new(RwLock::new(RuntimeTelemetry::default())),
             topic_cwd_root: Arc::new(RwLock::new(None)),
             session_active_check: Arc::new(RwLock::new(None)),
             secret_answers: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_provider_registry(&self, registry: crate::effect_worker::ProviderRegistry) {
+        *self
+            .provider_registry
+            .write()
+            .expect("provider_registry lock poisoned") = Some(registry);
+    }
+
+    pub fn provider_registry(&self) -> Option<crate::effect_worker::ProviderRegistry> {
+        self.provider_registry
+            .read()
+            .expect("provider_registry lock poisoned")
+            .clone()
+    }
+
+    pub fn session_activity(&self, thread_id: &ThreadId) -> Option<SessionActivitySnapshot> {
+        self.runtime_telemetry
+            .read()
+            .expect("runtime_telemetry lock poisoned")
+            .session_activity
+            .get(thread_id)
+            .cloned()
+    }
+
+    pub fn rate_limits(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> Option<Vec<ProviderRateLimitWindow>> {
+        self.runtime_telemetry
+            .read()
+            .expect("runtime_telemetry lock poisoned")
+            .rate_limits
+            .get(instance_id)
+            .cloned()
+    }
+
+    pub fn record_rate_limits(
+        &self,
+        instance_id: ProviderInstanceId,
+        windows: Vec<ProviderRateLimitWindow>,
+    ) {
+        self.runtime_telemetry
+            .write()
+            .expect("runtime_telemetry lock poisoned")
+            .rate_limits
+            .insert(instance_id, windows);
+    }
+
+    pub fn live_usage(&self, thread_id: &ThreadId) -> Option<LiveUsageSnapshot> {
+        self.runtime_telemetry
+            .read()
+            .expect("runtime_telemetry lock poisoned")
+            .live_usage
+            .get(thread_id)
+            .cloned()
+    }
+
+    pub fn subagent_events(&self, thread_id: &ThreadId) -> Vec<StoredSubagentEvent> {
+        self.runtime_telemetry
+            .read()
+            .expect("runtime_telemetry lock poisoned")
+            .subagent_events
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn maybe_native_fork_at_turn(
+        &self,
+        source_thread_id: &ThreadId,
+        new_thread_id: &ThreadId,
+        up_to_run_id: Option<&RunId>,
+    ) {
+        let Some(registry) = self.provider_registry() else {
+            return;
+        };
+        let lookup = self.with_read_connection(|conn| {
+            let Some(source_thread) = ProjectionStore::get_thread_shell(conn, source_thread_id)?
+            else {
+                return Ok(None);
+            };
+            let Some(latest_session) =
+                ProjectionStore::get_latest_provider_session(conn, source_thread_id)?
+            else {
+                return Ok(None);
+            };
+            let Some(source_native_thread_id) = latest_session
+                .native_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                return Ok(None);
+            };
+            let up_to_native_turn_id = if let Some(rid) = up_to_run_id {
+                conn.query_row(
+                    "SELECT native_turn_id FROM provider_turn_bindings WHERE run_id = ?1",
+                    params![rid.as_str()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+            } else {
+                None
+            };
+            Ok(Some((
+                source_thread,
+                latest_session,
+                source_native_thread_id,
+                up_to_native_turn_id,
+            )))
+        });
+        let Ok(Some((source_thread, latest_session, source_native_thread_id, up_to_native_turn_id))) =
+            lookup
+        else {
+            return;
+        };
+        let Some(registered) = registry.get(&source_thread.provider_instance_id) else {
+            return;
+        };
+        if !registered.enabled || !registered.adapter.capabilities().native_fork_at_turn {
+            return;
+        }
+        let runtime_policy = ProviderRuntimePolicy {
+            runtime_mode: source_thread.runtime_mode,
+            interaction_mode: source_thread.interaction_mode,
+            cwd: latest_session
+                .cwd
+                .clone()
+                .or_else(|| source_thread.workspace.as_ref().map(|w| w.root_path.clone())),
+            max_runtime_mode: Some(self.config.host_max_runtime_mode),
+            env: BTreeMap::new(),
+            lead_gating: None,
+            isolate_external_mcp: false,
+        };
+        let req = NativeForkAtTurnRequest {
+            source_session_id: Some(latest_session.session_id.clone()),
+            source_native_thread_id,
+            target_thread_id: new_thread_id.clone(),
+            up_to_run_id: up_to_run_id.cloned(),
+            up_to_native_turn_id,
+            runtime_policy: runtime_policy.clone(),
+            model_selection: source_thread.model_selection.clone(),
+        };
+        match registered.adapter.native_fork_at_turn(req).await {
+            Ok(result) if !result.native_thread_id.trim().is_empty() => {
+                let now = IsoDateTime::now();
+                let record = crate::projection::ProviderSessionRecord {
+                    session_id: SessionId::generate(),
+                    thread_id: new_thread_id.clone(),
+                    session_epoch: 1,
+                    provider_instance_id: source_thread.provider_instance_id.clone(),
+                    driver: registered.adapter.driver(),
+                    native_thread_id: Some(result.native_thread_id),
+                    status: "ready".to_owned(),
+                    runtime_mode: runtime_policy.runtime_mode,
+                    interaction_mode: runtime_policy.interaction_mode,
+                    model_selection: Some(source_thread.model_selection.clone()),
+                    cwd: runtime_policy.cwd,
+                    lead_gating: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    closed_at: None,
+                };
+                if let Err(err) = self.sink.write_internal_with(|tx| {
+                    ProjectionStore::upsert_provider_session(tx, &record)?;
+                    Ok(InternalWrite::default())
+                }) {
+                    tracing::warn!(
+                        thread_id = %new_thread_id,
+                        error = %err,
+                        "failed to persist native fork provider session"
+                    );
+                }
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    thread_id = %new_thread_id,
+                    "native forkAtTurn returned empty native_thread_id; using history-copy fork"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    thread_id = %new_thread_id,
+                    error = %err,
+                    "native forkAtTurn failed; keeping history-copy fork"
+                );
+            }
         }
     }
 
@@ -2284,6 +2523,7 @@ impl Orchestrator {
         let mut terminal_owners = Vec::new();
         let mut lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
         let mut inserted_secret_request_id: Option<RequestId> = None;
+        let mut native_fork_info: Option<(ThreadId, ThreadId, Option<RunId>)> = None;
         let outcome = match self.sink.commit_command_checked(
             &command_id,
             |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
@@ -2331,6 +2571,20 @@ impl Orchestrator {
                 let session_active = self.session_active_check();
                 let mut pending_secret_answer: Option<(RequestId, zeroize::Zeroizing<String>)> =
                     None;
+                if let OrchestrationCommand::ThreadFork {
+                    source_thread_id,
+                    new_thread_id,
+                    up_to_run_id,
+                    side_chat: false,
+                    ..
+                } = &command
+                {
+                    native_fork_info = Some((
+                        source_thread_id.clone(),
+                        new_thread_id.clone(),
+                        up_to_run_id.clone(),
+                    ));
+                }
                 let decision = plan_command(
                     tx,
                     command,
@@ -2429,6 +2683,13 @@ impl Orchestrator {
         // Release command_lock before awaiting provider interrupt/close so slow CLIs
         // never stall unrelated threads.
         drop(_guard);
+        if !outcome.already_applied
+            && outcome.receipt.status == CommandReceiptStatus::Accepted
+            && let Some((source_tid, new_tid, up_to_run_id)) = native_fork_info
+        {
+            self.maybe_native_fork_at_turn(&source_tid, &new_tid, up_to_run_id.as_ref())
+                .await;
+        }
         if outcome.receipt.status == CommandReceiptStatus::Rejected
             && worktree_created_fresh
             && let Some(ws) = prepared_workspace_for_cleanup
@@ -6644,6 +6905,135 @@ impl Orchestrator {
                         ..Default::default()
                     })
                 })?;
+                // Reset session activity to Idle with 0 background tasks on provider process exit.
+                self.runtime_telemetry
+                    .write()
+                    .expect("runtime_telemetry lock poisoned")
+                    .session_activity
+                    .insert(
+                        thread_id.clone(),
+                        SessionActivitySnapshot {
+                            session_id,
+                            thread_id,
+                            state: SessionActivityState::Idle,
+                            background_task_count: 0,
+                        },
+                    );
+                Ok(())
+            }
+            ProviderEvent::SessionActivityChanged {
+                session_id,
+                thread_id,
+                state,
+                background_task_count,
+            } => {
+                self.runtime_telemetry
+                    .write()
+                    .expect("runtime_telemetry lock poisoned")
+                    .session_activity
+                    .insert(
+                        thread_id.clone(),
+                        SessionActivitySnapshot {
+                            session_id,
+                            thread_id,
+                            state,
+                            background_task_count,
+                        },
+                    );
+                Ok(())
+            }
+            ProviderEvent::UsageUpdated {
+                thread_id,
+                run_id,
+                usage,
+                model_usage,
+                delta,
+                scope_id,
+                ..
+            } => {
+                let mut telemetry = self
+                    .runtime_telemetry
+                    .write()
+                    .expect("runtime_telemetry lock poisoned");
+                let entry = telemetry.live_usage.entry(thread_id).or_default();
+                if let Some(ref rid) = run_id {
+                    entry.latest_run_id = Some(rid.clone());
+                    let prev = entry.run_usage.get(rid).copied();
+                    let next = match (prev, delta) {
+                        (Some(existing), Some(step)) => existing.accumulate(step),
+                        (Some(existing), None) => TokenUsage {
+                            context_tokens: usage.context_tokens.or(existing.context_tokens),
+                            ..usage
+                        },
+                        (None, _) => usage,
+                    };
+                    entry.run_usage.insert(rid.clone(), next);
+                }
+                entry.thread_usage = Some(match (entry.thread_usage, delta) {
+                    (Some(existing), Some(step)) => existing.accumulate(step),
+                    (Some(existing), None) => TokenUsage {
+                        context_tokens: usage.context_tokens.or(existing.context_tokens),
+                        ..usage
+                    },
+                    (None, _) => usage,
+                });
+                if let Some(models) = model_usage {
+                    for (model, mu) in models {
+                        let existing = entry.model_usage.get(&model).copied();
+                        let next = match existing {
+                            Some(prev) => TokenUsage {
+                                context_tokens: mu.context_tokens.or(prev.context_tokens),
+                                ..mu
+                            },
+                            None => mu,
+                        };
+                        entry.model_usage.insert(model, next);
+                    }
+                }
+                if let Some(scope) = scope_id {
+                    entry.scope_id = Some(scope);
+                }
+                Ok(())
+            }
+            ProviderEvent::RateLimitsUpdated {
+                instance_id,
+                windows,
+            } => {
+                self.record_rate_limits(instance_id, windows);
+                Ok(())
+            }
+            ProviderEvent::SubagentEvent {
+                session_id,
+                thread_id,
+                run_id,
+                kind,
+                label,
+                status,
+                summary,
+                output,
+            } => {
+                let mut telemetry = self
+                    .runtime_telemetry
+                    .write()
+                    .expect("runtime_telemetry lock poisoned");
+                let list = telemetry
+                    .subagent_events
+                    .entry(thread_id.clone())
+                    .or_default();
+                if list.len() >= MAX_SUBAGENT_EVENTS_PER_THREAD {
+                    let drop_count = list.len() - MAX_SUBAGENT_EVENTS_PER_THREAD + 1;
+                    list.drain(0..drop_count);
+                }
+                list.push(StoredSubagentEvent {
+                    session_id,
+                    thread_id,
+                    run_id,
+                    kind,
+                    label,
+                    status,
+                    summary,
+                    output,
+                });
                 Ok(())
             }
         }

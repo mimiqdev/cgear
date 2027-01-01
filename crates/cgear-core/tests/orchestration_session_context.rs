@@ -220,6 +220,7 @@ impl ProviderAdapter for RecordingAdapter {
             },
             turns: ProviderTurnCapabilities {
                 supports_active_steering: false,
+                steering_applied_ack: false,
                 supports_queued_messages: true,
                 supports_interrupt: true,
                 emits_turn_started: true,

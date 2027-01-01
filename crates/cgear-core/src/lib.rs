@@ -61,15 +61,17 @@ pub use effect_worker::{
     ProviderSessionTransition, ProviderSessionTransitionInput, ProviderSessionTransitionState,
     RecoverySummary, RegisteredProvider, SessionAcquisition, USAGE_LIMIT_RETRY_NOTE_PREFIX,
     build_orchestration_instructions, classify_usage_limit_retry_secs,
-    classify_usage_limit_retry_secs_at, decide_session_transition, model_selections_equal,
+    classify_usage_limit_retry_secs_at, classify_usage_limit_retry_secs_with_rate_limits,
+    decide_session_transition, model_selections_equal, rate_limit_reset_secs_from_windows,
 };
 pub use event_sink::{
     CommandCommit, CommandDecision, CommitOutcome, EventSink, InternalWrite, PendingEffect,
     PendingEvent, StreamHub,
 };
 pub use orchestrator::{
-    CreateDelegatedTaskInput, DELEGATED_RESULT_INLINE_BYTES, MAX_OVERDUE_ARM_MS, Orchestrator,
-    OrchestratorConfig, delegated_completion_text, format_delegated_completion_wake,
+    CreateDelegatedTaskInput, DELEGATED_RESULT_INLINE_BYTES, LiveUsageSnapshot,
+    MAX_OVERDUE_ARM_MS, Orchestrator, OrchestratorConfig, SessionActivitySnapshot,
+    StoredSubagentEvent, delegated_completion_text, format_delegated_completion_wake,
 };
 pub use peer_store::PeerStore;
 pub use persistence::{DEFAULT_READ_POOL_SIZE, Database, ReadPool};

@@ -66,6 +66,7 @@ export interface ProviderSessionCapabilities {
 export interface ProviderTurnCapabilities {
   supportsInterrupt: boolean;
   supportsActiveSteering: boolean;
+  steeringAppliedAck?: boolean;
   supportsQueuedMessages: boolean;
   emitsTurnStarted: boolean;
   emitsTurnCompleted: boolean;
@@ -3238,6 +3239,20 @@ export interface ProviderOpenSessionInput {
 
 // --- adapter.rs ---
 
+export type SessionActivityState = "idle" | "running" | "requires_action";
+
+export interface ProviderRateLimitWindow {
+  windowId: string;
+  label?: string;
+  usedPercent?: number;
+  remaining?: number;
+  limit?: number;
+  resetsAt?: string;
+  status?: string;
+}
+
+export type SubagentEventKind = "snapshot" | "progress" | "output";
+
 export type ProviderEvent =
   | {
       type: "turnStarted";
@@ -3336,6 +3351,39 @@ export type ProviderEvent =
       threadId: ThreadId;
       reason?: string;
       closedAt: IsoDateTime;
+    }
+  | {
+      type: "sessionActivityChanged";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      state: SessionActivityState;
+      backgroundTaskCount: number;
+    }
+  | {
+      type: "usageUpdated";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      runId?: RunId;
+      usage: TokenUsage;
+      modelUsage?: Record<string, TokenUsage>;
+      delta?: TokenUsage;
+      scopeId?: string;
+    }
+  | {
+      type: "rateLimitsUpdated";
+      instanceId: ProviderInstanceId;
+      windows: ProviderRateLimitWindow[];
+    }
+  | {
+      type: "subagentEvent";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      runId: string;
+      kind: SubagentEventKind;
+      label?: string;
+      status?: string;
+      summary?: string;
+      output?: string;
     };
 
 export type PullRequestActivityKind = "comments" | "reviews" | "commits" | "artifacts";

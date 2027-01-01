@@ -166,6 +166,7 @@ impl ProviderAdapter for ClaudeAdapter {
             turns: ProviderTurnCapabilities {
                 supports_interrupt: true,
                 supports_active_steering: false,
+                steering_applied_ack: false,
                 supports_queued_messages: true,
                 emits_turn_started: true,
                 emits_turn_completed: true,
@@ -190,9 +191,9 @@ impl ProviderAdapter for ClaudeAdapter {
             emits_compaction_signal: true,
             supports_checkpoint_rewind: false,
             session_activity: false,
-            structured_usage: false,
+            structured_usage: true,
             rate_limits: false,
-            subagent_events: false,
+            subagent_events: true,
             native_fork_at_turn: false,
             source: Some(ProviderCapabilitiesSource::Static),
         }

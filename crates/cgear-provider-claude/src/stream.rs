@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 type Outcome = Result<Option<Reply>, String>;
 struct Pending {
     native: String,
@@ -18,6 +18,8 @@ pub(super) struct Stream {
     emitted: HashSet<u64>,
     text: bool,
     result: Option<Value>,
+    usage: Option<TokenUsage>,
+    model_usage: BTreeMap<String, TokenUsage>,
 }
 pub(super) async fn write(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
     let mut buf = value.to_string().into_bytes();
@@ -42,6 +44,8 @@ impl Stream {
             emitted: HashSet::new(),
             text: false,
             result: None,
+            usage: None,
+            model_usage: BTreeMap::new(),
         }
     }
     fn ids(&self) -> (ThreadId, RunId) {
@@ -113,7 +117,17 @@ impl Stream {
         {
             return Err("Claude session mismatch".into());
         }
-        if frame["parent_tool_use_id"].is_string() && frame["type"] != "control_request" {
+        if let Some(parent_run_id) = frame["parent_tool_use_id"].as_str()
+            && frame["type"] != "control_request"
+        {
+            if let Some(ev) = subagent_event_from_frame(
+                &frame,
+                parent_run_id,
+                &self.input.session_id,
+                &self.input.thread_id,
+            ) {
+                self.emit(ev);
+            }
             return Ok(false);
         }
         match frame["type"].as_str() {
@@ -134,7 +148,10 @@ impl Stream {
             }
             Some("stream_event") => self.delta(&frame["event"]),
             Some("assistant") if frame["error"].is_string() => return Err(failure(&frame)),
-            Some("assistant") => self.assistant(&frame["message"]),
+            Some("assistant") => {
+                self.record_assistant_usage(&frame["message"]);
+                self.assistant(&frame["message"]);
+            }
             Some("user") => self.tool_results(&frame["message"]),
             Some("control_request") => self.permission(&frame, stdin).await?,
             Some("control_cancel_request") => {
@@ -202,6 +219,33 @@ impl Stream {
                 self.append(index, t, true);
             }
         }
+    }
+    fn record_assistant_usage(&mut self, msg: &Value) {
+        let Some(step_usage) = msg.get("usage").and_then(parse_claude_usage) else {
+            return;
+        };
+        let cumulative = match self.usage {
+            Some(existing) => existing.accumulate(step_usage),
+            None => step_usage,
+        };
+        self.usage = Some(cumulative);
+        if let Some(model) = msg["model"].as_str().filter(|s| !s.is_empty()) {
+            let entry = self
+                .model_usage
+                .entry(model.to_owned())
+                .or_insert_with(TokenUsage::default);
+            *entry = entry.accumulate(step_usage);
+        }
+        let (thread_id, run_id) = self.ids();
+        self.emit(ProviderEvent::UsageUpdated {
+            session_id: self.input.session_id.clone(),
+            thread_id,
+            run_id: Some(run_id),
+            usage: cumulative,
+            model_usage: (!self.model_usage.is_empty()).then(|| self.model_usage.clone()),
+            delta: Some(step_usage),
+            scope_id: None,
+        });
     }
     fn assistant(&mut self, msg: &Value) {
         for (i, b) in msg["content"].as_array().into_iter().flatten().enumerate() {
@@ -440,28 +484,31 @@ impl Stream {
                 let _ = reply.send(Ok(()));
             }
             Ok(None) => {
-                let usage = self.result.as_ref().and_then(|r| r.get("usage")).map(|v| {
-                    let get = |k: &str| v[k].as_u64().unwrap_or(0);
-                    let input_tokens = get("input_tokens");
-                    let output_tokens = get("output_tokens");
-                    let cache_read_tokens = get("cache_read_input_tokens");
-                    let cache_write_tokens = get("cache_creation_input_tokens");
-                    TokenUsage {
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        total_tokens: [
-                            input_tokens,
-                            output_tokens,
-                            cache_read_tokens,
-                            cache_write_tokens,
-                        ]
-                        .into_iter()
-                        .fold(0u64, u64::saturating_add),
-                        context_tokens: None,
-                    }
-                });
+                let result_usage = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("usage"))
+                    .and_then(parse_claude_usage);
+                let result_model_usage = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("modelUsage").or_else(|| r.get("model_usage")))
+                    .and_then(parse_claude_model_usage);
+                let usage = result_usage.or(self.usage);
+                let model_usage = result_model_usage
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| (!self.model_usage.is_empty()).then(|| self.model_usage.clone()));
+                if let Some(u) = usage {
+                    self.emit(ProviderEvent::UsageUpdated {
+                        session_id: self.input.session_id.clone(),
+                        thread_id: thread_id.clone(),
+                        run_id: Some(run_id.clone()),
+                        usage: u,
+                        model_usage,
+                        delta: None,
+                        scope_id: None,
+                    });
+                }
                 self.emit(ProviderEvent::TurnSettled {
                     thread_id,
                     run_id,
@@ -482,6 +529,178 @@ impl Stream {
             }),
         }
     }
+}
+
+fn parse_claude_usage(v: &Value) -> Option<TokenUsage> {
+    if !v.is_object() {
+        return None;
+    }
+    let get = |keys: &[&str]| keys.iter().find_map(|k| v[k].as_u64());
+    let input = get(&["input_tokens", "inputTokens"]);
+    let output = get(&["output_tokens", "outputTokens"]);
+    let cache_read = get(&["cache_read_input_tokens", "cacheReadInputTokens"]);
+    let cache_write = get(&["cache_creation_input_tokens", "cacheCreationInputTokens"]);
+    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
+        return None;
+    }
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens: [
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add),
+        // Preserve #241: Claude usage frames are cumulative, never a single-request context snapshot.
+        context_tokens: None,
+    })
+}
+
+fn parse_claude_model_usage(v: &Value) -> Option<BTreeMap<String, TokenUsage>> {
+    let map = v.as_object()?;
+    let mut out = BTreeMap::new();
+    for (model, entry) in map {
+        if let Some(usage) = parse_claude_usage(entry) {
+            out.insert(model.clone(), usage);
+        }
+    }
+    Some(out)
+}
+
+fn subagent_event_from_frame(
+    frame: &Value,
+    parent_run_id: &str,
+    session_id: &SessionId,
+    thread_id: &ThreadId,
+) -> Option<ProviderEvent> {
+    let frame_type = frame["type"].as_str().unwrap_or("");
+    let (kind, label, status, summary, output) = match frame_type {
+        "system" => {
+            let subtype = frame["subtype"].as_str().unwrap_or("system");
+            let kind = if matches!(subtype, "init" | "task_started") {
+                SubagentEventKind::Snapshot
+            } else {
+                SubagentEventKind::Progress
+            };
+            (
+                kind,
+                frame["description"].as_str().map(ToOwned::to_owned),
+                Some(subtype.to_owned()),
+                frame["summary"].as_str().map(ToOwned::to_owned),
+                None,
+            )
+        }
+        "result" => {
+            let is_error = frame["is_error"].as_bool() == Some(true);
+            let status = if is_error {
+                "error"
+            } else {
+                frame["subtype"].as_str().unwrap_or("completed")
+            };
+            let output = frame["result"].as_str().map(ToOwned::to_owned);
+            (
+                SubagentEventKind::Output,
+                None,
+                Some(status.to_owned()),
+                None,
+                output,
+            )
+        }
+        "assistant" => {
+            let mut tool_name = None;
+            let mut text_parts = Vec::new();
+            for block in frame["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                match block["type"].as_str() {
+                    Some("tool_use") if tool_name.is_none() => {
+                        tool_name = block["name"].as_str().map(ToOwned::to_owned);
+                    }
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str()
+                            && !t.is_empty()
+                        {
+                            text_parts.push(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let summary = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
+            (
+                SubagentEventKind::Progress,
+                tool_name,
+                Some("running".to_owned()),
+                summary,
+                None,
+            )
+        }
+        "stream_event" => {
+            let event = &frame["event"];
+            if event["type"] == "content_block_delta"
+                && let Some(t) = event["delta"]["text"].as_str()
+                && !t.is_empty()
+            {
+                (
+                    SubagentEventKind::Output,
+                    None,
+                    Some("streaming".to_owned()),
+                    None,
+                    Some(t.to_owned()),
+                )
+            } else if event["type"] == "content_block_start" {
+                let block_type = event["content_block"]["type"].as_str();
+                let label = event["content_block"]["name"]
+                    .as_str()
+                    .or(block_type)
+                    .map(ToOwned::to_owned);
+                (
+                    SubagentEventKind::Snapshot,
+                    label,
+                    Some("running".to_owned()),
+                    None,
+                    None,
+                )
+            } else {
+                return None;
+            }
+        }
+        "user" => (
+            SubagentEventKind::Progress,
+            None,
+            Some("tool_result".to_owned()),
+            None,
+            None,
+        ),
+        _ => (
+            SubagentEventKind::Progress,
+            None,
+            (!frame_type.is_empty()).then(|| frame_type.to_owned()),
+            None,
+            None,
+        ),
+    };
+    Some(ProviderEvent::SubagentEvent {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: parent_run_id.to_owned(),
+        kind,
+        label,
+        status,
+        summary,
+        output,
+    })
 }
 
 // An API error body may contain private request data. Keep only the category.

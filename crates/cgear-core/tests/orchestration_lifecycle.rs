@@ -33,6 +33,7 @@ fn test_capabilities(supports_steering: bool) -> ProviderCapabilities {
         turns: ProviderTurnCapabilities {
             supports_interrupt: true,
             supports_active_steering: supports_steering,
+            steering_applied_ack: false,
             supports_queued_messages: true,
             emits_turn_started: true,
             emits_turn_completed: true,

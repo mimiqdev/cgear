@@ -1520,19 +1520,38 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 .get("usage")
                 .or_else(|| record.get("usage"))
                 .and_then(parse_pi_usage);
-            let mut st = handle.state.lock().await;
-            if let Some(turn) = st.active_turn.as_mut() {
-                if stop_reason == Some("aborted") {
-                    turn.native_aborted = true;
-                } else if stop_reason == Some("error") && turn.failure.is_none() {
-                    let msg = pi_record_str(message, "errorMessage")
-                        .unwrap_or("Pi reported a model error.")
-                        .to_owned();
-                    turn.failure = Some(msg);
+            let usage_event = {
+                let mut st = handle.state.lock().await;
+                let session_id = st.session_id.clone();
+                if let Some(turn) = st.active_turn.as_mut() {
+                    if stop_reason == Some("aborted") {
+                        turn.native_aborted = true;
+                    } else if stop_reason == Some("error") && turn.failure.is_none() {
+                        let msg = pi_record_str(message, "errorMessage")
+                            .unwrap_or("Pi reported a model error.")
+                            .to_owned();
+                        turn.failure = Some(msg);
+                    }
+                    if let Some(step_usage) = usage {
+                        accumulate_pi_usage(&mut turn.usage, &step_usage);
+                        turn.usage.map(|total_usage| ProviderEvent::UsageUpdated {
+                            session_id,
+                            thread_id: turn.thread_id.clone(),
+                            run_id: Some(turn.run_id.clone()),
+                            usage: total_usage,
+                            model_usage: None,
+                            delta: Some(step_usage),
+                            scope_id: None,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                if let Some(usage) = usage {
-                    accumulate_pi_usage(&mut turn.usage, &usage);
-                }
+            };
+            if let Some(ev) = usage_event {
+                let _ = handle.events.send(ev);
             }
         }
         "tool_execution_start" => {
@@ -1693,8 +1712,9 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
         "agent_end" => {
             let aborted = pi_record_bool(&record, "aborted") == Some(true);
             let will_retry = pi_record_bool(&record, "willRetry") == Some(true);
-            let run_id = {
+            let (run_id, usage_event) = {
                 let mut st = handle.state.lock().await;
+                let session_id = st.session_id.clone();
                 let saw_activity = st.active_turn.as_ref().is_some_and(|t| t.saw_agent_activity);
                 if st.pending_stale_end && !saw_activity {
                     st.pending_stale_end = false;
@@ -1712,13 +1732,27 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 if aborted {
                     turn.native_aborted = true;
                 }
-                if turn.usage.is_none()
+                let usage_event = if turn.usage.is_none()
                     && let Some(usage) = extract_pi_agent_end_usage(&record)
                 {
                     turn.usage = Some(usage);
-                }
-                turn.run_id.clone()
+                    Some(ProviderEvent::UsageUpdated {
+                        session_id,
+                        thread_id: turn.thread_id.clone(),
+                        run_id: Some(turn.run_id.clone()),
+                        usage,
+                        model_usage: None,
+                        delta: None,
+                        scope_id: None,
+                    })
+                } else {
+                    None
+                };
+                (turn.run_id.clone(), usage_event)
             };
+            if let Some(ev) = usage_event {
+                let _ = handle.events.send(ev);
+            }
             handle
                 .settle_active_turn_for_run(
                     Some(&run_id),
@@ -1730,8 +1764,9 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
         }
         "agent_settled" => {
             let aborted = pi_record_bool(&record, "aborted") == Some(true);
-            let run_id = {
+            let (run_id, usage_event) = {
                 let mut st = handle.state.lock().await;
+                let session_id = st.session_id.clone();
                 let saw_activity = st.active_turn.as_ref().is_some_and(|t| t.saw_agent_activity);
                 if st.pending_stale_settled && !saw_activity {
                     st.pending_stale_settled = false;
@@ -1745,13 +1780,27 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 if aborted {
                     turn.native_aborted = true;
                 }
-                if turn.usage.is_none()
+                let usage_event = if turn.usage.is_none()
                     && let Some(usage) = extract_pi_agent_end_usage(&record)
                 {
                     turn.usage = Some(usage);
-                }
-                turn.run_id.clone()
+                    Some(ProviderEvent::UsageUpdated {
+                        session_id,
+                        thread_id: turn.thread_id.clone(),
+                        run_id: Some(turn.run_id.clone()),
+                        usage,
+                        model_usage: None,
+                        delta: None,
+                        scope_id: None,
+                    })
+                } else {
+                    None
+                };
+                (turn.run_id.clone(), usage_event)
             };
+            if let Some(ev) = usage_event {
+                let _ = handle.events.send(ev);
+            }
             handle
                 .settle_active_turn_for_run(
                     Some(&run_id),
