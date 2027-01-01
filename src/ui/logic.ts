@@ -253,15 +253,13 @@ export function findModelInfoForSelection(
 
 export function resolvePiModelSelection(store: EnvironmentStore | null): ModelSelection {
   const providers = store?.providers() ?? [];
+  const enabledProviders = providers.filter((entry) => entry.enabled);
   const provider =
     // driver-branch-ok: default-model selection preference when no model is explicitly chosen
-    providers.find((entry) => entry.driver === "pi" && entry.enabled) ??
-    // driver-branch-ok: default-model selection preference when no model is explicitly chosen
-    providers.find((entry) => entry.driver === "pi") ??
-    providers.find((entry) => entry.enabled) ??
-    providers[0];
+    enabledProviders.find((entry) => entry.driver === "pi") ??
+    enabledProviders[0];
   const instanceId = provider?.instanceId ?? "pi";
-  const models = modelsForInstance(store, instanceId);
+  const models = provider ? modelsForInstance(store, instanceId) : [];
   const preferred =
     models.find((entry) => entry.isDefault === true) ??
     models.find((entry) => entry.id === "default") ??

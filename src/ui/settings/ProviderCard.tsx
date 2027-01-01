@@ -61,7 +61,9 @@ export function ProviderCard(props: ProviderCardProps) {
 
   const supportsGeminiDir = computed(() => providerSupportsGeminiDir(props.row.driver));
   const commandPreview = computed(() => formatProviderCommandPreview(props.row));
-  const canRefresh = computed(() => props.row.live !== null && !props.refreshing);
+  const canRefresh = computed(
+    () => props.row.live !== null && props.row.enabled && !props.refreshing,
+  );
   const isCliOnlyCustom = computed(() => !props.row.isBuiltin && !props.row.isPersisted);
   const canDelete = computed(() => !props.row.isBuiltin && props.row.isPersisted);
 

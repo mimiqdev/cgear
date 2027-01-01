@@ -26,6 +26,7 @@ import {
   isQuestionRequest,
   modelSelectItems,
   parsePairingPayload,
+  resolvePiModelSelection,
   resolveQueuedRunModelDisplay,
   runtimeModeAllowed,
   shortCommit,
@@ -886,4 +887,52 @@ test("workGroupSummary tracks tool failures without altering the group summary",
   expect(nonZeroExitOnly.running).toBe(false);
   expect(nonZeroExitOnly.hasFailure).toBe(true);
   expect(nonZeroExitOnly.summary).toBe("Ran 1 command");
+});
+
+test("resolvePiModelSelection skips disabled pi and falls back to enabled provider", () => {
+  const store = new EnvironmentStore("fallback-model-test");
+  store.providers.set([
+    {
+      instanceId: "pi",
+      driver: "pi",
+      displayName: "Pi",
+      enabled: false,
+      status: { type: "unavailable", reason: "disabled" },
+      capabilities: {} as never,
+      models: [{ id: "pi-model", isDefault: true }],
+    },
+    {
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      status: { type: "ready" },
+      capabilities: {} as never,
+      models: [{ id: "gpt-5-codex", isDefault: true }],
+    },
+  ]);
+  store.setModels("pi", [{ id: "pi-model", isDefault: true }]);
+  store.setModels("codex", [{ id: "gpt-5-codex", isDefault: true }]);
+
+  expect(resolvePiModelSelection(store)).toEqual({
+    instanceId: "codex",
+    model: "gpt-5-codex",
+  });
+
+  // When every provider is disabled, do not pick a disabled provider's model catalog.
+  store.providers.set([
+    {
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      enabled: false,
+      status: { type: "unavailable", reason: "disabled" },
+      capabilities: {} as never,
+      models: [{ id: "gpt-5-codex", isDefault: true }],
+    },
+  ]);
+  expect(resolvePiModelSelection(store)).toEqual({
+    instanceId: "pi",
+    model: "default",
+  });
 });

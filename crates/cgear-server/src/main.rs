@@ -468,6 +468,9 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     for raw in &args.acp_agents {
         let (id, entry) =
             cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        if cli_acp_agents.contains_key(&id) {
+            return Err(anyhow::anyhow!("duplicate --acp-agent instanceId `{id}`"));
+        }
         cli_acp_agents.insert(id, entry);
     }
     cgear_server::validate_acp_agent_configs(&cli_acp_agents)

@@ -686,14 +686,16 @@ pub(crate) async fn put_settings(
             .flatten();
         (current, next, providers_changed, save_rev)
     };
-    if providers_changed
-        && let Some(rebuilder) = state.registry.instance_rebuilder()
-    {
-        let rev = save_rev.unwrap_or_else(|| rebuilder.current_settings_revision());
-        let _ = rebuilder
-            .sync_providers_at_revision(&state.registry, &next, rev)
-            .await
-            .map_err(provider_refresh_err)?;
+    if providers_changed {
+        if let Some(rebuilder) = state.registry.instance_rebuilder() {
+            let rev = save_rev.unwrap_or_else(|| rebuilder.current_settings_revision());
+            let _ = rebuilder
+                .sync_providers_at_revision(&state.registry, &next, rev)
+                .await
+                .map_err(provider_refresh_err)?;
+        } else {
+            provider_config::sync_builtin_enabled_only(&state.registry, &next);
+        }
     }
     if current.keep_awake_while_agents_work != next.keep_awake_while_agents_work {
         state.keep_awake_notify.notify_one();

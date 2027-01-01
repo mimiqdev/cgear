@@ -1707,3 +1707,119 @@ async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit(
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn builtin_enabled_syncs_without_provider_path_refresh_rebuilder() {
+    let dir = TempDir::new("cgear-builtin-enabled-no-rebuilder");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Default No-Rebuilder Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    // Intentionally do NOT attach an instance_rebuilder (matches default serve without --allow-provider-path-refresh).
+    registry.register(
+        Arc::new(cgear_provider_pi::PiProviderAdapter::new(
+            cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+                .with_binary_path("/nonexistent/pi"),
+        )),
+        "Pi",
+        true,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Disable `pi` via PUT /api/settings -> GET /api/providers must immediately reflect enabled: false.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": false
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT disable pi failed: {put_body}");
+
+    let (status, providers_body) =
+        http_request(addr, "GET", "/api/providers", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers failed: {providers_body}");
+    let providers_json: Value = serde_json::from_str(&providers_body).unwrap();
+    let pi_disabled = providers_json
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "pi")
+        .expect("pi provider descriptor");
+    assert_eq!(pi_disabled["enabled"], false);
+    assert_eq!(pi_disabled["status"]["type"], "unavailable");
+
+    // Re-enable `pi` -> GET /api/providers must immediately reflect enabled: true.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT enable pi failed: {put_body}");
+    assert!(registry.get(&ProviderInstanceId::new("pi")).unwrap().enabled);
+
+    server_handle.abort();
+}

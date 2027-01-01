@@ -147,6 +147,34 @@ pub fn preserve_omitted_provider_env(
     Ok(patched)
 }
 
+/// Reconciles only `enabled` and `display_name` on already-registered built-in providers
+/// without touching adapters, executables, args, env, or custom ACP entries.
+/// Used on default servers where `--allow-provider-path-refresh` is not enabled.
+pub fn sync_builtin_enabled_only(registry: &ProviderRegistry, settings: &ServerSettings) {
+    for raw_id in [
+        PI_INSTANCE_ID,
+        CODEX_INSTANCE_ID,
+        ANTIGRAVITY_INSTANCE_ID,
+        CLAUDE_INSTANCE_ID,
+    ] {
+        let id = ProviderInstanceId::new(raw_id);
+        let Some(cur) = registry.get(&id) else {
+            continue;
+        };
+        let entry = settings.providers.get(raw_id);
+        let desired_enabled = entry.map(|e| e.enabled).unwrap_or(true);
+        let desired_display = entry
+            .and_then(|e| e.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| builtin_default_display_name(raw_id).to_owned());
+        if cur.enabled != desired_enabled || cur.display_name != desired_display {
+            registry.register(cur.adapter, desired_display, desired_enabled);
+        }
+    }
+}
+
 /// Returns `true` when `settings.providers` specifies any override targeting a built-in provider.
 pub fn has_builtin_settings_override(
     instance_id: &ProviderInstanceId,
@@ -1231,114 +1259,106 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
             });
         }
 
+        if !current.enabled {
+            // Never swap in an unvalidated/unprobed adapter while a provider is disabled.
+            let adapter = Arc::clone(&current.adapter);
+            let descriptor = ProviderInstanceDescriptor {
+                instance_id: adapter.instance_id().clone(),
+                driver: adapter.driver(),
+                display_name: current.display_name.clone(),
+                enabled: false,
+                status: ProviderStatus::Unavailable {
+                    reason: "disabled".to_owned(),
+                },
+                capabilities: adapter.capabilities(),
+                models: Vec::new(),
+            };
+            return Ok(RebuiltProviderInstance {
+                adapter,
+                display_name: current.display_name.clone(),
+                enabled: false,
+                descriptor,
+            });
+        }
+
         let (adapter, probe_status): (Arc<dyn ProviderAdapter>, ProviderStatus) = match spec {
             ProviderLaunchSpec::Pi(pi_spec) => {
                 let config = resolve_pi_config(&pi_spec, settings)?;
-                let status = if !current.enabled {
-                    ProviderStatus::Unavailable {
-                        reason: "disabled".to_owned(),
-                    }
-                } else {
-                    if cgear_provider_pi::has_path_separator(&config.binary_path) {
-                        validate_binary_candidate(&instance_id, &config.binary_path, &config.env)
-                            .map_err(|err| match err {
-                                ProviderRefreshError::InvalidConfig { instance_id, reason }
-                                    if !Path::new(&config.binary_path).exists() =>
-                                {
-                                    ProviderRefreshError::InvalidConfig {
-                                        instance_id,
-                                        reason: format!(
-                                            "could not locate Pi ('{}'). Checked: {} ({reason})",
-                                            config.binary_path, config.binary_path
-                                        ),
-                                    }
+                if cgear_provider_pi::has_path_separator(&config.binary_path) {
+                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)
+                        .map_err(|err| match err {
+                            ProviderRefreshError::InvalidConfig { instance_id, reason }
+                                if !Path::new(&config.binary_path).exists() =>
+                            {
+                                ProviderRefreshError::InvalidConfig {
+                                    instance_id,
+                                    reason: format!(
+                                        "could not locate Pi ('{}'). Checked: {} ({reason})",
+                                        config.binary_path, config.binary_path
+                                    ),
                                 }
-                                other => other,
-                            })?;
-                    }
-                    let probed = cgear_provider_pi::probe_status_with_timeout(
-                        &config.binary_path,
-                        &config.env,
-                        pi_spec.probe_timeout,
-                    )
-                    .await;
-                    ensure_probe_ready(&instance_id, probed)?
-                };
+                            }
+                            other => other,
+                        })?;
+                }
+                let probed = cgear_provider_pi::probe_status_with_timeout(
+                    &config.binary_path,
+                    &config.env,
+                    pi_spec.probe_timeout,
+                )
+                .await;
+                let status = ensure_probe_ready(&instance_id, probed)?;
                 (Arc::new(PiProviderAdapter::new(config)), status)
             }
             ProviderLaunchSpec::Codex(codex_spec) => {
                 let config = resolve_codex_config(&codex_spec, settings)?;
-                let status = if !current.enabled {
-                    ProviderStatus::Unavailable {
-                        reason: "disabled".to_owned(),
-                    }
-                } else {
-                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
-                    let probed = cgear_provider_codex::probe_status_with_timeout(
-                        &config.binary_path,
-                        &config.env,
-                        codex_spec.probe_timeout,
-                    )
-                    .await;
-                    ensure_probe_ready(&instance_id, probed)?
-                };
+                validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                let probed = cgear_provider_codex::probe_status_with_timeout(
+                    &config.binary_path,
+                    &config.env,
+                    codex_spec.probe_timeout,
+                )
+                .await;
+                let status = ensure_probe_ready(&instance_id, probed)?;
                 (Arc::new(CodexProviderAdapter::new(config)), status)
             }
             ProviderLaunchSpec::Antigravity(agy_spec) => {
                 let config = resolve_antigravity_config(&agy_spec, settings)?;
-                let status = if !current.enabled {
-                    ProviderStatus::Unavailable {
-                        reason: "disabled".to_owned(),
-                    }
-                } else {
-                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
-                    let probed = cgear_provider_antigravity::probe_status_with_timeout(
-                        &config.binary_path,
-                        &config.env,
-                        agy_spec.probe_timeout,
-                    )
-                    .await;
-                    ensure_probe_ready(&instance_id, probed)?
-                };
+                validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                let probed = cgear_provider_antigravity::probe_status_with_timeout(
+                    &config.binary_path,
+                    &config.env,
+                    agy_spec.probe_timeout,
+                )
+                .await;
+                let status = ensure_probe_ready(&instance_id, probed)?;
                 (Arc::new(AntigravityProviderAdapter::new(config)), status)
             }
             ProviderLaunchSpec::Claude(claude_spec) => {
                 let (binary_path, extra_args, env) = resolve_claude_config(&claude_spec, settings)?;
-                let status = if !current.enabled {
-                    ProviderStatus::Unavailable {
-                        reason: "disabled".to_owned(),
-                    }
-                } else {
-                    validate_binary_candidate(&instance_id, &binary_path, &env)?;
-                    ProviderStatus::Ready
-                };
+                validate_binary_candidate(&instance_id, &binary_path, &env)?;
                 (
                     Arc::new(
                         ClaudeAdapter::new(claude_spec.instance_id, binary_path)
                             .with_extra_args(extra_args)
                             .with_extra_env(env),
                     ),
-                    status,
+                    ProviderStatus::Ready,
                 )
             }
             ProviderLaunchSpec::Acp(acp_spec) => {
                 let (adapter, status) =
-                    acp_registry::build_acp_adapter(&instance_id, &acp_spec, current.enabled)
-                        .await?;
+                    acp_registry::build_acp_adapter(&instance_id, &acp_spec, true).await?;
                 (adapter, status)
             }
         };
 
-        let models = if !current.enabled {
-            Vec::new()
-        } else {
-            adapter.list_models().await.map_err(|err| {
-                ProviderRefreshError::ProbeFailed {
-                    instance_id: instance_id.clone(),
-                    reason: err.to_string(),
-                }
-            })?
-        };
+        let models = adapter.list_models().await.map_err(|err| {
+            ProviderRefreshError::ProbeFailed {
+                instance_id: instance_id.clone(),
+                reason: err.to_string(),
+            }
+        })?;
 
         if self.generation(&instance_id) != expected_generation {
             return Err(ProviderRefreshError::ReconfigureUnavailable {
@@ -1635,5 +1655,66 @@ mod tests {
             registry.get(&claude_id).expect("CLI claude remains registered").enabled,
             "CLI --claude-bin instance must stay enabled when absent from persisted settings"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_refresh_preserves_existing_adapter() {
+        let registry = ProviderRegistry::new();
+        let pi_id = ProviderInstanceId::new(PI_INSTANCE_ID);
+        let pi_spec = PiLaunchSpec::from_startup(
+            pi_id.clone(),
+            None,
+            std::env::temp_dir().join("cgear-pi-disabled-refresh-ext"),
+        );
+        let original_adapter: Arc<dyn ProviderAdapter> = Arc::new(PiProviderAdapter::new(
+            PiAdapterConfig::new(pi_id.clone()).with_binary_path("/working/pi"),
+        ));
+        registry.register(Arc::clone(&original_adapter), "Pi", true);
+
+        let rebuilder =
+            Arc::new(ConfiguredProviderRebuilder::new().with_spec(ProviderLaunchSpec::Pi(pi_spec)));
+        registry.set_instance_rebuilder(rebuilder.clone());
+
+        // Disable pi and save a broken command.
+        let mut disabled_map = BTreeMap::new();
+        let mut pi_disabled = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+        pi_disabled.enabled = false;
+        pi_disabled.command = Some("/nonexistent/broken-pi".to_owned());
+        disabled_map.insert(PI_INSTANCE_ID.to_owned(), pi_disabled);
+        let disabled_settings = ServerSettings {
+            providers: disabled_map,
+            ..ServerSettings::default()
+        };
+        rebuilder
+            .rebuild_providers(&registry, &disabled_settings)
+            .expect("disable pi");
+
+        // Refresh while disabled must preserve the original adapter instead of swapping in the broken one.
+        let desc = registry
+            .refresh_instance_with_settings(&pi_id, &disabled_settings)
+            .await
+            .expect("disabled refresh returns unavailable without probing");
+        assert!(!desc.enabled);
+        assert!(matches!(desc.status, ProviderStatus::Unavailable { .. }));
+        assert!(Arc::ptr_eq(
+            &registry.get(&pi_id).unwrap().adapter,
+            &original_adapter
+        ));
+
+        // Re-enable pi -> original working adapter is still intact.
+        let mut enabled_map = BTreeMap::new();
+        let mut pi_enabled = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+        pi_enabled.enabled = true;
+        enabled_map.insert(PI_INSTANCE_ID.to_owned(), pi_enabled);
+        let enabled_settings = ServerSettings {
+            providers: enabled_map,
+            ..ServerSettings::default()
+        };
+        rebuilder
+            .rebuild_providers(&registry, &enabled_settings)
+            .expect("re-enable pi");
+        let after = registry.get(&pi_id).expect("pi still registered");
+        assert!(after.enabled);
+        assert!(Arc::ptr_eq(&after.adapter, &original_adapter));
     }
 }
