@@ -1641,7 +1641,7 @@ async fn settlement_flushes_tool_output_even_without_start_or_completion() {
 }
 
 #[tokio::test]
-async fn settlement_retries_only_uncommitted_tool_updates_after_partial_failure() {
+async fn settlement_survives_partial_tool_flush_failure_and_retries_only_uncommitted_updates() {
     let orch = make_orchestrator();
     let project = create_project(&orch, "mock").await;
     let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
@@ -1681,14 +1681,23 @@ async fn settlement_retries_only_uncommitted_tool_updates_after_partial_failure(
         usage: None,
         completed_at: IsoDateTime::now(),
     };
-    let err = orch.ingest_provider_event(settle.clone()).await.unwrap_err();
-    assert!(format!("{err:#}").contains("second tool write failed"));
-    sql("DROP TRIGGER fail_second");
     orch.ingest_provider_event(settle).await.unwrap();
-    for item in &items {
-        assert!(matches!(
-            orch.get_turn_item(&thread_id, item).unwrap(),
-            Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
-        ));
-    }
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs[0].status, RunStatus::Completed);
+    assert!(detail.thread.active_run_id.is_none());
+
+    let flushed_count = || {
+        items.iter()
+            .filter(|item| {
+                matches!(
+                    orch.get_turn_item(&thread_id, item).unwrap(),
+                    Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
+                )
+            })
+            .count()
+    };
+    assert_eq!(flushed_count(), 1);
+    sql("DROP TRIGGER fail_second");
+    // The pending timers retry the remaining writes without replaying settlement.
+    wait_until(Duration::from_secs(2), || flushed_count() == items.len()).await;
 }

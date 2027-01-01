@@ -6373,7 +6373,7 @@ impl Orchestrator {
                 created_at,
             } => {
                 let _guard = self.command_lock.thread(&thread_id).await;
-                self.flush_tool_updates(Some(&thread_id))?;
+                self.flush_tools_before_transition(&thread_id);
                 let flushed = self.flush_buffered_items(&thread_id, false, &created_at);
                 self.sink.write_provider_with(|tx, projected| {
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
@@ -6522,7 +6522,7 @@ impl Orchestrator {
                 completed_at,
             } => {
                 let _guard = self.command_lock.thread(&thread_id).await;
-                self.flush_tool_updates(Some(&thread_id))?;
+                self.flush_tools_before_transition(&thread_id);
                 let flushed = self.flush_buffered_items(&thread_id, false, &completed_at);
                 self.sink.write_provider_with(|tx, projected| {
                     if self.is_shutting_down() {
@@ -7120,7 +7120,7 @@ impl Orchestrator {
                 failed_at,
             } => {
                 let _guard = self.command_lock.thread(&thread_id).await;
-                self.flush_tool_updates(Some(&thread_id))?;
+                self.flush_tools_before_transition(&thread_id);
                 let flushed = self.flush_buffered_items(&thread_id, false, &failed_at);
                 self.sink.write_provider_with(|tx, projected| {
                     if self.is_shutting_down() {

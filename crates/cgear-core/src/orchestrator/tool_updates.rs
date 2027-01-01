@@ -114,6 +114,13 @@ impl Orchestrator {
         Ok(())
     }
 
+    // Provider transitions are delivered once. Pending output can retry on its timer.
+    pub(super) fn flush_tools_before_transition(&self, thread_id: &ThreadId) {
+        if let Err(error) = self.flush_tool_updates(Some(thread_id)) {
+            tracing::warn!(%thread_id, %error, "failed to flush tool output before provider transition");
+        }
+    }
+
     pub(crate) async fn flush_tools_on_shutdown(&self) {
         let _guard = self.command_lock.global().await;
         if let Err(error) = self.flush_tool_updates(None) {
