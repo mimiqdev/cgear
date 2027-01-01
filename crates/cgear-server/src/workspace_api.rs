@@ -524,6 +524,328 @@ pub(crate) async fn post_project_layerfs_refresh_base(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LayerfsExportGitBranchRequest {
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LayerfsProvenanceQuery {
+    pub path: String,
+}
+
+fn validate_relative_provenance_path(raw: &str) -> Result<String, ApiError> {
+    if raw.contains('\0') {
+        return Err(ApiError::bad_request(
+            "Provenance path must not contain NUL bytes.",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "Provenance path must not be empty.",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || std::path::Path::new(trimmed).is_absolute() {
+        return Err(ApiError::bad_request(
+            "Provenance path must be relative to the workspace root.",
+        ));
+    }
+    if trimmed.contains('\\') {
+        return Err(ApiError::bad_request(
+            "Provenance path must use forward slashes.",
+        ));
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ApiError::bad_request(
+                "Provenance path must not contain '..' segments.",
+            ));
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(ApiError::bad_request(
+            "Provenance path must name a file or directory.",
+        ));
+    }
+    Ok(segments.join("/"))
+}
+
+fn run_git_cmd(cwd: &str, args: &[&str]) -> Result<std::process::Output, ApiError> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|err| ApiError::internal(format!("failed to execute git: {err}")))
+}
+
+pub(crate) async fn post_thread_workspace_export_git_branch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not export thread workspaces.",
+            false,
+        ));
+    }
+    let req: LayerfsExportGitBranchRequest = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let (write, thread) = writable_thread(&state, &tid)?;
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workspace export is not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    let Some(binding) = thread.workspace.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} does not have an isolated LayerFS workspace."),
+            false,
+        ));
+    };
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} uses {:?}, not LayerFS.", binding.backend),
+            false,
+        ));
+    }
+    let project_root = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        ProjectionStore::resolve_effective_project(db.connection(), &thread)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map(|p| p.workspace_root)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "topic_no_bound_project",
+                    "Thread has no bound project.",
+                    false,
+                )
+            })?
+    };
+
+    let router = state.workspace_router.clone();
+    let result = write
+        .spawn(move || -> Result<Value, ApiError> {
+            cgear_contracts::WorkspaceBackend::ensure_ready(router.as_ref(), &binding)
+                .map_err(map_workspace_backend_err)?;
+
+            let mount_path = binding.root_path.clone();
+            let symbolic_out = run_git_cmd(&mount_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            let detected_branch = if symbolic_out.status.success() {
+                let s = String::from_utf8_lossy(&symbolic_out.stdout).trim().to_owned();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            let source_branch = detected_branch
+                .clone()
+                .or_else(|| binding.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+            let src_ref = match detected_branch {
+                Some(ref b) => format!("refs/heads/{b}"),
+                None => "HEAD".to_owned(),
+            };
+
+            let target_branch = match req.target_branch.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed != raw {
+                        return Err(ApiError::bad_request(
+                            "targetBranch must be a non-empty branch name without surrounding whitespace.",
+                        ));
+                    }
+                    trimmed.to_owned()
+                }
+                None => source_branch.ok_or_else(|| {
+                    ApiError::bad_request(
+                        "Source workspace is detached and has no recorded branch; provide targetBranch.",
+                    )
+                })?,
+            };
+            if target_branch.starts_with('-') || target_branch.contains('\0') {
+                return Err(ApiError::bad_request("Invalid targetBranch name."));
+            }
+            let check_fmt = run_git_cmd(
+                &project_root,
+                &["check-ref-format", "--branch", &target_branch],
+            )?;
+            if !check_fmt.status.success() {
+                let detail = String::from_utf8_lossy(&check_fmt.stderr).trim().to_owned();
+                return Err(ApiError::bad_request(format!(
+                    "Invalid targetBranch '{target_branch}': {detail}"
+                )));
+            }
+
+            let host_head_out = run_git_cmd(&project_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            if host_head_out.status.success() {
+                let host_branch = String::from_utf8_lossy(&host_head_out.stdout).trim().to_owned();
+                if host_branch == target_branch {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "branch_checked_out",
+                        format!("Branch '{target_branch}' is currently checked out in the host repository."),
+                        false,
+                    ));
+                }
+            }
+
+            let target_ref = format!("refs/heads/{target_branch}");
+            let exists_out = run_git_cmd(&project_root, &["show-ref", "--verify", "--quiet", &target_ref])?;
+            if exists_out.status.success() && !req.force {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "branch_already_exists",
+                    format!("Branch '{target_branch}' already exists in the host repository. Pass force: true to overwrite."),
+                    false,
+                ));
+            }
+
+            // Git-native export only; never invoke `layerfs branch merge`.
+            let refspec = if req.force {
+                format!("+{src_ref}:{target_ref}")
+            } else {
+                format!("{src_ref}:{target_ref}")
+            };
+            let fetch_out = run_git_cmd(
+                &project_root,
+                &["fetch", "--no-tags", "--", &mount_path, &refspec],
+            )?;
+            if !fetch_out.status.success() {
+                let stderr = String::from_utf8_lossy(&fetch_out.stderr).trim().to_owned();
+                if stderr.contains("checked out at") || stderr.contains("refusing to fetch into branch") {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "branch_checked_out",
+                        stderr,
+                        false,
+                    ));
+                }
+                if stderr.contains("non-fast-forward") {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "branch_already_exists",
+                        stderr,
+                        false,
+                    ));
+                }
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_export_failed",
+                    format!("Failed to export branch '{target_branch}': {stderr}"),
+                    true,
+                ));
+            }
+
+            let rev_spec = format!("{target_ref}^{{commit}}");
+            let sha_out = run_git_cmd(&project_root, &["rev-parse", "--verify", &rev_spec])?;
+            if !sha_out.status.success() {
+                let stderr = String::from_utf8_lossy(&sha_out.stderr).trim().to_owned();
+                return Err(ApiError::internal(format!(
+                    "Exported branch '{target_branch}' could not be resolved: {stderr}"
+                )));
+            }
+            let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_owned();
+
+            Ok(json!({
+                "branch": target_branch,
+                "headSha": head_sha,
+                "sourceMount": mount_path,
+            }))
+        })
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))??;
+
+    Ok(Json(result))
+}
+
+pub(crate) async fn get_thread_workspace_provenance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<LayerfsProvenanceQuery>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let rel_path = validate_relative_provenance_path(&query.path)?;
+    let (thread, caller) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let thread = ProjectionStore::get_thread_shell(db.connection(), &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+        let caller = ProjectionStore::layerfs_caller_for_thread(db.connection(), &thread)
+            .unwrap_or_else(|_| format!("thread:{}", tid.as_str()));
+        (thread, caller)
+    };
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workspace provenance is not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    let Some(binding) = thread.workspace else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} does not have an isolated LayerFS workspace."),
+            false,
+        ));
+    };
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} uses {:?}, not LayerFS.", binding.backend),
+            false,
+        ));
+    }
+    let page = cgear_contracts::WorkspaceBackend::file_history_provenance(
+        state.workspace_router.as_ref(),
+        &binding,
+        &rel_path,
+        &caller,
+    )
+    .await
+    .map_err(map_workspace_backend_err)?;
+
+    Ok(Json(json!({
+        "path": rel_path,
+        "entries": page.entries,
+        "truncated": page.truncated,
+    })))
+}
+
 /// Resolves the authoritative workspace root for `thread_id`.
 ///
 /// Prefers `thread.workspace.root_path`, otherwise falls back to the effective

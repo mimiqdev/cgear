@@ -2894,6 +2894,14 @@ fn build_inner_router(state: AppState) -> Router {
             "/api/threads/{thread_id}/workspace/remount",
             post(workspace_api::post_thread_workspace_remount),
         )
+        .route(
+            "/api/threads/{thread_id}/workspace/export-git-branch",
+            post(workspace_api::post_thread_workspace_export_git_branch),
+        )
+        .route(
+            "/api/threads/{thread_id}/workspace/provenance",
+            get(workspace_api::get_thread_workspace_provenance),
+        )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
         .route(
             "/api/threads/{thread_id}/items/{item_id}",

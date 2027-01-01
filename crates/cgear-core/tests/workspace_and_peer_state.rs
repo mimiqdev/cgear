@@ -2828,3 +2828,395 @@ async fn turn_boundary_uses_started_at_order_for_reordered_queued_runs() {
 
     worker.shutdown().await;
 }
+
+#[derive(Clone, Default)]
+struct RecordingChildForkBackend {
+    prewarm_calls: Arc<Mutex<Vec<String>>>,
+    prepare_calls: Arc<Mutex<Vec<String>>>,
+    child_fork_calls: Arc<Mutex<Vec<(WorkspaceBinding, String, Option<String>, String, Option<String>)>>>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for RecordingChildForkBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::Layerfs
+    }
+
+    async fn prewarm_project(&self, repo_root: &str) -> Result<(), WorkspaceBackendError> {
+        self.prewarm_calls.lock().unwrap().push(repo_root.to_owned());
+        Ok(())
+    }
+
+    async fn prepare_worktree(
+        &self,
+        _repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.prepare_calls.lock().unwrap().push(thread_id.to_string());
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/lfs-rec/{thread_id}"),
+            branch: Some(new_branch.unwrap_or("main").to_owned()),
+            base_commit: Some("git-base-0".to_owned()),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+                project: "cgear/proj-1".to_owned(),
+                branch: format!("branch-{thread_id}"),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: format!("host:{thread_id}"),
+                workspace_id: None,
+                caller: Some(format!("thread:{thread_id}")),
+                base_layerfs_commit: Some("lfs-base-0".to_owned()),
+                last_commit_id: Some("lfs-lead-c42".to_owned()),
+            }),
+        })
+    }
+
+    async fn prepare_child_from_parent(
+        &self,
+        parent_binding: &WorkspaceBinding,
+        child_thread_id: &ThreadId,
+        at_commit: Option<&str>,
+        caller: &str,
+        new_branch: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.child_fork_calls.lock().unwrap().push((
+            parent_binding.clone(),
+            child_thread_id.to_string(),
+            at_commit.map(str::to_owned),
+            caller.to_owned(),
+            new_branch.map(str::to_owned),
+        ));
+        let parent_meta = parent_binding.layerfs.as_ref().unwrap();
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: format!("/tmp/lfs-rec/{child_thread_id}"),
+            branch: parent_binding.branch.clone(),
+            base_commit: parent_binding.base_commit.clone(),
+            repositories: Vec::new(),
+            layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+                store: parent_meta.store.clone(),
+                store_kind: parent_meta.store_kind,
+                project: parent_meta.project.clone(),
+                branch: format!("worker-{child_thread_id}"),
+                parent_branch: Some(parent_meta.branch.clone()),
+                workspace_handle: format!("host:{child_thread_id}"),
+                workspace_id: None,
+                caller: Some(caller.to_owned()),
+                base_layerfs_commit: at_commit.map(str::to_owned),
+                last_commit_id: at_commit.map(str::to_owned),
+            }),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: path.to_owned(),
+            branch: None,
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn delegated_worker_from_layerfs_lead_forks_from_parent_commit_with_caller() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_lfs_tree", "/repo/lfs-tree").await;
+    let topic_id = cgear_contracts::TopicId::new("top_lfs");
+    let lead_id = ThreadId::new("thr_lead_lfs");
+    let lead_run_id = RunId::new("run_lead_lfs");
+    let child_id = ThreadId::new("thr_worker_lfs");
+
+    let topic_receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: topic_id.to_string(),
+            title: "LayerFS Topic".to_owned(),
+            brief_md: "coordinate".to_owned(),
+            lead_thread_id: lead_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi-mock"),
+            model_selection: model_selection("pi-mock"),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![cgear_contracts::TopicProjectLinkInput {
+                project_id: project_id.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .expect("create topic");
+    assert_eq!(topic_receipt.status, CommandReceiptStatus::Accepted);
+
+    let send_receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            run_id: lead_run_id.clone(),
+            text: "coordinate".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send lead turn");
+    assert_eq!(send_receipt.status, CommandReceiptStatus::Accepted, "{:?}", send_receipt.error);
+
+    let lead_binding = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: "/tmp/lfs-rec/thr_lead_lfs".to_owned(),
+        branch: Some("lead-git".to_owned()),
+        base_commit: Some("git-base-0".to_owned()),
+        repositories: Vec::new(),
+        layerfs: Some(cgear_contracts::LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(cgear_contracts::LayerfsStoreKind::Sqlite),
+            project: "cgear/proj-1".to_owned(),
+            branch: "lead-lfs-branch".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:lead".to_owned(),
+            workspace_id: None,
+            caller: Some("topic:top_lfs:lead:thr_lead_lfs".to_owned()),
+            base_layerfs_commit: Some("lfs-base-0".to_owned()),
+            last_commit_id: Some("lfs-lead-c42".to_owned()),
+        }),
+    };
+    {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::update_thread_workspace(db.connection(), &lead_id, &lead_binding).unwrap();
+    }
+
+    let delegate_receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_lfs_child"),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run_id.clone(),
+            child_thread_id: child_id.clone(),
+            child_run_id: RunId::new("run_worker_lfs"),
+            title: "Worker".to_owned(),
+            task: "Do work".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("req-lfs-child-1".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .expect("delegate worker");
+    assert_eq!(delegate_receipt.status, CommandReceiptStatus::Accepted, "{:?}", delegate_receipt.error);
+
+    let child_forks = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(child_forks.len(), 1, "expected prepare_child_from_parent_for to be called once");
+    assert!(backend.prepare_calls.lock().unwrap().is_empty(), "must not fall back to prepare_worktree_for");
+    assert!(backend.prewarm_calls.lock().unwrap().is_empty(), "must skip prewarm when parent is already LayerFS-bound");
+
+    let (got_parent, got_child_id, got_at_commit, got_caller, got_new_branch) = &child_forks[0];
+    assert_eq!(got_parent, &lead_binding);
+    assert_eq!(got_child_id, "thr_worker_lfs");
+    assert_eq!(got_at_commit.as_deref(), Some("lfs-lead-c42"));
+    assert_eq!(got_caller, "topic:top_lfs:worker:thr_worker_lfs");
+    assert_eq!(got_new_branch, &None);
+
+    let child_ws = orch
+        .get_thread_shell(&child_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("child workspace");
+    let child_meta = child_ws.layerfs.expect("child layerfs meta");
+    assert_eq!(child_meta.parent_branch.as_deref(), Some("lead-lfs-branch"));
+    assert_eq!(child_meta.caller.as_deref(), Some("topic:top_lfs:worker:thr_worker_lfs"));
+    assert_eq!(child_meta.base_layerfs_commit.as_deref(), Some("lfs-lead-c42"));
+}
+
+#[tokio::test]
+async fn delegated_worker_from_non_layerfs_lead_uses_prepare_worktree_for() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_lfs_plain_lead", "/repo/lfs-plain-lead").await;
+    let topic_id = cgear_contracts::TopicId::new("top_plain");
+    let lead_id = ThreadId::new("thr_lead_plain");
+    let lead_run_id = RunId::new("run_lead_plain");
+    let child_id = ThreadId::new("thr_worker_plain");
+
+    let topic_receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: topic_id.to_string(),
+            title: "Plain Lead Topic".to_owned(),
+            brief_md: "coordinate".to_owned(),
+            lead_thread_id: lead_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi-mock"),
+            model_selection: model_selection("pi-mock"),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![cgear_contracts::TopicProjectLinkInput {
+                project_id: project_id.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .expect("create topic");
+    assert_eq!(topic_receipt.status, CommandReceiptStatus::Accepted);
+
+    let send_receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_id.clone(),
+            run_id: lead_run_id.clone(),
+            text: "coordinate".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send lead turn");
+    assert_eq!(send_receipt.status, CommandReceiptStatus::Accepted, "{:?}", send_receipt.error);
+
+    let delegate_receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: cgear_contracts::DelegatedTaskId::new("task_plain_child"),
+            parent_thread_id: lead_id,
+            parent_run_id: lead_run_id,
+            child_thread_id: child_id.clone(),
+            child_run_id: RunId::new("run_worker_plain"),
+            title: "Worker".to_owned(),
+            task: "Do work".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("req-plain-child-1".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project_id),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .expect("delegate worker");
+    assert_eq!(delegate_receipt.status, CommandReceiptStatus::Accepted, "{:?}", delegate_receipt.error);
+    assert!(backend.child_fork_calls.lock().unwrap().is_empty());
+    assert_eq!(backend.prepare_calls.lock().unwrap().as_slice(), &["thr_worker_plain"]);
+    assert_eq!(backend.prewarm_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn thread_fork_from_layerfs_thread_uses_prepare_child_from_parent() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+
+    let project_id = create_project(&orch, "proj_lfs_fork", "/repo/lfs-fork").await;
+    let source_id = ThreadId::new("thr_src_lfs");
+    let forked_id = ThreadId::new("thr_forked_lfs");
+
+    let create_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: source_id.clone(),
+            project_id: Some(project_id),
+            title: "Source".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hi".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create source");
+    assert_eq!(create_receipt.status, CommandReceiptStatus::Accepted, "{:?}", create_receipt.error);
+    backend.prepare_calls.lock().unwrap().clear();
+    backend.prewarm_calls.lock().unwrap().clear();
+
+    let fork_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: source_id,
+            new_thread_id: forked_id.clone(),
+            up_to_run_id: None,
+            title: Some("Forked".to_owned()),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+            side_chat: false,
+        })
+        .await
+        .expect("fork thread");
+    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+    assert!(backend.prepare_calls.lock().unwrap().is_empty());
+    assert!(backend.prewarm_calls.lock().unwrap().is_empty());
+    let calls = backend.child_fork_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "thr_forked_lfs");
+    assert_eq!(calls[0].2.as_deref(), Some("lfs-lead-c42"));
+    assert_eq!(calls[0].3, "thread:thr_forked_lfs");
+}
