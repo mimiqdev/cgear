@@ -75,13 +75,16 @@ pub struct UsageLimitRecoveryWorker {
     handle: JoinHandle<()>,
 }
 
-fn delay_until(resume_at: &IsoDateTime) -> Duration {
-    DateTime::parse_from_rfc3339(resume_at.as_str())
-        .map(|at| (at.to_utc() - Utc::now()).to_std().unwrap_or_default())
+// Monotonic timers may pause during host suspend. Recheck the wall clock
+// at least once a minute while a recovery is scheduled.
+fn recovery_sleep(resume_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (resume_at - now)
+        .to_std()
         .unwrap_or_default()
+        .min(Duration::from_secs(60))
 }
 
-async fn next_recovery(orchestrator: &Orchestrator) -> anyhow::Result<Option<Duration>> {
+async fn next_recovery(orchestrator: &Orchestrator) -> anyhow::Result<Option<DateTime<Utc>>> {
     let orch = orchestrator.clone();
     tokio::task::spawn_blocking(move || {
         let threads =
@@ -89,7 +92,13 @@ async fn next_recovery(orchestrator: &Orchestrator) -> anyhow::Result<Option<Dur
         Ok(threads
             .into_iter()
             .filter_map(|thread| thread.limit_recovery)
-            .map(|recovery| delay_until(&recovery.resume_at))
+            .map(|recovery| {
+                recovery
+                    .resume_at
+                    .as_str()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap_or_else(|_| Utc::now())
+            })
             .min())
     })
     .await?
@@ -103,17 +112,23 @@ impl UsageLimitRecoveryWorker {
         let mut changes = orchestrator.hub().subscribe_shell_raw();
         let handle = tokio::spawn(async move {
             loop {
-                let delay = match next_recovery(&orchestrator).await {
-                    Ok(delay) => delay,
+                let deadline = match next_recovery(&orchestrator).await {
+                    Ok(deadline) => deadline,
                     Err(err) => {
                         tracing::warn!(error = %err, "reading usage-limit recovery schedule failed");
-                        Some(Duration::from_secs(1))
+                        Some(Utc::now() + chrono::Duration::seconds(1))
                     }
                 };
                 let wait = async {
-                    match delay {
-                        Some(delay) => tokio::time::sleep(delay).await,
-                        None => std::future::pending().await,
+                    let Some(deadline) = deadline else {
+                        return std::future::pending::<()>().await;
+                    };
+                    loop {
+                        let delay = recovery_sleep(deadline, Utc::now());
+                        if delay.is_zero() {
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
                     }
                 };
                 tokio::pin!(wait);
@@ -222,8 +237,18 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
             .await
             .unwrap();
-        assert!(delay_until(&IsoDateTime::new("2000-01-01T00:00:00Z")).is_zero());
-        assert!(delay_until(&IsoDateTime::new("2200-01-01T00:00:00Z")) > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn scheduled_sleep_tracks_wall_clock_across_host_suspend() {
+        let now = Utc::now();
+        let deadline = now + chrono::Duration::hours(1);
+        assert_eq!(recovery_sleep(deadline, now), Duration::from_secs(60));
+        assert_eq!(
+            recovery_sleep(deadline, deadline - chrono::Duration::seconds(5)),
+            Duration::from_secs(5)
+        );
+        assert!(recovery_sleep(deadline, now + chrono::Duration::hours(2)).is_zero());
     }
 
     #[test]

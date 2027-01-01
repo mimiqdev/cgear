@@ -35,13 +35,12 @@ unsafe extern "C" {
 }
 
 pub(crate) fn decode(input: &[u8]) -> Result<Vec<u8>> {
-    const MAX_OUTPUT: usize = 256 * 1024 * 1024;
     const GZIP_WINDOW_BITS: c_int = 15 + 16;
     const Z_FINISH: c_int = 4;
     const Z_STREAM_END: c_int = 1;
     ensure!(input.len() >= 18, "truncated gzip response");
     let size = u32::from_le_bytes(input.last_chunk().unwrap().to_owned()) as usize;
-    ensure!(size <= MAX_OUTPUT, "oversized gzip response");
+    ensure!(size <= super::MAX_RESPONSE_BYTES, "oversized gzip response");
     let mut output = vec![0u8; size.max(1)];
     // SAFETY: z_stream is a C struct of integers, nullable function pointers and
     // raw pointers. Zero selects zlib's default allocator. Both buffers remain

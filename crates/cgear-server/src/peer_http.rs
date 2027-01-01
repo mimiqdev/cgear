@@ -14,6 +14,8 @@ use tokio::net::TcpStream;
 
 pub(crate) mod gzip;
 
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug)]
 struct Idle {
     authority: String,
@@ -231,13 +233,19 @@ impl PeerRequestBuilder {
         } else if chunked {
             read_chunked_body(&mut reader).await?
         } else if let Some(len) = content_length {
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf).await?;
+            let mut buf = Vec::new();
+            append_body(&mut reader, &mut buf, len).await?;
             buf
         } else {
             reusable = false;
             let mut buf = Vec::new();
-            reader.read_to_end(&mut buf).await?;
+            (&mut reader)
+                .take(MAX_RESPONSE_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .await?;
+            if buf.len() > MAX_RESPONSE_BYTES {
+                bail!("oversized peer response");
+            }
             buf
         };
 
@@ -351,6 +359,28 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     })
 }
 
+// Grow the buffer only as payload bytes arrive from the peer.
+async fn append_body<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    mut remaining: usize,
+) -> Result<()> {
+    if remaining > MAX_RESPONSE_BYTES - out.len() {
+        bail!("oversized peer response");
+    }
+    while remaining > 0 {
+        let bytes = reader.fill_buf().await?;
+        if bytes.is_empty() {
+            bail!("peer closed during response body");
+        }
+        let n = remaining.min(bytes.len()).min(64 * 1024);
+        out.extend_from_slice(&bytes[..n]);
+        reader.consume(n);
+        remaining -= n;
+    }
+    Ok(())
+}
+
 async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -380,10 +410,7 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
             }
             break;
         }
-        let offset = out.len();
-        out.try_reserve(size).context("invalid HTTP chunk size")?;
-        out.resize(offset + size, 0);
-        reader.read_exact(&mut out[offset..]).await?;
+        append_body(reader, &mut out, size).await?;
         // Consume CRLF after chunk payload.
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await?;
@@ -427,6 +454,31 @@ mod tests {
         }
         assert_eq!(count.load(Ordering::Relaxed), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn chunk_sizes_are_checked_cumulatively_before_reading_payload() {
+        for (prefix, size) in [
+            ("", MAX_RESPONSE_BYTES + 1),
+            ("1\r\nx\r\n", MAX_RESPONSE_BYTES),
+        ] {
+            let wire = format!("{prefix}{size:x}\r\nunread");
+            let mut reader = wire.as_bytes();
+            let err = read_chunked_body(&mut reader).await.unwrap_err();
+            assert_eq!(err.to_string(), "oversized peer response");
+            assert_eq!(reader, b"unread");
+        }
+
+        // An allowed declaration with a short body only grows by received bytes.
+        let mut out = Vec::new();
+        let mut reader = b"short".as_slice();
+        assert!(
+            append_body(&mut reader, &mut out, MAX_RESPONSE_BYTES)
+                .await
+                .is_err()
+        );
+        assert_eq!(out, b"short");
+        assert!(out.capacity() < 64 * 1024);
     }
 
     #[test]
