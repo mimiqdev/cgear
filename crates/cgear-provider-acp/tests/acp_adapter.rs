@@ -1698,3 +1698,134 @@ async fn switching_back_to_acp_default_restores_initial_model() {
     adapter.close_session(&sid).await.expect("close session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+const STEER_REJECT_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+prompt_id = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "_meta": {
+                        "lody": {"steering": {"version": 1, "transport": "method"}}
+                    }
+                }
+            }
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "sr-sess"}
+        }), flush=True)
+    elif method == "session/prompt":
+        prompt_id = req_id
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "running"}
+                }
+            }
+        }), flush=True)
+    elif method == "_lody/session/steer":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"applied": False}
+        }), flush=True)
+        if prompt_id is not None:
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": "end_turn"}
+            }), flush=True)
+            prompt_id = None
+"#;
+
+#[tokio::test]
+async fn lody_method_steer_rejects_applied_false() {
+    let (dir, script) = write_fake_acp_script("steer-reject", STEER_REJECT_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-sr"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_sr");
+    let tid = ThreadId::new("thread_sr");
+    let run = RunId::new("run_sr");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-sr", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open steer-reject session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-sr", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "running")
+    })
+    .await;
+
+    let err = adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+            message: ProviderTurnMessage {
+                text: "redirect".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+        })
+        .await
+        .expect_err("applied=false must return SteerFailed");
+    assert!(
+        matches!(err, ProviderAdapterError::SteerFailed(ref msg) if msg.contains("applied=false")),
+        "unexpected error: {err:?}"
+    );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

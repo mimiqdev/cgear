@@ -947,9 +947,13 @@ impl ProviderRegistry {
     ) -> std::result::Result<ProviderInstanceDescriptor, ProviderRefreshError> {
         let lock = self.instance_refresh_lock(instance_id);
         let _guard = lock.lock().await;
-        let current = self
-            .get(instance_id)
-            .ok_or_else(|| ProviderRefreshError::NotFound(instance_id.clone()))?;
+        let (current, initial_generation) = {
+            let map = self.providers.read().expect("providers lock poisoned");
+            let entry = map
+                .get(instance_id)
+                .ok_or_else(|| ProviderRefreshError::NotFound(instance_id.clone()))?;
+            (entry.provider.clone(), entry.generation)
+        };
         let rebuilder = self.instance_rebuilder().ok_or_else(|| {
             ProviderRefreshError::ReconfigureUnavailable {
                 instance_id: instance_id.clone(),
@@ -996,6 +1000,12 @@ impl ProviderRegistry {
                     instance_id: instance_id.clone(),
                     expected: expected_driver,
                     actual: live.provider.adapter.driver(),
+                });
+            }
+            if live.generation != initial_generation {
+                return Err(ProviderRefreshError::ReconfigureUnavailable {
+                    instance_id: instance_id.clone(),
+                    reason: "provider configuration changed during refresh; discarding stale rebuild".to_owned(),
                 });
             }
             let cached_descriptor = if rebuilt.enabled {

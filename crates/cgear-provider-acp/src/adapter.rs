@@ -1822,7 +1822,7 @@ impl ProviderAdapter for AcpProviderAdapter {
 
         match steering.transport {
             LodySteeringTransport::Method => {
-                handle
+                let resp = handle
                     .conn
                     .request_with_timeout(
                         "_lody/session/steer",
@@ -1841,6 +1841,13 @@ impl ProviderAdapter for AcpProviderAdapter {
                     )
                     .await
                     .map_err(|err| ProviderAdapterError::SteerFailed(err.to_string()))?;
+                if resp.get("applied") == Some(&Value::Bool(false))
+                    || resp.get("accepted") == Some(&Value::Bool(false))
+                {
+                    return Err(ProviderAdapterError::SteerFailed(
+                        "ACP agent rejected steer request (applied=false)".into(),
+                    ));
+                }
                 Ok(())
             }
             LodySteeringTransport::PromptMeta => {
