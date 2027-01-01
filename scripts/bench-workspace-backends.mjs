@@ -353,7 +353,7 @@ async function cleanupLayerfsRoot(bin, layerfsRoot, searchPath, handles) {
         bin,
         layerfsRoot,
         searchPath,
-        ["workspace", "unmount", handle, "--discard", "--force"],
+        ["workspace", "unmount", handle],
         "bench:system",
         { allowFail: true },
       );
@@ -1011,7 +1011,7 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
       layerfsBin,
       lfsRoot,
       searchPath,
-      ["workspace", "unmount", ws.handle, "--discard", "--force"],
+      ["workspace", "unmount", ws.handle],
       "bench:system",
     );
     trackedHandles.delete(ws.handle);
@@ -1126,7 +1126,7 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
           layerfsBin,
           lfsRoot,
           searchPath,
-          ["workspace", "unmount", ws.handle, "--discard", "--force"],
+          ["workspace", "unmount", ws.handle],
           "bench:system",
         );
         trackedHandles.delete(ws.handle);
@@ -1146,7 +1146,12 @@ async function runLayerfsSuite({ repoDir, workDir, runIdx, rgBin, layerfsBin, se
           ["workspace", "status", rbWs.handle],
           "bench:worker",
         );
-        const changes = Array.isArray(statusRes.json?.changes) ? statusRes.json.changes : [];
+        if (!Array.isArray(statusRes.json?.changes)) {
+          throw new Error(
+            `layerfs B5 rollback status response missing changes array: ${statusRes.stdout.trim() || "<empty>"}`,
+          );
+        }
+        const changes = statusRes.json.changes;
         if (changes.length !== 0) {
           throw new Error(`layerfs B5 rollback expected 0 uncommitted changes, got ${changes.length}`);
         }
@@ -1378,8 +1383,8 @@ function renderMarkdown(report) {
   lines.push("");
   lines.push("| Benchmark | Metric | Git Worktree | LayerFS (FUSE) |");
   lines.push("| --- | --- | --- | --- |");
-  lines.push(`| **B1** First Tool Call | Cold (includes \`project init\`) | ${fmtMs(g.b1)} | ${l ? `${fmtMs(l.b1Cold)} (init ${l.b1ColdInit.median.toFixed(1)} ms)` : "skipped"} |`);
-  lines.push(`| **B1** First Tool Call | Warm (subsequent workspace) | ${fmtMs(g.b1)} | ${l ? `${fmtMs(l.b1Warm)} (fork ${l.b1WarmFork.median.toFixed(1)} + mount ${l.b1WarmMount.median.toFixed(1)})` : "skipped"} |`);
+  lines.push(`| **B1** First Tool Call | Cold (includes \`project init\`) | ${fmtMs(g.b1)} (same baseline†) | ${l ? `${fmtMs(l.b1Cold)} (init ${l.b1ColdInit.median.toFixed(1)} ms)` : "skipped"} |`);
+  lines.push(`| **B1** First Tool Call | Warm (subsequent workspace) | ${fmtMs(g.b1)} (same baseline†) | ${l ? `${fmtMs(l.b1Warm)} (fork ${l.b1WarmFork.median.toFixed(1)} + mount ${l.b1WarmMount.median.toFixed(1)})` : "skipped"} |`);
   lines.push(`| **B2** First Green Test | Total (create + cache + \`test.mjs\`) | ${fmtMs(g.b2)} (copy ${g.b2CacheCopy.median.toFixed(1)} ms) | ${l ? `${fmtMs(l.b2)} (copy 0 ms, test ${l.b2Test.median.toFixed(1)} ms)` : "skipped"} |`);
   for (const n of FANOUT_LEVELS) {
     const k = String(n);
@@ -1394,6 +1399,8 @@ function renderMarkdown(report) {
   lines.push(`| **B5** Checkpoint & Rollback | Capture (5 edited files) | ${fmtMs(g.b5.captureMs)} (hidden ref) | ${l ? `${fmtMs(l.b5.captureMs)} (\`workspace commit\`)` : "skipped"} |`);
   lines.push(`| **B5** Checkpoint & Rollback | Rollback to clean baseline | ${fmtMs(g.b5.rollbackMs)} | ${l ? `${fmtMs(l.b5.rollbackMs)} (unmount + fork --at + remount)` : "skipped"} |`);
   lines.push(`| **B6** Teardown (N=8) | Remove all 8 workspaces | ${fmtMs(g.b6.wallMs)} (retries: ${g.b6.lockRetries}, leftover: ${g.b6.leftoverWorktrees}) | ${l ? `${fmtMs(l.b6.wallMs)} (leftover mounts: ${l.b6.leftoverMounts}, daemons: ${l.cleanup.leftoverDaemons === null ? "unknown" : l.cleanup.leftoverDaemons})` : "skipped"} |`);
+  lines.push("");
+  lines.push("† Git Worktree has no `project init` phase, so both B1 rows display the same single B1 baseline.");
   lines.push("");
 
   return lines.join("\n");
