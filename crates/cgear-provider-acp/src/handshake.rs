@@ -55,6 +55,7 @@ impl AcpMcpCapabilities {
 pub(crate) struct InitializedAgent {
     pub conn: Arc<AcpRpcConnection>,
     pub incoming_rx: mpsc::UnboundedReceiver<AcpIncomingEvent>,
+    pub capabilities: ProviderCapabilities,
     pub prompt_capabilities: AcpPromptCapabilities,
     pub mcp_capabilities: AcpMcpCapabilities,
     pub lody: LodyCapabilities,
@@ -152,6 +153,7 @@ where
     Ok(InitializedAgent {
         conn,
         incoming_rx,
+        capabilities,
         prompt_capabilities,
         mcp_capabilities,
         lody,

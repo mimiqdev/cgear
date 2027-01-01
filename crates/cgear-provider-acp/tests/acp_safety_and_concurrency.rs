@@ -1021,3 +1021,158 @@ async fn prompt_response_immediately_followed_by_exit_settles_as_completed() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn interrupt_during_pre_prompt_config_prevents_sending_prompt() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+flag = os.environ["CONFIG_STARTED_FLAG"]
+release = os.environ["CONFIG_RELEASE_FLAG"]
+log_path = os.environ["EVENT_LOG"]
+
+def log(s):
+    with open(log_path, "a") as f:
+        f.write(s + "\n")
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"start-int-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1"},{"value":"m2"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        log("set_config_option")
+        with open(flag, "w") as f:
+            f.write("started")
+        while not os.path.exists(release):
+            time.sleep(0.01)
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1"},{"value":"m2"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        log("session/prompt")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("start-int", script_body);
+    let started_flag = dir.join("started");
+    let release_flag = dir.join("release");
+    let log_path = dir.join("events.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CONFIG_STARTED_FLAG".to_owned(),
+        started_flag.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "CONFIG_RELEASE_FLAG".to_owned(),
+        release_flag.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "EVENT_LOG".to_owned(),
+        log_path.to_string_lossy().into_owned(),
+    );
+
+    let adapter = std::sync::Arc::new(AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-start-int"), script.to_string_lossy())
+            .with_env(env),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_start_int");
+    let tid = ThreadId::new("thread_start_int");
+    let run = RunId::new("run_start_int");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-start-int", "m1"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let adapter_for_turn = std::sync::Arc::clone(&adapter);
+    let sid_t = sid.clone();
+    let tid_t = tid.clone();
+    let run_t = run.clone();
+    let cwd_t = dir.to_string_lossy().into_owned();
+    let turn_task = tokio::spawn(async move {
+        adapter_for_turn
+            .start_turn(ProviderStartTurnInput {
+                session_id: sid_t,
+                thread_id: tid_t,
+                run_id: run_t,
+                model_selection: model_selection("acp-start-int", "m2"),
+                runtime_policy: runtime_policy(&cwd_t, RuntimeMode::Auto),
+                message: ProviderTurnMessage {
+                    text: "must not send".to_owned(),
+                    sender_thread_id: None,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                },
+                attachments: Vec::new(),
+            })
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !started_flag.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "config RPC never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+        })
+        .await
+        .expect("interrupt during Starting succeeds");
+
+    fs::write(&release_flag, "go").expect("release config RPC");
+    turn_task
+        .await
+        .expect("join turn task")
+        .expect("cancelled start_turn returns Ok");
+
+    let settled = recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+    assert!(matches!(
+        settled,
+        ProviderEvent::TurnSettled { summary: Some(ref s), .. } if s == "Interrupted"
+    ));
+
+    let logged = fs::read_to_string(&log_path).expect("read log");
+    assert!(
+        !logged.contains("session/prompt"),
+        "session/prompt must never be sent after interrupt during pre-prompt config:\n{logged}"
+    );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

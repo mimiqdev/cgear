@@ -94,7 +94,22 @@ impl ActiveTurn {
 /// Explicit turn lifecycle state so idle sessions cannot carry active-turn fields.
 pub(crate) enum TurnPhase {
     Idle,
+    Starting {
+        run_id: RunId,
+        interrupted: bool,
+        prev_interaction_mode: InteractionMode,
+    },
     Active(ActiveTurn),
+}
+
+pub(crate) enum PromoteOutcome {
+    Started {
+        native_session_id: String,
+        pending_instructions: Option<String>,
+    },
+    Cancelled {
+        settled: SettledTurn,
+    },
 }
 
 pub(crate) struct SettledTurn {
@@ -143,6 +158,7 @@ pub(crate) struct SessionStateInit {
     pub thread_id: ThreadId,
     pub native_session_id: String,
     pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
     pub lead_gating: Option<LeadGatingPolicy>,
     pub available_modes: Vec<String>,
     pub current_mode: Option<String>,
@@ -159,6 +175,7 @@ pub(crate) struct SessionState {
     thread_id: ThreadId,
     native_session_id: String,
     runtime_mode: RuntimeMode,
+    interaction_mode: InteractionMode,
     lead_gating: Option<LeadGatingPolicy>,
     available_modes: Vec<String>,
     current_mode: Option<String>,
@@ -181,6 +198,7 @@ impl SessionState {
             thread_id: init.thread_id,
             native_session_id: init.native_session_id,
             runtime_mode: init.runtime_mode,
+            interaction_mode: init.interaction_mode,
             lead_gating: init.lead_gating,
             available_modes: init.available_modes,
             current_mode: init.current_mode,
@@ -216,6 +234,7 @@ impl SessionState {
     pub(crate) fn active_run_id(&self) -> Option<RunId> {
         match &self.turn_phase {
             TurnPhase::Active(turn) => Some(turn.run_id.clone()),
+            TurnPhase::Starting { run_id, .. } => Some(run_id.clone()),
             TurnPhase::Idle => None,
         }
     }
@@ -225,7 +244,7 @@ impl SessionState {
     }
 
     pub(crate) fn ensure_idle(&self) -> Result<(), ProviderAdapterError> {
-        if self.is_turn_active() {
+        if !matches!(self.turn_phase, TurnPhase::Idle) {
             Err(ProviderAdapterError::TurnStartFailed(
                 "a turn is already active on this ACP session".into(),
             ))
@@ -234,6 +253,99 @@ impl SessionState {
         }
     }
 
+    /// Atomically reserves the session before async pre-prompt config RPCs run.
+    pub(crate) fn reserve_turn(
+        &mut self,
+        run_id: RunId,
+        interaction_mode: InteractionMode,
+    ) -> Result<(), ProviderAdapterError> {
+        self.ensure_idle()?;
+        let prev_interaction_mode = self.interaction_mode;
+        self.interaction_mode = interaction_mode;
+        self.turn_phase = TurnPhase::Starting {
+            run_id,
+            interrupted: false,
+            prev_interaction_mode,
+        };
+        Ok(())
+    }
+
+    /// Rolls back a `Starting` reservation on pre-prompt config failure.
+    pub(crate) fn rollback_starting_turn(&mut self, run_id: &RunId) {
+        if let TurnPhase::Starting {
+            run_id: current,
+            prev_interaction_mode,
+            ..
+        } = &self.turn_phase
+            && current == run_id
+        {
+            self.interaction_mode = *prev_interaction_mode;
+            self.turn_phase = TurnPhase::Idle;
+        }
+    }
+
+    pub(crate) fn starting_prompt_inputs(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(AcpPromptCapabilities, Option<String>), ProviderAdapterError> {
+        match &self.turn_phase {
+            TurnPhase::Starting {
+                run_id: current, ..
+            } if current == run_id => Ok((
+                self.prompt_capabilities,
+                self.pending_developer_instructions.clone(),
+            )),
+            _ => Err(ProviderAdapterError::TurnStartFailed(format!(
+                "run `{run_id}` is not reserved on this ACP session"
+            ))),
+        }
+    }
+
+    /// Atomically promotes `Starting` to `Active`, or settles immediately as interrupted if
+    /// `interrupt_turn` fired during pre-prompt configuration.
+    pub(crate) fn promote_starting_to_active(
+        &mut self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<PromoteOutcome, ProviderAdapterError> {
+        let interrupted = match &self.turn_phase {
+            TurnPhase::Starting {
+                run_id: current,
+                interrupted,
+                ..
+            } if current == &run_id => *interrupted,
+            _ => {
+                return Err(ProviderAdapterError::TurnStartFailed(format!(
+                    "run `{run_id}` is not reserved on this ACP session"
+                )));
+            }
+        };
+
+        if interrupted {
+            self.turn_phase = TurnPhase::Idle;
+            let settled = SettledTurn {
+                events: vec![ProviderEvent::TurnSettled {
+                    thread_id,
+                    run_id,
+                    native_turn_id: None,
+                    summary: Some("Interrupted".to_owned()),
+                    usage: None,
+                    completed_at: IsoDateTime::now(),
+                }],
+                cancel_ids: Vec::new(),
+            };
+            return Ok(PromoteOutcome::Cancelled { settled });
+        }
+
+        let prev = self.pending_developer_instructions.take();
+        self.turn_phase = TurnPhase::Active(ActiveTurn::new(thread_id, run_id));
+        Ok(PromoteOutcome::Started {
+            native_session_id: self.native_session_id.clone(),
+            pending_instructions: prev,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn prompt_inputs_preview(
         &self,
     ) -> Result<(AcpPromptCapabilities, Option<String>), ProviderAdapterError> {
@@ -245,6 +357,7 @@ impl SessionState {
     }
 
     /// Atomically transitions from `Idle` to `Active` and consumes pending developer instructions.
+    #[cfg(test)]
     pub(crate) fn begin_turn(
         &mut self,
         thread_id: ThreadId,
@@ -280,7 +393,7 @@ impl SessionState {
     /// Atomically increments `in_flight_prompts` for an overlapping `_meta.lody.steer` prompt.
     pub(crate) fn begin_prompt_steer(&mut self, run_id: &RunId) -> Result<(), ProviderAdapterError> {
         let turn = match &mut self.turn_phase {
-            TurnPhase::Idle => {
+            TurnPhase::Idle | TurnPhase::Starting { .. } => {
                 return Err(ProviderAdapterError::SteerFailed(
                     "no active ACP turn to steer".into(),
                 ));
@@ -319,9 +432,11 @@ impl SessionState {
 
     fn active_turn_for_steer(&self, run_id: &RunId) -> Result<&ActiveTurn, ProviderAdapterError> {
         match &self.turn_phase {
-            TurnPhase::Idle => Err(ProviderAdapterError::SteerFailed(
-                "no active ACP turn to steer".into(),
-            )),
+            TurnPhase::Idle | TurnPhase::Starting { .. } => {
+                Err(ProviderAdapterError::SteerFailed(
+                    "no active ACP turn to steer".into(),
+                ))
+            }
             TurnPhase::Active(turn) if &turn.run_id != run_id => {
                 Err(ProviderAdapterError::SteerFailed(format!(
                     "run `{run_id}` is not the active turn"
@@ -342,6 +457,7 @@ impl SessionState {
     pub(crate) fn complete_prompt(
         &mut self,
         run_id: &RunId,
+        is_steering: bool,
         outcome: PromptOutcome,
     ) -> Option<SettledTurn> {
         let settle_params = {
@@ -364,7 +480,13 @@ impl SessionState {
                     }
                 }
                 PromptOutcome::Err { message, code } => {
-                    if !turn.interrupted {
+                    if is_steering {
+                        tracing::warn!(
+                            run_id = %turn.run_id,
+                            code = ?code,
+                            "promptMeta steering request failed without failing primary turn: {message}"
+                        );
+                    } else if !turn.interrupted {
                         turn.pending_failure.get_or_insert((message, code));
                     }
                 }
@@ -400,7 +522,7 @@ impl SessionState {
         let matches = match (&self.turn_phase, expected_run_id) {
             (TurnPhase::Active(turn), Some(run_id)) => &turn.run_id == run_id,
             (TurnPhase::Active(_), None) => true,
-            (TurnPhase::Idle, _) => false,
+            (TurnPhase::Idle | TurnPhase::Starting { .. }, _) => false,
         };
         if !matches {
             return None;
@@ -491,22 +613,33 @@ impl SessionState {
         Some(SettledTurn { events, cancel_ids })
     }
 
-    /// Marks the active turn interrupted and drains pending permission requests only if `run_id` matches.
+    /// Marks the active or starting turn interrupted and drains pending permission requests
+    /// only if `run_id` matches. Returns `None` for `Starting` so no `session/cancel` is sent
+    /// before a prompt is on the wire.
     pub(crate) fn interrupt_if_matching(&mut self, run_id: &RunId) -> Option<InterruptPlan> {
-        let turn = match &mut self.turn_phase {
-            TurnPhase::Active(turn) if &turn.run_id == run_id => turn,
-            _ => return None,
-        };
-        turn.interrupted = true;
-        let cancel_ids: Vec<Value> = self
-            .pending_requests
-            .drain()
-            .map(|(_, req)| req.native_id)
-            .collect();
-        Some(InterruptPlan {
-            native_session_id: self.native_session_id.clone(),
-            cancel_ids,
-        })
+        match &mut self.turn_phase {
+            TurnPhase::Starting {
+                run_id: current,
+                interrupted,
+                ..
+            } if current == run_id => {
+                *interrupted = true;
+                None
+            }
+            TurnPhase::Active(turn) if &turn.run_id == run_id => {
+                turn.interrupted = true;
+                let cancel_ids: Vec<Value> = self
+                    .pending_requests
+                    .drain()
+                    .map(|(_, req)| req.native_id)
+                    .collect();
+                Some(InterruptPlan {
+                    native_session_id: self.native_session_id.clone(),
+                    cancel_ids,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Atomically evaluates an incoming `session/request_permission` against active-turn state,
@@ -534,7 +667,12 @@ impl SessionState {
             .cloned()
             .unwrap_or_default();
 
-        match permission_disposition(self.runtime_mode, self.lead_gating, params) {
+        match permission_disposition(
+            self.runtime_mode,
+            self.interaction_mode,
+            self.lead_gating,
+            params,
+        ) {
             PermissionDisposition::Allow => {
                 if let Some(opt_id) = option_id_for_kind(&options, "allow_once") {
                     PermissionDecision::Respond {
@@ -773,6 +911,7 @@ impl SessionState {
             )));
         }
         self.runtime_mode = runtime_mode;
+        self.interaction_mode = interaction_mode;
         Ok(())
     }
 
@@ -1227,6 +1366,7 @@ mod tests {
             thread_id: ThreadId::new("thread_1"),
             native_session_id: "native_1".to_owned(),
             runtime_mode,
+            interaction_mode: InteractionMode::Default,
             lead_gating: None,
             available_modes: vec!["default".to_owned(), "auto_edit".to_owned()],
             current_mode: Some("default".to_owned()),
@@ -1277,6 +1417,7 @@ mod tests {
         assert!(
             st.complete_prompt(
                 &run,
+                false,
                 PromptOutcome::Err {
                     message: "boom".to_owned(),
                     code: Some("-32000".to_owned()),
@@ -1288,7 +1429,7 @@ mod tests {
 
         // Second prompt completes cleanly -> settles with captured pending_failure.
         let settled = st
-            .complete_prompt(&run, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
+            .complete_prompt(&run, true, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
             .expect("should settle when in_flight reaches zero");
         assert!(!st.is_turn_active());
         assert!(matches!(
@@ -1632,6 +1773,7 @@ mod tests {
             thread_id: ThreadId::new("thread_yolo"),
             native_session_id: "native_yolo".to_owned(),
             runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
             lead_gating: None,
             available_modes: vec!["yolo".to_owned(), "plan".to_owned()],
             current_mode: Some("yolo".to_owned()),
@@ -1692,6 +1834,7 @@ mod tests {
             thread_id: ThreadId::new("thread_plan"),
             native_session_id: "native_plan".to_owned(),
             runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
             lead_gating: None,
             available_modes: vec![
                 "default".to_owned(),
@@ -1724,6 +1867,7 @@ mod tests {
             thread_id: ThreadId::new("thread_plan_yolo"),
             native_session_id: "native_plan_yolo".to_owned(),
             runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
             lead_gating: None,
             available_modes: vec!["yolo".to_owned()],
             current_mode: Some("yolo".to_owned()),
@@ -1748,6 +1892,7 @@ mod tests {
                 thread_id: ThreadId::new("thread_auto_edit"),
                 native_session_id: "native_auto_edit".to_owned(),
                 runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Default,
                 lead_gating: None,
                 available_modes: vec![mode.to_owned(), "yolo".to_owned()],
                 current_mode: Some(mode.to_owned()),
@@ -1802,14 +1947,14 @@ mod tests {
 
         // First prompt returns cancelled while steer prompt is still in flight.
         assert!(
-            st.complete_prompt(&run, PromptOutcome::Ok(json!({"stopReason": "cancelled"})))
+            st.complete_prompt(&run, false, PromptOutcome::Ok(json!({"stopReason": "cancelled"})))
                 .is_none()
         );
         assert!(st.is_turn_active());
 
         // Second prompt completes -> now turn settles as Interrupted/Cancelled.
         let settled = st
-            .complete_prompt(&run, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
+            .complete_prompt(&run, true, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
             .expect("must settle once all in-flight prompts complete");
         assert!(!st.is_turn_active());
         assert!(matches!(
@@ -1852,6 +1997,65 @@ mod tests {
             settled.events.last(),
             Some(ProviderEvent::TurnSettled { usage: Some(u), .. })
                 if u.total_tokens == 120 && u.context_tokens == Some(4000)
+        ));
+    }
+
+    #[test]
+    fn reserve_turn_interrupt_prevents_prompt_promotion() {
+        let mut st = make_state(RuntimeMode::Auto, Vec::new());
+        let tid = ThreadId::new("thread_1");
+        let run1 = RunId::new("run_1");
+        let run2 = RunId::new("run_2");
+
+        st.reserve_turn(run1.clone(), InteractionMode::Plan).unwrap();
+        // Second turn cannot start while Starting.
+        assert!(st.reserve_turn(run2, InteractionMode::Default).is_err());
+
+        // Interrupting during Starting returns None (no session/cancel sent yet).
+        assert!(st.interrupt_if_matching(&run1).is_none());
+
+        // Promoting now cancels immediately instead of transitioning to Active.
+        match st.promote_starting_to_active(tid, run1).unwrap() {
+            PromoteOutcome::Cancelled { settled } => {
+                assert!(!st.is_turn_active());
+                assert!(matches!(
+                    settled.events.last(),
+                    Some(ProviderEvent::TurnSettled { summary: Some(s), .. }) if s == "Interrupted"
+                ));
+            }
+            PromoteOutcome::Started { .. } => {
+                panic!("interrupted Starting turn must not promote to Active");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_steering_prompt_does_not_fail_primary_turn() {
+        let mut st = make_state(RuntimeMode::Auto, Vec::new());
+        let tid = ThreadId::new("thread_1");
+        let run = RunId::new("run_1");
+        st.begin_turn(tid, run.clone()).unwrap();
+        st.begin_prompt_steer(&run).unwrap();
+
+        // Rejected promptMeta steering request must not poison pending_failure.
+        assert!(
+            st.complete_prompt(
+                &run,
+                true,
+                PromptOutcome::Err {
+                    message: "steer rejected".to_owned(),
+                    code: Some("-32602".to_owned()),
+                },
+            )
+            .is_none()
+        );
+        // Primary prompt succeeds -> turn settles as Completed (TurnSettled), not TurnFailed.
+        let settled = st
+            .complete_prompt(&run, false, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
+            .expect("settle on primary completion");
+        assert!(matches!(
+            settled.events.last(),
+            Some(ProviderEvent::TurnSettled { summary: None, .. })
         ));
     }
 }

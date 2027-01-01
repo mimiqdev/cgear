@@ -22,6 +22,7 @@ const EOF_PROMPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct PromptCompletion {
     pub run_id: RunId,
+    pub is_steering: bool,
     pub outcome: PromptOutcome,
 }
 
@@ -98,6 +99,7 @@ impl AcpSessionHandle {
 pub(crate) fn spawn_prompt_completion(
     handle: Arc<AcpSessionHandle>,
     run_id: RunId,
+    is_steering: bool,
     key: String,
     rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
 ) {
@@ -120,7 +122,11 @@ pub(crate) fn spawn_prompt_completion(
 
         // Route prompt settlement through the event pump so preceding notifications
         // and valid responses arriving right before stdout EOF settle in order.
-        let _ = handle.prompt_done_tx.send(PromptCompletion { run_id, outcome });
+        let _ = handle.prompt_done_tx.send(PromptCompletion {
+            run_id,
+            is_steering,
+            outcome,
+        });
     });
 }
 
@@ -145,7 +151,10 @@ async fn apply_prompt_completion(
     while let Ok(event) = incoming_rx.try_recv() {
         handle_incoming_event(handle, event).await;
     }
-    let settled = handle.lock_state().complete_prompt(&done.run_id, done.outcome);
+    let settled =
+        handle
+            .lock_state()
+            .complete_prompt(&done.run_id, done.is_steering, done.outcome);
     if let Some(settled) = settled {
         handle.notify_turn_state_changed();
         handle.dispatch_settled(settled, cancel_pending_on_wire).await;
@@ -284,11 +293,17 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                     let thread_id = st.thread_id().clone();
                     let active_run_id = st.active_run_id();
                     let mut ev =
-                        parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
-                    if let Some(ProviderEvent::UsageUpdated { usage, run_id, .. }) = ev.as_mut()
-                        && let Some(merged) = st.record_usage_update(run_id.as_ref(), *usage)
-                    {
-                        *usage = merged;
+                        parse_lody_usage_update(session_id, thread_id, active_run_id.clone(), &params);
+                    if let Some(ProviderEvent::UsageUpdated { usage, run_id, .. }) = ev.as_mut() {
+                        if let Some(rid) = run_id.as_ref()
+                            && active_run_id.as_ref().is_some_and(|active| active != rid)
+                        {
+                            // Drop stale usage event from an older run instead of forwarding.
+                            return;
+                        }
+                        if let Some(merged) = st.record_usage_update(run_id.as_ref(), *usage) {
+                            *usage = merged;
+                        }
                     }
                     ev
                 };

@@ -1835,12 +1835,10 @@ impl ProviderSessionManager {
         }
 
         // A persisted handle is meaningful only to an adapter that can resume it.
-        // On cold start, negotiate static capabilities before deciding whether to discard it.
+        // Negotiate workspace-scoped capabilities before deciding whether to discard it
+        // (zero-cost default for adapters that do not override `negotiate_capabilities`).
         let mut adapter_caps = registered.adapter.capabilities();
-        if resume_native_thread_id.is_some()
-            && adapter_caps.source == Some(cgear_contracts::ProviderCapabilitiesSource::Static)
-            && !adapter_caps.sessions.can_resume_after_restart
-        {
+        if resume_native_thread_id.is_some() {
             let probe_cwd = input
                 .runtime_policy
                 .cwd

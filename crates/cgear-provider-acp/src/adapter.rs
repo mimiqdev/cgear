@@ -32,7 +32,7 @@ use crate::handshake::{
 };
 use crate::protocol::permission_response_for_decision;
 use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
-use crate::session_state::{SessionState, SessionStateInit};
+use crate::session_state::{PromoteOutcome, SessionState, SessionStateInit};
 
 #[derive(Debug, Clone)]
 pub struct AcpAdapterConfig {
@@ -171,6 +171,7 @@ pub struct AcpProviderAdapter {
     config: AcpAdapterConfig,
     sessions: SessionRegistry,
     negotiated_capabilities: Arc<RwLock<Option<ProviderCapabilities>>>,
+    cwd_caps: Arc<RwLock<HashMap<PathBuf, ProviderCapabilities>>>,
     negotiated_lody: Arc<RwLock<LodyCapabilities>>,
     cached_rate_limits: Arc<RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
 }
@@ -181,6 +182,7 @@ impl AcpProviderAdapter {
             config,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             negotiated_capabilities: Arc::new(RwLock::new(None)),
+            cwd_caps: Arc::new(RwLock::new(HashMap::new())),
             negotiated_lody: Arc::new(RwLock::new(LodyCapabilities::default())),
             cached_rate_limits: Arc::new(RwLock::new(None)),
         }
@@ -203,6 +205,17 @@ impl AcpProviderAdapter {
         }
         if let Ok(mut guard) = self.negotiated_lody.write() {
             *guard = lody;
+        }
+    }
+
+    fn normalize_cwd_key(cwd: &Path) -> PathBuf {
+        std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    }
+
+    fn record_cwd_capabilities(&self, cwd: &Path, caps: &ProviderCapabilities) {
+        let key = Self::normalize_cwd_key(cwd);
+        if let Ok(mut guard) = self.cwd_caps.write() {
+            guard.insert(key, caps.clone());
         }
     }
 
@@ -433,6 +446,13 @@ impl ProviderAdapter for AcpProviderAdapter {
         &self,
         cwd: &Path,
     ) -> Result<ProviderCapabilities, ProviderAdapterError> {
+        let key = Self::normalize_cwd_key(cwd);
+        if let Ok(guard) = self.cwd_caps.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+
         let options = self.spawn_options(Some(cwd.to_path_buf()), self.config.env.clone());
         let mut negotiated = None;
         let agent = initialize_agent(options, self.config.request_timeout, |caps, lody| {
@@ -441,7 +461,9 @@ impl ProviderAdapter for AcpProviderAdapter {
         })
         .await?;
         agent.conn.terminate().await;
-        Ok(negotiated.unwrap_or_else(|| self.capabilities()))
+        let caps = negotiated.unwrap_or_else(|| self.capabilities());
+        self.record_cwd_capabilities(cwd, &caps);
+        Ok(caps)
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
@@ -488,6 +510,8 @@ impl ProviderAdapter for AcpProviderAdapter {
         )
         .await?;
 
+        self.record_cwd_capabilities(Path::new(&cwd_str), &opened.agent.capabilities);
+
         if let Some(windows) = opened.replay_rate_limits
             && let Ok(mut guard) = self.cached_rate_limits.write()
         {
@@ -513,6 +537,7 @@ impl ProviderAdapter for AcpProviderAdapter {
             thread_id: input.thread_id.clone(),
             native_session_id: opened.native_session_id.clone(),
             runtime_mode: input.runtime_policy.runtime_mode,
+            interaction_mode: input.runtime_policy.interaction_mode,
             lead_gating: input.runtime_policy.lead_gating,
             available_modes: opened.available_modes,
             current_mode: opened.current_mode,
@@ -571,51 +596,76 @@ impl ProviderAdapter for AcpProviderAdapter {
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
-        handle.lock_state().ensure_idle()?;
+        handle
+            .lock_state()
+            .reserve_turn(input.run_id.clone(), input.runtime_policy.interaction_mode)?;
 
-        self.apply_model_selection(&handle, &input.model_selection)
-            .await?;
-        // Enforce native mode AFTER model/thinking updates so a model switch that resets
-        // configOptions back to a permissive mode is lowered or fails closed before prompt.
-        self.apply_mode(
-            &handle,
-            input.runtime_policy.runtime_mode,
-            input.runtime_policy.interaction_mode,
-        )
-        .await
-        .map_err(|err| match err {
-            ProviderAdapterError::TurnStartFailed(_) => err,
-            other => ProviderAdapterError::TurnStartFailed(other.to_string()),
-        })?;
+        let prep = async {
+            self.apply_model_selection(&handle, &input.model_selection)
+                .await?;
+            // Enforce native mode AFTER model/thinking updates so a model switch that resets
+            // configOptions back to a permissive mode is lowered or fails closed before prompt.
+            self.apply_mode(
+                &handle,
+                input.runtime_policy.runtime_mode,
+                input.runtime_policy.interaction_mode,
+            )
+            .await
+            .map_err(|err| match err {
+                ProviderAdapterError::TurnStartFailed(_) => err,
+                other => ProviderAdapterError::TurnStartFailed(other.to_string()),
+            })?;
 
-        let (prompt_capabilities, pending_instructions_preview) =
-            handle.lock_state().prompt_inputs_preview()?;
+            let (prompt_capabilities, pending_instructions_preview) =
+                handle.lock_state().starting_prompt_inputs(&input.run_id)?;
 
-        let effective_text = match pending_instructions_preview.as_deref() {
-            Some(instructions) if instructions.starts_with("<cgear_instructions>") => {
-                format!("{instructions}\n\n{}", input.message.text)
+            let effective_text = match pending_instructions_preview.as_deref() {
+                Some(instructions) if instructions.starts_with("<cgear_instructions>") => {
+                    format!("{instructions}\n\n{}", input.message.text)
+                }
+                Some(instructions) => {
+                    format!(
+                        "<cgear_instructions>\n{instructions}\n</cgear_instructions>\n\n{}",
+                        input.message.text
+                    )
+                }
+                None => input.message.text.clone(),
+            };
+
+            // Build and validate prompt blocks before promoting to Active so rejected
+            // attachments leave session state idle.
+            build_acp_prompt_blocks(
+                &effective_text,
+                &input.attachments,
+                input.runtime_policy.cwd.as_deref(),
+                prompt_capabilities,
+            )
+        }
+        .await;
+
+        let prompt_blocks = match prep {
+            Ok(blocks) => blocks,
+            Err(err) => {
+                handle.lock_state().rollback_starting_turn(&input.run_id);
+                handle.notify_turn_state_changed();
+                return Err(err);
             }
-            Some(instructions) => {
-                format!(
-                    "<cgear_instructions>\n{instructions}\n</cgear_instructions>\n\n{}",
-                    input.message.text
-                )
-            }
-            None => input.message.text.clone(),
         };
 
-        // Build and validate prompt blocks before opening the active turn so rejected
-        // attachments leave session state untouched.
-        let prompt_blocks = build_acp_prompt_blocks(
-            &effective_text,
-            &input.attachments,
-            input.runtime_policy.cwd.as_deref(),
-            prompt_capabilities,
-        )?;
-
-        let (native_session_id, pending_instructions) = handle
+        let promote_outcome = handle
             .lock_state()
-            .begin_turn(input.thread_id.clone(), input.run_id.clone())?;
+            .promote_starting_to_active(input.thread_id.clone(), input.run_id.clone())?;
+        let (native_session_id, pending_instructions) = match promote_outcome {
+            PromoteOutcome::Started {
+                native_session_id,
+                pending_instructions,
+            } => (native_session_id, pending_instructions),
+            PromoteOutcome::Cancelled { settled } => {
+                handle.notify_turn_state_changed();
+                handle.dispatch_settled(settled, false).await;
+                return Ok(());
+            }
+        };
 
         let prompt_params = json!({
             "sessionId": native_session_id,
@@ -644,7 +694,7 @@ impl ProviderAdapter for AcpProviderAdapter {
             started_at: IsoDateTime::now(),
         });
 
-        spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
+        spawn_prompt_completion(Arc::clone(&handle), input.run_id, false, key, rx);
         Ok(())
     }
 
@@ -709,7 +759,7 @@ impl ProviderAdapter for AcpProviderAdapter {
                     }
                 };
 
-                spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
+                spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
                 Ok(())
             }
         }

@@ -2606,3 +2606,74 @@ for line in sys.stdin:
         .expect("close session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn negotiate_capabilities_is_scoped_per_cwd_after_temp_dir_list_models() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys
+
+target_ws = os.path.realpath(os.environ["TARGET_WORKSPACE"])
+log_path = os.environ["PROBE_LOG"]
+is_target = os.path.realpath(os.getcwd()) == target_ws
+
+with open(log_path, "a") as f:
+    f.write(f"cwd={os.path.realpath(os.getcwd())}\n")
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession": is_target}
+            }
+        }), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"tmp-sess"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("cwd-caps-cache", script_body);
+    let workspace = dir.join("target-ws");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let log_file = dir.join("probe.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "TARGET_WORKSPACE".to_owned(),
+        workspace.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PROBE_LOG".to_owned(),
+        log_file.to_string_lossy().into_owned(),
+    );
+
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-cwd-cache"), script.to_string_lossy())
+            .with_env(env),
+    );
+
+    // First, list_models() probes temp_dir where loadSession is false.
+    let _ = adapter.list_models().await.expect("list_models");
+    assert!(!adapter.capabilities().sessions.can_resume_after_restart);
+
+    // Next, negotiate_capabilities(workspace) MUST still probe the real workspace and return true.
+    let caps1 = adapter
+        .negotiate_capabilities(&workspace)
+        .await
+        .expect("negotiate workspace caps");
+    assert!(caps1.sessions.can_resume_after_restart);
+
+    // A second call for the same workspace MUST hit the per-cwd cache (no extra spawn).
+    let spawns_after_first = fs::read_to_string(&log_file).unwrap().lines().count();
+    let caps2 = adapter
+        .negotiate_capabilities(&workspace)
+        .await
+        .expect("cached workspace caps");
+    assert!(caps2.sessions.can_resume_after_restart);
+    let spawns_after_second = fs::read_to_string(&log_file).unwrap().lines().count();
+    assert_eq!(spawns_after_first, spawns_after_second);
+
+    let _ = fs::remove_dir_all(&dir);
+}

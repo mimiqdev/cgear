@@ -9,7 +9,7 @@ use cgear_contracts::adapter::{
 };
 use cgear_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
 use cgear_contracts::orchestration::{ApprovalDecision, TokenUsage};
-use cgear_contracts::permissions::RuntimeMode;
+use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{ProviderModelInfo, ProviderModelOption, ProviderOptionValue};
 use serde_json::{Value, json};
 
@@ -30,6 +30,7 @@ pub enum PermissionDisposition {
 /// surfaced to the user.
 pub fn permission_disposition(
     runtime_mode: RuntimeMode,
+    interaction_mode: InteractionMode,
     lead_gating: Option<LeadGatingPolicy>,
     request_params: &Value,
 ) -> PermissionDisposition {
@@ -47,6 +48,10 @@ pub fn permission_disposition(
 
     if lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly) {
         return PermissionDisposition::Deny;
+    }
+
+    if interaction_mode == InteractionMode::Plan {
+        return PermissionDisposition::Ask;
     }
 
     match runtime_mode {
@@ -803,6 +808,44 @@ mod tests {
         assert_eq!(
             permission_response_for_decision(&only_reject_always, ApprovalDecision::Decline),
             json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+
+    #[test]
+    fn plan_interaction_mode_never_auto_approves_edits_or_commands() {
+        let edit_req = json!({ "toolCall": { "kind": "edit", "title": "write" } });
+        let cmd_req = json!({ "toolCall": { "kind": "execute", "title": "bash" } });
+        let read_req = json!({ "toolCall": { "kind": "read", "title": "read" } });
+
+        assert_eq!(
+            permission_disposition(RuntimeMode::FullAccess, InteractionMode::Plan, None, &edit_req),
+            PermissionDisposition::Ask
+        );
+        assert_eq!(
+            permission_disposition(RuntimeMode::FullAccess, InteractionMode::Plan, None, &cmd_req),
+            PermissionDisposition::Ask
+        );
+        assert_eq!(
+            permission_disposition(
+                RuntimeMode::AutoAcceptEdits,
+                InteractionMode::Plan,
+                None,
+                &edit_req
+            ),
+            PermissionDisposition::Ask
+        );
+        assert_eq!(
+            permission_disposition(RuntimeMode::FullAccess, InteractionMode::Plan, None, &read_req),
+            PermissionDisposition::Allow
+        );
+        assert_eq!(
+            permission_disposition(
+                RuntimeMode::FullAccess,
+                InteractionMode::Plan,
+                Some(LeadGatingPolicy::CoordinatorReadOnly),
+                &edit_req
+            ),
+            PermissionDisposition::Deny
         );
     }
 }
