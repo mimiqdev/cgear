@@ -190,14 +190,13 @@ pub fn classify_usage_limit_retry_secs_at(
 }
 
 /// Computes the retry delay in seconds from structured `ProviderRateLimitWindow` snapshots.
-/// Prefers the latest future `resets_at` among exhausted/rejected windows; otherwise returns
-/// the earliest future `resets_at`.
+/// Only exhausted future windows are considered; returns `None` otherwise so callers fall
+/// back to error-text `retry-after` parsing.
 pub fn rate_limit_reset_secs_from_windows(
     windows: &[ProviderRateLimitWindow],
     now_epoch_secs: i64,
 ) -> Option<u64> {
     let mut exhausted_latest: Option<i64> = None;
-    let mut any_earliest: Option<i64> = None;
     for window in windows {
         let Some(reset_at) = window.resets_at else {
             continue;
@@ -218,9 +217,8 @@ pub fn rate_limit_reset_secs_from_windows(
         if is_exhausted {
             exhausted_latest = Some(exhausted_latest.map_or(reset_epoch, |cur| cur.max(reset_epoch)));
         }
-        any_earliest = Some(any_earliest.map_or(reset_epoch, |cur| cur.min(reset_epoch)));
     }
-    let chosen = exhausted_latest.or(any_earliest)?;
+    let chosen = exhausted_latest?;
     Some(((chosen - now_epoch_secs) as u64).max(5))
 }
 

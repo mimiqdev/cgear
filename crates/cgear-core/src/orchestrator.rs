@@ -45,6 +45,21 @@ use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 const MAX_PORTABLE_ITEMS: usize = 100;
 const MAX_PORTABLE_BYTES: usize = 32_000;
 const MAX_SUBAGENT_EVENTS_PER_THREAD: usize = 200;
+const MAX_TELEMETRY_THREADS: usize = 512;
+const MAX_RUN_USAGE_ENTRIES: usize = 1024;
+const MAX_SUBAGENT_TEXT_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
 
 /// Latest provider-reported session activity state for a thread (full-state replacement).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +96,181 @@ pub struct StoredSubagentEvent {
 
 #[derive(Default)]
 struct RuntimeTelemetry {
+    next_seq: u64,
     session_activity: HashMap<ThreadId, SessionActivitySnapshot>,
+    activity_seq: HashMap<ThreadId, u64>,
     rate_limits: HashMap<ProviderInstanceId, Vec<ProviderRateLimitWindow>>,
     live_usage: HashMap<ThreadId, LiveUsageSnapshot>,
+    usage_seq: HashMap<ThreadId, u64>,
+    run_usage_seq: HashMap<RunId, (ThreadId, u64)>,
     subagent_events: HashMap<ThreadId, Vec<StoredSubagentEvent>>,
+    subagent_seq: HashMap<ThreadId, u64>,
+}
+
+impl RuntimeTelemetry {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn set_session_activity(&mut self, snapshot: SessionActivitySnapshot) {
+        let tid = snapshot.thread_id.clone();
+        if !self.session_activity.contains_key(&tid)
+            && self.session_activity.len() >= MAX_TELEMETRY_THREADS
+        {
+            let evict_idle = self
+                .session_activity
+                .iter()
+                .filter(|(_, s)| s.state == SessionActivityState::Idle)
+                .min_by_key(|(id, _)| self.activity_seq.get(*id).copied().unwrap_or(0))
+                .map(|(id, _)| id.clone());
+            let evict_id = evict_idle.or_else(|| {
+                self.session_activity
+                    .keys()
+                    .min_by_key(|id| self.activity_seq.get(*id).copied().unwrap_or(0))
+                    .cloned()
+            });
+            if let Some(id) = evict_id {
+                self.session_activity.remove(&id);
+                self.activity_seq.remove(&id);
+            }
+        }
+        let seq = self.bump_seq();
+        self.activity_seq.insert(tid.clone(), seq);
+        self.session_activity.insert(tid, snapshot);
+    }
+
+    fn record_live_usage(
+        &mut self,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        usage: TokenUsage,
+        model_usage: Option<BTreeMap<String, TokenUsage>>,
+        delta: Option<TokenUsage>,
+        scope_id: Option<String>,
+    ) {
+        if !self.live_usage.contains_key(&thread_id)
+            && self.live_usage.len() >= MAX_TELEMETRY_THREADS
+        {
+            let evict_id = self
+                .live_usage
+                .keys()
+                .min_by_key(|id| self.usage_seq.get(*id).copied().unwrap_or(0))
+                .cloned();
+            if let Some(id) = evict_id {
+                if let Some(removed) = self.live_usage.remove(&id) {
+                    for rid in removed.run_usage.keys() {
+                        self.run_usage_seq.remove(rid);
+                    }
+                }
+                self.usage_seq.remove(&id);
+            }
+        }
+        if let Some(ref rid) = run_id
+            && !self.run_usage_seq.contains_key(rid)
+            && self.run_usage_seq.len() >= MAX_RUN_USAGE_ENTRIES
+        {
+            let evict_run = self
+                .run_usage_seq
+                .iter()
+                .min_by_key(|(_, (_, seq))| *seq)
+                .map(|(r, (t, _))| (r.clone(), t.clone()));
+            if let Some((old_rid, old_tid)) = evict_run {
+                self.run_usage_seq.remove(&old_rid);
+                if let Some(entry) = self.live_usage.get_mut(&old_tid) {
+                    entry.run_usage.remove(&old_rid);
+                }
+            }
+        }
+        let seq = self.bump_seq();
+        self.usage_seq.insert(thread_id.clone(), seq);
+        if let Some(ref rid) = run_id {
+            self.run_usage_seq
+                .insert(rid.clone(), (thread_id.clone(), seq));
+        }
+        let entry = self.live_usage.entry(thread_id).or_default();
+        if let Some(ref rid) = run_id {
+            entry.latest_run_id = Some(rid.clone());
+            let prev = entry.run_usage.get(rid).copied();
+            let next = match (prev, delta) {
+                (Some(existing), Some(step)) => existing.accumulate(step),
+                (Some(existing), None) => TokenUsage {
+                    context_tokens: usage.context_tokens.or(existing.context_tokens),
+                    ..usage
+                },
+                (None, _) => usage,
+            };
+            entry.run_usage.insert(rid.clone(), next);
+        }
+        entry.thread_usage = Some(match (entry.thread_usage, delta) {
+            (Some(existing), Some(step)) => existing.accumulate(step),
+            (Some(existing), None) => TokenUsage {
+                context_tokens: usage.context_tokens.or(existing.context_tokens),
+                ..usage
+            },
+            (None, _) => usage,
+        });
+        if let Some(models) = model_usage {
+            for (model, mu) in models {
+                let existing = entry.model_usage.get(&model).copied();
+                let next = match existing {
+                    Some(prev) => TokenUsage {
+                        context_tokens: mu.context_tokens.or(prev.context_tokens),
+                        ..mu
+                    },
+                    None => mu,
+                };
+                entry.model_usage.insert(model, next);
+            }
+        }
+        if let Some(scope) = scope_id {
+            entry.scope_id = Some(scope);
+        }
+    }
+
+    fn push_subagent_event(&mut self, mut event: StoredSubagentEvent) {
+        event.summary = event
+            .summary
+            .map(|s| truncate_utf8_bytes(s, MAX_SUBAGENT_TEXT_BYTES));
+        event.output = event
+            .output
+            .map(|s| truncate_utf8_bytes(s, MAX_SUBAGENT_TEXT_BYTES));
+        let tid = event.thread_id.clone();
+        if !self.subagent_events.contains_key(&tid)
+            && self.subagent_events.len() >= MAX_TELEMETRY_THREADS
+        {
+            let evict_id = self
+                .subagent_events
+                .keys()
+                .min_by_key(|id| self.subagent_seq.get(*id).copied().unwrap_or(0))
+                .cloned();
+            if let Some(id) = evict_id {
+                self.subagent_events.remove(&id);
+                self.subagent_seq.remove(&id);
+            }
+        }
+        let seq = self.bump_seq();
+        self.subagent_seq.insert(tid.clone(), seq);
+        let list = self.subagent_events.entry(tid).or_default();
+        if list.len() >= MAX_SUBAGENT_EVENTS_PER_THREAD {
+            let drop_count = list.len() - MAX_SUBAGENT_EVENTS_PER_THREAD + 1;
+            list.drain(0..drop_count);
+        }
+        list.push(event);
+    }
+
+    fn remove_thread(&mut self, thread_id: &ThreadId) {
+        self.session_activity.remove(thread_id);
+        self.activity_seq.remove(thread_id);
+        if let Some(removed) = self.live_usage.remove(thread_id) {
+            for rid in removed.run_usage.keys() {
+                self.run_usage_seq.remove(rid);
+            }
+        }
+        self.usage_seq.remove(thread_id);
+        self.subagent_events.remove(thread_id);
+        self.subagent_seq.remove(thread_id);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +517,13 @@ impl Orchestrator {
             .get(thread_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn clear_thread_telemetry(&self, thread_id: &ThreadId) {
+        self.runtime_telemetry
+            .write()
+            .expect("runtime_telemetry lock poisoned")
+            .remove_thread(thread_id);
     }
 
     async fn maybe_native_fork_at_turn(
@@ -2661,6 +2854,9 @@ impl Orchestrator {
                 terminal_owners.push(cleanup.thread_id.clone());
             }
             if !terminal_owners.is_empty() {
+                for owner in &terminal_owners {
+                    self.clear_thread_telemetry(owner);
+                }
                 let callback = self.terminal_cleanup.read().expect("terminal cleanup poisoned").clone();
                 if let Some(callback) = callback {
                     callback(&terminal_owners);
@@ -6909,16 +7105,12 @@ impl Orchestrator {
                 self.runtime_telemetry
                     .write()
                     .expect("runtime_telemetry lock poisoned")
-                    .session_activity
-                    .insert(
-                        thread_id.clone(),
-                        SessionActivitySnapshot {
-                            session_id,
-                            thread_id,
-                            state: SessionActivityState::Idle,
-                            background_task_count: 0,
-                        },
-                    );
+                    .set_session_activity(SessionActivitySnapshot {
+                        session_id,
+                        thread_id,
+                        state: SessionActivityState::Idle,
+                        background_task_count: 0,
+                    });
                 Ok(())
             }
             ProviderEvent::SessionActivityChanged {
@@ -6930,16 +7122,12 @@ impl Orchestrator {
                 self.runtime_telemetry
                     .write()
                     .expect("runtime_telemetry lock poisoned")
-                    .session_activity
-                    .insert(
-                        thread_id.clone(),
-                        SessionActivitySnapshot {
-                            session_id,
-                            thread_id,
-                            state,
-                            background_task_count,
-                        },
-                    );
+                    .set_session_activity(SessionActivitySnapshot {
+                        session_id,
+                        thread_id,
+                        state,
+                        background_task_count,
+                    });
                 Ok(())
             }
             ProviderEvent::UsageUpdated {
@@ -6951,48 +7139,10 @@ impl Orchestrator {
                 scope_id,
                 ..
             } => {
-                let mut telemetry = self
-                    .runtime_telemetry
+                self.runtime_telemetry
                     .write()
-                    .expect("runtime_telemetry lock poisoned");
-                let entry = telemetry.live_usage.entry(thread_id).or_default();
-                if let Some(ref rid) = run_id {
-                    entry.latest_run_id = Some(rid.clone());
-                    let prev = entry.run_usage.get(rid).copied();
-                    let next = match (prev, delta) {
-                        (Some(existing), Some(step)) => existing.accumulate(step),
-                        (Some(existing), None) => TokenUsage {
-                            context_tokens: usage.context_tokens.or(existing.context_tokens),
-                            ..usage
-                        },
-                        (None, _) => usage,
-                    };
-                    entry.run_usage.insert(rid.clone(), next);
-                }
-                entry.thread_usage = Some(match (entry.thread_usage, delta) {
-                    (Some(existing), Some(step)) => existing.accumulate(step),
-                    (Some(existing), None) => TokenUsage {
-                        context_tokens: usage.context_tokens.or(existing.context_tokens),
-                        ..usage
-                    },
-                    (None, _) => usage,
-                });
-                if let Some(models) = model_usage {
-                    for (model, mu) in models {
-                        let existing = entry.model_usage.get(&model).copied();
-                        let next = match existing {
-                            Some(prev) => TokenUsage {
-                                context_tokens: mu.context_tokens.or(prev.context_tokens),
-                                ..mu
-                            },
-                            None => mu,
-                        };
-                        entry.model_usage.insert(model, next);
-                    }
-                }
-                if let Some(scope) = scope_id {
-                    entry.scope_id = Some(scope);
-                }
+                    .expect("runtime_telemetry lock poisoned")
+                    .record_live_usage(thread_id, run_id, usage, model_usage, delta, scope_id);
                 Ok(())
             }
             ProviderEvent::RateLimitsUpdated {
@@ -7012,28 +7162,19 @@ impl Orchestrator {
                 summary,
                 output,
             } => {
-                let mut telemetry = self
-                    .runtime_telemetry
+                self.runtime_telemetry
                     .write()
-                    .expect("runtime_telemetry lock poisoned");
-                let list = telemetry
-                    .subagent_events
-                    .entry(thread_id.clone())
-                    .or_default();
-                if list.len() >= MAX_SUBAGENT_EVENTS_PER_THREAD {
-                    let drop_count = list.len() - MAX_SUBAGENT_EVENTS_PER_THREAD + 1;
-                    list.drain(0..drop_count);
-                }
-                list.push(StoredSubagentEvent {
-                    session_id,
-                    thread_id,
-                    run_id,
-                    kind,
-                    label,
-                    status,
-                    summary,
-                    output,
-                });
+                    .expect("runtime_telemetry lock poisoned")
+                    .push_subagent_event(StoredSubagentEvent {
+                        session_id,
+                        thread_id,
+                        run_id,
+                        kind,
+                        label,
+                        status,
+                        summary,
+                        output,
+                    });
                 Ok(())
             }
         }

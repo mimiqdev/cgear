@@ -234,6 +234,29 @@ fn usage_limit_retry_prefers_structured_rate_limits_and_falls_back_to_text() {
         ),
         Some(30)
     );
+
+    // Non-exhausted cached window (e.g. 20% used, resets in 4h) must NOT override error text.
+    let four_hours_later = DateTime::parse_from_rfc3339("2027-01-01T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let healthy = vec![ProviderRateLimitWindow {
+        window_id: "primary".to_owned(),
+        label: Some("5h".to_owned()),
+        used_percent: Some(20.0),
+        remaining: Some(80),
+        limit: Some(100),
+        resets_at: Some(four_hours_later),
+        status: Some("ok".to_owned()),
+    }];
+    assert_eq!(
+        classify_usage_limit_retry_secs_with_rate_limits(
+            "429 Too Many Requests; retry after 30s",
+            Some("429"),
+            Some(&healthy),
+            now_epoch,
+        ),
+        Some(30)
+    );
 }
 
 #[tokio::test]
@@ -378,6 +401,41 @@ async fn session_activity_usage_and_subagent_events_are_tracked_cleanly() {
     let after_exit = orch.session_activity(&thread_id).expect("reset snapshot");
     assert_eq!(after_exit.state, SessionActivityState::Idle);
     assert_eq!(after_exit.background_task_count, 0);
+
+    // Oversized subagent output/summary are capped to 16 KiB on UTF-8 boundaries.
+    let big_text = "a".repeat(20 * 1024);
+    orch.ingest_provider_event(ProviderEvent::SubagentEvent {
+        session_id: SessionId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: "toolu_big".to_owned(),
+        kind: SubagentEventKind::Output,
+        label: None,
+        status: Some("completed".to_owned()),
+        summary: Some(big_text.clone()),
+        output: Some(big_text),
+    })
+    .await
+    .unwrap();
+    let last_sub = orch.subagent_events(&thread_id).pop().expect("subagent");
+    assert_eq!(last_sub.summary.as_ref().map(String::len), Some(16 * 1024));
+    assert_eq!(last_sub.output.as_ref().map(String::len), Some(16 * 1024));
+
+    // Deleting the thread cleans up all RuntimeTelemetry entries for it.
+    let delete_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            only_if_unused: false,
+        })
+        .await
+        .expect("dispatch ThreadDelete");
+    assert_eq!(
+        delete_receipt.status,
+        cgear_contracts::CommandReceiptStatus::Accepted
+    );
+    assert!(orch.session_activity(&thread_id).is_none());
+    assert!(orch.live_usage(&thread_id).is_none());
+    assert!(orch.subagent_events(&thread_id).is_empty());
 }
 
 #[tokio::test]
