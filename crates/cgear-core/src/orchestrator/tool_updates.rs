@@ -12,6 +12,7 @@ pub(super) struct Window {
     pending: Option<ToolUpdate>,
 }
 
+#[derive(Clone)]
 pub(super) struct ToolUpdate {
     pub run_id: RunId,
     pub output: Option<serde_json::Value>,
@@ -91,21 +92,24 @@ impl Orchestrator {
 
     /// Called under the thread lock (or exclusive gate at shutdown).
     pub(super) fn flush_tool_updates(&self, thread: Option<&ThreadId>) -> Result<()> {
-        let mut pending = Vec::new();
-        self.tool_windows
+        let mut pending: Vec<_> = self
+            .tool_windows
             .lock()
             .expect("tool windows poisoned")
-            .retain(|key, window| {
-                if thread.is_some_and(|thread| thread != &key.0) {
-                    return true;
-                }
-                if let Some(update) = window.pending.take() {
-                    pending.push((key.clone(), update));
-                }
-                false
-            });
-        for (key, update) in pending {
-            self.persist_tool_update(&key, update)?;
+            .extract_if(|key, _| thread.is_none_or(|thread| thread == &key.0))
+            .collect();
+        // Keep the original windows (including their timer deadlines) until commit.
+        while let Some((key, window)) = pending.last() {
+            if let Some(update) = &window.pending
+                && let Err(error) = self.persist_tool_update(key, update.clone())
+            {
+                self.tool_windows
+                    .lock()
+                    .expect("tool windows poisoned")
+                    .extend(pending);
+                return Err(error);
+            }
+            pending.pop();
         }
         Ok(())
     }

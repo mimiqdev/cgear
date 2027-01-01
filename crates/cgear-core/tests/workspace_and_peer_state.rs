@@ -275,6 +275,7 @@ struct MockCheckpointState {
 #[derive(Clone, Default)]
 struct MockCheckpointEngine {
     state: Arc<Mutex<MockCheckpointState>>,
+    resume_rollback: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait]
@@ -313,6 +314,9 @@ impl CheckpointEngine for MockCheckpointEngine {
             .unwrap()
             .rollbacks
             .push((root_path.to_owned(), git_ref.to_owned()));
+        if let Some(resume) = &self.resume_rollback {
+            resume.notified().await;
+        }
         Ok(())
     }
 }
@@ -491,19 +495,10 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
     worker.shutdown().await;
 }
 
-#[tokio::test]
-async fn checkpoint_capture_and_safe_rollback() {
-    let orch = make_orchestrator();
-    let cp_engine = MockCheckpointEngine::default();
-    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
-
-    let project_id = create_project(&orch, "proj_cp", "/repo/cp").await;
-    let thread_id = ThreadId::new("thr_cp");
-    let run_id = RunId::new("run_cp_1");
-
-    orch.dispatch(OrchestrationCommand::ThreadCreate {
+fn shared_thread(project_id: ProjectId, thread_id: ThreadId) -> OrchestrationCommand {
+    OrchestrationCommand::ThreadCreate {
         command_id: CommandId::generate(),
-        thread_id: thread_id.clone(),
+        thread_id,
         project_id: Some(project_id),
         title: "CP Thread".to_owned(),
         model_selection: model_selection("pi-mock"),
@@ -516,18 +511,18 @@ async fn checkpoint_capture_and_safe_rollback() {
         worktree_branch: None,
         worktree_pull_request: None,
         worktree_repositories: Vec::new(),
-        workspace_mode: None,
+        workspace_mode: Some(WorkspaceMode::Shared),
         workspace_backend: None,
         link_origin: None,
         output_schema: None,
-    })
-    .await
-    .unwrap();
+    }
+}
 
-    orch.dispatch(OrchestrationCommand::RunSendMessage {
+fn edit_file(thread_id: ThreadId, run_id: RunId) -> OrchestrationCommand {
+    OrchestrationCommand::RunSendMessage {
         command_id: CommandId::generate(),
-        thread_id: thread_id.clone(),
-        run_id: run_id.clone(),
+        thread_id,
+        run_id,
         text: "edit file".to_owned(),
         created_by: Actor::User,
         creation_source: CreationSource::Client,
@@ -538,9 +533,66 @@ async fn checkpoint_capture_and_safe_rollback() {
         restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_rollback_blocks_sibling_turn_in_shared_workspace() {
+    let orch = make_orchestrator();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let engine = Arc::new(MockCheckpointEngine {
+        resume_rollback: Some(resume.clone()),
+        ..Default::default()
+    });
+    orch.set_checkpoint_engine(engine.clone());
+    let registry = ProviderRegistry::new();
+    registry.set_checkpoint_engine(engine.clone());
+    registry.register(Arc::new(RecordingProvider::new("pi-mock", true)), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let project = create_project(&orch, "shared", "/repo/shared").await;
+    let thread = ThreadId::generate();
+    let sibling = ThreadId::generate();
+    for id in [&thread, &sibling] {
+        orch.dispatch(shared_thread(project.clone(), id.clone())).await.unwrap();
+    }
+    let run = RunId::generate();
+    orch.dispatch(edit_file(thread.clone(), run.clone())).await.unwrap();
+    wait_until(Duration::from_secs(3), || {
+        let detail = orch.get_thread_detail(&thread).unwrap().unwrap();
+        detail.thread.active_run_id.is_none()
+            && detail.checkpoints.iter().any(|cp| cp.status == CheckpointStatus::Captured)
     })
-    .await
-    .unwrap();
+    .await;
+
+    let rollback = orch.dispatch(OrchestrationCommand::CheckpointRollback {
+        command_id: CommandId::generate(),
+        thread_id: thread,
+        run_id: run,
+    });
+    tokio::pin!(rollback);
+    assert!(tokio::time::timeout(Duration::ZERO, &mut rollback).await.is_err());
+    assert_eq!(engine.state.lock().unwrap().rollbacks.len(), 1);
+    let start = orch.dispatch(edit_file(sibling, RunId::generate()));
+    tokio::pin!(start);
+    assert!(tokio::time::timeout(Duration::ZERO, &mut start).await.is_err());
+    resume.notify_one();
+    assert_eq!(rollback.await.unwrap().status, CommandReceiptStatus::Accepted);
+    assert_eq!(start.await.unwrap().status, CommandReceiptStatus::Accepted);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn checkpoint_capture_and_safe_rollback() {
+    let orch = make_orchestrator();
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let project_id = create_project(&orch, "proj_cp", "/repo/cp").await;
+    let thread_id = ThreadId::new("thr_cp");
+    let run_id = RunId::new("run_cp_1");
+
+    orch.dispatch(shared_thread(project_id, thread_id.clone())).await.unwrap();
+    orch.dispatch(edit_file(thread_id.clone(), run_id.clone())).await.unwrap();
 
     // Complete turn WITHOUT starting EffectWorker first so checkpoint stays Pending.
     orch.ingest_provider_event(ProviderEvent::TurnSettled {

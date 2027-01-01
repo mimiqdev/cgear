@@ -1639,3 +1639,56 @@ async fn settlement_flushes_tool_output_even_without_start_or_completion() {
         Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
     ));
 }
+
+#[tokio::test]
+async fn settlement_retries_only_uncommitted_tool_updates_after_partial_failure() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
+    let run_id = RunId::generate();
+    send_message(&orch, &thread_id, run_id.clone(), "run", false).await;
+    let items = [TurnItemId::generate(), TurnItemId::generate(), TurnItemId::generate()];
+    for item in &items {
+        for value in ["first", "last"] {
+            orch.ingest_provider_event(ProviderEvent::ToolCallUpdated {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                item_id: item.clone(),
+                output: Some(value.into()),
+                status: ToolCallStatus::InProgress,
+                updated_at: IsoDateTime::now(),
+            })
+            .await
+            .unwrap();
+        }
+    }
+    // Fail the second write regardless of map order. The primary key also catches
+    // a retry of the first, already committed update.
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TABLE flushed(id TEXT PRIMARY KEY);
+         CREATE TEMP TRIGGER record_flush AFTER UPDATE ON turn_items BEGIN
+             INSERT INTO flushed VALUES (NEW.id);
+         END;
+         CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON turn_items
+         WHEN (SELECT COUNT(*) FROM flushed) = 1 BEGIN
+             SELECT RAISE(ABORT, 'second tool write failed');
+         END;");
+    let settle = ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id,
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    };
+    let err = orch.ingest_provider_event(settle.clone()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("second tool write failed"));
+    sql("DROP TRIGGER fail_second");
+    orch.ingest_provider_event(settle).await.unwrap();
+    for item in &items {
+        assert!(matches!(
+            orch.get_turn_item(&thread_id, item).unwrap(),
+            Some(TurnItem::ToolCall { output: Some(v), .. }) if v == "last"
+        ));
+    }
+}

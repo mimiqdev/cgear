@@ -458,10 +458,10 @@ impl CommandLocks {
             | RuntimeRequestRespond { thread_id, .. }
             | ThreadUserInputDismiss { thread_id, .. }
             | SecretRequestRecord { thread_id, .. }
-            | CheckpointRollback { thread_id, .. }
             | ThreadGoalUpdate { thread_id, .. }
             | ThreadCompact { thread_id, .. }
             | LeadResummarize { thread_id, .. } => self.thread(thread_id).await,
+            // Rollback restores files that sibling shared threads can also write.
             // Lifecycle commands cascade into side chats. Forks, delegations,
             // topics and project changes also span multiple thread identities.
             _ => self.global().await,
@@ -3928,7 +3928,7 @@ impl Orchestrator {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<()> {
-        let _guard = self.command_lock.thread(thread_id).await;
+        let _guard = self.command_lock.global().await;
         self.rollback_locked(thread_id, run_id, None).await
     }
 
