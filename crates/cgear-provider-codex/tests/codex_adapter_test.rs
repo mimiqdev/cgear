@@ -691,6 +691,7 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
                 saw_tool_done = true;
             }
             ProviderEvent::TurnSettled { .. } => saw_settled = true,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event: {other:?}"),
         }
     }
@@ -1325,6 +1326,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
                 break request_id;
             }
             ProviderEvent::TurnStarted { .. } => continue,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event before approval: {other:?}"),
         }
     };
@@ -1346,6 +1348,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
         match recv_event(&mut rx).await {
             ProviderEvent::TextDelta { delta, .. } => approval_text.push_str(&delta),
             ProviderEvent::TurnSettled { .. } => break,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event after approval: {other:?}"),
         }
     }
@@ -1384,6 +1387,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
                 break request_id;
             }
             ProviderEvent::TurnStarted { .. } => continue,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event before question: {other:?}"),
         }
     };
@@ -1405,6 +1409,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
         match recv_event(&mut rx).await {
             ProviderEvent::TextDelta { delta, .. } => answer_text.push_str(&delta),
             ProviderEvent::TurnSettled { .. } => break,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event after question: {other:?}"),
         }
     }
@@ -1476,6 +1481,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
                 break;
             }
             ProviderEvent::TextDelta { .. } => continue,
+            ProviderEvent::UsageUpdated { .. } => continue,
             other => panic!("unexpected event after interrupt: {other:?}"),
         }
     }
@@ -1572,6 +1578,151 @@ for line in sys.stdin:
     assert_eq!(lines[0]["params"]["developerInstructions"], instructions);
     assert_eq!(lines[1]["method"], "thread/resume");
     assert_eq!(lines[1]["params"]["developerInstructions"], instructions);
+}
+
+#[tokio::test]
+async fn emits_rate_limits_and_structured_usage_events() {
+    let dir = TempDir::new("codex-runtime-primitives");
+    let fake_codex = dir.path().join("fake-codex-primitives");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"id": mid, "result": {"userAgent": "codex-test"}}) + "\n")
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({"id": mid, "result": {"thread": {"id": "thr-prim"}}}) + "\n")
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({"id": mid, "result": {"turn": {"id": "turn-prim"}}}) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "account/rateLimits/updated",
+            "params": {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "limitName": "Codex",
+                    "primary": {
+                        "usedPercent": 100.0,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1798800000,
+                        "status": "rejected"
+                    }
+                }
+            }
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "last": {"inputTokens": 40, "outputTokens": 10, "totalTokens": 50}
+                }
+            }
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "turn/completed",
+            "params": {"turn": {"id": "turn-prim", "status": "completed"}}
+        }) + "\n")
+    elif method == "thread/close":
+        sys.stdout.write(json.dumps({"id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+    std::fs::write(&fake_codex, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut cfg = CodexAdapterConfig::new(ProviderInstanceId::new("codex-prim"));
+    cfg.binary_path = fake_codex.to_string_lossy().into_owned();
+    let adapter = CodexProviderAdapter::new(cfg);
+
+    let caps = adapter.capabilities();
+    assert!(caps.structured_usage);
+    assert!(caps.rate_limits);
+    assert!(!caps.session_activity);
+    assert!(!caps.subagent_events);
+    assert!(!caps.native_fork_at_turn);
+    assert!(!caps.turns.steering_applied_ack);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::FullAccess),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::FullAccess),
+            message: turn_message("check"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut saw_rate_limits = false;
+    let mut saw_usage = false;
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RateLimitsUpdated {
+                instance_id,
+                windows,
+            } => {
+                assert_eq!(instance_id.as_str(), "codex-prim");
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].window_id, "codex:primary");
+                assert_eq!(windows[0].used_percent, Some(100.0));
+                assert_eq!(windows[0].resets_at.map(|d| d.timestamp()), Some(1798800000));
+                saw_rate_limits = true;
+            }
+            ProviderEvent::UsageUpdated { usage, delta, .. } => {
+                assert_eq!(usage.total_tokens, 50);
+                assert_eq!(usage.context_tokens, Some(50));
+                assert_eq!(delta.map(|d| d.total_tokens), Some(50));
+                saw_usage = true;
+            }
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => continue,
+        }
+    }
+    assert!(saw_rate_limits);
+    assert!(saw_usage);
+
+    let cached = adapter
+        .query_rate_limits()
+        .await
+        .unwrap()
+        .expect("cached rate limits");
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].window_id, "codex:primary");
+
+    adapter.close_session(&session_id).await.unwrap();
 }
 
 #[tokio::test]

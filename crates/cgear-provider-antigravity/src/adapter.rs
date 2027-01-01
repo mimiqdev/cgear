@@ -2149,9 +2149,26 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
             } else if method == "usage_update" {
                 let update = params.get("update").unwrap_or(&params);
                 if let Some(usage) = parse_antigravity_usage(update) {
-                    let mut st = handle.state.lock().await;
-                    if let Some(turn) = st.active_turn.as_mut() {
-                        record_antigravity_usage_update(turn, usage);
+                    let event = {
+                        let mut st = handle.state.lock().await;
+                        let session_id = st.session_id.clone();
+                        if let Some(turn) = st.active_turn.as_mut() {
+                            record_antigravity_usage_update(turn, usage);
+                            turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
+                                session_id,
+                                thread_id: turn.thread_id.clone(),
+                                run_id: Some(turn.run_id.clone()),
+                                usage: recorded,
+                                model_usage: None,
+                                delta: None,
+                                scope_id: None,
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ev) = event {
+                        let _ = handle.events.send(ev);
                     }
                 }
             } else {
@@ -2437,21 +2454,41 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
     match kind {
         "usage_update" => {
             let parsed_usage = parse_antigravity_usage(update);
-            let mut st = handle.state.lock().await;
-            if let Some(turn) = st.active_turn.as_mut() {
-                if let Some(usage) = parsed_usage {
-                    record_antigravity_usage_update(turn, usage);
-                }
-                match turn.steer_boundary.on_usage_update(turn.pending_steers > 0) {
-                    SteerUpdateDecision::MarkReplyComplete => {
-                        turn.has_completed_pre_steer_reply = true;
+            let event = {
+                let mut st = handle.state.lock().await;
+                let session_id = st.session_id.clone();
+                if let Some(turn) = st.active_turn.as_mut() {
+                    let usage_ev = if let Some(usage) = parsed_usage {
+                        record_antigravity_usage_update(turn, usage);
+                        turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
+                            session_id,
+                            thread_id: turn.thread_id.clone(),
+                            run_id: Some(turn.run_id.clone()),
+                            usage: recorded,
+                            model_usage: None,
+                            delta: None,
+                            scope_id: None,
+                        })
+                    } else {
+                        None
+                    };
+                    match turn.steer_boundary.on_usage_update(turn.pending_steers > 0) {
+                        SteerUpdateDecision::MarkReplyComplete => {
+                            turn.has_completed_pre_steer_reply = true;
+                        }
+                        SteerUpdateDecision::FinalizeSubstantiveReply
+                        | SteerUpdateDecision::FinalizeReply => {
+                            turn.break_stream();
+                        }
+                        SteerUpdateDecision::None | SteerUpdateDecision::ReleaseDeferred => {}
                     }
-                    SteerUpdateDecision::FinalizeSubstantiveReply
-                    | SteerUpdateDecision::FinalizeReply => {
-                        turn.break_stream();
-                    }
-                    SteerUpdateDecision::None | SteerUpdateDecision::ReleaseDeferred => {}
+                    usage_ev
+                } else {
+                    None
                 }
+            };
+            if let Some(ev) = event {
+                let _ = handle.events.send(ev);
             }
         }
         "config_option_update" => {

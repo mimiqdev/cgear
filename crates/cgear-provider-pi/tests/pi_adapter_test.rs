@@ -1013,13 +1013,27 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
         .await
         .expect("start turn");
 
+    let mut last_usage_updated = None;
     let usage = loop {
         match recv_event(&mut rx).await {
+            ProviderEvent::UsageUpdated { usage, .. } => {
+                last_usage_updated = Some(usage);
+            }
             ProviderEvent::TurnSettled { usage, .. } => break usage,
             ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
             _ => {}
         }
     };
+    assert_eq!(
+        last_usage_updated.expect("expected Pi UsageUpdated event").context_tokens,
+        Some(15)
+    );
+    assert!(adapter.capabilities().structured_usage);
+    assert!(!adapter.capabilities().rate_limits);
+    assert!(!adapter.capabilities().session_activity);
+    assert!(!adapter.capabilities().subagent_events);
+    assert!(!adapter.capabilities().native_fork_at_turn);
+    assert!(!adapter.capabilities().turns.steering_applied_ack);
     assert_eq!(
         usage,
         Some(TokenUsage {

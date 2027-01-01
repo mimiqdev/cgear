@@ -833,6 +833,7 @@ impl cgear_contracts::ProviderAdapter for RecordingAskAdapter {
             turns: cgear_contracts::ProviderTurnCapabilities {
                 supports_interrupt: true,
                 supports_active_steering: true,
+                steering_applied_ack: false,
                 supports_queued_messages: true,
                 emits_turn_started: true,
                 emits_turn_completed: true,

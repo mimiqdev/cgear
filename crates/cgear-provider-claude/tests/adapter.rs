@@ -251,10 +251,13 @@ async fn plan_question_resume_after_reopen() {
     .await
     .unwrap();
     assert!(matches!(lab.next().await, ProviderEvent::TextDelta { .. }));
-    assert!(matches!(
-        lab.next().await,
-        ProviderEvent::TurnSettled { .. }
-    ));
+    let ev = lab.next().await;
+    let settled = if matches!(ev, ProviderEvent::UsageUpdated { .. }) {
+        lab.next().await
+    } else {
+        ev
+    };
+    assert!(matches!(settled, ProviderEvent::TurnSettled { .. }));
     lab.adapter
         .close_session(&lab.open.session_id)
         .await
@@ -277,10 +280,13 @@ async fn plan_question_resume_after_reopen() {
         ProviderEvent::TurnStarted { .. }
     ));
     assert!(matches!(lab.next().await, ProviderEvent::TextDelta { .. }));
-    assert!(matches!(
-        lab.next().await,
-        ProviderEvent::TurnSettled { .. }
-    ));
+    let ev = lab.next().await;
+    let settled = if matches!(ev, ProviderEvent::UsageUpdated { .. }) {
+        lab.next().await
+    } else {
+        ev
+    };
+    assert!(matches!(settled, ProviderEvent::TurnSettled { .. }));
 }
 #[tokio::test]
 async fn interrupt_reaps_child_without_settling_next_run() {
@@ -452,4 +458,71 @@ print(json.dumps({"type":"result","subtype":"success"}),flush=True)
     fs::remove_file(lab.dir.join("one.pdf")).unwrap();
     turn.run_id = RunId::generate();
     assert!(lab.adapter.start_turn(turn).await.is_err());
+}
+
+#[tokio::test]
+async fn emits_subagent_events_and_structured_usage_without_context_tokens() {
+    let fake = r#"#!/usr/bin/env python3
+import sys, json
+assert json.loads(input())["type"] == "user"
+print(json.dumps({"type":"system","subtype":"init","parent_tool_use_id":"toolu_parent_1","description":"Investigate bug"}), flush=True)
+print(json.dumps({"type":"assistant","parent_tool_use_id":"toolu_parent_1","message":{"content":[{"type":"tool_use","id":"t1","name":"Grep","input":{}},{"type":"text","text":"Checking logs"}]}}), flush=True)
+print(json.dumps({"type":"result","parent_tool_use_id":"toolu_parent_1","subtype":"success","result":"Found root cause"}), flush=True)
+print(json.dumps({"type":"assistant","message":{"model":"claude-sonnet-4","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2,"cache_creation_input_tokens":1},"content":[{"type":"text","text":"Done"}]}}), flush=True)
+print(json.dumps({"type":"result","subtype":"success","result":"Done","usage":{"input_tokens":12,"output_tokens":7,"cache_read_input_tokens":2,"cache_creation_input_tokens":1},"modelUsage":{"claude-sonnet-4":{"inputTokens":12,"outputTokens":7,"cacheReadInputTokens":2,"cacheCreationInputTokens":1}}}), flush=True)
+"#;
+    let mut lab = Lab::new(fake).await;
+    let caps = lab.adapter.capabilities();
+    assert!(caps.subagent_events);
+    assert!(caps.structured_usage);
+    assert!(!caps.rate_limits);
+    assert!(!caps.session_activity);
+    assert!(!caps.native_fork_at_turn);
+    assert!(!caps.turns.steering_applied_ack);
+
+    lab.adapter.start_turn(lab.turn("run subagent")).await.unwrap();
+    let mut subagent_kinds = Vec::new();
+    let mut usage_events = Vec::new();
+    loop {
+        match lab.next().await {
+            ProviderEvent::SubagentEvent {
+                run_id,
+                kind,
+                label,
+                summary,
+                output,
+                ..
+            } => {
+                assert_eq!(run_id, "toolu_parent_1");
+                subagent_kinds.push((kind, label, summary, output));
+            }
+            ProviderEvent::UsageUpdated {
+                usage, model_usage, ..
+            } => {
+                assert_eq!(usage.context_tokens, None);
+                usage_events.push((usage, model_usage));
+            }
+            ProviderEvent::TurnSettled { usage, .. } => {
+                assert_eq!(usage.and_then(|u| u.context_tokens), None);
+                break;
+            }
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(subagent_kinds.len(), 3);
+    assert_eq!(subagent_kinds[0].0, SubagentEventKind::Snapshot);
+    assert_eq!(subagent_kinds[0].1.as_deref(), Some("Investigate bug"));
+    assert_eq!(subagent_kinds[1].0, SubagentEventKind::Progress);
+    assert_eq!(subagent_kinds[1].1.as_deref(), Some("Grep"));
+    assert_eq!(subagent_kinds[1].2.as_deref(), Some("Checking logs"));
+    assert_eq!(subagent_kinds[2].0, SubagentEventKind::Output);
+    assert_eq!(subagent_kinds[2].3.as_deref(), Some("Found root cause"));
+
+    let (final_usage, final_models) = usage_events.last().expect("expected UsageUpdated");
+    assert_eq!(final_usage.input_tokens, 12);
+    assert_eq!(final_usage.output_tokens, 7);
+    assert_eq!(final_usage.context_tokens, None);
+    let model_map = final_models.as_ref().expect("expected model_usage");
+    assert_eq!(model_map["claude-sonnet-4"].total_tokens, 22);
 }

@@ -21,6 +21,7 @@ pub fn codex_capabilities() -> ProviderCapabilities {
         turns: ProviderTurnCapabilities {
             supports_interrupt: true,
             supports_active_steering: true,
+            steering_applied_ack: false,
             supports_queued_messages: true,
             emits_turn_started: true,
             emits_turn_completed: true,
@@ -45,8 +46,8 @@ pub fn codex_capabilities() -> ProviderCapabilities {
         emits_compaction_signal: true,
         supports_checkpoint_rewind: true,
         session_activity: false,
-        structured_usage: false,
-        rate_limits: false,
+        structured_usage: true,
+        rate_limits: true,
         subagent_events: false,
         native_fork_at_turn: false,
         source: Some(cgear_contracts::ProviderCapabilitiesSource::Static),

@@ -48,6 +48,8 @@ pub struct ProviderSessionCapabilities {
 pub struct ProviderTurnCapabilities {
     pub supports_interrupt: bool,
     pub supports_active_steering: bool,
+    #[serde(default)]
+    pub steering_applied_ack: bool,
     pub supports_queued_messages: bool,
     pub emits_turn_started: bool,
     pub emits_turn_completed: bool,
@@ -225,6 +227,7 @@ mod tests {
         });
 
         let caps: ProviderCapabilities = serde_json::from_value(legacy).unwrap();
+        assert!(!caps.turns.steering_applied_ack);
         assert_eq!(caps.lead_enforcement, LeadEnforcementLevel::Unsupported);
         assert!(!caps.emits_compaction_signal);
         assert!(!caps.supports_checkpoint_rewind);

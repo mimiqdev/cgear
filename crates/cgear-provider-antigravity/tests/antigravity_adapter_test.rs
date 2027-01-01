@@ -667,7 +667,7 @@ fn capabilities_and_mode_mapping_match_contract() {
     assert!(!caps.emits_compaction_signal);
     assert!(!caps.supports_checkpoint_rewind);
     assert!(!caps.session_activity);
-    assert!(!caps.structured_usage);
+    assert!(caps.structured_usage);
     assert!(!caps.rate_limits);
     assert!(!caps.subagent_events);
     assert!(!caps.native_fork_at_turn);
@@ -1745,13 +1745,22 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
         .await
         .unwrap();
 
+    let mut saw_usage_updated = false;
     let usage1 = loop {
         match recv_event(&mut rx).await {
+            ProviderEvent::UsageUpdated { usage, .. } => {
+                assert_eq!(usage.context_tokens, Some(18));
+                saw_usage_updated = true;
+            }
             ProviderEvent::TurnSettled { usage, .. } => break usage,
             ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
             _ => {}
         }
     };
+    assert!(
+        saw_usage_updated,
+        "expected Antigravity UsageUpdated on usage_update"
+    );
     assert_eq!(
         usage1,
         Some(TokenUsage {

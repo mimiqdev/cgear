@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use cgear_contracts::adapter::{
     LeadGatingPolicy, ProviderAdapter, ProviderAdapterError, ProviderEvent,
     ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOpenSessionOutput,
-    ProviderRespondRequestInput, ProviderStartTurnInput, ProviderSteerTurnInput,
-    SessionOpenDisposition,
+    ProviderRateLimitWindow, ProviderRespondRequestInput, ProviderStartTurnInput,
+    ProviderSteerTurnInput, SessionOpenDisposition,
 };
+use chrono::{DateTime, Utc};
 use cgear_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
@@ -589,9 +590,11 @@ impl Drop for RollbackInFlightGuard {
 }
 
 struct CodexSessionHandle {
+    instance_id: ProviderInstanceId,
     conn: Arc<CodexRpcConnection>,
     state: Arc<Mutex<SessionState>>,
     events: mpsc::UnboundedSender<ProviderEvent>,
+    latest_rate_limits: Arc<std::sync::RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
 }
 
 impl CodexSessionHandle {
@@ -714,6 +717,7 @@ pub struct CodexProviderAdapter {
     config: CodexAdapterConfig,
     model_cache: Arc<Mutex<Vec<ProviderModelInfo>>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<CodexSessionHandle>>>>,
+    latest_rate_limits: Arc<std::sync::RwLock<Option<Vec<ProviderRateLimitWindow>>>>,
 }
 
 impl CodexProviderAdapter {
@@ -722,6 +726,7 @@ impl CodexProviderAdapter {
             config,
             model_cache: Arc::new(Mutex::new(Vec::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            latest_rate_limits: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -1247,9 +1252,11 @@ impl ProviderAdapter for CodexProviderAdapter {
         }));
 
         let handle = Arc::new(CodexSessionHandle {
+            instance_id: self.config.instance_id.clone(),
             conn: Arc::clone(&conn),
             state: Arc::clone(&session_state),
             events,
+            latest_rate_limits: Arc::clone(&self.latest_rate_limits),
         });
 
         self.sessions
@@ -1600,6 +1607,16 @@ impl ProviderAdapter for CodexProviderAdapter {
         Ok(())
     }
 
+    async fn query_rate_limits(
+        &self,
+    ) -> Result<Option<Vec<ProviderRateLimitWindow>>, ProviderAdapterError> {
+        Ok(self
+            .latest_rate_limits
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone()))
+    }
+
     async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
         let handle = self.sessions.lock().await.remove(session_id);
         let Some(handle) = handle else {
@@ -1947,10 +1964,48 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
         "thread/tokenUsage/updated" => {
             if let Some((usage, is_single_step)) = extract_codex_notification_usage(method, params)
             {
-                let mut st = handle.state.lock().await;
-                if let Some(turn) = st.active_turn.as_mut() {
-                    turn.record_usage(usage, is_single_step);
+                let event = {
+                    let mut st = handle.state.lock().await;
+                    let session_id = st.session_id.clone();
+                    let thread_id = st.thread_id.clone();
+                    if let Some(turn) = st.active_turn.as_mut() {
+                        turn.record_usage(usage, is_single_step);
+                        turn.usage.map(|recorded| ProviderEvent::UsageUpdated {
+                            session_id,
+                            thread_id,
+                            run_id: Some(turn.run_id.clone()),
+                            usage: recorded,
+                            model_usage: None,
+                            delta: is_single_step.then_some(usage),
+                            scope_id: None,
+                        })
+                    } else {
+                        Some(ProviderEvent::UsageUpdated {
+                            session_id,
+                            thread_id,
+                            run_id: None,
+                            usage,
+                            model_usage: None,
+                            delta: is_single_step.then_some(usage),
+                            scope_id: None,
+                        })
+                    }
+                };
+                if let Some(event) = event {
+                    let _ = handle.events.send(event);
                 }
+            }
+        }
+        "account/rateLimits/updated" => {
+            let windows = extract_codex_rate_limit_windows(params);
+            if !windows.is_empty() {
+                if let Ok(mut guard) = handle.latest_rate_limits.write() {
+                    *guard = Some(windows.clone());
+                }
+                let _ = handle.events.send(ProviderEvent::RateLimitsUpdated {
+                    instance_id: handle.instance_id.clone(),
+                    windows,
+                });
             }
         }
         "error" => {
@@ -2403,6 +2458,117 @@ fn parse_codex_usage_object(value: &Value) -> Option<TokenUsage> {
         total_tokens,
         context_tokens: None,
     })
+}
+
+fn parse_codex_reset_at(value: &Value) -> Option<DateTime<Utc>> {
+    if let Some(secs) = value.as_i64() {
+        return DateTime::from_timestamp(secs, 0);
+    }
+    if let Some(secs) = value.as_u64().and_then(|v| i64::try_from(v).ok()) {
+        return DateTime::from_timestamp(secs, 0);
+    }
+    value
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_codex_rate_limit_window(
+    window_id: &str,
+    default_label: Option<&str>,
+    obj: &Map<String, Value>,
+) -> Option<ProviderRateLimitWindow> {
+    let used_percent = obj
+        .get("usedPercent")
+        .or_else(|| obj.get("used_percent"))
+        .and_then(Value::as_f64);
+    let remaining = obj.get("remaining").and_then(Value::as_u64);
+    let limit = obj.get("limit").and_then(Value::as_u64);
+    let resets_at = obj
+        .get("resetsAt")
+        .or_else(|| obj.get("resets_at"))
+        .and_then(parse_codex_reset_at);
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if used_percent.is_none()
+        && remaining.is_none()
+        && limit.is_none()
+        && resets_at.is_none()
+        && status.is_none()
+    {
+        return None;
+    }
+    let duration_label = obj
+        .get("windowDurationMins")
+        .or_else(|| obj.get("window_duration_mins"))
+        .and_then(Value::as_u64)
+        .map(|mins| format!("{mins}m"));
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or(duration_label)
+        .or_else(|| default_label.map(ToOwned::to_owned));
+    Some(ProviderRateLimitWindow {
+        window_id: window_id.to_owned(),
+        label,
+        used_percent,
+        remaining,
+        limit,
+        resets_at,
+        status,
+    })
+}
+
+fn extract_codex_rate_limit_windows(params: &Value) -> Vec<ProviderRateLimitWindow> {
+    let root = params
+        .get("rateLimits")
+        .or_else(|| params.get("rate_limits"))
+        .unwrap_or(params);
+    let Some(obj) = root.as_object() else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    let prefix = obj
+        .get("limitId")
+        .or_else(|| obj.get("limit_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let limit_name = obj
+        .get("limitName")
+        .or_else(|| obj.get("limit_name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    for key in ["primary", "secondary"] {
+        if let Some(win_obj) = obj.get(key).and_then(Value::as_object) {
+            let window_id = match prefix {
+                Some(p) => format!("{p}:{key}"),
+                None => key.to_owned(),
+            };
+            if let Some(win) = parse_codex_rate_limit_window(&window_id, limit_name, win_obj) {
+                windows.push(win);
+            }
+        }
+    }
+    if let Some(arr) = obj.get("windows").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(win_obj) = item.as_object() {
+                let window_id = win_obj
+                    .get("windowId")
+                    .or_else(|| win_obj.get("window_id"))
+                    .or_else(|| win_obj.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("window_{idx}"));
+                if let Some(win) = parse_codex_rate_limit_window(&window_id, limit_name, win_obj) {
+                    windows.push(win);
+                }
+            }
+        }
+    }
+    windows
 }
 
 fn mark_codex_single_step_usage(mut usage: TokenUsage) -> (TokenUsage, bool) {
