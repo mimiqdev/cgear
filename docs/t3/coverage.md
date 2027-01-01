@@ -1,5 +1,11 @@
 # 移植差距与验收矩阵
 
+> **2027-01-01 可选 LayerFS 多智能体执行工作区后端与 Phase 4A UI（#432，C-Gear 增强）**：
+>
+> **已实现**：（1）后端（Phase 1–3B 与 PR #449，已合入 `origin/main` `5abe058a`）：`WorkspaceBackendRouter`、`GitWorktreeBackend`（默认）与可选 `LayerfsBackend`（要求 `>= 2.0.2`，`workspace unmount` 不带 `--discard`/`--force`）；支持递归 Lead→Worker `--at <commit>` fork、强制 `--caller` 来源追踪、忽略产物限定 `/.lww`、回合边界提交、`clean project init` 与非破坏性 Base Refresh、fail-closed 挂载校验与 `cgear doctor` 探测；新增 HTTP 接口 `GET /api/workspace/backends`、`POST /api/threads/{id}/workspace/remount`、`POST /api/projects/{id}/layerfs/refresh-base`、`POST /api/threads/{id}/workspace/export-git-branch`（Git 原生导出，不调用 `layerfs branch merge`）与 `GET /api/threads/{id}/workspace/provenance`。（2）客户端与 UI（Phase 4A）：`rpcClient.ts`/`registry.ts` 接入全部 5 个接口（`remountThreadWorkspace` 同步刷新本地 `environmentStore` 工作区绑定）；新增 `LayerfsSettingsSection.tsx`（探测状态、可用时启用 `LayerFS` 默认后端选择、按单机保存的可选 `layerfsBin`/`layerfsRoot` 及重启生效提示、按项目 Refresh Base）、`LayerfsWorkspaceActions.tsx` 与 `layerfsWorkspaceLogic.ts`（`LayerFS` 徽章、分支/父分支/短提交摘要、一键 Remount、Export Git Branch、以及面向 `workspace_mount_unavailable`/`workspace_mount_broken`/`workspace_capacity_exceeded` 的恢复横幅，明确不回退宿主机检出），并接入 `GeneralSection`、`SettingsPage`、`BranchToolbar`、`ThreadDetailsPanel` 与 `Timeline`。性能基准见 [docs/t3/layerfs-benchmark.md](layerfs-benchmark.md)（PR #447）。
+>
+> **验证**：见本 PR 检查记录（`node scripts/check-repo.mjs`、`nsh check`、`nsh test` 含 `layerfsWorkspaceLogic.test.ts` 与 `layerfsWorkspace.test.tsx`）。真实宿主机 `layerfs` 守护进程端到端 UI 实测与 `StoreKind::Postgres` 多机共享存储仍待后续。
+
 > **2026-12-31 用户消息气泡长无断行文本纵向溢出修复与 NSH/Taffy `fit-content` 限制（#335，DELAY）**：
 >
 > **根因**：`nsh-shadcn` 0.1.9 的 `Bubble`（`src/ui/chat/bubble.rs`，`w-fit max-w-[80%] flex-col`）与 `BubbleContent`（`w-fit max-w-full`）形成嵌套 `w-fit`。在 **NSH 0.12.0 (`7b4d3a7`)** 内置的 `taffy-0.16.1/src/compute/flexbox.rs:2030-2055`（`determine_hypothetical_cross_size`）中，当交叉轴 `size` 为 `Dimension::fit_content()` 时，`resolve_sizing_keyword` 返回父容器未裁剪的 `cross_stretch_size`，覆盖了第 2030–2035 行已按 `max-w-[80%]` / `max-w-full` 裁剪过的 `child_available_cross`；同时 `nsh-core-0.12.0/src/core/text_measure.rs:1352-1366,1645-1668` 的 `fit_content_width` 仅读取 `<Text>` 自身 `max_size.width` 而未继承祖先上限，导致超长无断行文本（如连续全角 `！` 或长 ASCII 串，尤其搭配 `AssistantCitationEmbed`）在 `ComputeSize` 阶段按单行高度测算，`PerformLayout` 阶段再按 80% 宽度折成多行，溢出压住 `MessageFooter` 与下一条时间线项。
@@ -433,7 +439,7 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 | B 多模型与目标 | composer、thread-sidebar、milestones | 缺口 | 后台新建、同题多模型隔离、计划确认、目标进度与中途停止能追溯到各运行 |
 | B 上下文 | ContextHandoffService、BackgroundCompaction | 局部 会话续接与跨机文本已有，缺换模型预算和回读 | 长线程换 provider 时保留当前请求和关键结果，能回读省略内容，不复制私有推理 |
 | B 委派 | orchestrator、subagents、NotificationMailbox | 局部 受管工具 已接入共享与隔离委派，详见[编排审查](orchestration.md) | Pi 与 Codex 互派、隔离工作区、审批回送、级联停止、离线结果补投 |
-| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。LayerFS 可选 |
+| C 工作树 | worktreeSetup、workspace、t3-json | 局部 服务端工作树 支持新建线程、委派、原目录恢复；可选 LayerFS 后端（`>= 2.0.2`）及设置/徽章/Remount/Export UI 已实现（#432） | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。可选 LayerFS fail-closed 且导出走 Git 原生（基准记录见 [layerfs-benchmark.md](layerfs-benchmark.md)） |
 | C 文件 | filesystem、projects.searchContents、review | 原型 文件读写 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
 | C 终端 | terminal.attach、terminal-ghostty | 原型 PTY、面板 | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
 | C 变更 | vcs、review、diffs | 局部 ChangesPanel 已接入服务端审查，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |

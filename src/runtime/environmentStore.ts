@@ -455,6 +455,30 @@ export class EnvironmentStore {
     this.bumpLifecycleRevision();
   }
 
+  /** Replaces a thread's workspace binding in both shell list and cached detail. */
+  setThreadWorkspace(threadId: ThreadId, workspace: ThreadShell["workspace"]): void {
+    let changed = false;
+    this.threads.update((threads) => {
+      const index = threads.findIndex((thread) => thread.id === threadId);
+      if (index === -1) return threads;
+      changed = true;
+      const next = threads.slice();
+      next[index] = { ...threads[index]!, workspace };
+      return next;
+    });
+    const detail = this.threadDetails.get(threadId);
+    if (detail !== undefined) {
+      this.publishThreadDetail(threadId, {
+        ...detail,
+        thread: { ...detail.thread, workspace },
+      });
+      changed = true;
+    }
+    if (changed) {
+      this.bumpLifecycleRevision();
+    }
+  }
+
   // --- connection metadata -------------------------------------------------
 
   setDescriptor(descriptor: EnvironmentDescriptor | null): void {

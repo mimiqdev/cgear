@@ -104,6 +104,15 @@
 
 2026-12-23 草稿由 JSON 数组编码环境与线程 ID。输入法组合期间保留编辑态，结束后才保存。切换上下文时重建输入控件，工作区清除待引用片段。
 
+### 可选 LayerFS 工作区后端（#432，定位 B）
+
+2027-01-01 对接 `origin/main` `5abe058a`（Phase 1–3B 后端 + PR #449 + Phase 4A UI/文档）。**职责边界**：Git 仍为持久交付与 PR 权威；`cgear-server` 负责线程、权限与编排；`WorkspaceBackendRouter`（`crates/cgear-workspace/src/router.rs`）默认注册 `GitWorktreeBackend`，并按 `probe_layerfs_capability`（探测要求 `>= 2.0.2`，与 PR #449 `MIN_LAYERFS_VERSION = (2, 0, 2)` 一致；卸载调用不带 `--discard`/`--force` 的 `workspace unmount`）在宿主机就绪时可选注册 `LayerfsBackend`（`crates/cgear-workspace/src/layerfs.rs`）。挂载失败或后端未注册时一律 fail-closed（返回 `workspace_mount_unavailable` / `workspace_mount_broken` / `workspace_capacity_exceeded` / `workspace_backend_unavailable`），绝不静默回退到宿主机检出。
+
+- **递归分支与来源追踪**：项目基线（clean `main`，保留 `target/`/`node_modules/` 等忽略缓存）→ Topic/Lead 分支 → Worker/子代理分支在 `--at <parent_layerfs_commit>` 处递归 fork。每次 LayerFS CLI 调用都传入 `--caller <actor>`（`topic:<tid>:lead:<thid>` / `worker` / `thread` / `system:cgear`），仅用于审计与 `file history --traversal provenance`，绝不用于鉴权。
+- **冲突与 `.git/` 红线**：`/.lww` 规则严格限定为忽略与构建产物（`%include .gitignore`、`/.git/index`），绝不覆盖源码；绝不在包含 `.git/` 的分支间执行 `layerfs branch merge`，所有代码导出与合并均走 Git 原生链路（`POST /api/threads/{id}/workspace/export-git-branch` 通过 `git fetch` 导出到宿主仓库分支）。
+- **一致性与运维状态**：单机 SQLite Store（`<data_dir>/layerfs`，`StoreKind::Sqlite`，预留 `StoreKind::Postgres`；SQLite `synchronous=NORMAL` 无掉电保证，回合边界成对提交，卸载前 drain 写入）。区分 `60s` 空闲守护进程退出（正常）、`workspace_capacity_exceeded` 与 `workspace_mount_broken`，并提供 `POST /api/threads/{id}/workspace/remount`、`POST /api/projects/{id}/layerfs/refresh-base`（非破坏性刷新基线快照，不改写活跃线程分支）以及 `GET /api/workspace/backends` / `GET /api/threads/{id}/workspace/provenance`。
+- **客户端控制面（Phase 4A）**：`src/runtime/rpcClient.ts` 与 `src/runtime/registry.ts` 接入上述 HTTP 接口；`Settings → General` 内置 `LayerfsSettingsSection`（状态探测、默认后端切换、`layerfsBin`/`layerfsRoot` 配置并提示重启 `cgear` 生效、按项目 Refresh Base）；`BranchToolbar`、`ThreadDetailsPanel` 与 `Timeline` 展示 `LayerFS` 徽章、分支/父分支/短提交摘要、一键 Remount、Export Git Branch 与无宿主机回退的挂载错误恢复横幅。
+
 2026-12-23 模型目录按环境和实例隔离。全量刷新和单实例更新按请求顺序合并，重连复用同一路径。空模型列表清除对应缓存，输入框不借用其他实例的同名模型参数。
 
 2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)

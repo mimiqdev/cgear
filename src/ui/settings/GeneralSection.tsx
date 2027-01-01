@@ -9,9 +9,12 @@ import type {
   ProjectShell,
   RuntimeMode,
   ServerSettings,
+  WorkspaceBackendKind,
   WorkspaceMode,
 } from "../../contracts";
+import type { ClientRegistry } from "../../runtime";
 import { UiIcon } from "../icons";
+import { LayerfsSettingsSection } from "../LayerfsSettingsSection";
 import { RUNTIME_MODES, runtimeModeDescription } from "../logic";
 import { UiButton, UiSelect } from "../primitives";
 import { hasMixedSettingKey } from "../settingsScopeLogic";
@@ -63,6 +66,10 @@ function autoCompactIdleValue(minutes: number | null): string {
 
 export interface GeneralSectionProps {
   activeEnvironmentId: EnvironmentId | null;
+  isAllMachinesScope?: boolean;
+  registry?: Pick<ClientRegistry, "getWorkspaceBackends" | "refreshProjectLayerfsBase">;
+  projects?: readonly ProjectShell[];
+  settingsBase?: ServerSettings;
   scopedProject: ProjectShell | null;
   settingsLoading: boolean;
   settingsError: string | null;
@@ -95,6 +102,11 @@ export interface GeneralSectionProps {
   onRetryLoadSettings: () => void;
   onChangeRuntimeMode: (mode: RuntimeMode) => void;
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
+  onChangeWorkspaceBackend?: (backend: WorkspaceBackendKind) => void;
+  onSaveLayerfsPaths?: (patch: {
+    layerfsBin: string | null;
+    layerfsRoot: string | null;
+  }) => Promise<ServerSettings | null>;
   onToggleAutoTitle: (checked: boolean) => void;
   onToggleKeepAwake: (checked: boolean) => void;
   onToggleContinueAfterRestart: (checked: boolean) => void;
@@ -350,6 +362,23 @@ export function GeneralSection(props: GeneralSectionProps) {
               }
             />
           </SettingsGroup>
+
+          <If when={props.settingsBase !== undefined && props.onChangeWorkspaceBackend !== undefined}>
+            <LayerfsSettingsSection
+              registry={props.registry}
+              activeEnvironmentId={props.activeEnvironmentId}
+              isAllMachinesScope={props.isAllMachinesScope}
+              projects={props.projects ?? []}
+              settingsBase={props.settingsBase!}
+              settingsLoading={props.settingsLoading}
+              showScopeBadge={props.scopedProject !== null}
+              mixedBackend={hasMixedSettingKey(props.mixedSettingKeys, "defaultWorkspaceBackend")}
+              onChangeDefaultBackend={props.onChangeWorkspaceBackend!}
+              onSaveLayerfsPaths={
+                props.onSaveLayerfsPaths ?? (async () => null)
+              }
+            />
+          </If>
 
           <SettingsGroup
             label="Project Model Overrides"

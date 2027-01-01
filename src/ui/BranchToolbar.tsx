@@ -57,6 +57,8 @@ import {
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
 import { HoverDropdownMenuTrigger, HoverView, UiIcon, UiIconButton } from "./icons";
+import { LayerfsWorkspaceBadge } from "./LayerfsWorkspaceActions";
+import { isLayerfsWorkspace } from "./layerfsWorkspaceLogic";
 import { describeError, environmentById, resolvePiModelSelection } from "./logic";
 import {
   clearPendingWorktree,
@@ -285,9 +287,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
   );
 
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
+  const isLayerfs = computed(() => isLayerfsWorkspace(activeThread()?.workspace));
   const pendingWorktree = computed(() => getPendingWorktree(environmentId(), threadId()));
   const canSwitchWorkspaceMode = computed(() =>
     !isTopicLead() &&
+    !isLayerfs() &&
     canSwitchThreadWorkspaceMode({
       thread: activeThread(),
       detail: detail(),
@@ -1249,11 +1253,23 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   testID="composer-workspace-mode-locked"
                   class="shrink-0 flex-row items-center gap-1"
                 >
-                  <UiIcon
-                    name={effectiveIsWorktree() ? "gitBranch" : "folder"}
-                    class="size-3 shrink-0 tint-muted-foreground"
-                  />
-                  <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
+                  <If
+                    when={isLayerfs()}
+                    else={
+                      <>
+                        <UiIcon
+                          name={effectiveIsWorktree() ? "gitBranch" : "folder"}
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                        <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
+                      </>
+                    }
+                  >
+                    <LayerfsWorkspaceBadge
+                      workspace={activeThread()?.workspace}
+                      testID="composer-layerfs-badge"
+                    />
+                  </If>
                 </View>
               }
             >

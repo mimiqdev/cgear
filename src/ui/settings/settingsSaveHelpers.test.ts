@@ -5,6 +5,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   createSettingsEpochTracker,
   createSettingsWriteQueue,
+  enqueueSingleEnvironmentSettingsSave,
   loadSettingsAcrossMachines,
   resolveEnvironmentSettingsBaseline,
   saveSettingsPatchAcrossMachines,
@@ -342,5 +343,84 @@ describe("settingsSaveHelpers", () => {
     expect(result.failedIds).toEqual([]);
     expect(result.succeededIds).toEqual([ENV_B]);
     expect(result.applied[ENV_B]!.piBin).toBe("/opt/pi");
+  });
+
+  test("sequential queued backend and LayerFS path saves preserve both fields", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    let settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS },
+    };
+    const calls: ServerSettings[] = [];
+
+    const registry = {
+      saveServerSettings: async (_envId: EnvironmentId, settings: ServerSettings) => {
+        calls.push(settings);
+        return settings;
+      },
+    };
+
+    const first = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: { defaultWorkspaceBackend: "layerfs" },
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      },
+    });
+
+    const second = enqueueSingleEnvironmentSettingsSave({
+      enqueue,
+      epochs,
+      registry,
+      environmentId: ENV_A,
+      getSettingsByEnv: () => settingsByEnv,
+      patch: { layerfsBin: "/opt/layerfs", layerfsRoot: "/data/lfs" },
+      onSaved: (saved) => {
+        settingsByEnv = { ...settingsByEnv, [ENV_A]: saved };
+      },
+    });
+
+    const [savedFirst, savedSecond] = await Promise.all([first, second]);
+    expect(calls).toHaveLength(2);
+    expect(savedFirst?.defaultWorkspaceBackend).toBe("layerfs");
+    expect(savedSecond?.defaultWorkspaceBackend).toBe("layerfs");
+    expect(savedSecond?.layerfsBin).toBe("/opt/layerfs");
+    expect(savedSecond?.layerfsRoot).toBe("/data/lfs");
+  });
+
+  test("fails closed when target environment settings are not cached instead of using another machine baseline", async () => {
+    const enqueue = createSettingsWriteQueue();
+    const epochs = createSettingsEpochTracker();
+    const settingsByEnv: Record<string, ServerSettings | null> = {
+      [ENV_A]: { ...DEFAULT_SERVER_SETTINGS, piBin: "/opt/env-a/pi" },
+    };
+    let saveCalls = 0;
+
+    await expect(
+      enqueueSingleEnvironmentSettingsSave({
+        enqueue,
+        epochs,
+        registry: {
+          saveServerSettings: async (_envId, settings) => {
+            saveCalls += 1;
+            return settings;
+          },
+        },
+        environmentId: ENV_B,
+        getSettingsByEnv: () => settingsByEnv,
+        patch: { layerfsBin: "/opt/env-b/layerfs" },
+        onSaved: () => {
+          throw new Error("onSaved must not be called when baseline is missing");
+        },
+      }),
+    ).rejects.toThrow(
+      "Settings for this machine are not loaded yet. Reload settings before saving.",
+    );
+    expect(saveCalls).toBe(0);
+    expect(epochs.epochOf(ENV_B)).toBe(0);
   });
 });

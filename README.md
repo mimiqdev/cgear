@@ -26,7 +26,7 @@ Built in Rust and [NSH 0.12.0](https://nsh.dev) as a direct-IP port of [T3 Code]
 - **Topics & Lead/Worker orchestration** — Persistent Lead agent per Topic, parallel Workers with Git worktree isolation, `/goal` continuation, `/compact` carry-over, and **Needs You** approvals.
 - **Multi-provider runtime** — Adapters for **Pi** (`pi --mode rpc`), **Codex** (`codex app-server`), **Antigravity** (`agy acp`), and optional **Claude Code** (`--claude-bin`), with model discovery, reasoning controls, attachments, MCP injection, and usage tracking.
 - **Direct-IP & peer-to-peer** — Single-use invites, scoped sessions, `PeerLinks`, cross-machine `delegate_task`, and `ThreadHandoff` with no cloud relay.
-- **Git & terminal workspace** — Worktrees, unified/split diffs, branches, hidden-ref checkpoints, GitHub/Forgejo PRs and CI, jailed files, and native PTY terminals.
+- **Git & terminal workspace** — Worktrees (default), optional **LayerFS** (`v2.0.2+`, opt-in multi-agent execution substrate with Git-native branch export, remount, and base refresh when installed on a supported host), unified/split diffs, branches, hidden-ref checkpoints, GitHub/Forgejo PRs and CI, jailed files, and native PTY terminals.
 - **Web + Mac app** — Single NSH client for browsers and macOS with Clean and C-Gear styles, command palette, shortcuts, and local notifications.
 - **Automation & recovery** — 5-field cron scheduler, transactional SQLite event log, and restart recovery for eligible goals and delegated tasks.
 

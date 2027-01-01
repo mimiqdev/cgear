@@ -34,6 +34,8 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { createIconHover, HoverBaseButton, HoverView, IconHoverScope, UiIcon, UiIconButton } from "./icons";
+import { LayerfsWorkspaceActions } from "./LayerfsWorkspaceActions";
+import { isLayerfsWorkspace } from "./layerfsWorkspaceLogic";
 import { describeError } from "./logic";
 import { openExternalUrl } from "./PullRequestPanel";
 import {
@@ -576,7 +578,14 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     if (!path && !project?.title) return null;
     return {
       projectName: project?.title ?? null,
-      modeLabel: ws ? (ws.mode === "worktree" ? "Worktree" : "Local") : null,
+      modeLabel: ws
+        ? ws.backend === "layerfs"
+          ? "LayerFS"
+          : ws.mode === "worktree"
+            ? "Worktree"
+            : "Local"
+        : null,
+      isLayerfs: isLayerfsWorkspace(ws),
       path,
     };
   });
@@ -916,7 +925,13 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
         <View class="gap-0.5 px-2 py-1" testID="thread-details-workspace">
           <View class="flex-row items-center gap-2">
             <UiIcon
-              name={info().modeLabel === "Worktree" ? "gitFork" : "folder"}
+              name={
+                info().isLayerfs
+                  ? "hardDrive"
+                  : info().modeLabel === "Worktree"
+                    ? "gitFork"
+                    : "folder"
+              }
               class="size-3.5 shrink-0 tint-muted-foreground"
             />
             <If when={info().projectName}>
@@ -940,6 +955,16 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 {path()}
               </Text>
             )}
+          </If>
+          <If when={info().isLayerfs}>
+            <View class="pt-1">
+              <LayerfsWorkspaceActions
+                workspace={activeThread()?.workspace}
+                registry={registry}
+                environmentId={registry.activeEnvironmentId()}
+                threadId={registry.activeThreadId()}
+              />
+            </View>
           </If>
         </View>
       )}

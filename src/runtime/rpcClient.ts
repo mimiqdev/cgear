@@ -175,6 +175,9 @@ import type {
   TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
+  LayerfsFileHistoryEntry,
+  WorkspaceBackendCapabilities,
+  WorkspaceBinding,
   WorkspaceMode,
   TerminalReplayOptions,
   WsClientFrame,
@@ -2828,6 +2831,106 @@ export async function saveProjectScriptSettings(
     postJsonInit(token, request),
   );
   return expectRecord<ProjectScriptSettings>(payload, "project script settings");
+}
+
+export interface RemountThreadWorkspaceResponse {
+  workspace: WorkspaceBinding;
+}
+
+export interface RefreshProjectLayerfsBaseResponse {
+  projectId: ProjectId;
+  commit: string;
+}
+
+export interface ExportThreadLayerfsGitBranchRequest {
+  targetBranch?: string;
+  force?: boolean;
+}
+
+export interface ExportThreadLayerfsGitBranchResponse {
+  branch: string;
+  headSha: string;
+  sourceMount: string;
+}
+
+export interface ThreadWorkspaceProvenanceResponse {
+  path: string;
+  entries: LayerfsFileHistoryEntry[];
+  truncated: boolean;
+}
+
+export async function fetchWorkspaceBackends(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceBackendCapabilities> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/workspace/backends"),
+    getInit(token, signal),
+  );
+  return expectRecord<WorkspaceBackendCapabilities>(payload, "workspace backend capabilities");
+}
+
+export async function remountThreadWorkspace(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+): Promise<RemountThreadWorkspaceResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/workspace/remount"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<RemountThreadWorkspaceResponse>(payload, "remount thread workspace");
+}
+
+export async function refreshProjectLayerfsBase(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+): Promise<RefreshProjectLayerfsBaseResponse> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/layerfs/refresh-base"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<RefreshProjectLayerfsBaseResponse>(payload, "refresh LayerFS base");
+}
+
+export async function exportThreadLayerfsGitBranch(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ExportThreadLayerfsGitBranchRequest = {},
+): Promise<ExportThreadLayerfsGitBranchResponse> {
+  const body: ExportThreadLayerfsGitBranchRequest = {};
+  if (request.targetBranch !== undefined && request.targetBranch.trim() !== "") {
+    body.targetBranch = request.targetBranch.trim();
+  }
+  if (request.force !== undefined) {
+    body.force = request.force;
+  }
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/workspace/export-git-branch"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<ExportThreadLayerfsGitBranchResponse>(
+    payload,
+    "export LayerFS git branch",
+  );
+}
+
+export async function getThreadWorkspaceProvenance(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+  signal?: AbortSignal,
+): Promise<ThreadWorkspaceProvenanceResponse> {
+  const suffix = encodeQuery([["path", path]]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/workspace/provenance${suffix}`),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadWorkspaceProvenanceResponse>(payload, "workspace provenance");
 }
 
 export async function createProjectFromThread(
