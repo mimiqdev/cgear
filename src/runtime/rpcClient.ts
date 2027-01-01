@@ -175,7 +175,9 @@ import type {
   TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
+  LayerfsCompactResult,
   LayerfsFileHistoryEntry,
+  LayerfsProjectStatus,
   WorkspaceBackendCapabilities,
   WorkspaceBinding,
   WorkspaceMode,
@@ -2842,6 +2844,24 @@ export interface RefreshProjectLayerfsBaseResponse {
   commit: string;
 }
 
+export interface UnmountThreadWorkspaceRequest {
+  discard?: boolean;
+}
+
+export interface UnmountThreadWorkspaceResponse {
+  unmounted: boolean;
+  discarded: boolean;
+  commitId?: string | null;
+  workspace: WorkspaceBinding;
+}
+
+export interface UnmountIdleLayerfsResponse {
+  unmounted: ThreadId[];
+  unmountedCount: number;
+  skipped: { threadId: ThreadId; reason: string }[];
+  errors: { threadId: ThreadId; error: string }[];
+}
+
 export interface ExportThreadLayerfsGitBranchRequest {
   targetBranch?: string;
   force?: boolean;
@@ -2893,6 +2913,66 @@ export async function refreshProjectLayerfsBase(
     postJsonInit(token, {}),
   );
   return expectRecord<RefreshProjectLayerfsBaseResponse>(payload, "refresh LayerFS base");
+}
+
+export async function initProjectLayerfsBase(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+): Promise<LayerfsProjectStatus> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/layerfs/init"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<LayerfsProjectStatus>(payload, "initialize LayerFS base");
+}
+
+export async function getProjectLayerfsStatus(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+): Promise<LayerfsProjectStatus> {
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/layerfs/status"),
+    getInit(token, signal),
+  );
+  return expectRecord<LayerfsProjectStatus>(payload, "LayerFS project status");
+}
+
+export async function compactLayerfsStore(
+  baseUrl: string,
+  token: string,
+): Promise<LayerfsCompactResult> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/workspace/layerfs/compact"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<LayerfsCompactResult>(payload, "LayerFS store compact");
+}
+
+export async function unmountThreadWorkspace(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: UnmountThreadWorkspaceRequest = {},
+): Promise<UnmountThreadWorkspaceResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/workspace/unmount"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<UnmountThreadWorkspaceResponse>(payload, "unmount thread workspace");
+}
+
+export async function unmountIdleLayerfsWorkspaces(
+  baseUrl: string,
+  token: string,
+): Promise<UnmountIdleLayerfsResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/workspace/layerfs/unmount-idle"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<UnmountIdleLayerfsResponse>(payload, "unmount idle LayerFS workspaces");
 }
 
 export async function exportThreadLayerfsGitBranch(

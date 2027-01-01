@@ -25,7 +25,9 @@ use cgear_contracts::{
     LayerfsBindingMeta, LayerfsStoreKind, ThreadId, WorkspaceBackend, WorkspaceBackendError,
     WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreePullRequest,
 };
-pub use cgear_contracts::{LayerfsFileHistoryEntry, LayerfsFileHistoryPage};
+pub use cgear_contracts::{
+    LayerfsCompactResult, LayerfsFileHistoryEntry, LayerfsFileHistoryPage,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -537,6 +539,48 @@ impl LayerfsBackend {
         })
         .await
         .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    /// Read-only check returning `Some(commit)` when the project is already initialized in the Store.
+    pub async fn get_project_base_status(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        let backend = self.clone();
+        let repo_root = repo_root.to_owned();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || {
+            backend.get_project_base_status_blocking(&repo_root, &caller)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    /// Reclaim dead bytes from the configured LayerFS Store (`layerfs store compact`).
+    pub async fn compact_store(
+        &self,
+        caller: &str,
+    ) -> Result<LayerfsCompactResult, WorkspaceBackendError> {
+        let backend = self.clone();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || backend.compact_store_blocking(&caller))
+            .await
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    /// Unmount a LayerFS workspace while preserving its branch and committed state in the Store.
+    pub async fn unmount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        let backend = self.clone();
+        let binding = binding.clone();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || backend.unmount_workspace_blocking(&binding, &caller))
+            .await
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
     }
 
     /// Query and classify the live health status of a LayerFS binding.
@@ -1697,6 +1741,139 @@ impl LayerfsBackend {
         Ok(LayerfsFileHistoryPage { entries, truncated })
     }
 
+    fn get_project_base_status_blocking(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.ensure_supported_store_kind()?;
+        let caller = validate_caller_value(caller)?;
+        let canonical = preflight_repository_not_linked_worktree(Path::new(repo_root))?;
+        let slug = derive_project_slug(&canonical);
+        let project_ref = self.project_ref(&slug);
+
+        match self.run_raw_cli(
+            &["project", "get", &project_ref],
+            &caller,
+            self.config.command_timeout,
+        ) {
+            Ok(val) => {
+                let commit = val
+                    .get("commit")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                Ok(Some(commit.unwrap_or_default()))
+            }
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err.into_workspace_error(None)),
+        }
+    }
+
+    fn compact_store_blocking(
+        &self,
+        caller: &str,
+    ) -> Result<LayerfsCompactResult, WorkspaceBackendError> {
+        self.ensure_supported_store_kind()?;
+        let caller = validate_caller_value(caller)?;
+        let store_bytes_before =
+            measure_layerfs_store_bytes(&self.config.layerfs_root, &self.config.store_name);
+        let val = self.run_json_command(
+            &["store", "compact", &self.config.store_name],
+            &caller,
+            self.config.init_timeout,
+            None,
+        )?;
+        let store_bytes_after =
+            measure_layerfs_store_bytes(&self.config.layerfs_root, &self.config.store_name);
+
+        let store = val
+            .get("store")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.config.store_name.clone());
+        let outcome = val
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let freed_bytes = val
+            .get("freed_bytes")
+            .or_else(|| val.get("freedBytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        Ok(LayerfsCompactResult {
+            store,
+            outcome,
+            freed_bytes,
+            dead_bytes: val
+                .get("dead_bytes")
+                .or_else(|| val.get("deadBytes"))
+                .and_then(|v| v.as_u64()),
+            discarded_bytes: val
+                .get("discarded_bytes")
+                .or_else(|| val.get("discardedBytes"))
+                .and_then(|v| v.as_u64()),
+            reusable_bytes: val
+                .get("reusable_bytes")
+                .or_else(|| val.get("reusableBytes"))
+                .and_then(|v| v.as_u64()),
+            generation_before: val
+                .get("generation_before")
+                .or_else(|| val.get("generationBefore"))
+                .and_then(|v| v.as_u64()),
+            generation_after: val
+                .get("generation_after")
+                .or_else(|| val.get("generationAfter"))
+                .and_then(|v| v.as_u64()),
+            peak_temp_bytes: val
+                .get("peak_temp_bytes")
+                .or_else(|| val.get("peakTempBytes"))
+                .and_then(|v| v.as_u64()),
+            residue_bytes: val
+                .get("residue_bytes")
+                .or_else(|| val.get("residueBytes"))
+                .and_then(|v| v.as_u64()),
+            store_bytes_before,
+            store_bytes_after,
+            estimate: val.get("estimate").and_then(|v| v.as_bool()),
+        })
+    }
+
+    fn unmount_workspace_blocking(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        self.ensure_supported_store_kind()?;
+        let caller = validate_caller_value(caller)?;
+        let meta = require_layerfs_meta(binding)?;
+
+        match self.run_raw_cli(
+            &["workspace", "unmount", &meta.workspace_handle],
+            &caller,
+            self.config.command_timeout,
+        ) {
+            Ok(_) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err) => return Err(err.into_workspace_error(Some(&binding.root_path))),
+        }
+
+        // Preserve the LayerFS branch and committed state in the Store for on-demand remount.
+        let mount_path = Path::new(&binding.root_path);
+        if self.is_under_mounts_root_lexical(mount_path)
+            && let Err(err) = fs::remove_dir(mount_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %mount_path.display(),
+                %err,
+                "could not remove empty LayerFS mount directory after unmount"
+            );
+        }
+        Ok(())
+    }
+
     fn remove_worktree_blocking(
         &self,
         binding: &WorkspaceBinding,
@@ -2257,6 +2434,29 @@ impl WorkspaceBackend for LayerfsBackend {
         LayerfsBackend::file_history_provenance(self, binding, rel_path, caller).await
     }
 
+    async fn get_project_base_status(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        LayerfsBackend::get_project_base_status(self, repo_root, caller).await
+    }
+
+    async fn compact_store(
+        &self,
+        caller: &str,
+    ) -> Result<LayerfsCompactResult, WorkspaceBackendError> {
+        LayerfsBackend::compact_store(self, caller).await
+    }
+
+    async fn unmount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        LayerfsBackend::unmount_workspace(self, binding, caller).await
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -2278,6 +2478,21 @@ impl WorkspaceBackend for LayerfsBackend {
             .join(worktree_directory_name(thread_id));
         Some(fs::symlink_metadata(&target).is_ok())
     }
+}
+
+fn measure_layerfs_store_bytes(layerfs_root: &Path, store_name: &str) -> Option<u64> {
+    let store_dir = layerfs_root.join("home").join("store").join(store_name);
+    let mut found = false;
+    let mut total = 0u64;
+    for filename in ["store.sqlite", "store.sqlite-wal", "store.sqlite-shm"] {
+        if let Ok(meta) = fs::metadata(store_dir.join(filename))
+            && meta.is_file()
+        {
+            found = true;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    found.then_some(total)
 }
 
 fn require_layerfs_meta(binding: &WorkspaceBinding) -> Result<&LayerfsBindingMeta, WorkspaceBackendError> {
@@ -4608,6 +4823,288 @@ sys.exit(125)
         assert!(matches!(cap_err, WorkspaceBackendError::CapacityExceeded { .. }), "got: {cap_err}");
         let cap_calls = fs::read_to_string(&cap_log).unwrap_or_default();
         assert!(!cap_calls.contains("workspace mount"), "must not call mount on CapacityExceeded:\n{cap_calls}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_store_project_status_and_unmount_preserve_branch() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-ops-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let lfs_root = base.join("lfs");
+        let mounts_root = base.join("mnt");
+        let log = base.join("calls.log");
+        init_git_repo(&repo, false);
+        let store_dir = lfs_root.join("home").join("store").join("cgear");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::write(store_dir.join("store.sqlite"), vec![0u8; 4096]).unwrap();
+        fs::create_dir_all(&mounts_root).unwrap();
+        let mount_path = mounts_root.join("t-unmount");
+        fs::create_dir_all(&mount_path).unwrap();
+
+        let fake_bin = write_script(
+            &base,
+            "layerfs-ops",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args[:2] == ["project", "get"]:
+    if os.path.exists({present_flag:?}):
+        print(json.dumps({{"store": "cgear", "state": "ready", "commit": "lfs-base-abc123"}}))
+    else:
+        print(json.dumps({{"error": "NotFound", "message": "missing"}}))
+        sys.exit(125)
+elif args[:2] == ["store", "compact"]:
+    p = {sqlite_path:?}
+    with open(p, "wb") as sf:
+        sf.write(b"\0" * 2048)
+    print(json.dumps({{
+        "freed_bytes": 2048,
+        "outcome": "compacted",
+        "store": "cgear",
+        "generation_before": 1,
+        "generation_after": 2,
+        "dead_bytes": 2048,
+        "discarded_bytes": 0,
+        "reusable_bytes": 0,
+        "peak_temp_bytes": 1024,
+        "residue_bytes": 0,
+        "estimate": True,
+    }}))
+elif args[:2] == ["workspace", "unmount"]:
+    if os.path.exists({missing_ws_flag:?}):
+        print(json.dumps({{"error": "NotFound", "message": "no workspace"}}))
+        sys.exit(125)
+    print(json.dumps({{"ok": True, "outcome": "unmounted"}}))
+else:
+    print(json.dumps({{"error": "InvalidInput", "message": f"unexpected {{args}}"}}))
+    sys.exit(125)
+"#,
+                log = log.display().to_string(),
+                present_flag = base.join("project-present").display().to_string(),
+                sqlite_path = store_dir.join("store.sqlite").display().to_string(),
+                missing_ws_flag = base.join("ws-missing").display().to_string(),
+            ),
+        );
+
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            &fake_bin,
+            &lfs_root,
+            &mounts_root,
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. project get NotFound -> Ok(None)
+        assert_eq!(
+            rt.block_on(backend.get_project_base_status(repo.to_str().unwrap(), "system:cgear"))
+                .unwrap(),
+            None
+        );
+
+        // 2. project get ready -> Ok(Some(commit))
+        fs::write(base.join("project-present"), "1").unwrap();
+        assert_eq!(
+            rt.block_on(backend.get_project_base_status(repo.to_str().unwrap(), "system:cgear"))
+                .unwrap(),
+            Some("lfs-base-abc123".to_owned())
+        );
+
+        // 3. compact_store returns v2.0.2 stats and before/after file sizes
+        let compacted = rt.block_on(backend.compact_store("system:cgear")).unwrap();
+        assert_eq!(compacted.store, "cgear");
+        assert_eq!(compacted.outcome.as_deref(), Some("compacted"));
+        assert_eq!(compacted.freed_bytes, 2048);
+        assert_eq!(compacted.store_bytes_before, Some(4096));
+        assert_eq!(compacted.store_bytes_after, Some(2048));
+        assert_eq!(compacted.generation_before, Some(1));
+        assert_eq!(compacted.generation_after, Some(2));
+        assert_eq!(compacted.estimate, Some(true));
+
+        // 4. unmount_workspace unmounts without calling branch remove
+        let binding = WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::Layerfs,
+            root_path: mount_path.to_string_lossy().into_owned(),
+            branch: Some("feat".to_owned()),
+            base_commit: None,
+            repositories: Vec::new(),
+            layerfs: Some(LayerfsBindingMeta {
+                store: "cgear".to_owned(),
+                store_kind: Some(LayerfsStoreKind::Sqlite),
+                project: "cgear/p1".to_owned(),
+                branch: "worker-b1".to_owned(),
+                parent_branch: Some("main".to_owned()),
+                workspace_handle: "host:cgear-w1".to_owned(),
+                workspace_id: Some("ws-1".to_owned()),
+                caller: Some("topic:top1:worker:w1".to_owned()),
+                base_layerfs_commit: None,
+                last_commit_id: Some("c1".to_owned()),
+            }),
+        };
+        rt.block_on(backend.unmount_workspace(&binding, "topic:top1:worker:w1"))
+            .unwrap();
+        assert!(!mount_path.exists(), "empty mount dir removed after unmount");
+
+        // 5. unmount_workspace tolerates NotFound idempotently
+        fs::write(base.join("ws-missing"), "1").unwrap();
+        rt.block_on(backend.unmount_workspace(&binding, "topic:top1:worker:w1"))
+            .unwrap();
+
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("store compact cgear --caller system:cgear --json --detail"),
+            "missing compact call:\n{calls}"
+        );
+        assert!(
+            !calls.contains("branch remove"),
+            "unmount_workspace must preserve branch in store:\n{calls}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linux_fuse_unmount_preserve_branch_remount_and_compact() {
+        struct CleanupGuard<'a> {
+            backend: &'a LayerfsBackend,
+            rt: &'a tokio::runtime::Runtime,
+            base: PathBuf,
+            bindings: Vec<WorkspaceBinding>,
+            active: bool,
+        }
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                for binding in self.bindings.iter().rev() {
+                    let _ = self.rt.block_on(self.backend.remove_worktree(binding));
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let cap = crate::layerfs_probe::probe_layerfs_capability(None);
+        if !cap.available {
+            eprintln!("skipping real_linux_fuse_unmount_preserve_branch_remount_and_compact: {:?}", cap.reason);
+            return;
+        }
+        let Some(binary_path) = cap.binary_path.map(PathBuf::from) else {
+            return;
+        };
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let cache_root = home.join(".cache");
+        let _ = fs::create_dir_all(&cache_root);
+        let is_supported_fs = run_command_with_timeout(
+            Command::new("df").args(["-T", cache_root.to_str().unwrap()]),
+            Duration::from_secs(5),
+            4096,
+            "df -T",
+        )
+        .ok()
+        .is_some_and(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            text.contains("ext4") || text.contains("xfs") || text.contains("btrfs")
+        });
+        if !is_supported_fs {
+            eprintln!("skipping real_linux_fuse_unmount_preserve_branch_remount_and_compact: ~/.cache is not ext4/xfs/btrfs");
+            return;
+        }
+
+        let base = cache_root.join(format!("cgear-lfs-e2e-ops-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        let lfs_root = base.join("layerfs");
+        let mounts_root = base.join("mounts");
+        init_git_repo(&repo, false);
+
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(
+            binary_path,
+            lfs_root,
+            mounts_root,
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut guard = CleanupGuard {
+            backend: &backend,
+            rt: &rt,
+            base: base.clone(),
+            bindings: Vec::new(),
+            active: true,
+        };
+
+        // 1. Before init, status is None.
+        assert_eq!(
+            rt.block_on(WorkspaceBackend::get_project_base_status(
+                &backend,
+                repo.to_str().unwrap(),
+                "system:cgear",
+            ))
+            .unwrap(),
+            None
+        );
+
+        // 2. Prewarm project, then status returns Some(commit).
+        rt.block_on(WorkspaceBackend::prewarm_project(&backend, repo.to_str().unwrap()))
+            .expect("prewarm_project");
+        let base_commit = rt
+            .block_on(WorkspaceBackend::get_project_base_status(
+                &backend,
+                repo.to_str().unwrap(),
+                "system:cgear",
+            ))
+            .expect("get_project_base_status after prewarm")
+            .expect("initialized commit");
+        assert!(!base_commit.is_empty());
+
+        // 3. Prepare workspace, write and commit a file.
+        let tid = ThreadId::new("thread_ops_unmount");
+        let binding = rt
+            .block_on(backend.prepare_worktree(repo.to_str().unwrap(), &tid, None, None))
+            .expect("prepare_worktree");
+        guard.bindings.push(binding.clone());
+        fs::write(Path::new(&binding.root_path).join("PERSISTED.txt"), "kept across unmount\n").unwrap();
+        let commit_id = rt
+            .block_on(WorkspaceBackend::commit_workspace_state(&backend, &binding, "before unmount", "thread:ops_unmount"))
+            .expect("commit")
+            .expect("commit id");
+
+        // 4. Unmount preserving branch in Store (and idempotent second unmount).
+        rt.block_on(WorkspaceBackend::unmount_workspace(&backend, &binding, "thread:ops_unmount"))
+            .expect("unmount_workspace");
+        assert!(backend.ensure_ready(&binding).is_err(), "unmounted workspace must fail closed");
+        rt.block_on(WorkspaceBackend::unmount_workspace(&backend, &binding, "thread:ops_unmount"))
+            .expect("second unmount_workspace is idempotent");
+
+        // 5. Remount restores committed file and commit id.
+        let remounted = rt
+            .block_on(WorkspaceBackend::remount_workspace(&backend, &binding, "thread:ops_unmount"))
+            .expect("remount_workspace");
+        backend.ensure_ready(&remounted).expect("remounted ready");
+        assert_eq!(
+            remounted.layerfs.as_ref().unwrap().last_commit_id.as_deref(),
+            Some(commit_id.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&remounted.root_path).join("PERSISTED.txt")).unwrap(),
+            "kept across unmount\n"
+        );
+
+        // 6. Remove worktree and run real `layerfs store compact`.
+        guard.active = false;
+        rt.block_on(backend.remove_worktree(&remounted)).expect("remove_worktree");
+        let compact = rt
+            .block_on(WorkspaceBackend::compact_store(&backend, "system:cgear"))
+            .expect("compact_store");
+        assert_eq!(compact.store, "cgear");
+        assert!(compact.store_bytes_before.is_some());
+        assert!(compact.store_bytes_after.is_some());
+        assert!(compact.outcome.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

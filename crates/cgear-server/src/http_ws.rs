@@ -80,6 +80,7 @@ pub struct AppState {
     pub(crate) cors_cache: Arc<crate::cors::CorsOriginCache>,
     pub(crate) session_revocations: tokio::sync::broadcast::Sender<SessionId>,
     pub(crate) workspace_gates: crate::workspace_api::WorkspaceGates,
+    pub(crate) layerfs_prewarm: crate::workspace_api::LayerfsPrewarmTracker,
     pub pty_manager: Arc<PtyManager>,
     pub(crate) settlement_scripts: crate::settle_scripts::SettlementScripts,
     pub worktrees_root: PathBuf,
@@ -276,6 +277,7 @@ impl AppState {
             cors_cache: Arc::new(crate::cors::CorsOriginCache::new()),
             session_revocations,
             workspace_gates,
+            layerfs_prewarm: crate::workspace_api::LayerfsPrewarmTracker::default(),
             pty_manager,
             settlement_scripts,
             worktrees_root,
@@ -2874,6 +2876,14 @@ fn build_inner_router(state: AppState) -> Router {
             "/api/workspace/backends",
             get(workspace_api::get_workspace_backends),
         )
+        .route(
+            "/api/workspace/layerfs/compact",
+            post(workspace_api::post_workspace_layerfs_compact),
+        )
+        .route(
+            "/api/workspace/layerfs/unmount-idle",
+            post(workspace_api::post_workspace_layerfs_unmount_idle),
+        )
         .route("/api/threads/search", get(workspace_api::get_thread_search))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/threads/{thread_id}/compact", post(post_compact_thread))
@@ -2893,6 +2903,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/workspace/remount",
             post(workspace_api::post_thread_workspace_remount),
+        )
+        .route(
+            "/api/threads/{thread_id}/workspace/unmount",
+            post(workspace_api::post_thread_workspace_unmount),
         )
         .route(
             "/api/threads/{thread_id}/workspace/export-git-branch",
@@ -2971,6 +2985,14 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/projects/{project_id}/folders/scan",
             get(workspace_api::get_project_folders),
+        )
+        .route(
+            "/api/projects/{project_id}/layerfs/init",
+            post(workspace_api::post_project_layerfs_init),
+        )
+        .route(
+            "/api/projects/{project_id}/layerfs/status",
+            get(workspace_api::get_project_layerfs_status),
         )
         .route(
             "/api/projects/{project_id}/layerfs/refresh-base",

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    LayerfsFileHistoryPage, ThreadId, WorkspaceBackend, WorkspaceBackendError,
-    WorkspaceBackendKind, WorkspaceBinding, WorktreePullRequest,
+    LayerfsCompactResult, LayerfsFileHistoryPage, ThreadId, WorkspaceBackend,
+    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorktreePullRequest,
 };
 
 #[derive(Clone)]
@@ -307,6 +307,35 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
             .await
     }
 
+    async fn get_project_base_status(
+        &self,
+        repo_root: &str,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        self.for_kind(WorkspaceBackendKind::Layerfs)?
+            .get_project_base_status(repo_root, caller)
+            .await
+    }
+
+    async fn compact_store(
+        &self,
+        caller: &str,
+    ) -> Result<LayerfsCompactResult, WorkspaceBackendError> {
+        self.for_kind(WorkspaceBackendKind::Layerfs)?
+            .compact_store(caller)
+            .await
+    }
+
+    async fn unmount_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .unmount_workspace(binding, caller)
+            .await
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,
@@ -554,6 +583,30 @@ mod tests {
         assert_eq!(
             router
                 .file_history_provenance(&layerfs_binding, "src/lib.rs", "thread:t1")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .get_project_base_status("/repo", "system:cgear")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .compact_store("system:cgear")
+                .await
+                .unwrap_err()
+                .code(),
+            "workspace_backend_unavailable"
+        );
+        assert_eq!(
+            router
+                .unmount_workspace(&layerfs_binding, "thread:t1")
                 .await
                 .unwrap_err()
                 .code(),

@@ -1,5 +1,7 @@
 import type {
   LayerfsCapability,
+  LayerfsCompactResult,
+  LayerfsProjectStatus,
   WorkspaceBackendKind,
   WorkspaceBinding,
 } from "../contracts";
@@ -233,4 +235,76 @@ export function defaultExportBranchName(workspace: WorkspaceBinding | null | und
   const metaBranch = workspace?.layerfs?.branch?.trim();
   if (metaBranch) return metaBranch;
   return "";
+}
+
+export interface LayerfsProjectStatusBadge {
+  readonly label: string;
+  readonly tone: "success" | "warning" | "neutral" | "danger" | "info";
+  readonly detail: string | null;
+}
+
+export function formatLayerfsProjectStatusBadge(
+  status: LayerfsProjectStatus | null | undefined,
+  loading = false,
+): LayerfsProjectStatusBadge {
+  if (loading && !status) {
+    return { label: "Checking…", tone: "neutral", detail: null };
+  }
+  if (!status || status.state === "idle") {
+    return {
+      label: "Not initialized",
+      tone: "neutral",
+      detail: status?.error?.trim() || null,
+    };
+  }
+  switch (status.state) {
+    case "initializing":
+      return {
+        label: "Initializing…",
+        tone: "info",
+        detail: "Initializing LayerFS base snapshot in the background.",
+      };
+    case "ready": {
+      const shortSha = shortLayerfsCommit(status.commit);
+      return {
+        label: shortSha ? `Ready (${shortSha})` : "Ready",
+        tone: "success",
+        detail: status.commit?.trim() || null,
+      };
+    }
+    case "failed":
+      return {
+        label: "Failed",
+        tone: "danger",
+        detail: status.error?.trim() || "LayerFS base initialization failed.",
+      };
+  }
+}
+
+export function formatLayerfsBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  return unitIdx === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[unitIdx]}`;
+}
+
+export function formatLayerfsCompactSummary(result: LayerfsCompactResult): string {
+  const before = result.storeBytesBefore;
+  const after = result.storeBytesAfter;
+  const sizeSuffix =
+    typeof before === "number" && typeof after === "number"
+      ? ` (${formatLayerfsBytes(before)} → ${formatLayerfsBytes(after)})`
+      : "";
+  if (result.freedBytes > 0) {
+    return `Compacted ${result.store}: freed ${formatLayerfsBytes(result.freedBytes)}${sizeSuffix}.`;
+  }
+  if (result.outcome === "unchanged") {
+    return `Store ${result.store} is already compact${sizeSuffix}.`;
+  }
+  return `Compacted ${result.store}: 0 B freed${sizeSuffix}.`;
 }
