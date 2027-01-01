@@ -24,11 +24,28 @@ describe("LayerFS settings and workspace actions UI", () => {
         app.texts("id:fixture-last-action").join(" ").includes("backend:layerfs"),
       );
 
+      // Project status starts Not initialized, Initialize Base moves to Ready.
+      await app.waitFor("id:settings-layerfs-project-status-proj-layerfs-1");
+      await app.waitUntil(() =>
+        app.texts("id:settings-layerfs-project-status-proj-layerfs-1").join(" ").includes("Not initialized"),
+      );
+      await app.press("id:settings-layerfs-init-proj-layerfs-1");
+      await app.waitUntil(() =>
+        app.texts("id:settings-layerfs-project-status-proj-layerfs-1").join(" ").includes("Ready (aabbccdd)"),
+      );
+
       // Refresh Base triggers non-destructive refresh and reports short commit.
       await app.waitFor("id:settings-layerfs-refresh-proj-layerfs-1");
       await app.press("id:settings-layerfs-refresh-proj-layerfs-1");
       await app.waitUntil(() =>
         app.texts("id:settings-layerfs-refresh-feedback-proj-layerfs-1").join(" ").includes("fedcba98"),
+      );
+
+      // Compact Store runs compaction and reports reclaimed space.
+      await app.waitFor("id:settings-layerfs-compact-store");
+      await app.press("id:settings-layerfs-compact-store");
+      await app.waitUntil(() =>
+        app.texts("id:settings-layerfs-compact-feedback").join(" ").includes("freed 3.0 MiB"),
       );
 
       // Workspace badge + metadata summary render properly.

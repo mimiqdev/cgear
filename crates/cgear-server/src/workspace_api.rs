@@ -19,7 +19,8 @@ use cgear_contracts::{
     FileWriteResult, FsBrowseResult, GitBranchesSnapshot, GitCommitRequest,
     GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitRefKind,
     GitStackedActionRequest, GitStackedActionResult,
-    GitStatusSnapshot, IgnoredFilesResult, OrchestrationCommand, ProjectId,
+    GitStatusSnapshot, IgnoredFilesResult, IsoDateTime, LayerfsProjectInitState,
+    LayerfsProjectStatus, OrchestrationCommand, ProjectId,
     ProjectScriptSettings, ProjectScriptsSnapshot, SaveProjectScriptsRequest,
     PullRequestCreateRequest, PullRequestInfo, RunId, RunRecord, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, ThreadSearchResult, ThreadTurnDiff,
@@ -74,6 +75,205 @@ impl WorkspaceGates {
                 true,
             )
         })
+    }
+}
+
+struct PrewarmEntry {
+    generation: u64,
+    status: Option<LayerfsProjectStatus>,
+}
+
+/// In-memory per-project tracker for background LayerFS `project init` prewarm operations.
+#[derive(Default, Clone)]
+pub(crate) struct LayerfsPrewarmTracker(
+    std::sync::Arc<std::sync::Mutex<HashMap<ProjectId, PrewarmEntry>>>,
+);
+
+impl LayerfsPrewarmTracker {
+    pub(crate) fn get(&self, project_id: &ProjectId) -> Option<LayerfsProjectStatus> {
+        self.0
+            .lock()
+            .expect("layerfs prewarm tracker poisoned")
+            .get(project_id)
+            .and_then(|e| e.status.clone())
+    }
+
+    pub(crate) fn get_with_generation(
+        &self,
+        project_id: &ProjectId,
+    ) -> (Option<LayerfsProjectStatus>, u64) {
+        self.0
+            .lock()
+            .expect("layerfs prewarm tracker poisoned")
+            .get(project_id)
+            .map(|e| (e.status.clone(), e.generation))
+            .unwrap_or((None, 0))
+    }
+
+    /// Atomically transition `project_id` to `Initializing` unless already `Initializing` or `Ready`.
+    pub(crate) fn try_begin(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<LayerfsProjectStatus, (StatusCode, LayerfsProjectStatus)> {
+        let mut map = self.0.lock().expect("layerfs prewarm tracker poisoned");
+        if let Some(existing) = map.get(project_id).and_then(|e| e.status.as_ref()) {
+            match existing.state {
+                LayerfsProjectInitState::Initializing => {
+                    return Err((StatusCode::ACCEPTED, existing.clone()));
+                }
+                LayerfsProjectInitState::Ready => {
+                    return Err((StatusCode::OK, existing.clone()));
+                }
+                LayerfsProjectInitState::Idle | LayerfsProjectInitState::Failed => {}
+            }
+        }
+        let next_gen = map
+            .get(project_id)
+            .map(|e| e.generation.saturating_add(1))
+            .unwrap_or(1);
+        let status = LayerfsProjectStatus {
+            project_id: project_id.as_str().to_owned(),
+            state: LayerfsProjectInitState::Initializing,
+            commit: None,
+            error: None,
+            started_at: Some(IsoDateTime::now()),
+            finished_at: None,
+        };
+        map.insert(
+            project_id.clone(),
+            PrewarmEntry {
+                generation: next_gen,
+                status: Some(status.clone()),
+            },
+        );
+        Ok(status)
+    }
+
+    pub(crate) fn finish_ready(&self, project_id: &ProjectId, commit: Option<String>) {
+        let mut map = self.0.lock().expect("layerfs prewarm tracker poisoned");
+        let (next_gen, started_at) = map
+            .get(project_id)
+            .map(|e| {
+                (
+                    e.generation.saturating_add(1),
+                    e.status.as_ref().and_then(|s| s.started_at.clone()),
+                )
+            })
+            .unwrap_or((1, None));
+        map.insert(
+            project_id.clone(),
+            PrewarmEntry {
+                generation: next_gen,
+                status: Some(LayerfsProjectStatus {
+                    project_id: project_id.as_str().to_owned(),
+                    state: LayerfsProjectInitState::Ready,
+                    commit: commit.filter(|c| !c.trim().is_empty()),
+                    error: None,
+                    started_at,
+                    finished_at: Some(IsoDateTime::now()),
+                }),
+            },
+        );
+    }
+
+    pub(crate) fn finish_failed(&self, project_id: &ProjectId, error: String) {
+        let mut map = self.0.lock().expect("layerfs prewarm tracker poisoned");
+        let (next_gen, started_at) = map
+            .get(project_id)
+            .map(|e| {
+                (
+                    e.generation.saturating_add(1),
+                    e.status.as_ref().and_then(|s| s.started_at.clone()),
+                )
+            })
+            .unwrap_or((1, None));
+        map.insert(
+            project_id.clone(),
+            PrewarmEntry {
+                generation: next_gen,
+                status: Some(LayerfsProjectStatus {
+                    project_id: project_id.as_str().to_owned(),
+                    state: LayerfsProjectInitState::Failed,
+                    commit: None,
+                    error: Some(error),
+                    started_at,
+                    finished_at: Some(IsoDateTime::now()),
+                }),
+            },
+        );
+    }
+
+    pub(crate) fn record_ready(
+        &self,
+        project_id: &ProjectId,
+        commit: Option<String>,
+    ) -> LayerfsProjectStatus {
+        let mut map = self.0.lock().expect("layerfs prewarm tracker poisoned");
+        if let Some(existing) = map.get(project_id).and_then(|e| e.status.as_ref())
+            && existing.state == LayerfsProjectInitState::Initializing
+        {
+            return existing.clone();
+        }
+        let commit = commit.filter(|c| !c.trim().is_empty());
+        let (next_gen, prev) = map
+            .get(project_id)
+            .map(|e| (e.generation.saturating_add(1), e.status.as_ref()))
+            .unwrap_or((1, None));
+        let status = LayerfsProjectStatus {
+            project_id: project_id.as_str().to_owned(),
+            state: LayerfsProjectInitState::Ready,
+            commit: commit.or_else(|| prev.and_then(|s| s.commit.clone())),
+            error: None,
+            started_at: prev.and_then(|s| s.started_at.clone()),
+            finished_at: prev
+                .and_then(|s| s.finished_at.clone())
+                .or_else(|| Some(IsoDateTime::now())),
+        };
+        map.insert(
+            project_id.clone(),
+            PrewarmEntry {
+                generation: next_gen,
+                status: Some(status.clone()),
+            },
+        );
+        status
+    }
+
+    /// Record an uncached read-only probe result only if no newer `init`/`refresh-base`
+    /// mutation advanced the project's generation while the probe was in flight.
+    pub(crate) fn record_ready_if_generation(
+        &self,
+        project_id: &ProjectId,
+        expected_generation: u64,
+        commit: Option<String>,
+    ) -> LayerfsProjectStatus {
+        let mut map = self.0.lock().expect("layerfs prewarm tracker poisoned");
+        let current_gen = map.get(project_id).map(|e| e.generation).unwrap_or(0);
+        if current_gen != expected_generation
+            && let Some(existing) = map.get(project_id).and_then(|e| e.status.as_ref())
+        {
+            return existing.clone();
+        }
+        let commit = commit.filter(|c| !c.trim().is_empty());
+        let prev = map.get(project_id).and_then(|e| e.status.as_ref());
+        let status = LayerfsProjectStatus {
+            project_id: project_id.as_str().to_owned(),
+            state: LayerfsProjectInitState::Ready,
+            commit: commit.or_else(|| prev.and_then(|s| s.commit.clone())),
+            error: None,
+            started_at: prev.and_then(|s| s.started_at.clone()),
+            finished_at: prev
+                .and_then(|s| s.finished_at.clone())
+                .or_else(|| Some(IsoDateTime::now())),
+        };
+        map.insert(
+            project_id.clone(),
+            PrewarmEntry {
+                generation: current_gen.saturating_add(1),
+                status: Some(status.clone()),
+            },
+        );
+        status
     }
 }
 
@@ -491,6 +691,146 @@ pub(crate) async fn post_thread_workspace_remount(
     Ok(Json(json!({ "workspace": updated })))
 }
 
+pub(crate) async fn post_project_layerfs_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<(StatusCode, Json<LayerfsProjectStatus>), ApiError> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not initialize project LayerFS bases.",
+            false,
+        ));
+    }
+    let pid = ProjectId::new(project_id);
+    let project = state
+        .orchestrator
+        .get_project_shell(&pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+    if !state
+        .workspace_router
+        .has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+    {
+        return Err(map_workspace_backend_err(
+            cgear_contracts::WorkspaceBackendError::Unavailable {
+                backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+                reason: "LayerFS backend is not registered or available on this host".to_owned(),
+            },
+        ));
+    }
+    let initial = match state.layerfs_prewarm.try_begin(&pid) {
+        Ok(status) => status,
+        Err((code, existing)) => return Ok((code, Json(existing))),
+    };
+
+    let router = state.workspace_router.clone();
+    let tracker = state.layerfs_prewarm.clone();
+    let root = project.workspace_root.clone();
+    let pid_task = pid.clone();
+    tokio::spawn(async move {
+        let init_res = cgear_contracts::WorkspaceBackend::prewarm_project_for(
+            router.as_ref(),
+            cgear_contracts::WorkspaceBackendKind::Layerfs,
+            &root,
+        )
+        .await;
+        match init_res {
+            Ok(()) => {
+                let commit = cgear_contracts::WorkspaceBackend::get_project_base_status(
+                    router.as_ref(),
+                    &root,
+                    "system:cgear",
+                )
+                .await
+                .ok()
+                .flatten();
+                tracker.finish_ready(&pid_task, commit);
+            }
+            Err(err) => {
+                tracker.finish_failed(&pid_task, err.to_string());
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(initial)))
+}
+
+pub(crate) async fn get_project_layerfs_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> ApiResult<LayerfsProjectStatus> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let pid = ProjectId::new(project_id);
+    let project = state
+        .orchestrator
+        .get_project_shell(&pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+
+    let (cached, generation) = state.layerfs_prewarm.get_with_generation(&pid);
+    if let Some(cached) = cached {
+        return Ok(Json(cached));
+    }
+    if !state
+        .workspace_router
+        .has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+    {
+        return Ok(Json(LayerfsProjectStatus {
+            project_id: pid.as_str().to_owned(),
+            state: LayerfsProjectInitState::Idle,
+            commit: None,
+            error: Some("LayerFS backend is not registered on this host".to_owned()),
+            started_at: None,
+            finished_at: None,
+        }));
+    }
+
+    match cgear_contracts::WorkspaceBackend::get_project_base_status(
+        state.workspace_router.as_ref(),
+        &project.workspace_root,
+        "system:cgear",
+    )
+    .await
+    {
+        Ok(Some(commit)) => Ok(Json(
+            state
+                .layerfs_prewarm
+                .record_ready_if_generation(&pid, generation, Some(commit)),
+        )),
+        Ok(None) => {
+            if let Some(current) = state.layerfs_prewarm.get(&pid) {
+                return Ok(Json(current));
+            }
+            Ok(Json(LayerfsProjectStatus {
+                project_id: pid.as_str().to_owned(),
+                state: LayerfsProjectInitState::Idle,
+                commit: None,
+                error: None,
+                started_at: None,
+                finished_at: None,
+            }))
+        }
+        Err(err) => {
+            if let Some(current) = state.layerfs_prewarm.get(&pid) {
+                return Ok(Json(current));
+            }
+            Ok(Json(LayerfsProjectStatus {
+                project_id: pid.as_str().to_owned(),
+                state: LayerfsProjectInitState::Idle,
+                commit: None,
+                error: Some(err.to_string()),
+                started_at: None,
+                finished_at: None,
+            }))
+        }
+    }
+}
+
 pub(crate) async fn post_project_layerfs_refresh_base(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -518,9 +858,564 @@ pub(crate) async fn post_project_layerfs_refresh_base(
     )
     .await
     .map_err(map_workspace_backend_err)?;
+    state.layerfs_prewarm.record_ready(&pid, Some(commit.clone()));
     Ok(Json(json!({
         "projectId": pid.as_str(),
         "commit": commit,
+    })))
+}
+
+pub(crate) async fn post_workspace_layerfs_compact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<cgear_contracts::LayerfsCompactResult> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not compact the LayerFS store.",
+            false,
+        ));
+    }
+    let result = cgear_contracts::WorkspaceBackend::compact_store(
+        state.workspace_router.as_ref(),
+        "system:cgear",
+    )
+    .await
+    .map_err(map_workspace_backend_err)?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnmountThreadWorkspaceRequest {
+    #[serde(default)]
+    pub discard: bool,
+}
+
+fn thread_has_active_run(thread: &cgear_contracts::ThreadShell) -> bool {
+    thread.active_run_id.is_some()
+        || matches!(
+            thread.status,
+            cgear_contracts::ThreadStatus::Running | cgear_contracts::ThreadStatus::WaitingApproval
+        )
+}
+
+fn thread_has_active_pty(pty_manager: &cgear_workspace::PtyManager, thread_id: &ThreadId) -> bool {
+    pty_manager.list_sessions(thread_id).iter().any(|s| s.running)
+}
+
+fn is_layerfs_worker_thread(caller: &str, thread: &cgear_contracts::ThreadShell) -> bool {
+    !caller.contains(":lead:")
+        && (caller.contains(":worker:")
+            || thread.lineage.relationship_to_parent
+                == Some(cgear_contracts::ThreadRelationship::Subagent))
+}
+
+fn persist_layerfs_commit_if_unchanged(
+    state: &AppState,
+    tid: &ThreadId,
+    expected_handle: &Option<String>,
+    commit_id: &str,
+) -> Result<Option<cgear_contracts::WorkspaceBinding>, ApiError> {
+    let mut db = state
+        .orchestrator
+        .db()
+        .lock()
+        .expect("database mutex poisoned");
+    db.transaction(|tx| -> anyhow::Result<Option<cgear_contracts::WorkspaceBinding>> {
+        let Some(current_thread) = ProjectionStore::get_thread_shell(tx, tid)? else {
+            return Ok(None);
+        };
+        let Some(mut ws) = current_thread.workspace.clone() else {
+            return Ok(None);
+        };
+        if ws.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+            return Ok(None);
+        }
+        let Some(ref mut meta) = ws.layerfs else {
+            return Ok(None);
+        };
+        if Some(meta.workspace_handle.clone()) != *expected_handle {
+            return Ok(None);
+        }
+        meta.last_commit_id = Some(commit_id.to_owned());
+        ProjectionStore::update_thread_workspace(tx, tid, &ws)?;
+        Ok(Some(ws))
+    })
+    .map_err(|err| ApiError::internal(err.to_string()))
+}
+
+fn thread_has_queued_or_running_run_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> bool {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running') LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .ok();
+    exists.is_some()
+}
+
+fn layerfs_handle_of(thread: &cgear_contracts::ThreadShell) -> Option<&str> {
+    thread
+        .workspace
+        .as_ref()
+        .filter(|w| w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs)
+        .and_then(|w| w.layerfs.as_ref())
+        .map(|m| m.workspace_handle.as_str())
+}
+
+fn threads_sharing_layerfs_handle(
+    conn: &rusqlite::Connection,
+    handle: &str,
+) -> Result<Vec<cgear_contracts::ThreadShell>, ApiError> {
+    let mut threads: Vec<_> = ProjectionStore::list_threads(conn, true)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .into_iter()
+        .filter(|t| layerfs_handle_of(t) == Some(handle))
+        .collect();
+    threads.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    Ok(threads)
+}
+
+struct SharedHandleGuards {
+    locked_ids: std::collections::BTreeSet<ThreadId>,
+    _guards: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl SharedHandleGuards {
+    fn ensure_locked(&mut self, state: &AppState, id: &ThreadId) -> Result<(), ApiError> {
+        if !self.locked_ids.contains(id) {
+            let guard = state.workspace_gates.exclusive(id)?;
+            self.locked_ids.insert(id.clone());
+            self._guards.push(guard);
+        }
+        Ok(())
+    }
+}
+
+fn exclusive_threads_for_unmount(
+    state: &AppState,
+    primary_tid: &ThreadId,
+) -> Result<(SharedHandleGuards, cgear_contracts::ThreadShell), ApiError> {
+    let primary_guard = state.workspace_gates.exclusive(primary_tid)?;
+    let (primary, sharing_ids) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let primary = ProjectionStore::get_thread_shell(conn, primary_tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {primary_tid} not found.")))?;
+        let mut ids = std::collections::BTreeSet::new();
+        ids.insert(primary_tid.clone());
+        if let Some(handle) = layerfs_handle_of(&primary) {
+            for t in threads_sharing_layerfs_handle(conn, handle)? {
+                ids.insert(t.id);
+            }
+        }
+        (primary, ids)
+    };
+    let mut guards = SharedHandleGuards {
+        locked_ids: std::collections::BTreeSet::from([primary_tid.clone()]),
+        _guards: vec![primary_guard],
+    };
+    for id in sharing_ids {
+        guards.ensure_locked(state, &id)?;
+    }
+    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&primary) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "handoff_locked",
+            reason,
+            false,
+        ));
+    }
+    Ok((guards, primary))
+}
+
+fn validate_shared_handle_before_unmount(
+    state: &AppState,
+    guards: &mut SharedHandleGuards,
+    primary_tid: &ThreadId,
+    expected_handle: &str,
+    require_settled_or_archived: bool,
+) -> Result<cgear_contracts::ThreadShell, ApiError> {
+    let (primary, sharing) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let primary = ProjectionStore::get_thread_shell(conn, primary_tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("Thread {primary_tid} was deleted while committing."))
+            })?;
+        let current_handle = layerfs_handle_of(&primary);
+        if current_handle != Some(expected_handle) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_changed",
+                format!(
+                    "Thread {primary_tid}'s workspace changed while committing before unmount."
+                ),
+                false,
+            ));
+        }
+        let sharing = threads_sharing_layerfs_handle(conn, expected_handle)?;
+        let mut busy_reasons: Vec<(ThreadId, &'static str, String)> = Vec::new();
+        for t in &sharing {
+            if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(t) {
+                busy_reasons.push((t.id.clone(), "handoff_locked", reason));
+                continue;
+            }
+            if t.link_origin.as_ref().is_some_and(|l| l.fenced) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!(
+                        "Workspace unmount is not allowed while shared thread {} is a fenced peer link.",
+                        t.id
+                    ),
+                    false,
+                ));
+            }
+            if thread_has_active_run(t)
+                || t.pending_request_count > 0
+                || thread_has_queued_or_running_run_conn(conn, &t.id)
+            {
+                busy_reasons.push((
+                    t.id.clone(),
+                    "workspace_busy",
+                    format!(
+                        "Thread {} sharing LayerFS workspace '{expected_handle}' has an active or queued run and cannot be unmounted.",
+                        t.id
+                    ),
+                ));
+                continue;
+            }
+            if require_settled_or_archived {
+                if t.archived_at.is_none() && t.settled_at.is_none() {
+                    busy_reasons.push((
+                        t.id.clone(),
+                        "workspace_busy",
+                        format!(
+                            "Thread {} sharing LayerFS workspace '{expected_handle}' is still active (not settled or archived).",
+                            t.id
+                        ),
+                    ));
+                    continue;
+                }
+                let caller = ProjectionStore::layerfs_caller_for_thread(conn, t)
+                    .unwrap_or_else(|_| format!("thread:{}", t.id.as_str()));
+                if !is_layerfs_worker_thread(&caller, t) {
+                    busy_reasons.push((
+                        t.id.clone(),
+                        "workspace_busy",
+                        format!(
+                            "Thread {} sharing LayerFS workspace '{expected_handle}' is not a worker thread.",
+                            t.id
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some((_, code, msg)) = busy_reasons.into_iter().next() {
+            return Err(ApiError::new(StatusCode::CONFLICT, code, msg, code == "workspace_busy"));
+        }
+        (primary, sharing)
+    };
+
+    for t in &sharing {
+        guards.ensure_locked(state, &t.id)?;
+        if thread_has_active_pty(&state.pty_manager, &t.id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_busy",
+                format!(
+                    "Thread {} sharing LayerFS workspace '{expected_handle}' has an active terminal session and cannot be unmounted.",
+                    t.id
+                ),
+                true,
+            ));
+        }
+    }
+    Ok(primary)
+}
+
+pub(crate) async fn post_thread_workspace_unmount(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not unmount thread workspaces.",
+            false,
+        ));
+    }
+    let req: UnmountThreadWorkspaceRequest = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    // Hold exclusive workspace locks on ALL threads sharing this LayerFS workspace handle
+    // across commit, post-commit revalidation, and unmount so terminal creation (shared lock)
+    // and concurrent activity on sibling/parent/side-chat threads cannot race.
+    let (mut guards, thread) = exclusive_threads_for_unmount(&state, &tid)?;
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workspace unmount is not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    let Some(binding) = thread.workspace.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} does not have an isolated LayerFS workspace."),
+            false,
+        ));
+    };
+    if binding.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_backend_unavailable",
+            format!("Thread {tid} uses {:?}, not LayerFS.", binding.backend),
+            false,
+        ));
+    }
+    let expected_handle = binding
+        .layerfs
+        .as_ref()
+        .map(|m| m.workspace_handle.clone())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_backend_unavailable",
+                format!("Thread {tid}'s LayerFS workspace is missing handle metadata."),
+                false,
+            )
+        })?;
+    let expected_handle_opt = Some(expected_handle.clone());
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
+
+    let caller = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        ProjectionStore::layerfs_caller_for_thread(db.connection(), &thread)
+            .unwrap_or_else(|_| format!("thread:{}", tid.as_str()))
+    };
+    let mut committed_id: Option<String> = None;
+    let mut updated_binding = binding.clone();
+
+    if !req.discard {
+        match cgear_contracts::WorkspaceBackend::commit_workspace_state(
+            state.workspace_router.as_ref(),
+            &binding,
+            "cgear: commit before unmount",
+            &caller,
+        )
+        .await
+        {
+            Ok(Some(cid)) => {
+                if let Some(ws) =
+                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle_opt, &cid)?
+                {
+                    updated_binding = ws;
+                }
+                committed_id = Some(cid);
+            }
+            Ok(None) => {}
+            // Fail closed on ANY commit error (including MountUnavailable / timeout):
+            // never unmount a potentially dirty workspace without discard: true.
+            Err(err) => return Err(map_workspace_backend_err(err)),
+        }
+    }
+
+    // Revalidate ALL threads sharing this workspace handle immediately before unmount.
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
+
+    cgear_contracts::WorkspaceBackend::unmount_workspace(
+        state.workspace_router.as_ref(),
+        &updated_binding,
+        &caller,
+    )
+    .await
+    .map_err(map_workspace_backend_err)?;
+
+    Ok(Json(json!({
+        "unmounted": true,
+        "discarded": req.discard,
+        "commitId": committed_id,
+        "workspace": updated_binding,
+    })))
+}
+
+pub(crate) async fn post_workspace_layerfs_unmount_idle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if session.is_peer_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Peer links may not unmount idle workspaces.",
+            false,
+        ));
+    }
+    if !state
+        .workspace_router
+        .has_backend(cgear_contracts::WorkspaceBackendKind::Layerfs)
+    {
+        return Err(map_workspace_backend_err(
+            cgear_contracts::WorkspaceBackendError::Unavailable {
+                backend: cgear_contracts::WorkspaceBackendKind::Layerfs,
+                reason: "LayerFS backend is not registered or available on this host".to_owned(),
+            },
+        ));
+    }
+
+    let candidates: Vec<(ThreadId, String)> = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let threads = ProjectionStore::list_threads(conn, true)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let mut out = Vec::new();
+        for thread in threads {
+            let Some(ref ws) = thread.workspace else {
+                continue;
+            };
+            if ws.backend != cgear_contracts::WorkspaceBackendKind::Layerfs {
+                continue;
+            }
+            if thread.link_origin.as_ref().is_some_and(|l| l.fenced) {
+                continue;
+            }
+            if thread.archived_at.is_none() && thread.settled_at.is_none() {
+                continue;
+            }
+            if thread_has_active_run(&thread) || thread.pending_request_count > 0 {
+                continue;
+            }
+            let caller = ProjectionStore::layerfs_caller_for_thread(conn, &thread)
+                .unwrap_or_else(|_| format!("thread:{}", thread.id.as_str()));
+            if !is_layerfs_worker_thread(&caller, &thread) {
+                continue;
+            }
+            out.push((thread.id, caller));
+        }
+        out
+    };
+
+    let mut unmounted: Vec<String> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut handled_handles = std::collections::HashSet::new();
+
+    for (tid, caller) in candidates {
+        if thread_has_active_pty(&state.pty_manager, &tid) {
+            skipped.push(json!({ "threadId": tid.as_str(), "reason": "active_pty" }));
+            continue;
+        }
+        // Hold exclusive workspace locks on ALL threads sharing this LayerFS handle
+        // across commit, post-commit revalidation, and unmount.
+        let Ok((mut guards, thread)) = exclusive_threads_for_unmount(&state, &tid) else {
+            skipped.push(json!({ "threadId": tid.as_str(), "reason": "busy" }));
+            continue;
+        };
+        let Some(binding) = thread
+            .workspace
+            .clone()
+            .filter(|w| w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs)
+        else {
+            continue;
+        };
+        let Some(expected_handle) = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone())
+        else {
+            continue;
+        };
+        if !handled_handles.insert(expected_handle.clone()) {
+            continue;
+        }
+        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+            .is_err()
+        {
+            skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
+            continue;
+        }
+        let expected_handle_opt = Some(expected_handle.clone());
+
+        match cgear_contracts::WorkspaceBackend::commit_workspace_state(
+            state.workspace_router.as_ref(),
+            &binding,
+            "cgear: commit idle worker before unmount",
+            &caller,
+        )
+        .await
+        {
+            Ok(Some(cid)) => {
+                if let Err(err) =
+                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle_opt, &cid)
+                {
+                    errors.push(json!({ "threadId": tid.as_str(), "error": err.message() }));
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            // Fail closed on ANY commit error (including MountUnavailable / timeout):
+            // never unmount a potentially dirty worker workspace after commit failed.
+            Err(err) => {
+                errors.push(json!({ "threadId": tid.as_str(), "error": err.to_string() }));
+                continue;
+            }
+        }
+
+        // Revalidate ALL threads sharing this workspace handle immediately before unmount.
+        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+            .is_err()
+        {
+            skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
+            continue;
+        }
+
+        match cgear_contracts::WorkspaceBackend::unmount_workspace(
+            state.workspace_router.as_ref(),
+            &binding,
+            &caller,
+        )
+        .await
+        {
+            Ok(()) => unmounted.push(tid.as_str().to_owned()),
+            Err(err) => errors.push(json!({ "threadId": tid.as_str(), "error": err.to_string() })),
+        }
+    }
+
+    Ok(Json(json!({
+        "unmounted": unmounted,
+        "unmountedCount": unmounted.len(),
+        "skipped": skipped,
+        "errors": errors,
     })))
 }
 

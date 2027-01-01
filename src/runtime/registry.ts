@@ -153,6 +153,8 @@ import type {
   TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
+  LayerfsCompactResult,
+  LayerfsProjectStatus,
   WorkspaceBackendCapabilities,
   WorkspaceMode,
 } from "../contracts";
@@ -206,16 +208,24 @@ import {
   createMcpServer as createMcpServerHttp,
   createPairingInvite as createPairingInviteHttp,
   createProjectFromThread as createProjectFromThreadHttp,
+  compactLayerfsStore as compactLayerfsStoreHttp,
   exportThreadLayerfsGitBranch as exportThreadLayerfsGitBranchHttp,
   fetchWorkspaceBackends as fetchWorkspaceBackendsHttp,
+  getProjectLayerfsStatus as getProjectLayerfsStatusHttp,
   getThreadWorkspaceProvenance as getThreadWorkspaceProvenanceHttp,
+  initProjectLayerfsBase as initProjectLayerfsBaseHttp,
   refreshProjectLayerfsBase as refreshProjectLayerfsBaseHttp,
   remountThreadWorkspace as remountThreadWorkspaceHttp,
+  unmountIdleLayerfsWorkspaces as unmountIdleLayerfsWorkspacesHttp,
+  unmountThreadWorkspace as unmountThreadWorkspaceHttp,
   type ExportThreadLayerfsGitBranchRequest,
   type ExportThreadLayerfsGitBranchResponse,
   type RefreshProjectLayerfsBaseResponse,
   type RemountThreadWorkspaceResponse,
   type ThreadWorkspaceProvenanceResponse,
+  type UnmountIdleLayerfsResponse,
+  type UnmountThreadWorkspaceRequest,
+  type UnmountThreadWorkspaceResponse,
   createScheduledTask as createScheduledTaskHttp,
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
@@ -3505,6 +3515,71 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       projectId,
+    );
+  }
+
+  async initProjectLayerfsBase(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ): Promise<LayerfsProjectStatus> {
+    const connection = this.requireConnection(environmentId);
+    return initProjectLayerfsBaseHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+    );
+  }
+
+  async getProjectLayerfsStatus(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ): Promise<LayerfsProjectStatus> {
+    const connection = this.requireConnection(environmentId);
+    return getProjectLayerfsStatusHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      signal,
+    );
+  }
+
+  async compactLayerfsStore(
+    environmentId: EnvironmentId,
+  ): Promise<LayerfsCompactResult> {
+    const connection = this.requireConnection(environmentId);
+    return compactLayerfsStoreHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async unmountThreadWorkspace(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: UnmountThreadWorkspaceRequest = {},
+  ): Promise<UnmountThreadWorkspaceResponse> {
+    const connection = this.requireConnection(environmentId);
+    const response = await unmountThreadWorkspaceHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+    const store = this.getStore(environmentId);
+    if (store !== null) {
+      store.setThreadWorkspace(threadId, response.workspace);
+    }
+    return response;
+  }
+
+  async unmountIdleLayerfsWorkspaces(
+    environmentId: EnvironmentId,
+  ): Promise<UnmountIdleLayerfsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return unmountIdleLayerfsWorkspacesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
     );
   }
 

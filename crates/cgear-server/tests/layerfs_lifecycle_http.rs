@@ -1134,3 +1134,1115 @@ async fn layerfs_export_git_branch_and_provenance_http_endpoints() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn layerfs_async_prewarm_compact_and_unmount_http_endpoints() {
+    use std::sync::{Arc, Mutex};
+
+    struct OpsStubBackend {
+        prewarm_started: Arc<tokio::sync::Notify>,
+        prewarm_release: Arc<tokio::sync::Notify>,
+        prewarm_calls: Arc<Mutex<u32>>,
+        prewarm_should_fail: Arc<Mutex<bool>>,
+        project_ready: Arc<Mutex<Option<String>>>,
+        committed: Arc<Mutex<Vec<(String, String)>>>,
+        unmounted: Arc<Mutex<Vec<String>>>,
+        fail_commit_unavailable: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cgear_contracts::WorkspaceBackend for OpsStubBackend {
+        fn kind(&self) -> WorkspaceBackendKind {
+            WorkspaceBackendKind::Layerfs
+        }
+
+        async fn prewarm_project(&self, _repo_root: &str) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            *self.prewarm_calls.lock().unwrap() += 1;
+            self.prewarm_started.notify_one();
+            self.prewarm_release.notified().await;
+            if *self.prewarm_should_fail.lock().unwrap() {
+                return Err(cgear_contracts::WorkspaceBackendError::CommandFailed(
+                    "dirty working tree".to_owned(),
+                ));
+            }
+            *self.project_ready.lock().unwrap() = Some("base-commit-999".to_owned());
+            Ok(())
+        }
+
+        async fn get_project_base_status(
+            &self,
+            _repo_root: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            Ok(self.project_ready.lock().unwrap().clone())
+        }
+
+        async fn compact_store(
+            &self,
+            _caller: &str,
+        ) -> Result<cgear_contracts::LayerfsCompactResult, cgear_contracts::WorkspaceBackendError> {
+            Ok(cgear_contracts::LayerfsCompactResult {
+                store: "cgear".to_owned(),
+                outcome: Some("compacted".to_owned()),
+                freed_bytes: 1_048_576,
+                dead_bytes: Some(1_048_576),
+                discarded_bytes: Some(0),
+                reusable_bytes: Some(0),
+                generation_before: Some(1),
+                generation_after: Some(2),
+                peak_temp_bytes: Some(512_000),
+                residue_bytes: Some(0),
+                store_bytes_before: Some(10_485_760),
+                store_bytes_after: Some(9_437_184),
+                estimate: Some(true),
+            })
+        }
+
+        async fn commit_workspace_state(
+            &self,
+            binding: &WorkspaceBinding,
+            _message: &str,
+            caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            if self.fail_commit_unavailable.lock().unwrap().contains(&handle) {
+                return Err(cgear_contracts::WorkspaceBackendError::MountUnavailable {
+                    path: binding.root_path.clone(),
+                    reason: "already unmounted".to_owned(),
+                    remediation: None,
+                });
+            }
+            self.committed.lock().unwrap().push((handle.clone(), caller.to_owned()));
+            Ok(Some(format!("commit-before-unmount-{handle}")))
+        }
+
+        async fn unmount_workspace(
+            &self,
+            binding: &WorkspaceBinding,
+            _caller: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            self.unmounted.lock().unwrap().push(handle);
+            Ok(())
+        }
+
+        async fn prepare_worktree(
+            &self,
+            _repo_root: &str,
+            _thread_id: &ThreadId,
+            _base_ref: Option<&str>,
+            _new_branch: Option<&str>,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+
+        async fn remove_worktree(
+            &self,
+            _binding: &WorkspaceBinding,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            Ok(())
+        }
+
+        async fn inspect_workspace(
+            &self,
+            _path: &str,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TempDir::new("cgear-lfs-ops-http");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+
+    let prewarm_started = Arc::new(tokio::sync::Notify::new());
+    let prewarm_release = Arc::new(tokio::sync::Notify::new());
+    let prewarm_calls = Arc::new(Mutex::new(0u32));
+    let prewarm_should_fail = Arc::new(Mutex::new(true));
+    let project_ready = Arc::new(Mutex::new(None));
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let unmounted = Arc::new(Mutex::new(Vec::new()));
+    let fail_commit_unavailable = Arc::new(Mutex::new(vec!["host:cgear-worker-already".to_owned()]));
+
+    let stub = Arc::new(OpsStubBackend {
+        prewarm_started: prewarm_started.clone(),
+        prewarm_release: prewarm_release.clone(),
+        prewarm_calls: prewarm_calls.clone(),
+        prewarm_should_fail: prewarm_should_fail.clone(),
+        project_ready: project_ready.clone(),
+        committed: committed.clone(),
+        unmounted: unmounted.clone(),
+        fail_commit_unavailable,
+    });
+    let git_backend = Arc::new(cgear_workspace::GitWorktreeBackend::new(temp.path().join("worktrees")));
+    state.workspace_router = Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(stub)),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let read_token = exchange_token(addr, &orchestrator, vec![AuthScope::OrchestrationRead], None).await;
+    let peer_token = exchange_token(addr, &orchestrator, default_scopes(), Some(PEER_SERVER_DEVICE_TYPE)).await;
+
+    let project_id = ProjectId::new("proj_ops_http");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Ops HTTP".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    // --- 1. Async prewarm status & init ---
+    assert_eq!(
+        http_request(addr, "GET", "/api/projects/proj_ops_http/layerfs/status", None, None).await.0,
+        401
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/projects/proj_ops_http/layerfs/init", Some(&read_token), Some(&json!({}))).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/projects/proj_ops_http/layerfs/init", Some(&peer_token), Some(&json!({}))).await.0,
+        403
+    );
+
+    let (status, initial) = http_request(
+        addr,
+        "GET",
+        "/api/projects/proj_ops_http/layerfs/status",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial["state"], "idle");
+
+    let (code1, init1) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_ops_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(code1, 202, "{init1}");
+    assert_eq!(init1["state"], "initializing");
+    prewarm_started.notified().await;
+
+    // Concurrent second POST deduplicates and returns 202 initializing.
+    let (code2, init2) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_ops_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(code2, 202, "{init2}");
+    assert_eq!(init2["state"], "initializing");
+    assert_eq!(*prewarm_calls.lock().unwrap(), 1);
+
+    // First attempt fails -> status reports failed with error, retry is allowed.
+    prewarm_release.notify_one();
+    for _ in 0..40 {
+        let (_, st) = http_request(addr, "GET", "/api/projects/proj_ops_http/layerfs/status", Some(&read_token), None).await;
+        if st["state"] == "failed" {
+            assert!(st["error"].as_str().unwrap().contains("dirty working tree"));
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    *prewarm_should_fail.lock().unwrap() = false;
+    let (code3, init3) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_ops_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(code3, 202, "{init3}");
+    prewarm_started.notified().await;
+    prewarm_release.notify_one();
+
+    let mut became_ready = false;
+    for _ in 0..40 {
+        let (st_code, st) = http_request(addr, "GET", "/api/projects/proj_ops_http/layerfs/status", Some(&read_token), None).await;
+        assert_eq!(st_code, 200);
+        if st["state"] == "ready" {
+            assert_eq!(st["commit"], "base-commit-999");
+            became_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(became_ready, "expected prewarm to reach ready state");
+
+    // Once ready, POST /init returns 200 OK with state: ready without re-running prewarm.
+    let (code4, init4) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_ops_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(code4, 200, "{init4}");
+    assert_eq!(init4["state"], "ready");
+    assert_eq!(init4["commit"], "base-commit-999");
+    assert_eq!(*prewarm_calls.lock().unwrap(), 2);
+
+    // --- 2. Store compact ---
+    assert_eq!(
+        http_request(addr, "POST", "/api/workspace/layerfs/compact", Some(&read_token), Some(&json!({}))).await.0,
+        403
+    );
+    assert_eq!(
+        http_request(addr, "POST", "/api/workspace/layerfs/compact", Some(&peer_token), Some(&json!({}))).await.0,
+        403
+    );
+    let (c_code, c_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/compact",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(c_code, 200, "{c_body}");
+    assert_eq!(c_body["store"], "cgear");
+    assert_eq!(c_body["freedBytes"], 1_048_576);
+    assert_eq!(c_body["storeBytesBefore"], 10_485_760);
+    assert_eq!(c_body["storeBytesAfter"], 9_437_184);
+
+    // --- 3. Thread unmount (commit first vs discard) + idle worker unmount ---
+    let make_lfs_thread = |id: &str, handle: &str| WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: temp.path().join("mnt").join(id).to_string_lossy().into_owned(),
+        branch: Some(format!("feat/{id}")),
+        base_commit: None,
+        repositories: Vec::new(),
+        layerfs: Some(LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/ops".to_owned(),
+            branch: format!("branch-{id}"),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: handle.to_owned(),
+            workspace_id: Some(format!("id-{id}")),
+            caller: Some(format!("thread:{id}")),
+            base_layerfs_commit: None,
+            last_commit_id: None,
+        }),
+    };
+
+    for id in ["thr_u1", "thr_u_discard", "thr_u_active", "thr_w_settled", "thr_w_archived", "thr_w_already", "thr_lead_settled"] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: ThreadId::new(id),
+                project_id: Some(project_id.clone()),
+                title: id.to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    {
+        let db = orchestrator.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        for (id, handle) in [
+            ("thr_u1", "host:cgear-u1"),
+            ("thr_u_discard", "host:cgear-u-discard"),
+            ("thr_u_active", "host:cgear-u-active"),
+            ("thr_w_settled", "host:cgear-worker-settled"),
+            ("thr_w_archived", "host:cgear-worker-archived"),
+            ("thr_w_already", "host:cgear-worker-already"),
+            ("thr_lead_settled", "host:cgear-lead-settled"),
+        ] {
+            let tid = ThreadId::new(id);
+            let ws = make_lfs_thread(id, handle);
+            ProjectionStore::update_thread_workspace(&tx, &tid, &ws).unwrap();
+        }
+        // Mark thr_u_active as running.
+        tx.execute("UPDATE threads SET status = 'running', active_run_id = 'run_1' WHERE id = 'thr_u_active'", []).unwrap();
+        // Attach settled/archived workers to a topic/subagent lineage.
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_w_settled'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_w_settled', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.execute("UPDATE threads SET archived_at = '2027-01-01T00:00:00Z', relationship_to_parent = 'subagent' WHERE id = 'thr_w_archived'", []).unwrap();
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_w_already'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_w_already', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        // Non-worker settled thread must be ignored by unmount-idle.
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_lead_settled', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Active run refuses unmount with 409 workspace_busy.
+    let (busy_code, busy_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_u_active/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(busy_code, 409, "{busy_body}");
+    assert_eq!(busy_body["code"], "workspace_busy");
+
+    // Default unmount commits dirty state, persists lastCommitId, keeps binding intact.
+    let (u1_code, u1_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_u1/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(u1_code, 200, "{u1_body}");
+    assert_eq!(u1_body["unmounted"], true);
+    assert_eq!(u1_body["discarded"], false);
+    assert_eq!(u1_body["commitId"], "commit-before-unmount-host:cgear-u1");
+    assert_eq!(
+        u1_body["workspace"]["layerfs"]["lastCommitId"],
+        "commit-before-unmount-host:cgear-u1"
+    );
+    let saved_ws = orchestrator
+        .get_thread_shell(&ThreadId::new("thr_u1"))
+        .unwrap()
+        .unwrap()
+        .workspace
+        .expect("binding must remain intact for remount");
+    assert_eq!(
+        saved_ws.layerfs.unwrap().last_commit_id.as_deref(),
+        Some("commit-before-unmount-host:cgear-u1")
+    );
+
+    // discard: true skips commit and unmounts directly.
+    committed.lock().unwrap().clear();
+    let (ud_code, ud_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_u_discard/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({ "discard": true })),
+    )
+    .await;
+    assert_eq!(ud_code, 200, "{ud_body}");
+    assert_eq!(ud_body["discarded"], true);
+    assert!(committed.lock().unwrap().is_empty(), "discard must skip commit");
+
+    // Single-thread unmount with discard == false must NOT unmount when commit fails with MountUnavailable.
+    unmounted.lock().unwrap().clear();
+    let (fail_u_code, fail_u_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_w_already/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(fail_u_code, 503, "{fail_u_body}");
+    assert_eq!(fail_u_body["code"], "workspace_mount_unavailable");
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called after commit_workspace_state fails with MountUnavailable"
+    );
+
+    // unmount-idle unmounts settled & archived workers, skips non-worker threads,
+    // and records commit failures without calling unmount_workspace.
+    assert_eq!(
+        http_request(addr, "POST", "/api/workspace/layerfs/unmount-idle", Some(&read_token), Some(&json!({}))).await.0,
+        403
+    );
+    let (idle_code, idle_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/unmount-idle",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(idle_code, 200, "{idle_body}");
+    let unmounted_ids: Vec<&str> = idle_body["unmounted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(idle_body["unmountedCount"], 2, "{idle_body}");
+    assert!(unmounted_ids.contains(&"thr_w_settled"));
+    assert!(unmounted_ids.contains(&"thr_w_archived"));
+    assert!(!unmounted_ids.contains(&"thr_w_already"));
+    assert!(!unmounted_ids.contains(&"thr_lead_settled"));
+    assert!(
+        idle_body["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["threadId"] == "thr_w_already"),
+        "expected commit failure on thr_w_already to be reported in errors: {idle_body}"
+    );
+    assert!(
+        orchestrator
+            .get_thread_shell(&ThreadId::new("thr_w_settled"))
+            .unwrap()
+            .unwrap()
+            .workspace
+            .is_some(),
+        "idle unmount must keep binding for on-demand remount"
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn layerfs_unmount_concurrency_race_and_stale_status_probe() {
+    use std::sync::{Arc, Mutex};
+
+    struct RaceStubBackend {
+        commit_started: Arc<tokio::sync::Notify>,
+        commit_release: Arc<tokio::sync::Notify>,
+        unmounted: Arc<Mutex<Vec<String>>>,
+        probe_started: Arc<tokio::sync::Notify>,
+        probe_release: Arc<tokio::sync::Notify>,
+        probe_should_return_stale: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cgear_contracts::WorkspaceBackend for RaceStubBackend {
+        fn kind(&self) -> WorkspaceBackendKind {
+            WorkspaceBackendKind::Layerfs
+        }
+
+        async fn prewarm_project(
+            &self,
+            _repo_root: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            // Keep prewarm pending briefly via tokio::time::sleep so status stays `initializing`.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(())
+        }
+
+        async fn get_project_base_status(
+            &self,
+            _repo_root: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            self.probe_started.notify_one();
+            self.probe_release.notified().await;
+            if *self.probe_should_return_stale.lock().unwrap() {
+                return Ok(Some("old-stale-commit".to_owned()));
+            }
+            Ok(None)
+        }
+
+        async fn commit_workspace_state(
+            &self,
+            binding: &WorkspaceBinding,
+            _message: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            self.commit_started.notify_one();
+            self.commit_release.notified().await;
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            Ok(Some(format!("committed-{handle}")))
+        }
+
+        async fn unmount_workspace(
+            &self,
+            binding: &WorkspaceBinding,
+            _caller: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            self.unmounted.lock().unwrap().push(handle);
+            Ok(())
+        }
+
+        async fn prepare_worktree(
+            &self,
+            _repo_root: &str,
+            _thread_id: &ThreadId,
+            _base_ref: Option<&str>,
+            _new_branch: Option<&str>,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+
+        async fn remove_worktree(
+            &self,
+            _binding: &WorkspaceBinding,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            Ok(())
+        }
+
+        async fn inspect_workspace(
+            &self,
+            _path: &str,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TempDir::new("cgear-lfs-race-http");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+
+    let commit_started = Arc::new(tokio::sync::Notify::new());
+    let commit_release = Arc::new(tokio::sync::Notify::new());
+    let unmounted = Arc::new(Mutex::new(Vec::new()));
+    let probe_started = Arc::new(tokio::sync::Notify::new());
+    let probe_release = Arc::new(tokio::sync::Notify::new());
+    let probe_should_return_stale = Arc::new(Mutex::new(true));
+
+    let stub = Arc::new(RaceStubBackend {
+        commit_started: commit_started.clone(),
+        commit_release: commit_release.clone(),
+        unmounted: unmounted.clone(),
+        probe_started: probe_started.clone(),
+        probe_release: probe_release.clone(),
+        probe_should_return_stale,
+    });
+    let git_backend = Arc::new(cgear_workspace::GitWorktreeBackend::new(temp.path().join("worktrees")));
+    state.workspace_router = Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(stub)),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let read_token = exchange_token(addr, &orchestrator, vec![AuthScope::OrchestrationRead], None).await;
+
+    let project_id = ProjectId::new("proj_race_http");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Race HTTP".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    // --- 1. Uncached stale status probe must not overwrite concurrent POST /init ---
+    let read_tok_probe = read_token.clone();
+    let probe_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "GET",
+            "/api/projects/proj_race_http/layerfs/status",
+            Some(&read_tok_probe),
+            None,
+        )
+        .await
+    });
+    probe_started.notified().await;
+
+    // While uncached status probe is in flight, kick off POST /init.
+    let (init_code, init_body) = http_request(
+        addr,
+        "POST",
+        "/api/projects/proj_race_http/layerfs/init",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(init_code, 202, "{init_body}");
+    assert_eq!(init_body["state"], "initializing");
+
+    // Release the stale probe returning Ok(Some("old-stale-commit")).
+    probe_release.notify_one();
+    let (probe_code, probe_body) = probe_task.await.unwrap();
+    assert_eq!(probe_code, 200, "{probe_body}");
+    assert_eq!(
+        probe_body["state"], "initializing",
+        "stale uncached probe must not overwrite concurrent init: {probe_body}"
+    );
+    let (_, cached_after) = http_request(
+        addr,
+        "GET",
+        "/api/projects/proj_race_http/layerfs/status",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(cached_after["state"], "initializing");
+
+    // --- 2. Single-thread unmount holds exclusive lock (blocks terminal create) and aborts on post-commit activity ---
+    let tid = ThreadId::new("thr_race_unmount");
+    let worker_tid = ThreadId::new("thr_race_idle_worker");
+    for t in [&tid, &worker_tid] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: t.clone(),
+                project_id: Some(project_id.clone()),
+                title: t.as_str().to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    {
+        let db = orchestrator.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        for (t, handle) in [
+            (&tid, "host:cgear-race-u1"),
+            (&worker_tid, "host:cgear-race-idle-w"),
+        ] {
+            let ws = WorkspaceBinding {
+                mode: WorkspaceMode::Worktree,
+                backend: WorkspaceBackendKind::Layerfs,
+                root_path: temp.path().join("mnt").join(t.as_str()).to_string_lossy().into_owned(),
+                branch: Some(format!("feat/{t}")),
+                base_commit: None,
+                repositories: Vec::new(),
+                layerfs: Some(LayerfsBindingMeta {
+                    store: "cgear".to_owned(),
+                    store_kind: Some(LayerfsStoreKind::Sqlite),
+                    project: "cgear/race".to_owned(),
+                    branch: format!("branch-{t}"),
+                    parent_branch: Some("main".to_owned()),
+                    workspace_handle: handle.to_owned(),
+                    workspace_id: Some(format!("id-{t}")),
+                    caller: Some(format!("thread:{t}")),
+                    base_layerfs_commit: None,
+                    last_commit_id: None,
+                }),
+            };
+            ProjectionStore::update_thread_workspace(&tx, t, &ws).unwrap();
+        }
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_race_idle_worker'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_race_idle_worker', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let op_tok_unmount = op_token.clone();
+    let unmount_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/threads/thr_race_unmount/workspace/unmount",
+            Some(&op_tok_unmount),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+
+    // While unmount is paused inside commit_workspace_state, terminal creation must be blocked by exclusive lock.
+    let (term_code, term_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_race_unmount/terminals",
+        Some(&op_token),
+        Some(&json!({ "cols": 80, "rows": 24 })),
+    )
+    .await;
+    assert_eq!(term_code, 409, "terminal creation must be blocked during unmount: {term_body}");
+
+    // Simulate a run becoming active while commit was in flight.
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET status = 'running', active_run_id = 'run_race_1' WHERE id = 'thr_race_unmount'",
+                [],
+            )
+            .unwrap();
+    }
+    commit_release.notify_one();
+
+    let (u_code, u_body) = unmount_task.await.unwrap();
+    assert_eq!(u_code, 409, "{u_body}");
+    assert_eq!(u_body["code"], "workspace_busy");
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called when activity appeared during commit"
+    );
+
+    // --- 3. unmount-idle also aborts cleanly with skipped_busy if activity starts during commit ---
+    let op_tok_idle = op_token.clone();
+    let idle_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/workspace/layerfs/unmount-idle",
+            Some(&op_tok_idle),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE threads SET status = 'running', active_run_id = 'run_race_2' WHERE id = 'thr_race_idle_worker'",
+                [],
+            )
+            .unwrap();
+    }
+    commit_release.notify_one();
+
+    let (idle_code, idle_body) = idle_task.await.unwrap();
+    assert_eq!(idle_code, 200, "{idle_body}");
+    assert_eq!(idle_body["unmountedCount"], 0, "{idle_body}");
+    assert!(
+        idle_body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["threadId"] == "thr_race_idle_worker" && v["reason"] == "skipped_busy"),
+        "expected skipped_busy for thr_race_idle_worker: {idle_body}"
+    );
+    assert!(
+        unmounted.lock().unwrap().is_empty(),
+        "unmount_workspace must NOT be called for idle worker that became busy during commit"
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn layerfs_unmount_protects_all_threads_sharing_workspace_handle() {
+    use std::sync::{Arc, Mutex};
+
+    struct SharedHandleStub {
+        commit_started: Arc<tokio::sync::Notify>,
+        commit_release: Arc<tokio::sync::Notify>,
+        pause_commit: Arc<Mutex<bool>>,
+        unmounted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cgear_contracts::WorkspaceBackend for SharedHandleStub {
+        fn kind(&self) -> WorkspaceBackendKind {
+            WorkspaceBackendKind::Layerfs
+        }
+
+        async fn commit_workspace_state(
+            &self,
+            binding: &WorkspaceBinding,
+            _message: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            if *self.pause_commit.lock().unwrap() {
+                self.commit_started.notify_one();
+                self.commit_release.notified().await;
+            }
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            Ok(Some(format!("committed-{handle}")))
+        }
+
+        async fn unmount_workspace(
+            &self,
+            binding: &WorkspaceBinding,
+            _caller: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            self.unmounted.lock().unwrap().push(handle);
+            Ok(())
+        }
+
+        async fn prepare_worktree(
+            &self,
+            _repo_root: &str,
+            _thread_id: &ThreadId,
+            _base_ref: Option<&str>,
+            _new_branch: Option<&str>,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+
+        async fn remove_worktree(
+            &self,
+            _binding: &WorkspaceBinding,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            Ok(())
+        }
+
+        async fn inspect_workspace(
+            &self,
+            _path: &str,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TempDir::new("cgear-lfs-shared-handle");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+
+    let commit_started = Arc::new(tokio::sync::Notify::new());
+    let commit_release = Arc::new(tokio::sync::Notify::new());
+    let pause_commit = Arc::new(Mutex::new(false));
+    let unmounted = Arc::new(Mutex::new(Vec::new()));
+    let stub = Arc::new(SharedHandleStub {
+        commit_started: commit_started.clone(),
+        commit_release: commit_release.clone(),
+        pause_commit: pause_commit.clone(),
+        unmounted: unmounted.clone(),
+    });
+    let git_backend = Arc::new(cgear_workspace::GitWorktreeBackend::new(temp.path().join("worktrees")));
+    state.workspace_router = Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(stub)),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let project_id = ProjectId::new("proj_shared_handle");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Shared Handle".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    let parent_tid = ThreadId::new("thr_shared_parent");
+    let side_tid = ThreadId::new("thr_shared_side");
+    for t in [&parent_tid, &side_tid] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: t.clone(),
+                project_id: Some(project_id.clone()),
+                title: t.as_str().to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Both parent and settled side-chat share the exact same LayerFS workspace_handle.
+    let shared_ws = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: temp.path().join("mnt").join("shared").to_string_lossy().into_owned(),
+        branch: Some("feat/shared".to_owned()),
+        base_commit: None,
+        repositories: Vec::new(),
+        layerfs: Some(LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/shared".to_owned(),
+            branch: "branch-shared".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:cgear-shared-1".to_owned(),
+            workspace_id: Some("id-shared".to_owned()),
+            caller: Some("thread:thr_shared_parent".to_owned()),
+            base_layerfs_commit: None,
+            last_commit_id: None,
+        }),
+    };
+    {
+        let db = orchestrator.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        ProjectionStore::update_thread_workspace(&tx, &parent_tid, &shared_ws).unwrap();
+        ProjectionStore::update_thread_workspace(&tx, &side_tid, &shared_ws).unwrap();
+        // Parent is actively running.
+        tx.execute("UPDATE threads SET status = 'running', active_run_id = 'run_parent_1' WHERE id = 'thr_shared_parent'", []).unwrap();
+        // Side-chat is settled subagent worker.
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_shared_side'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_shared_side', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 1. Single-thread unmount on idle side-chat must fail 409 because parent is running.
+    let (u_code, u_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_shared_side/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(u_code, 409, "{u_body}");
+    assert_eq!(u_body["code"], "workspace_busy");
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 2. unmount-idle must skip the settled side-chat because parent sharing handle is running.
+    let (i_code, i_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/unmount-idle",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(i_code, 200, "{i_body}");
+    assert_eq!(i_body["unmountedCount"], 0, "{i_body}");
+    assert!(
+        i_body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["threadId"] == "thr_shared_side" && v["reason"] == "skipped_busy"),
+        "expected skipped_busy when sharing parent is active: {i_body}"
+    );
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 3. Even when parent becomes idle (still active, non-settled, non-worker), unmount-idle must keep skipping.
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute("UPDATE threads SET status = 'idle', active_run_id = NULL WHERE id = 'thr_shared_parent'", [])
+            .unwrap();
+    }
+    let (i2_code, i2_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/unmount-idle",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(i2_code, 200, "{i2_body}");
+    assert_eq!(i2_body["unmountedCount"], 0, "{i2_body}");
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 4. While side-chat unmount is paused in commit, terminal creation on the SHARING parent is blocked (409).
+    *pause_commit.lock().unwrap() = true;
+    let op_tok = op_token.clone();
+    let unmount_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/threads/thr_shared_side/workspace/unmount",
+            Some(&op_tok),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+
+    let (term_code, term_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_shared_parent/terminals",
+        Some(&op_token),
+        Some(&json!({ "cols": 80, "rows": 24 })),
+    )
+    .await;
+    assert_eq!(
+        term_code, 409,
+        "terminal creation on sharing parent must be blocked while sibling unmounts: {term_body}"
+    );
+
+    commit_release.notify_one();
+    let (done_code, done_body) = unmount_task.await.unwrap();
+    assert_eq!(done_code, 200, "{done_body}");
+    assert_eq!(unmounted.lock().unwrap().as_slice(), &["host:cgear-shared-1".to_owned()]);
+
+    server.abort();
+}

@@ -1,9 +1,10 @@
 import type { ViewRef } from "nsh";
-import { computed, effect, linkedSignal, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, linkedSignal, signal, Text, View } from "nsh";
 import { Badge, Separator, Spinner } from "nsh-shadcn";
 
 import type {
   EnvironmentId,
+  LayerfsProjectStatus,
   ProjectId,
   ProjectShell,
   ServerSettings,
@@ -15,6 +16,8 @@ import { UiIcon } from "./icons";
 import {
   WORKSPACE_BACKEND_OPTIONS,
   formatLayerfsCapabilityStatus,
+  formatLayerfsCompactSummary,
+  formatLayerfsProjectStatusBadge,
   shortLayerfsCommit,
 } from "./layerfsWorkspaceLogic";
 import { describeError } from "./logic";
@@ -33,7 +36,13 @@ import type { SettingsTargetId } from "./settingsSearch";
 export type LayerfsSettingsRegistry = Pick<
   ClientRegistry,
   "getWorkspaceBackends" | "refreshProjectLayerfsBase"
->;
+> &
+  Partial<
+    Pick<
+      ClientRegistry,
+      "initProjectLayerfsBase" | "getProjectLayerfsStatus" | "compactLayerfsStore"
+    >
+  >;
 
 export interface LayerfsSettingsSectionProps {
   registry?: LayerfsSettingsRegistry;
@@ -71,15 +80,105 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
 
   const refreshingByProject = signal<Record<string, boolean>>({});
   const refreshFeedbackByProject = signal<Record<string, RefreshProjectFeedback>>({});
+  const projectStatusById = signal<Record<string, LayerfsProjectStatus>>({});
+  const projectStatusLoadingById = signal<Record<string, boolean>>({});
+  const initSubmittingByProject = signal<Record<string, boolean>>({});
+
+  const compacting = signal(false);
+  const compactFeedback = signal<RefreshProjectFeedback | null>(null);
 
   let probeSeq = 0;
   let sectionGen = 0;
   let lastScopeKey: string | null = null;
+  const pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pollFailuresByProject = new Map<string, number>();
+
+  const STATUS_POLL_INTERVAL_MS = 2000;
+  const STATUS_POLL_RETRY_MS = 3000;
+  const MAX_STATUS_POLL_FAILURES = 5;
+
+  const clearPollTimers = () => {
+    for (const timer of pollTimers.values()) {
+      clearTimeout(timer);
+    }
+    pollTimers.clear();
+    pollFailuresByProject.clear();
+  };
+
+  cleanup(() => {
+    sectionGen += 1;
+    clearPollTimers();
+  });
 
   const isStale = (envId: EnvironmentId, gen: number) =>
     gen !== sectionGen ||
     props.isAllMachinesScope === true ||
     props.activeEnvironmentId !== envId;
+
+  const scheduleStatusPoll = (
+    envId: EnvironmentId,
+    projectId: ProjectId,
+    gen: number,
+    delayMs = STATUS_POLL_INTERVAL_MS,
+  ) => {
+    const existing = pollTimers.get(projectId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      pollTimers.delete(projectId);
+      if (isStale(envId, gen)) return;
+      void loadProjectStatus(envId, projectId, gen);
+    }, delayMs);
+    pollTimers.set(projectId, timer);
+  };
+
+  const loadProjectStatus = async (
+    envId: EnvironmentId,
+    projectId: ProjectId,
+    gen: number,
+  ) => {
+    const fn = props.registry?.getProjectLayerfsStatus;
+    if (!fn || props.isAllMachinesScope === true) return;
+    projectStatusLoadingById.update((prev) => ({ ...prev, [projectId]: true }));
+    try {
+      const status = await fn.call(props.registry, envId, projectId);
+      if (isStale(envId, gen)) return;
+      pollFailuresByProject.delete(projectId);
+      projectStatusById.update((prev) => ({ ...prev, [projectId]: status }));
+      if (status.state === "initializing") {
+        scheduleStatusPoll(envId, projectId, gen, STATUS_POLL_INTERVAL_MS);
+      }
+    } catch (error) {
+      if (isStale(envId, gen)) return;
+      if (projectStatusById()[projectId]?.state === "initializing") {
+        const failures = (pollFailuresByProject.get(projectId) ?? 0) + 1;
+        if (failures < MAX_STATUS_POLL_FAILURES) {
+          pollFailuresByProject.set(projectId, failures);
+          scheduleStatusPoll(envId, projectId, gen, STATUS_POLL_RETRY_MS);
+        } else {
+          pollFailuresByProject.delete(projectId);
+          projectStatusById.update((prev) => ({
+            ...prev,
+            [projectId]: {
+              projectId,
+              state: "failed",
+              error: `Lost connection while checking initialization status: ${describeError(error)}`,
+            },
+          }));
+        }
+      }
+    } finally {
+      if (!isStale(envId, gen)) {
+        projectStatusLoadingById.update((prev) => {
+          if (!(projectId in prev)) return prev;
+          const next = { ...prev };
+          delete next[projectId];
+          return next;
+        });
+      }
+    }
+  };
 
   const loadCapabilities = async (envId: EnvironmentId, gen: number) => {
     if (!props.registry || props.isAllMachinesScope === true) return;
@@ -90,6 +189,11 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       const caps = await props.registry.getWorkspaceBackends(envId);
       if (seq !== probeSeq || isStale(envId, gen)) return;
       capabilities.set(caps);
+      if (caps.layerfs.available && props.registry.getProjectLayerfsStatus) {
+        for (const project of props.projects) {
+          void loadProjectStatus(envId, project.id, gen);
+        }
+      }
     } catch (error) {
       if (seq !== probeSeq || isStale(envId, gen)) return;
       capabilities.set(null);
@@ -109,6 +213,7 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       lastScopeKey = scopeKey;
       const gen = ++sectionGen;
       probeSeq += 1;
+      clearPollTimers();
       queueMicrotask(() => {
         if (gen !== sectionGen) return;
         capabilities.set(null);
@@ -119,6 +224,11 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
         pathsSuccess.set(null);
         refreshingByProject.set({});
         refreshFeedbackByProject.set({});
+        projectStatusById.set({});
+        projectStatusLoadingById.set({});
+        initSubmittingByProject.set({});
+        compacting.set(false);
+        compactFeedback.set(null);
         if (!allMachines && envId !== null && props.registry) {
           void loadCapabilities(envId, gen);
         }
@@ -193,6 +303,14 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
       const result = await registry.refreshProjectLayerfsBase(envId, project.id);
       if (isStale(envId, gen)) return;
       const shortSha = shortLayerfsCommit(result.commit) ?? result.commit;
+      projectStatusById.update((prev) => ({
+        ...prev,
+        [project.id]: {
+          projectId: project.id,
+          state: "ready",
+          commit: result.commit,
+        },
+      }));
       refreshFeedbackByProject.update((prev) => ({
         ...prev,
         [project.id]: {
@@ -221,7 +339,89 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
     }
   };
 
+  const initProjectBase = async (project: ProjectShell) => {
+    const envId = props.activeEnvironmentId;
+    const fn = props.registry?.initProjectLayerfsBase;
+    if (envId === null || props.isAllMachinesScope === true || !fn) return;
+    if (initSubmittingByProject()[project.id]) return;
+    const gen = sectionGen;
+
+    initSubmittingByProject.update((prev) => ({ ...prev, [project.id]: true }));
+    refreshFeedbackByProject.update((prev) => {
+      if (!(project.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[project.id];
+      return next;
+    });
+    try {
+      const status = await fn.call(props.registry, envId, project.id);
+      if (isStale(envId, gen)) return;
+      projectStatusById.update((prev) => ({ ...prev, [project.id]: status }));
+      if (status.state === "initializing") {
+        pollFailuresByProject.delete(project.id);
+        scheduleStatusPoll(envId, project.id, gen, STATUS_POLL_INTERVAL_MS);
+      } else if (status.state === "ready") {
+        const shortSha = shortLayerfsCommit(status.commit);
+        refreshFeedbackByProject.update((prev) => ({
+          ...prev,
+          [project.id]: {
+            kind: "success",
+            message: shortSha ? `Base ready (${shortSha}).` : "Base ready.",
+          },
+        }));
+      }
+    } catch (error) {
+      if (isStale(envId, gen)) return;
+      refreshFeedbackByProject.update((prev) => ({
+        ...prev,
+        [project.id]: {
+          kind: "error",
+          message: describeError(error),
+        },
+      }));
+    } finally {
+      if (!isStale(envId, gen)) {
+        initSubmittingByProject.update((prev) => {
+          if (!(project.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[project.id];
+          return next;
+        });
+      }
+    }
+  };
+
+  const compactStore = async () => {
+    const envId = props.activeEnvironmentId;
+    const fn = props.registry?.compactLayerfsStore;
+    if (envId === null || props.isAllMachinesScope === true || !fn || compacting()) return;
+    const gen = sectionGen;
+
+    compacting.set(true);
+    compactFeedback.set(null);
+    try {
+      const result = await fn.call(props.registry, envId);
+      if (isStale(envId, gen)) return;
+      compactFeedback.set({
+        kind: "success",
+        message: formatLayerfsCompactSummary(result),
+      });
+    } catch (error) {
+      if (isStale(envId, gen)) return;
+      compactFeedback.set({
+        kind: "error",
+        message: describeError(error),
+      });
+    } finally {
+      if (!isStale(envId, gen)) {
+        compacting.set(false);
+      }
+    }
+  };
+
   const refreshProjectId = (id: ProjectId) => refreshingByProject()[id] === true;
+  const initProjectBusy = (id: ProjectId) =>
+    initSubmittingByProject()[id] === true || projectStatusById()[id]?.state === "initializing";
 
   return (
     <View testID="settings-layerfs-section">
@@ -381,14 +581,18 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
           <SettingsRow
             scope="environment"
             testID="settings-layerfs-refresh-base-row"
-            title="Refresh Base snapshots"
-            description="Non-destructively updates each project's LayerFS base snapshot without mutating active thread branches."
+            title="Project base snapshots"
+            description="Initialize LayerFS base snapshots asynchronously or non-destructively refresh them without mutating active thread branches."
           >
             <View class="gap-2" testID="settings-layerfs-project-list">
               <Each of={props.projects} key={(project) => project.id}>
                 {(project) => {
                   const feedback = () => refreshFeedbackByProject()[project().id] ?? null;
+                  const status = () => projectStatusById()[project().id] ?? null;
+                  const statusLoading = () => projectStatusLoadingById()[project().id] === true;
+                  const badge = () => formatLayerfsProjectStatusBadge(status(), statusLoading());
                   const busy = () => refreshProjectId(project().id);
+                  const initializing = () => initProjectBusy(project().id);
                   return (
                     <View
                       class="gap-1 rounded-md border border-border/50 bg-muted/20 px-3 py-2"
@@ -396,29 +600,64 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
                     >
                       <View class="flex-row items-center justify-between gap-2">
                         <View class="min-w-0 flex-1 gap-0.5">
-                          <Text class="truncate text-sm font-medium text-foreground">
-                            {project().title}
-                          </Text>
+                          <View class="flex-row items-center gap-2">
+                            <Text class="truncate text-sm font-medium text-foreground">
+                              {project().title}
+                            </Text>
+                            <Badge
+                              label={badge().label}
+                              variant={badgeVariantForTone(badge().tone)}
+                              class={badgeToneClass(badge().tone)}
+                              testID={`settings-layerfs-project-status-${project().id}`}
+                            />
+                          </View>
                           <Text class="truncate font-mono text-xs text-muted-foreground">
                             {project().workspaceRoot}
                           </Text>
                         </View>
-                        <UiButton
-                          size="sm"
-                          variant="secondary"
-                          label={busy() ? "Refreshing…" : "Refresh Base"}
-                          disabled={busy()}
-                          leading={
-                            busy() ? (
-                              <Spinner class="size-3.5" />
-                            ) : (
-                              <UiIcon name="refresh" class="size-3.5 shrink-0 tint-foreground" />
-                            )
-                          }
-                          onPress={() => void refreshProjectBase(project())}
-                          testID={`settings-layerfs-refresh-${project().id}`}
-                        />
+                        <View class="flex-row items-center gap-1.5">
+                          <If when={props.registry?.initProjectLayerfsBase !== undefined}>
+                            <UiButton
+                              size="sm"
+                              variant="secondary"
+                              label={initializing() ? "Initializing…" : "Initialize Base"}
+                              disabled={initializing() || busy()}
+                              leading={
+                                initializing() ? (
+                                  <Spinner class="size-3.5" />
+                                ) : (
+                                  <UiIcon name="play" class="size-3.5 shrink-0 tint-foreground" />
+                                )
+                              }
+                              onPress={() => void initProjectBase(project())}
+                              testID={`settings-layerfs-init-${project().id}`}
+                            />
+                          </If>
+                          <UiButton
+                            size="sm"
+                            variant="secondary"
+                            label={busy() ? "Refreshing…" : "Refresh Base"}
+                            disabled={busy() || initializing()}
+                            leading={
+                              busy() ? (
+                                <Spinner class="size-3.5" />
+                              ) : (
+                                <UiIcon name="refresh" class="size-3.5 shrink-0 tint-foreground" />
+                              )
+                            }
+                            onPress={() => void refreshProjectBase(project())}
+                            testID={`settings-layerfs-refresh-${project().id}`}
+                          />
+                        </View>
                       </View>
+                      <If when={status()?.state === "failed" && badge().detail !== null}>
+                        <Text
+                          testID={`settings-layerfs-init-error-${project().id}`}
+                          class="text-xs text-destructive"
+                        >
+                          {badge().detail}
+                        </Text>
+                      </If>
                       <If when={feedback() !== null}>
                         <Text
                           testID={`settings-layerfs-refresh-feedback-${project().id}`}
@@ -436,6 +675,52 @@ export function LayerfsSettingsSection(props: LayerfsSettingsSectionProps) {
                 }}
               </Each>
             </View>
+          </SettingsRow>
+        </If>
+
+        <If
+          when={
+            layerfsAvailable() &&
+            props.activeEnvironmentId !== null &&
+            props.registry?.compactLayerfsStore !== undefined
+          }
+        >
+          <Separator class="bg-border/50" />
+          <SettingsRow
+            scope="environment"
+            testID="settings-layerfs-compact-row"
+            title="Store maintenance"
+            description="Reclaim dead bytes from removed branches and old snapshots inside the LayerFS SQLite store."
+            control={
+              <UiButton
+                size="sm"
+                variant="secondary"
+                label={compacting() ? "Compacting…" : "Compact Store"}
+                disabled={compacting()}
+                leading={
+                  compacting() ? (
+                    <Spinner class="size-3.5" />
+                  ) : (
+                    <UiIcon name="archive" class="size-3.5 shrink-0 tint-foreground" />
+                  )
+                }
+                onPress={() => void compactStore()}
+                testID="settings-layerfs-compact-store"
+              />
+            }
+          >
+            <If when={compactFeedback() !== null}>
+              <Text
+                testID="settings-layerfs-compact-feedback"
+                class="text-xs"
+                classList={{
+                  "text-emerald-700 dark:text-emerald-300": compactFeedback()?.kind === "success",
+                  "text-destructive": compactFeedback()?.kind === "error",
+                }}
+              >
+                {compactFeedback()?.message}
+              </Text>
+            </If>
           </SettingsRow>
         </If>
           </>

@@ -206,6 +206,33 @@ export interface LayerfsFileHistoryPage {
   truncated: boolean;
 }
 
+export interface LayerfsCompactResult {
+  store: string;
+  outcome?: string;
+  freedBytes: number;
+  deadBytes?: number;
+  discardedBytes?: number;
+  reusableBytes?: number;
+  generationBefore?: number;
+  generationAfter?: number;
+  peakTempBytes?: number;
+  residueBytes?: number;
+  storeBytesBefore?: number;
+  storeBytesAfter?: number;
+  estimate?: boolean;
+}
+
+export type LayerfsProjectInitState = "idle" | "initializing" | "ready" | "failed";
+
+export interface LayerfsProjectStatus {
+  projectId: ProjectId;
+  state: LayerfsProjectInitState;
+  commit?: string;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface LayerfsCapability {
   available: boolean;
   version?: string;

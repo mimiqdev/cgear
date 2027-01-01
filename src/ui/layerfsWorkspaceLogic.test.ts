@@ -4,7 +4,10 @@ import type { WorkspaceBinding } from "../contracts";
 import {
   classifyLayerfsMountError,
   defaultExportBranchName,
+  formatLayerfsBytes,
   formatLayerfsCapabilityStatus,
+  formatLayerfsCompactSummary,
+  formatLayerfsProjectStatusBadge,
   formatLayerfsWorkspaceSummary,
   isLayerfsExportBranchConflictError,
   isLayerfsMountError,
@@ -179,5 +182,72 @@ describe("layerfsWorkspaceLogic", () => {
     expect(isLayerfsExportBranchConflictError("Branch 'feat/x' is currently checked out.")).toBe(true);
     expect(isLayerfsExportBranchConflictError("network timeout")).toBe(false);
     expect(isLayerfsExportBranchConflictError(null)).toBe(false);
+  });
+
+  test("formats project base status badges", () => {
+    expect(formatLayerfsProjectStatusBadge(null, true)).toEqual({
+      label: "Checking…",
+      tone: "neutral",
+      detail: null,
+    });
+    expect(formatLayerfsProjectStatusBadge(null)).toEqual({
+      label: "Not initialized",
+      tone: "neutral",
+      detail: null,
+    });
+    expect(
+      formatLayerfsProjectStatusBadge({ projectId: "p1" as never, state: "initializing" }),
+    ).toEqual({
+      label: "Initializing…",
+      tone: "info",
+      detail: "Initializing LayerFS base snapshot in the background.",
+    });
+    expect(
+      formatLayerfsProjectStatusBadge({
+        projectId: "p1" as never,
+        state: "ready",
+        commit: "1234567890abcdef",
+      }),
+    ).toEqual({
+      label: "Ready (12345678)",
+      tone: "success",
+      detail: "1234567890abcdef",
+    });
+    expect(
+      formatLayerfsProjectStatusBadge({
+        projectId: "p1" as never,
+        state: "failed",
+        error: "dirty tree",
+      }),
+    ).toEqual({
+      label: "Failed",
+      tone: "danger",
+      detail: "dirty tree",
+    });
+  });
+
+  test("formats byte sizes and store compaction summaries", () => {
+    expect(formatLayerfsBytes(0)).toBe("0 B");
+    expect(formatLayerfsBytes(512)).toBe("512 B");
+    expect(formatLayerfsBytes(2048)).toBe("2.0 KiB");
+    expect(formatLayerfsBytes(5 * 1024 * 1024)).toBe("5.0 MiB");
+
+    expect(
+      formatLayerfsCompactSummary({
+        store: "cgear",
+        outcome: "compacted",
+        freedBytes: 2 * 1024 * 1024,
+        storeBytesBefore: 10 * 1024 * 1024,
+        storeBytesAfter: 8 * 1024 * 1024,
+      }),
+    ).toBe("Compacted cgear: freed 2.0 MiB (10.0 MiB → 8.0 MiB).");
+
+    expect(
+      formatLayerfsCompactSummary({
+        store: "cgear",
+        outcome: "unchanged",
+        freedBytes: 0,
+      }),
+    ).toBe("Store cgear is already compact.");
   });
 });

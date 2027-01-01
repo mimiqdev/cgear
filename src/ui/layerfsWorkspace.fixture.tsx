@@ -86,6 +86,28 @@ export function LayerfsWorkspaceFixture() {
 
   const registry = {
     getWorkspaceBackends: async () => capabilities(),
+    getProjectLayerfsStatus: async (_env: EnvironmentId, projectId: ProjectId) => ({
+      projectId,
+      state: "idle" as const,
+    }),
+    initProjectLayerfsBase: async (_env: EnvironmentId, projectId: ProjectId) => {
+      lastAction.set(`init:${projectId}`);
+      return {
+        projectId,
+        state: "ready" as const,
+        commit: "aabbccddeeff0011",
+      };
+    },
+    compactLayerfsStore: async (_env: EnvironmentId) => {
+      lastAction.set("compact:cgear");
+      return {
+        store: "cgear",
+        outcome: "compacted",
+        freedBytes: 3 * 1024 * 1024,
+        storeBytesBefore: 12 * 1024 * 1024,
+        storeBytesAfter: 9 * 1024 * 1024,
+      };
+    },
     refreshProjectLayerfsBase: async (_env: EnvironmentId, projectId: ProjectId) => {
       lastAction.set(`refresh:${projectId}`);
       return { projectId, commit: "fedcba9876543210" };

@@ -119,6 +119,63 @@ pub struct LayerfsFileHistoryPage {
     pub truncated: bool,
 }
 
+/// Compaction summary returned by `WorkspaceBackend::compact_store`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsCompactResult {
+    pub store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, alias = "freed_bytes")]
+    pub freed_bytes: u64,
+    #[serde(default, alias = "dead_bytes", skip_serializing_if = "Option::is_none")]
+    pub dead_bytes: Option<u64>,
+    #[serde(default, alias = "discarded_bytes", skip_serializing_if = "Option::is_none")]
+    pub discarded_bytes: Option<u64>,
+    #[serde(default, alias = "reusable_bytes", skip_serializing_if = "Option::is_none")]
+    pub reusable_bytes: Option<u64>,
+    #[serde(default, alias = "generation_before", skip_serializing_if = "Option::is_none")]
+    pub generation_before: Option<u64>,
+    #[serde(default, alias = "generation_after", skip_serializing_if = "Option::is_none")]
+    pub generation_after: Option<u64>,
+    #[serde(default, alias = "peak_temp_bytes", skip_serializing_if = "Option::is_none")]
+    pub peak_temp_bytes: Option<u64>,
+    #[serde(default, alias = "residue_bytes", skip_serializing_if = "Option::is_none")]
+    pub residue_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_bytes_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_bytes_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<bool>,
+}
+
+/// Background initialization state for a project's LayerFS base snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayerfsProjectInitState {
+    Idle,
+    Initializing,
+    Ready,
+    Failed,
+}
+
+/// Status returned by `GET /api/projects/{project_id}/layerfs/status` and `POST .../layerfs/init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerfsProjectStatus {
+    pub project_id: String,
+    pub state: LayerfsProjectInitState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<IsoDateTime>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerfsCapability {
@@ -545,6 +602,41 @@ pub trait WorkspaceBackend: Send + Sync {
         Err(WorkspaceBackendError::Unsupported {
             backend: self.kind(),
             operation: "file_history_provenance".to_owned(),
+        })
+    }
+
+    /// Read-only probe returning the initialized base commit if the project exists in the backend store.
+    async fn get_project_base_status(
+        &self,
+        _repo_root: &str,
+        _caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "get_project_base_status".to_owned(),
+        })
+    }
+
+    /// Reclaim dead bytes from the backend store (`layerfs store compact`).
+    async fn compact_store(
+        &self,
+        _caller: &str,
+    ) -> Result<LayerfsCompactResult, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "compact_store".to_owned(),
+        })
+    }
+
+    /// Unmount an isolated workspace while preserving its branch and committed state in the store.
+    async fn unmount_workspace(
+        &self,
+        _binding: &WorkspaceBinding,
+        _caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "unmount_workspace".to_owned(),
         })
     }
 
