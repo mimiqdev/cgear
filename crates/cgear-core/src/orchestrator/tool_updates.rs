@@ -83,9 +83,18 @@ impl Orchestrator {
                 window.pending.take()
             };
             if let Some(update) = pending
-                && let Err(error) = orch.persist_tool_update(&key, update)
+                && let Err(error) = orch.persist_tool_update(&key, update.clone())
             {
                 tracing::warn!(%error, "failed to flush streaming tool output");
+                // The thread lock keeps completion and newer snapshots out until
+                // the pending update and its retry timer are back in sync.
+                let mut windows = orch.tool_windows.lock().expect("tool windows poisoned");
+                let window = windows.get_mut(&key).expect("locked tool window");
+                window.pending = Some(update);
+                if !orch.is_shutting_down() {
+                    window.deadline = Instant::now() + UPDATE_INTERVAL;
+                    orch.schedule_tool_flush(key, window.deadline);
+                }
             }
         });
     }

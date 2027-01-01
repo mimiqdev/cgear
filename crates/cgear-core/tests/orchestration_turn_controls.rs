@@ -1701,3 +1701,57 @@ async fn settlement_survives_partial_tool_flush_failure_and_retries_only_uncommi
     // The pending timers retry the remaining writes without replaying settlement.
     wait_until(Duration::from_secs(2), || flushed_count() == items.len()).await;
 }
+
+#[tokio::test]
+async fn completion_without_output_keeps_the_snapshot_after_a_failed_tool_timer() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project, "mock", "Tools").await;
+    let run_id = RunId::generate();
+    send_message(&orch, &thread_id, run_id.clone(), "run", false).await;
+    let item_id = TurnItemId::generate();
+    let update = |output: &str| ProviderEvent::ToolCallUpdated {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id: item_id.clone(),
+        output: Some(output.into()),
+        status: ToolCallStatus::InProgress,
+        updated_at: IsoDateTime::now(),
+    };
+    orch.ingest_provider_event(update("first")).await.unwrap();
+    orch.ingest_provider_event(update("last")).await.unwrap();
+
+    // SQLite counts the trigger's insert in total_changes even after rollback.
+    // Wait for the timer to actually attempt the write before completing the call.
+    let sql = |query| orch.db().lock().unwrap().connection().execute_batch(query).unwrap();
+    sql("CREATE TEMP TABLE attempts(id TEXT);
+         CREATE TEMP TRIGGER fail_timer BEFORE UPDATE ON turn_items BEGIN
+             INSERT INTO attempts VALUES (NEW.id);
+             SELECT RAISE(ABORT, 'timer write failed');
+         END;");
+    let changes = || orch.db().lock().unwrap().connection().total_changes();
+    // Observe both the original attempt and an automatic retry.
+    for _ in 0..2 {
+        let before = changes();
+        wait_until(Duration::from_secs(2), || changes() > before).await;
+    }
+    sql("DROP TRIGGER fail_timer");
+
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id,
+        item_id: item_id.clone(),
+        output: None,
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        orch.get_turn_item(&thread_id, &item_id).unwrap(),
+        Some(TurnItem::ToolCall {
+            status: ToolCallStatus::Completed, output: Some(v), ..
+        }) if v == "last"
+    ));
+}
