@@ -1,18 +1,18 @@
 //! Usage-limit auto-recovery parser, background worker, and HTTP handlers.
 //!
 //! Aligned with upstream T3 Code (`apps/server/src/orchestration-v2/usageLimitRecovery.ts`
-//! and `UsageLimitRecoveryWorker.ts` @ `739704f1`).
+//! and `UsageLimitRecoveryWorker.ts` @ `ac5b1a90`).
 
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use cgear_contracts::{AuthScope, CommandReceipt, IsoDateTime, ThreadId};
-use cgear_core::{Orchestrator, classify_usage_limit_retry_secs_at};
+use cgear_contracts::{AuthScope, CommandReceipt, IsoDateTime, ShellStreamMessage, ThreadId};
+use cgear_core::{Orchestrator, ProjectionStore, classify_usage_limit_retry_secs_at};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
@@ -20,8 +20,6 @@ use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
 /// Maximum overdue window (24h) within which a persisted recovery entry may still
 /// automatically arm or resume a thread.
 pub use cgear_core::MAX_OVERDUE_ARM_MS;
-
-const WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Parsed usage-limit / rate-limit reset details extracted from a provider error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,23 +75,81 @@ pub struct UsageLimitRecoveryWorker {
     handle: JoinHandle<()>,
 }
 
+// Monotonic timers may pause during host suspend. Recheck the wall clock
+// at least once a minute while a recovery is scheduled.
+fn recovery_sleep(resume_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (resume_at - now)
+        .to_std()
+        .unwrap_or_default()
+        .min(Duration::from_secs(60))
+}
+
+async fn next_recovery(orchestrator: &Orchestrator) -> anyhow::Result<Option<DateTime<Utc>>> {
+    let orch = orchestrator.clone();
+    tokio::task::spawn_blocking(move || {
+        let threads =
+            orch.with_read_connection(ProjectionStore::list_threads_with_limit_recovery)?;
+        Ok(threads
+            .into_iter()
+            .filter_map(|thread| thread.limit_recovery)
+            .map(|recovery| {
+                recovery
+                    .resume_at
+                    .as_str()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap_or_else(|_| Utc::now())
+            })
+            .min())
+    })
+    .await?
+}
+
 impl UsageLimitRecoveryWorker {
     pub fn start(orchestrator: Orchestrator) -> Self {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // Subscribe before reading SQLite so a newly scheduled earlier retry
+        // cannot slip between the scan and the sleep.
+        let mut changes = orchestrator.hub().subscribe_shell_raw();
         let handle = tokio::spawn(async move {
             loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let now = IsoDateTime::now();
-                if let Err(err) = orchestrator.process_due_limit_recoveries(&now).await {
-                    tracing::warn!(error = %err, "usage-limit recovery sweep failed");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
+                let deadline = match next_recovery(&orchestrator).await {
+                    Ok(deadline) => deadline,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "reading usage-limit recovery schedule failed");
+                        Some(Utc::now() + chrono::Duration::seconds(1))
+                    }
+                };
+                let wait = async {
+                    let Some(deadline) = deadline else {
+                        return std::future::pending::<()>().await;
+                    };
+                    loop {
+                        let delay = recovery_sleep(deadline, Utc::now());
+                        if delay.is_zero() {
                             break;
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                };
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => return,
+                        _ = &mut wait => {
+                            if let Err(err) = orchestrator.process_due_limit_recoveries(&IsoDateTime::now()).await {
+                                tracing::warn!(error = %err, "usage-limit recovery sweep failed");
+                            }
+                            // A failed dispatch leaves its overdue row for retry.
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => return,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => break,
+                            }
+                        }
+                        change = changes.recv() => match change.as_deref() {
+                            Ok(ShellStreamMessage::ThreadUpserted { thread, .. }) if thread.limit_recovery.is_some() => break,
+                            Ok(ShellStreamMessage::Snapshot { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                            Err(broadcast::error::RecvError::Closed) => return,
+                            _ => {}
                         }
                     }
                 }
@@ -170,6 +226,31 @@ pub(crate) async fn post_retry_usage_limit_recovery_now(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn empty_schedule_parks_and_shutdown_wakes_the_worker() {
+        let orch = Orchestrator::new(
+            cgear_core::Database::open_in_memory().unwrap(),
+            Default::default(),
+        );
+        assert_eq!(next_recovery(&orch).await.unwrap(), None);
+        let worker = UsageLimitRecoveryWorker::start(orch);
+        tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn scheduled_sleep_tracks_wall_clock_across_host_suspend() {
+        let now = Utc::now();
+        let deadline = now + chrono::Duration::hours(1);
+        assert_eq!(recovery_sleep(deadline, now), Duration::from_secs(60));
+        assert_eq!(
+            recovery_sleep(deadline, deadline - chrono::Duration::seconds(5)),
+            Duration::from_secs(5)
+        );
+        assert!(recovery_sleep(deadline, now + chrono::Duration::hours(2)).is_zero());
+    }
+
     #[test]
     fn parses_relative_and_absolute_usage_limits() {
         let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
@@ -204,8 +285,14 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let now_ms = now.timestamp_millis();
-        assert!(is_recovery_within_overdue_limit("2026-12-24T10:00:00Z", now_ms));
-        assert!(!is_recovery_within_overdue_limit("2026-12-24T09:59:59Z", now_ms));
+        assert!(is_recovery_within_overdue_limit(
+            "2026-12-24T10:00:00Z",
+            now_ms
+        ));
+        assert!(!is_recovery_within_overdue_limit(
+            "2026-12-24T09:59:59Z",
+            now_ms
+        ));
         assert!(!is_recovery_within_overdue_limit("not-a-timestamp", now_ms));
     }
 }

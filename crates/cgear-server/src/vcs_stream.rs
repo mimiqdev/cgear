@@ -47,6 +47,21 @@ pub(crate) struct Streams {
     remote: remote::Polls,
 }
 
+fn poll_delay(failed: bool, branch_only: bool, watched: bool, unchanged: u32) -> Duration {
+    // Without a working OS watch, retain the shorter fallback for checkout changes.
+    Duration::from_secs(if failed {
+        3
+    } else if watched && (branch_only || unchanged >= 4) {
+        5
+    } else if unchanged >= 4 {
+        3
+    } else if unchanged >= 2 {
+        2
+    } else {
+        1
+    })
+}
+
 fn read_local(root: &str) -> Option<Local> {
     let status = vcs::git_status(root).ok()?;
     let branches = vcs::git_list_branches(Path::new(root)).ok()?;
@@ -55,6 +70,10 @@ fn read_local(root: &str) -> Option<Local> {
 }
 
 impl Streams {
+    pub(crate) fn set_fetch_interval(&self, ms: u64) {
+        self.remote.set_interval(ms);
+    }
+
     fn feed<T: PartialEq + Send + Sync + 'static>(
         sources: &Feeds<T>,
         root: String,
@@ -134,17 +153,7 @@ impl Streams {
                 if tx.is_closed() {
                     break;
                 }
-                let delay = if failed {
-                    3000
-                } else if branch_only && watched {
-                    5000
-                } else if unchanged_polls >= 4 {
-                    3000
-                } else if unchanged_polls >= 2 {
-                    2000
-                } else {
-                    1000
-                };
+                let delay = poll_delay(failed, branch_only, watched, unchanged_polls);
                 let refresh = async {
                     #[cfg(target_os = "linux")]
                     if let Some(active) = &watch {
@@ -162,7 +171,7 @@ impl Streams {
                     _ = signals.poll_now.notified() => {
                         unchanged_polls = 0;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                     _ = refresh => {
                         unchanged_polls = 0;
                     }
@@ -235,7 +244,14 @@ impl Streams {
         tokio::spawn(async move {
             let mut previous = None;
             let mut ready = false;
-            let remote = polls.watch_checkout(&state, &root, &thread_id, operator, rx.clone());
+            let remote = polls.watch_checkout(
+                &state,
+                &root,
+                &thread_id,
+                operator,
+                rx.clone(),
+                &feed.signals.poll_now,
+            );
             tokio::pin!(remote);
             loop {
                 tokio::select! {
@@ -292,7 +308,6 @@ impl Streams {
                     ready = true;
                 }
             }
-            drop(feed);
         })
     }
 }
@@ -300,6 +315,14 @@ impl Streams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_healthy_watched_checkouts_use_the_long_idle_interval() {
+        assert_eq!(poll_delay(false, false, true, 0), Duration::from_secs(1));
+        assert_eq!(poll_delay(false, false, true, 4), Duration::from_secs(5));
+        assert_eq!(poll_delay(false, false, false, 4), Duration::from_secs(3));
+        assert_eq!(poll_delay(true, true, true, 4), Duration::from_secs(3));
+    }
 
     #[tokio::test]
     async fn dropping_last_subscriber_releases_feed_without_strong_cycle() {

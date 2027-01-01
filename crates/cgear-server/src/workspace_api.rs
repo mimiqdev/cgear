@@ -3500,6 +3500,27 @@ fn scratch_slug(name: &str) -> String {
     }
 }
 
+// Resolve filesystem aliases after releasing the database connection.
+async fn existing_project(
+    state: &AppState,
+    root: PathBuf,
+) -> Result<(PathBuf, Option<cgear_contracts::ProjectShell>), ApiError> {
+    let orch = state.orchestrator.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let projects = orch
+            .with_read_connection(|conn| ProjectionStore::list_projects(conn, false))
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let project = projects.into_iter().find(|proj| {
+            std::path::Path::new(&proj.workspace_root) == root
+                || std::fs::canonicalize(&proj.workspace_root).is_ok_and(|p| p == root)
+        });
+        Ok((root, project))
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+}
+
 pub(crate) async fn post_scratch_project(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3516,30 +3537,14 @@ pub(crate) async fn post_scratch_project(
     let slug = scratch_slug(&title);
 
     let scratch_dir = state.scratch_root().join(&slug);
-    std::fs::create_dir_all(&scratch_dir).map_err(|err| {
+    tokio::fs::create_dir_all(&scratch_dir).await.map_err(|err| {
         ApiError::internal(format!(
             "Failed to create scratch directory {}: {err}",
             scratch_dir.display()
         ))
     })?;
-    let canonical_dir = std::fs::canonicalize(&scratch_dir).unwrap_or(scratch_dir);
+    let (canonical_dir, existing) = existing_project(&state, scratch_dir).await?;
     let workspace_root = canonical_dir.to_string_lossy().into_owned();
-
-    // Reuse an existing active project pointing to the same workspace root.
-    let existing = {
-        let db = state.db();
-        ProjectionStore::list_projects(db.connection(), false)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .into_iter()
-            .find(|proj| {
-                if proj.workspace_root == workspace_root {
-                    return true;
-                }
-                std::fs::canonicalize(&proj.workspace_root)
-                    .map(|p| p == canonical_dir)
-                    .unwrap_or(false)
-            })
-    };
     if let Some(project) = existing {
         return Ok(Json(EnsureScratchProjectResponse { project }));
     }
@@ -3653,7 +3658,7 @@ pub(crate) async fn post_clone_project(
         ));
     }
 
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
         if !meta.is_dir() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -3662,9 +3667,12 @@ pub(crate) async fn post_clone_project(
                 false,
             ));
         }
-        let non_empty = std::fs::read_dir(&dest)
+        let non_empty = tokio::fs::read_dir(&dest)
+            .await
             .map_err(|err| ApiError::internal(format!("Failed to inspect destination: {err}")))?
-            .next()
+            .next_entry()
+            .await
+            .map_err(|err| ApiError::internal(format!("Failed to inspect destination: {err}")))?
             .is_some();
         if non_empty {
             return Err(ApiError::new(
@@ -3746,23 +3754,8 @@ pub(crate) async fn post_create_project_from_thread(
     let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
     let raw_root = resolve_thread_workspace_root(&state, &tid).await?;
-    let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
+    let (canonical_dir, existing) = existing_project(&state, raw_root.into()).await?;
     let workspace_root = canonical_dir.to_string_lossy().into_owned();
-
-    let existing = {
-        let db = state.db();
-        ProjectionStore::list_projects(db.connection(), false)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .into_iter()
-            .find(|proj| {
-                if proj.workspace_root == workspace_root {
-                    return true;
-                }
-                std::fs::canonicalize(&proj.workspace_root)
-                    .map(|p| p == canonical_dir)
-                    .unwrap_or(false)
-            })
-    };
     if let Some(project) = existing {
         return Ok(Json(CreateProjectFromThreadResponse { project }));
     }

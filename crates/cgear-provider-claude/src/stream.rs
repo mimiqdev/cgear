@@ -73,6 +73,10 @@ impl Stream {
             },
             _ = self.events.closed() => return Err("Claude event receiver closed".into()),
         }
+        // Configure consumed complete lines. Keep buffered read-ahead and
+        // preserve a partial record if the action arm wins the select.
+        let mut reader = lines.into_inner();
+        let mut line = Vec::new();
         write(stdin, body).await?;
         let (thread_id, run_id) = self.ids();
         self.emit(ProviderEvent::TurnStarted {
@@ -93,25 +97,27 @@ impl Stream {
                     None=>return Err("Claude session closed".into()),
                 },
                 _ = self.events.closed() => return Err("Claude event receiver closed".into()),
-                read=lines.next_line()=>{
-                    let Some(line)=read.map_err(|e|e.to_string())? else {
+                read=reader.read_until(b'\n', &mut line)=>{
+                    if read.map_err(|e|e.to_string())? == 0 {
                         return Err("Claude exited before a result".into());
                     };
                     if self.handle_line(&line, native, stdin).await? { return Ok(None); }
+                    line.clear();
                 }
             }
         }
     }
     async fn handle_line(
         &mut self,
-        line: &str,
+        line: &[u8],
         native: &str,
         stdin: &mut ChildStdin,
     ) -> Result<bool, String> {
-        if line.trim().is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(false);
         }
-        let frame: Value = serde_json::from_str(line).map_err(|_| "Invalid Claude stream frame")?;
+        let frame: Value =
+            serde_json::from_slice(line).map_err(|_| "Invalid Claude stream frame")?;
         if let Some(id) = frame["session_id"].as_str()
             && id != native
         {

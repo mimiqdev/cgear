@@ -151,6 +151,52 @@ async fn setup_thread(
     (project_id, thread_id)
 }
 
+async fn watch_same_checkout(
+    restarted_orch: &Orchestrator,
+    restarted_mcp: &OrchestratorMcpService,
+    project: &ProjectId,
+) -> ThreadId {
+    let id = ThreadId::generate();
+    restarted_orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: id.clone(),
+            project_id: Some(project.clone()),
+            title: "Additional PR watcher".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "default".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_backend: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create second thread");
+    restarted_mcp
+        .call_tool(
+            "tool_call",
+            &json!({
+                "name": "watch_pull_request",
+                "arguments": { "number": 10, "threadId": id.as_str() }
+            }),
+        )
+        .await
+        .expect("watch #10 on second thread");
+    id
+}
+
 #[tokio::test]
 async fn linked_pr_tools_persistence_multi_watch_and_read() {
     let dir = TempDir::new("cgear-pr-lifecycle");
@@ -221,7 +267,7 @@ async fn linked_pr_tools_persistence_multi_watch_and_read() {
 set -euo pipefail
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
   case "$3" in
-    10|feat/linked-pr) cat "{}" ;;
+    10|feat/linked-pr) echo view >> "$0.views"; cat "{}" ;;
     20|feat/second) cat "{}" ;;
     *) exit 1 ;;
   esac
@@ -458,6 +504,10 @@ exit 1
 
     assert!(restarted_watcher.has_pending_check_watches(&restarted_orch));
 
+    // A second thread watches the same checkout + PR independently.
+    let second_thread_id = watch_same_checkout(&restarted_orch, &restarted_mcp, &_project_id).await;
+    std::fs::write(fake_gh.with_extension("sh.views"), "").unwrap();
+
     // Mutate PR #10 to failed and PR #20 to merged -> both wake on restarted watcher!
     std::fs::write(
         &pr10_file,
@@ -500,7 +550,21 @@ exit 1
     .unwrap();
 
     let woken = restarted_watcher.poll_once(&restarted_orch, true).await;
-    assert_eq!(woken, 2, "expected both persisted watches to wake after restart");
+    assert_eq!(woken, 3, "all three watches should wake independently");
+    assert_eq!(
+        std::fs::read_to_string(fake_gh.with_extension("sh.views")).unwrap(),
+        "view\n"
+    );
+    restarted_watcher
+        .unwatch_pull_request(
+            &restarted_orch,
+            &second_thread_id,
+            "github.com",
+            "acme/studio",
+            10,
+            "https://github.com/acme/studio/pull/10",
+        )
+        .unwrap();
 
     // #20 is merged so its watch stopped and ended_watch is preserved; #10 is still watched
     {
@@ -568,44 +632,7 @@ exit 1
     assert_eq!(bulk_unlink["unlinked"][0]["numbers"], json!([20]));
 
     // 7. Settled thread must not be woken (use a fresh idle thread since prior wakes queued runs).
-    let quiet_thread_id = ThreadId::generate();
-    restarted_orch
-        .dispatch(OrchestrationCommand::ThreadCreate {
-            command_id: CommandId::generate(),
-            thread_id: quiet_thread_id.clone(),
-            project_id: Some(_project_id.clone()),
-            title: "Quiet settled thread".to_owned(),
-            model_selection: ModelSelection {
-                instance_id: ProviderInstanceId::new("pi"),
-                model: "default".to_owned(),
-                options: Vec::new(),
-            },
-            runtime_mode: RuntimeMode::FullAccess,
-            interaction_mode: InteractionMode::Default,
-            created_by: Actor::User,
-            creation_source: CreationSource::Client,
-            initial_text: None,
-            worktree_base_ref: None,
-            worktree_branch: None,
-            worktree_pull_request: None,
-            worktree_repositories: Vec::new(),
-            workspace_mode: Some(WorkspaceMode::Shared),
-            workspace_backend: None,
-            link_origin: None,
-            output_schema: None,
-        })
-        .await
-        .expect("create quiet thread");
-    restarted_mcp
-        .call_tool(
-            "tool_call",
-            &json!({
-                "name": "watch_pull_request",
-                "arguments": { "number": 10, "threadId": quiet_thread_id.as_str() }
-            }),
-        )
-        .await
-        .expect("watch #10 on quiet thread");
+    let quiet_thread_id = watch_same_checkout(&restarted_orch, &restarted_mcp, &_project_id).await;
     let settle_receipt = restarted_orch
         .dispatch(OrchestrationCommand::ThreadSettle {
             command_id: CommandId::generate(),

@@ -889,6 +889,7 @@ pub async fn dispatch_inner_http(
         .body(Body::from(body_bytes))
         .map_err(|e| format!("Failed to construct inner request: {e}"))?;
 
+    let gzip = crate::http_ws::parse_accept_encoding_q(request.headers(), "gzip") > 0.0;
     let response = inner_router
         .oneshot(request)
         .await
@@ -915,6 +916,43 @@ pub async fn dispatch_inner_http(
     let raw_body = to_bytes(response.into_body(), MAX_E2E_BODY_BYTES)
         .await
         .map_err(|e| format!("Inner response exceeded size limit: {e}"))?;
+
+    // The outer request's Accept-Encoding is unrelated to the encrypted
+    // client's capabilities. Keep the original size limit on the plaintext.
+    if gzip && raw_body.len() >= 4096 && !headers.contains_key("content-encoding") {
+        use tower_http::compression::{Compression, CompressionLevel};
+        let data = raw_body.clone();
+        let service = tower::service_fn(move |_: Request<()>| {
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                axum::http::Response::new(Body::from(data.clone())),
+            ))
+        });
+        let compressed = Compression::new(service)
+            .quality(CompressionLevel::Fastest)
+            .oneshot(
+                Request::builder()
+                    .header("accept-encoding", "gzip")
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(
+            Body::new(compressed.into_body()),
+            MAX_E2E_BODY_BYTES + 65536,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        if bytes.len().div_ceil(3) * 4 < raw_body.len() {
+            headers.insert("content-encoding".into(), "gzip".into());
+            return Ok(InnerHttpResponse {
+                status: status.as_u16(),
+                headers,
+                body: B64_STANDARD.encode(bytes),
+                body_encoding: InnerBodyEncoding::Base64,
+            });
+        }
+    }
 
     let (body, body_encoding) = match String::from_utf8(raw_body.into()) {
         Ok(text) => (text, InnerBodyEncoding::Utf8),
@@ -1133,6 +1171,46 @@ fn decode_fixed<const N: usize>(input: &str, label: &str) -> Result<[u8; N], E2e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inner_gzip_is_negotiated_and_only_used_for_large_savings() {
+        let router = Router::new()
+            .route(
+                "/api/large",
+                axum::routing::get(|| async { "payload".repeat(5000) }),
+            )
+            .route("/api/small", axum::routing::get(|| async { "small" }));
+        for (path, encoding, gzip) in [
+            ("/api/large", "gzip", true),
+            ("/api/large", "gzip;q=0, *;q=1", false),
+            ("/api/large", "identity", false),
+            ("/api/small", "gzip", false),
+        ] {
+            let req = InnerHttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers: HashMap::from([("Accept-Encoding".into(), encoding.into())]),
+                body: None,
+                body_encoding: None,
+            };
+            let response = dispatch_inner_http(router.clone(), req, None)
+                .await
+                .unwrap();
+            assert_eq!(response.headers.contains_key("content-encoding"), gzip);
+            if gzip {
+                assert_eq!(response.body_encoding, InnerBodyEncoding::Base64);
+                let bytes = B64_STANDARD.decode(response.body).unwrap();
+                assert!(bytes.starts_with(&[0x1f, 0x8b]));
+                assert_eq!(
+                    crate::peer_http::gzip::decode(&bytes).unwrap(),
+                    "payload".repeat(5000).as_bytes()
+                );
+                assert!(bytes.len() < 4096);
+            } else {
+                assert_eq!(response.body_encoding, InnerBodyEncoding::Utf8);
+            }
+        }
+    }
 
     fn key(id: u8) -> [u8; 44] {
         [id; 44]

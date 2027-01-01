@@ -737,6 +737,9 @@ pub(crate) async fn put_settings(
             require_path_admin(&state, &headers, session.max_runtime_mode)?;
         }
         SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
+        state
+            .vcs_streams
+            .set_fetch_interval(next.automatic_git_fetch_interval);
         let save_rev = providers_changed
             .then(|| {
                 state

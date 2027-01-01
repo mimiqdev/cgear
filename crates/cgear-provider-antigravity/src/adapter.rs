@@ -2143,9 +2143,11 @@ async fn run_event_pump(
 
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
     match event {
-        AcpIncomingEvent::Notification { method, params, .. } => {
+        AcpIncomingEvent::Notification {
+            method, mut params, ..
+        } => {
             if method == "session/update" {
-                handle_session_update(handle, &params).await;
+                handle_session_update(handle, &mut params).await;
             } else if method == "usage_update" {
                 let update = params.get("update").unwrap_or(&params);
                 if let Some(usage) = parse_antigravity_usage(update) {
@@ -2322,15 +2324,25 @@ async fn handle_permission_request(
     });
 }
 
-fn extract_chunk_text(update: &Value) -> Option<String> {
-    let content = update.get("content")?;
-    if let Some(text) = json_str(content, "text") {
-        return Some(text.to_owned());
+fn extract_chunk_text(update: &mut Value) -> Option<String> {
+    let content = update.get_mut("content")?;
+    let text = if content.is_string() {
+        content
+    } else {
+        content.get_mut("text")?
+    };
+    match text.take() {
+        Value::String(delta) => Some(delta),
+        _ => None,
     }
-    if let Some(s) = content.as_str() {
-        return Some(s.to_owned());
+}
+
+#[test]
+fn takes_both_acp_chunk_shapes_without_copying() {
+    for mut update in [json!({"content":"a"}), json!({"content":{"text":"a"}})] {
+        assert_eq!(extract_chunk_text(&mut update).as_deref(), Some("a"));
+        assert_eq!(extract_chunk_text(&mut update), None);
     }
-    None
 }
 
 fn antigravity_usage_u64(value: &Value) -> Option<u64> {
@@ -2443,8 +2455,8 @@ fn extract_tool_output(update: &Value) -> Option<Value> {
     None
 }
 
-async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
-    let Some(update) = params.get("update") else {
+async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &mut Value) {
+    let Some(update) = params.get_mut("update") else {
         return;
     };
     let Some(kind) = json_str(update, "sessionUpdate") else {

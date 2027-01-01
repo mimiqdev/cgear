@@ -17,7 +17,11 @@ use tokio::{
 
 type Key = (PathBuf, String);
 #[derive(Clone, Default)]
-pub(super) struct Polls(Arc<Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Schedule>>>>>);
+pub(super) struct Polls {
+    schedules: Arc<Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Schedule>>>>>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
+    interval: Arc<Mutex<Option<(Instant, u64)>>>,
+}
 
 #[derive(Default)]
 struct Schedule {
@@ -51,21 +55,44 @@ impl Schedule {
     }
 }
 
-fn interval(state: &AppState, session: &SessionId) -> Option<Duration> {
-    state
-        .auth_cache
-        .check_session_active(&state.orchestrator, session)
-        .ok()?;
-    let ms = state
-        .orchestrator
-        .with_read_connection(|conn| Ok(SettingsStore::get_server_settings(conn)?.automatic_git_fetch_interval))
-        .ok()?;
-    (ms >= 1000).then(|| Duration::from_millis(ms))
-}
-
 impl Polls {
+    pub(super) fn set_interval(&self, ms: u64) {
+        *self.interval.lock().unwrap() = Some((Instant::now(), ms));
+    }
+
+    async fn interval(&self, state: &AppState) -> Option<Duration> {
+        let _refresh = self.refreshing.lock().await;
+        let cached = *self.interval.lock().unwrap();
+        let ms = match cached {
+            Some((at, ms)) if at.elapsed() < Duration::from_secs(2) => ms,
+            _ => {
+                let orch = state.orchestrator.clone();
+                let cache = self.interval.clone();
+                tokio::task::spawn_blocking(move || {
+                    orch.with_read_connection(|conn| {
+                        let ms =
+                            SettingsStore::get_server_settings(conn)?.automatic_git_fetch_interval;
+                        let mut slot = cache.lock().unwrap();
+                        // A settings write can win while the read was in flight.
+                        if *slot == cached {
+                            *slot = Some((Instant::now(), ms));
+                        }
+                        Ok(slot.unwrap().1)
+                    })
+                })
+                .await
+                .ok()?
+                .ok()?
+            }
+        };
+        (ms >= 1000).then(|| Duration::from_millis(ms))
+    }
+
     fn schedule(&self, key: Key) -> Arc<tokio::sync::Mutex<Schedule>> {
-        let mut map = self.0.lock().expect("remote Git polling mutex poisoned");
+        let mut map = self
+            .schedules
+            .lock()
+            .expect("remote Git polling mutex poisoned");
         map.retain(|_, slot| {
             Arc::strong_count(slot) > 1
                 || slot.try_lock().is_ok_and(|s| {
@@ -83,6 +110,7 @@ impl Polls {
         thread: &ThreadId,
         operator: Option<SessionId>,
         mut feed: Feed,
+        poll_now: &tokio::sync::Notify,
     ) {
         let Some(session) = operator else {
             return std::future::pending().await;
@@ -93,7 +121,7 @@ impl Polls {
         let mut local = feed.borrow_and_update().clone();
         loop {
             if let Some(local) = local.clone()
-                && let Some(base) = interval(state, &session)
+                && let Some(base) = self.interval(state).await
                 && local.0.branch.is_some()
                 && local.0.head_commit.is_some()
             {
@@ -135,7 +163,11 @@ impl Polls {
                             && !s.last.is_some_and(|last| last.elapsed() < s.delay(base))
                             && let Ok((_permit, current)) = writable_root(state, thread).await
                             && current == root
-                            && interval(state, &session).is_some()
+                            && state
+                                .auth_cache
+                                .check_session_active(&state.orchestrator, &session)
+                                .is_ok()
+                            && self.interval(state).await.is_some()
                         {
                             // The subscription owns this future, so unsubscribe cancels a running fetch.
                             let mut fetch = Command::from(cmd);
@@ -145,6 +177,10 @@ impl Polls {
                                 Ok(Ok(status)) if status.success()
                             );
                             s.finish(ok);
+                            // Remote refs need not touch HEAD or index.
+                            if ok {
+                                poll_now.notify_one();
+                            }
                             if changed {
                                 s.idle = 0;
                             }

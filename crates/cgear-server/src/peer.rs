@@ -1117,6 +1117,8 @@ pub(crate) async fn delete_peer_link(
         .map_err(|err| ApiError::internal(err.to_string()))?
     };
 
+    // Local access ends at commit, independently of remote session cleanup.
+    state.peer_attention.cancel(&id);
     let Some(claim) = claim else {
         return Err(ApiError::not_found(format!("Peer link {id} not found.")));
     };

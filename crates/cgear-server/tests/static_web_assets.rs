@@ -275,3 +275,30 @@ async fn static_assets_reflect_disk_updates_and_deletions_without_restart() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn cached_index_follows_atomic_repackage_and_preserves_spa_resolution() {
+    let temp = TempDir::new("cgear-static-index");
+    let web = temp.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<title>v1</title>").unwrap();
+    let (addr, server) = spawn_with_web_dir(temp.path(), web.clone()).await;
+
+    for path in ["/", "/index.html", "/settings"] {
+        let (status, headers, body) = http_get(addr, path, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            header_value(&headers, "cache-control"),
+            Some("no-cache, no-store, must-revalidate")
+        );
+        assert_eq!(body, b"<title>v1</title>");
+    }
+    std::fs::write(web.join("new.html"), "<title>v2</title>").unwrap();
+    std::fs::rename(web.join("new.html"), web.join("index.html")).unwrap();
+    std::fs::write(web.join("settings"), "real asset").unwrap();
+    assert_eq!(http_get(addr, "/", None).await.2, b"<title>v2</title>");
+    assert_eq!(http_get(addr, "/settings", None).await.2, b"real asset");
+    std::fs::remove_file(web.join("index.html")).unwrap();
+    assert_eq!(http_get(addr, "/", None).await.0, 404);
+    server.abort();
+}
