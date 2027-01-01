@@ -13,14 +13,14 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  AcpAgentConfig,
   EnvironmentId,
   ProviderInstanceDescriptor,
-  ProviderStatus,
+  ServerSettings,
 } from "../../contracts";
 import type { ClientRegistry } from "../../runtime";
 import { normalizeWorkspacePath } from "../AddProjectDialog";
 import { UiIcon } from "../icons";
-import type { StatusMeta } from "../logic";
 import { UiBadge, UiButton } from "../primitives";
 import { ProviderIcon } from "../ProviderIcon";
 import { ServerDirectoryBrowser } from "../ServerDirectoryBrowser";
@@ -35,29 +35,14 @@ import {
   ToneAlert,
 } from "../SettingsPrimitives";
 import type { SettingsTargetId } from "../settingsSearch";
-
-function providerStatusMeta(status: ProviderStatus): StatusMeta {
-  switch (status.type) {
-    case "ready":
-      return { label: "Ready", tone: "success" };
-    case "starting":
-      return { label: "Starting", tone: "info" };
-    case "unavailable":
-      return { label: "Unavailable", tone: "warning" };
-    case "error":
-      return { label: "Error", tone: "danger" };
-  }
-}
-
-function providerStatusDetail(status: ProviderStatus): string | null {
-  if (status.type === "unavailable") return status.reason;
-  if (status.type === "error") return status.message;
-  return null;
-}
+import { AcpAgentsSection } from "./AcpAgentsSection";
+import { providerStatusDetail, providerStatusMeta } from "./acpAgentsHelpers";
 
 export interface ProvidersSectionProps {
   registry?: ClientRegistry;
   activeEnvironmentId: EnvironmentId | null;
+  isAllMachinesScope?: boolean;
+  acpAgents: readonly AcpAgentConfig[];
   providers: readonly ProviderInstanceDescriptor[];
   providersRefreshingAll: boolean;
   refreshingProviderId: string | null;
@@ -82,6 +67,7 @@ export interface ProvidersSectionProps {
   onChangeAgyBin: (value: string) => void;
   onChangeAgyGeminiDir: (value: string) => void;
   onSavePaths: () => void;
+  onSaveAcpAgents: (agents: AcpAgentConfig[]) => Promise<ServerSettings | null>;
   onOpenPairing?: () => void;
 }
 
@@ -348,6 +334,17 @@ export function ProvidersSection(props: ProvidersSectionProps) {
               />
             </View>
           </SettingsGroup>
+
+          <AcpAgentsSection
+            activeEnvironmentId={props.activeEnvironmentId}
+            isAllMachinesScope={props.isAllMachinesScope}
+            acpAgents={props.acpAgents}
+            providers={props.providers}
+            settingsLoading={props.settingsLoading}
+            highlightedTargetId={props.highlightedTargetId}
+            onTargetRef={props.onTargetRef}
+            onSaveAcpAgents={props.onSaveAcpAgents}
+          />
         </View>
       </If>
 

@@ -83,8 +83,7 @@ import {
   filterAvailableSettingsSearchItems,
   isDeviceLocalSection,
   projectResetScopeKey,
-  resolveSectionForTarget,
-  resolveSettingsSection,
+  resolveInitialSettingsSection,
   searchSettingsItems,
   shouldApplyScopedModelResult,
   shouldClearSearchOnEscape,
@@ -143,19 +142,8 @@ export interface SettingsPageProps {
 
 const ALL_PROJECTS_SCOPE_VALUE = "__all_projects__";
 
-function resolveInitialSection(
-  initialSection: string | undefined,
-  initialTarget: SettingsTargetId | undefined,
-): SettingsSection {
-  const explicit = resolveSettingsSection(initialSection);
-  if (explicit !== null) return explicit;
-  const fromTarget = resolveSectionForTarget(initialTarget);
-  if (fromTarget !== undefined) return fromTarget;
-  return "appearance";
-}
-
 export function SettingsPage(props: SettingsPageProps) {
-  const initialResolvedSection = resolveInitialSection(
+  const initialResolvedSection = resolveInitialSettingsSection(
     props.initialSection,
     props.initialTarget,
   );
@@ -1293,7 +1281,7 @@ export function SettingsPage(props: SettingsPageProps) {
     });
   };
 
-  const saveLayerfsPatch = (patch: Partial<ServerSettings>, msg: string) => {
+  const saveSingleEnvPatch = (patch: Partial<ServerSettings>, msg: string) => {
     const envId = activeEnvironmentId();
     if (envId === null || isAllMachinesEffective()) return Promise.resolve(null);
     const gen = loadGeneration;
@@ -1441,8 +1429,8 @@ export function SettingsPage(props: SettingsPageProps) {
             registry={props.registry}
             projects={projects()}
             settingsBase={settingsBase()}
-            onChangeWorkspaceBackend={(defaultWorkspaceBackend) => { void saveLayerfsPatch({ defaultWorkspaceBackend }, "Default workspace backend saved").catch((e) => generalError.set(describeError(e))); }}
-            onSaveLayerfsPaths={(patch) => saveLayerfsPatch(patch, "LayerFS paths saved")}
+            onChangeWorkspaceBackend={(defaultWorkspaceBackend) => { void saveSingleEnvPatch({ defaultWorkspaceBackend }, "Default workspace backend saved").catch((e) => generalError.set(describeError(e))); }}
+            onSaveLayerfsPaths={(patch) => saveSingleEnvPatch(patch, "LayerFS paths saved")}
             scopedProject={scopedProject()}
             settingsLoading={settingsLoading()}
             settingsError={settingsError()}
@@ -1519,6 +1507,9 @@ export function SettingsPage(props: SettingsPageProps) {
           <ProvidersSection
             registry={props.registry}
             activeEnvironmentId={activeEnvironmentId()}
+            isAllMachinesScope={isAllMachinesEffective()}
+            acpAgents={settingsBase().acpAgents ?? []}
+            onSaveAcpAgents={(acpAgents) => saveSingleEnvPatch({ acpAgents }, "ACP agents saved")}
             providers={providers()}
             providersRefreshingAll={providersRefreshingAll()}
             refreshingProviderId={refreshingProviderId()}

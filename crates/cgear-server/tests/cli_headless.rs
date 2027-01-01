@@ -1400,3 +1400,114 @@ fn serve_ready_json_emits_structured_event_and_healthz_endpoint() {
     let status = guard.terminate_gracefully(Duration::from_secs(10));
     assert!(status.success() || status.code() == Some(0), "unexpected exit status: {status:?}");
 }
+
+#[test]
+fn doctor_json_reports_acp_agents_availability_and_redacts_env() {
+    let root = TempDir::new("doctor-acp");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+    let pi_bin = write_fake_executable(&bin_dir, "pi");
+    let codex_bin = write_fake_executable(&bin_dir, "codex");
+    let agy_bin = write_fake_executable(&bin_dir, "agy");
+    let acp_ok_bin = write_fake_executable(&bin_dir, "fake-acp-agent");
+
+    let mut env_secret = BTreeMap::new();
+    env_secret.insert("ACP_API_KEY".to_owned(), "super-secret-acp-doctor-value".to_owned());
+
+    let db = Database::open(data_dir.join("cgear.db")).expect("open db");
+    let mut settings = ServerSettings {
+        pi_bin: Some(pi_bin.display().to_string()),
+        codex_bin: Some(codex_bin.display().to_string()),
+        agy_bin: Some(agy_bin.display().to_string()),
+        acp_agents: vec![
+            cgear_contracts::AcpAgentConfig {
+                instance_id: "acp-present".to_owned(),
+                display_name: "Present ACP".to_owned(),
+                command: acp_ok_bin.display().to_string(),
+                args: vec!["--acp".to_owned()],
+                env: env_secret.clone(),
+                default_model: Some("model-1".to_owned()),
+                enabled: true,
+            },
+            cgear_contracts::AcpAgentConfig {
+                instance_id: "acp-disabled-missing".to_owned(),
+                display_name: "Disabled Missing".to_owned(),
+                command: "/nonexistent/disabled-acp-cli".to_owned(),
+                args: Vec::new(),
+                env: env_secret.clone(),
+                default_model: None,
+                enabled: false,
+            },
+        ],
+        ..ServerSettings::default()
+    };
+    SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
+    checkpoint_and_close(db);
+
+    let ok_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "doctor", "--json"],
+        Some(&bin_dir),
+    );
+    assert_eq!(ok_out.status.code(), Some(0));
+    let ok_raw = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(!ok_raw.contains("super-secret-acp-doctor-value"));
+    assert!(!ok_raw.contains("ACP_API_KEY"));
+    let ok_doc = parse_json(&ok_out.stdout, "doctor acp ok");
+    let acp_ok = ok_doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "acp_agents")
+        .expect("acp_agents check");
+    assert_eq!(acp_ok["status"], "ok");
+    assert_eq!(acp_ok["details"]["acpAgents"][0]["instanceId"], "acp-present");
+    assert_eq!(acp_ok["details"]["acpAgents"][0]["found"], true);
+    assert_eq!(
+        acp_ok["details"]["acpAgents"][0]["resolvedPath"],
+        acp_ok_bin.display().to_string()
+    );
+    assert_eq!(acp_ok["details"]["acpAgents"][1]["instanceId"], "acp-disabled-missing");
+    assert_eq!(acp_ok["details"]["acpAgents"][1]["found"], false);
+    assert!(acp_ok["details"]["acpAgents"][1].get("resolvedPath").is_none());
+
+    // Add an enabled agent with a missing command; doctor must emit warn + strict exit 1.
+    let db = Database::open(data_dir.join("cgear.db")).expect("reopen db");
+    settings.acp_agents.push(cgear_contracts::AcpAgentConfig {
+        instance_id: "acp-enabled-missing".to_owned(),
+        display_name: "Missing Enabled".to_owned(),
+        command: "/nonexistent/enabled-acp-cli".to_owned(),
+        args: Vec::new(),
+        env: env_secret,
+        default_model: None,
+        enabled: true,
+    });
+    SettingsStore::save_server_settings(db.connection(), &settings).expect("save warn settings");
+    checkpoint_and_close(db);
+
+    let warn_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "doctor", "--json", "--strict"],
+        Some(&bin_dir),
+    );
+    assert_eq!(warn_out.status.code(), Some(1));
+    let warn_raw = String::from_utf8_lossy(&warn_out.stdout);
+    assert!(!warn_raw.contains("super-secret-acp-doctor-value"));
+    assert!(!warn_raw.contains("ACP_API_KEY"));
+    let warn_doc = parse_json(&warn_out.stdout, "doctor acp warn");
+    let acp_warn = warn_doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "acp_agents")
+        .expect("acp_agents warn check");
+    assert_eq!(acp_warn["status"], "warn");
+    assert_eq!(acp_warn["details"]["missingEnabled"], 1);
+    assert_eq!(acp_warn["details"]["acpAgents"][2]["instanceId"], "acp-enabled-missing");
+    assert_eq!(acp_warn["details"]["acpAgents"][2]["found"], false);
+}

@@ -112,6 +112,17 @@ export function resolveSettingsSection(value: string | undefined): SettingsSecti
   return LEGACY_SECTION_ALIASES[normalized] ?? null;
 }
 
+export function resolveInitialSettingsSection(
+  initialSection: string | undefined,
+  initialTarget: SettingsTargetId | undefined,
+): SettingsSection {
+  const explicit = resolveSettingsSection(initialSection);
+  if (explicit !== null) return explicit;
+  const fromTarget = resolveSectionForTarget(initialTarget);
+  if (fromTarget !== undefined) return fromTarget;
+  return "appearance";
+}
+
 export function resolveSectionForTarget(
   target: SettingsTargetId | undefined,
 ): SettingsSection | undefined {
@@ -151,6 +162,7 @@ export type SettingsTargetId =
   | "path-codex"
   | "path-agy"
   | "path-agy-gemini"
+  | "acp-agents"
   | "mcp-configured"
   | "mcp-add"
   | "saved-secrets"
@@ -459,6 +471,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     serverField: "agyGeminiDir",
     requiresEnvironment: true,
     terms: ["gemini", "dir", "directory", "profile", "antigravity", "agy"],
+  },
+  {
+    id: "acp-agents",
+    title: "Custom ACP agents",
+    description: "Add, edit, toggle, or remove generic ACP v1 providers",
+    section: "providers",
+    targetId: "acp-agents",
+    scope: "environment",
+    serverField: "acpAgents",
+    requiresEnvironment: true,
+    terms: ["acp", "agent", "custom", "provider", "lody", "command", "env"],
   },
 
   // MCP Servers
