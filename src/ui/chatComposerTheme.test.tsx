@@ -204,4 +204,121 @@ describe("ChatComposer C-Gear and Clean theme geometry", () => {
       app.dispose();
     }
   });
+
+  test("anchors composer-toolbar to bottom-right, renders modeHint inline, and aligns left edges", async () => {
+    const app = await open("./chatComposerTheme.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 760,
+    });
+    try {
+      await app.waitFor("id:composer-frame");
+      for (const themeBtn of ["theme-cgear-dark", "theme-clean-light"]) {
+        await app.press(`id:${themeBtn}`);
+
+        // Idle: left icon optically aligned with editor text; Send button symmetrical in bottom-right.
+        await app.press("id:mode-idle");
+        await app.waitFor("id:composer-send");
+
+        const surfaceBox = app.layout("id:composer-surface");
+        const inputBox = app.layout("id:composer-input");
+        const toolbarBox = app.layout("id:composer-toolbar");
+        const attachBox = app.layout("id:composer-attach");
+        const sendBox = app.layout("id:composer-send");
+        expect(surfaceBox && inputBox && toolbarBox && attachBox && sendBox).toBeTruthy();
+        if (!surfaceBox || !inputBox || !toolbarBox || !attachBox || !sendBox) {
+          throw new Error(`${themeBtn}: missing idle layout bounds`);
+        }
+
+        const paperclipLeft = attachBox.x + 7; // size-7 (28px) button centering a size-3.5 (14px) icon
+        expect(Math.abs(paperclipLeft - inputBox.x)).toBeLessThanOrEqual(1.5);
+
+        const surfaceBottom = surfaceBox.y + surfaceBox.height;
+        const surfaceRight = surfaceBox.x + surfaceBox.width;
+        const toolbarBottomGap = surfaceBottom - (toolbarBox.y + toolbarBox.height);
+        const sendBottomGap = surfaceBottom - (sendBox.y + sendBox.height);
+        const sendRightGap = surfaceRight - (sendBox.x + sendBox.width);
+        expect(toolbarBottomGap).toBeLessThanOrEqual(12);
+        expect(sendBottomGap).toBeLessThanOrEqual(12);
+        expect(Math.abs(sendRightGap - sendBottomGap)).toBeLessThanOrEqual(2);
+
+        // Running with attachments + Steer mode: blockedReason renders ABOVE composer-toolbar.
+        await app.press("id:mode-running");
+        await app.waitFor("id:composer-steer");
+        await app.waitFor("id:composer-send-hint");
+
+        const blockedHintBox = app.layout("id:composer-send-hint");
+        const blockedToolbarBox = app.layout("id:composer-toolbar");
+        const blockedSurfaceBox = app.layout("id:composer-surface");
+        const blockedInputBox = app.layout("id:composer-input");
+        expect(blockedHintBox && blockedToolbarBox && blockedSurfaceBox && blockedInputBox).toBeTruthy();
+        if (!blockedHintBox || !blockedToolbarBox || !blockedSurfaceBox || !blockedInputBox) {
+          throw new Error(`${themeBtn}: missing blocked layout bounds`);
+        }
+        expect(blockedHintBox.y + blockedHintBox.height).toBeLessThanOrEqual(blockedToolbarBox.y + 1);
+        expect(Math.abs(blockedHintBox.x - blockedInputBox.x)).toBeLessThanOrEqual(1);
+        expect(
+          blockedSurfaceBox.y + blockedSurfaceBox.height - (blockedToolbarBox.y + blockedToolbarBox.height),
+        ).toBeLessThanOrEqual(12);
+
+        // Toggle to Queue mode: modeHint renders INLINE inside composer-toolbar.
+        await app.press("id:composer-run-mode-toggle");
+        await app.waitFor("id:composer-queue");
+        await app.waitFor("id:composer-send-hint");
+
+        const queueBox = app.layout("id:composer-queue");
+        const queueModelBox = app.layout("id:model-picker-trigger");
+        const queueAttachBox = app.layout("id:composer-attach");
+        const queueHintBox = app.layout("id:composer-send-hint");
+        const queueToolbarBox = app.layout("id:composer-toolbar");
+        const queueSurfaceBox = app.layout("id:composer-surface");
+        expect(
+          queueBox && queueModelBox && queueAttachBox && queueHintBox && queueToolbarBox && queueSurfaceBox,
+        ).toBeTruthy();
+        if (!queueBox || !queueModelBox || !queueAttachBox || !queueHintBox || !queueToolbarBox || !queueSurfaceBox) {
+          throw new Error(`${themeBtn}: missing queue layout bounds`);
+        }
+        const queueCenterY = queueBox.y + queueBox.height / 2;
+        const queueHintCenterY = queueHintBox.y + queueHintBox.height / 2;
+        expect(Math.abs(queueHintCenterY - queueCenterY)).toBeLessThanOrEqual(4);
+        expect(queueHintBox.x).toBeGreaterThanOrEqual(queueAttachBox.x + queueAttachBox.width - 1);
+        expect(queueHintBox.x + queueHintBox.width).toBeLessThanOrEqual(queueModelBox.x + 1);
+        expect(
+          queueSurfaceBox.y + queueSurfaceBox.height - (queueToolbarBox.y + queueToolbarBox.height),
+        ).toBeLessThanOrEqual(12);
+        expect(
+          queueSurfaceBox.y + queueSurfaceBox.height - (queueBox.y + queueBox.height),
+        ).toBeLessThanOrEqual(12);
+
+        // Reset back to Steer mode so the next theme iteration starts in blocked Steer state.
+        await app.press("id:composer-run-mode-toggle");
+        await app.waitFor("id:composer-steer");
+
+        // Running without content: modeHint renders inline on the same band as Stop button.
+        await app.press("id:mode-running-empty");
+        await app.waitFor("id:composer-stop");
+        await app.waitFor("id:composer-send-hint");
+
+        const stopBox = app.layout("id:composer-stop");
+        const stopHintBox = app.layout("id:composer-send-hint");
+        const stopToolbarBox = app.layout("id:composer-toolbar");
+        const stopSurfaceBox = app.layout("id:composer-surface");
+        expect(stopBox && stopHintBox && stopToolbarBox && stopSurfaceBox).toBeTruthy();
+        if (!stopBox || !stopHintBox || !stopToolbarBox || !stopSurfaceBox) {
+          throw new Error(`${themeBtn}: missing running-empty layout bounds`);
+        }
+        const stopCenterY = stopBox.y + stopBox.height / 2;
+        const stopHintCenterY = stopHintBox.y + stopHintBox.height / 2;
+        expect(Math.abs(stopHintCenterY - stopCenterY)).toBeLessThanOrEqual(4);
+        expect(
+          stopSurfaceBox.y + stopSurfaceBox.height - (stopToolbarBox.y + stopToolbarBox.height),
+        ).toBeLessThanOrEqual(12);
+        expect(
+          stopSurfaceBox.y + stopSurfaceBox.height - (stopBox.y + stopBox.height),
+        ).toBeLessThanOrEqual(12);
+      }
+    } finally {
+      app.dispose();
+    }
+  });
 });

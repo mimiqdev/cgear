@@ -49,9 +49,17 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
   const submitAction = () => props.send.resolveSubmitAction();
   const isSteerAction = () => submitAction() === "steer";
   const steerSubmitDisabled = () => !props.send.canSend();
+  const inlineModeHint = () =>
+    props.send.promptLengthValidation().level !== "error" &&
+    props.send.sendHint().blockedReason === null
+      ? props.send.sendHint().modeHint
+      : null;
 
   return (
-    <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-2" testID="composer-toolbar">
+    <View
+      class="mt-2 -mx-1.5 min-w-0 flex-row flex-wrap items-center gap-2"
+      testID="composer-toolbar"
+    >
       <Tooltip
         side="top"
         delayDuration={400}
@@ -137,9 +145,22 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
         </If>
       </If>
 
-      <View class="min-w-0 flex-1" />
+      <View class="min-w-0 flex-1 flex-row items-center overflow-hidden">
+        <If when={inlineModeHint()}>
+          {(hint) => (
+            <Text
+              testID="composer-send-hint"
+              class="min-w-0 truncate text-xs text-muted-foreground"
+              style={{ numberOfLines: 1 }}
+            >
+              {hint()}
+            </Text>
+          )}
+        </If>
+      </View>
 
-      <ModelPicker
+      <View class="ml-auto min-w-0 max-w-full flex-row items-center justify-end gap-2">
+        <ModelPicker
         registry={props.registry}
         selection={props.modelSelection}
         onSelect={props.onSelectModel}
@@ -326,6 +347,7 @@ export function ComposerToolbar(props: ComposerToolbarProps) {
           <TooltipContent text={props.send.sendHint().primaryLabel} />
         </Tooltip>
       </If>
+      </View>
     </View>
   );
 }
