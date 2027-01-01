@@ -947,113 +947,209 @@ fn persist_layerfs_commit_if_unchanged(
     .map_err(|err| ApiError::internal(err.to_string()))
 }
 
-fn thread_has_queued_or_running_run(state: &AppState, thread_id: &ThreadId) -> Result<bool, ApiError> {
-    let db = state
-        .orchestrator
-        .db()
-        .lock()
-        .expect("database mutex poisoned");
-    let exists: Option<i64> = db
-        .connection()
+fn thread_has_queued_or_running_run_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> bool {
+    let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running') LIMIT 1",
             [thread_id.as_str()],
             |row| row.get(0),
         )
         .ok();
-    Ok(exists.is_some())
+    exists.is_some()
 }
 
-fn exclusive_thread_for_unmount(
-    state: &AppState,
-    id: &ThreadId,
-) -> Result<(tokio::sync::OwnedRwLockWriteGuard<()>, cgear_contracts::ThreadShell), ApiError> {
-    let permit = state.workspace_gates.exclusive(id)?;
-    let thread = state
-        .orchestrator
-        .get_thread_shell(id)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Thread {id} not found.")))?;
-    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&thread) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "handoff_locked",
-            reason,
-            false,
-        ));
-    }
-    Ok((permit, thread))
-}
-
-fn revalidate_before_unmount(
-    state: &AppState,
-    tid: &ThreadId,
-    expected_handle: &Option<String>,
-    require_settled_or_archived: bool,
-) -> Result<cgear_contracts::ThreadShell, ApiError> {
-    let thread = state
-        .orchestrator
-        .get_thread_shell(tid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} was deleted while committing.")))?;
-    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&thread) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "handoff_locked",
-            reason,
-            false,
-        ));
-    }
-    if thread.link_origin.as_ref().is_some_and(|l| l.fenced) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Workspace unmount is not allowed on fenced peer links.",
-            false,
-        ));
-    }
-    let current_handle = thread
+fn layerfs_handle_of(thread: &cgear_contracts::ThreadShell) -> Option<&str> {
+    thread
         .workspace
         .as_ref()
         .filter(|w| w.backend == cgear_contracts::WorkspaceBackendKind::Layerfs)
         .and_then(|w| w.layerfs.as_ref())
-        .map(|m| m.workspace_handle.clone());
-    if current_handle != *expected_handle {
+        .map(|m| m.workspace_handle.as_str())
+}
+
+fn threads_sharing_layerfs_handle(
+    conn: &rusqlite::Connection,
+    handle: &str,
+) -> Result<Vec<cgear_contracts::ThreadShell>, ApiError> {
+    let mut threads: Vec<_> = ProjectionStore::list_threads(conn, true)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .into_iter()
+        .filter(|t| layerfs_handle_of(t) == Some(handle))
+        .collect();
+    threads.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    Ok(threads)
+}
+
+struct SharedHandleGuards {
+    locked_ids: std::collections::BTreeSet<ThreadId>,
+    _guards: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl SharedHandleGuards {
+    fn ensure_locked(&mut self, state: &AppState, id: &ThreadId) -> Result<(), ApiError> {
+        if !self.locked_ids.contains(id) {
+            let guard = state.workspace_gates.exclusive(id)?;
+            self.locked_ids.insert(id.clone());
+            self._guards.push(guard);
+        }
+        Ok(())
+    }
+}
+
+fn exclusive_threads_for_unmount(
+    state: &AppState,
+    primary_tid: &ThreadId,
+) -> Result<(SharedHandleGuards, cgear_contracts::ThreadShell), ApiError> {
+    let primary_guard = state.workspace_gates.exclusive(primary_tid)?;
+    let (primary, sharing_ids) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let primary = ProjectionStore::get_thread_shell(conn, primary_tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {primary_tid} not found.")))?;
+        let mut ids = std::collections::BTreeSet::new();
+        ids.insert(primary_tid.clone());
+        if let Some(handle) = layerfs_handle_of(&primary) {
+            for t in threads_sharing_layerfs_handle(conn, handle)? {
+                ids.insert(t.id);
+            }
+        }
+        (primary, ids)
+    };
+    let mut guards = SharedHandleGuards {
+        locked_ids: std::collections::BTreeSet::from([primary_tid.clone()]),
+        _guards: vec![primary_guard],
+    };
+    for id in sharing_ids {
+        guards.ensure_locked(state, &id)?;
+    }
+    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&primary) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "workspace_changed",
-            format!("Thread {tid}'s workspace changed while committing before unmount."),
+            "handoff_locked",
+            reason,
             false,
         ));
     }
-    if thread_has_active_run(&thread)
-        || thread.pending_request_count > 0
-        || thread_has_queued_or_running_run(state, tid)?
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            format!("Thread {tid} became active while committing and cannot be unmounted."),
-            true,
-        ));
+    Ok((guards, primary))
+}
+
+fn validate_shared_handle_before_unmount(
+    state: &AppState,
+    guards: &mut SharedHandleGuards,
+    primary_tid: &ThreadId,
+    expected_handle: &str,
+    require_settled_or_archived: bool,
+) -> Result<cgear_contracts::ThreadShell, ApiError> {
+    let (primary, sharing) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let conn = db.connection();
+        let primary = ProjectionStore::get_thread_shell(conn, primary_tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("Thread {primary_tid} was deleted while committing."))
+            })?;
+        let current_handle = layerfs_handle_of(&primary);
+        if current_handle != Some(expected_handle) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_changed",
+                format!(
+                    "Thread {primary_tid}'s workspace changed while committing before unmount."
+                ),
+                false,
+            ));
+        }
+        let sharing = threads_sharing_layerfs_handle(conn, expected_handle)?;
+        let mut busy_reasons: Vec<(ThreadId, &'static str, String)> = Vec::new();
+        for t in &sharing {
+            if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(t) {
+                busy_reasons.push((t.id.clone(), "handoff_locked", reason));
+                continue;
+            }
+            if t.link_origin.as_ref().is_some_and(|l| l.fenced) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!(
+                        "Workspace unmount is not allowed while shared thread {} is a fenced peer link.",
+                        t.id
+                    ),
+                    false,
+                ));
+            }
+            if thread_has_active_run(t)
+                || t.pending_request_count > 0
+                || thread_has_queued_or_running_run_conn(conn, &t.id)
+            {
+                busy_reasons.push((
+                    t.id.clone(),
+                    "workspace_busy",
+                    format!(
+                        "Thread {} sharing LayerFS workspace '{expected_handle}' has an active or queued run and cannot be unmounted.",
+                        t.id
+                    ),
+                ));
+                continue;
+            }
+            if require_settled_or_archived {
+                if t.archived_at.is_none() && t.settled_at.is_none() {
+                    busy_reasons.push((
+                        t.id.clone(),
+                        "workspace_busy",
+                        format!(
+                            "Thread {} sharing LayerFS workspace '{expected_handle}' is still active (not settled or archived).",
+                            t.id
+                        ),
+                    ));
+                    continue;
+                }
+                let caller = ProjectionStore::layerfs_caller_for_thread(conn, t)
+                    .unwrap_or_else(|_| format!("thread:{}", t.id.as_str()));
+                if !is_layerfs_worker_thread(&caller, t) {
+                    busy_reasons.push((
+                        t.id.clone(),
+                        "workspace_busy",
+                        format!(
+                            "Thread {} sharing LayerFS workspace '{expected_handle}' is not a worker thread.",
+                            t.id
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some((_, code, msg)) = busy_reasons.into_iter().next() {
+            return Err(ApiError::new(StatusCode::CONFLICT, code, msg, code == "workspace_busy"));
+        }
+        (primary, sharing)
+    };
+
+    for t in &sharing {
+        guards.ensure_locked(state, &t.id)?;
+        if thread_has_active_pty(&state.pty_manager, &t.id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_busy",
+                format!(
+                    "Thread {} sharing LayerFS workspace '{expected_handle}' has an active terminal session and cannot be unmounted.",
+                    t.id
+                ),
+                true,
+            ));
+        }
     }
-    if thread_has_active_pty(&state.pty_manager, tid) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            format!("Thread {tid} has an active terminal session and cannot be unmounted."),
-            true,
-        ));
-    }
-    if require_settled_or_archived && thread.archived_at.is_none() && thread.settled_at.is_none() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            format!("Thread {tid} is no longer settled or archived."),
-            true,
-        ));
-    }
-    Ok(thread)
+    Ok(primary)
 }
 
 pub(crate) async fn post_thread_workspace_unmount(
@@ -1073,9 +1169,10 @@ pub(crate) async fn post_thread_workspace_unmount(
     }
     let req: UnmountThreadWorkspaceRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    // Hold exclusive workspace lock across commit, post-commit revalidation, and unmount
-    // so terminal creation (shared lock) and concurrent workspace mutations cannot race.
-    let (_exclusive, thread) = exclusive_thread_for_unmount(&state, &tid)?;
+    // Hold exclusive workspace locks on ALL threads sharing this LayerFS workspace handle
+    // across commit, post-commit revalidation, and unmount so terminal creation (shared lock)
+    // and concurrent activity on sibling/parent/side-chat threads cannot race.
+    let (mut guards, thread) = exclusive_threads_for_unmount(&state, &tid)?;
     if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -1100,25 +1197,20 @@ pub(crate) async fn post_thread_workspace_unmount(
             false,
         ));
     }
-    if thread_has_active_run(&thread)
-        || thread.pending_request_count > 0
-        || thread_has_queued_or_running_run(&state, &tid)?
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            format!("Thread {tid} has an active run and cannot be unmounted."),
-            true,
-        ));
-    }
-    if thread_has_active_pty(&state.pty_manager, &tid) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            format!("Thread {tid} has an active terminal session and cannot be unmounted."),
-            true,
-        ));
-    }
+    let expected_handle = binding
+        .layerfs
+        .as_ref()
+        .map(|m| m.workspace_handle.clone())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_backend_unavailable",
+                format!("Thread {tid}'s LayerFS workspace is missing handle metadata."),
+                false,
+            )
+        })?;
+    let expected_handle_opt = Some(expected_handle.clone());
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
 
     let caller = {
         let db = state
@@ -1129,7 +1221,6 @@ pub(crate) async fn post_thread_workspace_unmount(
         ProjectionStore::layerfs_caller_for_thread(db.connection(), &thread)
             .unwrap_or_else(|_| format!("thread:{}", tid.as_str()))
     };
-    let expected_handle = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone());
     let mut committed_id: Option<String> = None;
     let mut updated_binding = binding.clone();
 
@@ -1144,7 +1235,7 @@ pub(crate) async fn post_thread_workspace_unmount(
         {
             Ok(Some(cid)) => {
                 if let Some(ws) =
-                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle, &cid)?
+                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle_opt, &cid)?
                 {
                     updated_binding = ws;
                 }
@@ -1158,8 +1249,8 @@ pub(crate) async fn post_thread_workspace_unmount(
         }
     }
 
-    // Revalidate immediately before unmount under the exclusive lock.
-    revalidate_before_unmount(&state, &tid, &expected_handle, false)?;
+    // Revalidate ALL threads sharing this workspace handle immediately before unmount.
+    validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, false)?;
 
     cgear_contracts::WorkspaceBackend::unmount_workspace(
         state.workspace_router.as_ref(),
@@ -1241,27 +1332,19 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
     let mut unmounted: Vec<String> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
+    let mut handled_handles = std::collections::HashSet::new();
 
     for (tid, caller) in candidates {
         if thread_has_active_pty(&state.pty_manager, &tid) {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "active_pty" }));
             continue;
         }
-        // Hold exclusive workspace lock across commit, post-commit revalidation, and unmount.
-        let Ok((_exclusive, thread)) = exclusive_thread_for_unmount(&state, &tid) else {
+        // Hold exclusive workspace locks on ALL threads sharing this LayerFS handle
+        // across commit, post-commit revalidation, and unmount.
+        let Ok((mut guards, thread)) = exclusive_threads_for_unmount(&state, &tid) else {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "busy" }));
             continue;
         };
-        if thread.link_origin.as_ref().is_some_and(|l| l.fenced)
-            || thread_has_active_run(&thread)
-            || thread.pending_request_count > 0
-            || thread_has_queued_or_running_run(&state, &tid).unwrap_or(true)
-            || (thread.archived_at.is_none() && thread.settled_at.is_none())
-            || thread_has_active_pty(&state.pty_manager, &tid)
-        {
-            skipped.push(json!({ "threadId": tid.as_str(), "reason": "busy" }));
-            continue;
-        }
         let Some(binding) = thread
             .workspace
             .clone()
@@ -1269,7 +1352,20 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         else {
             continue;
         };
-        let expected_handle = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone());
+        let Some(expected_handle) = binding.layerfs.as_ref().map(|m| m.workspace_handle.clone())
+        else {
+            continue;
+        };
+        if !handled_handles.insert(expected_handle.clone()) {
+            continue;
+        }
+        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+            .is_err()
+        {
+            skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
+            continue;
+        }
+        let expected_handle_opt = Some(expected_handle.clone());
 
         match cgear_contracts::WorkspaceBackend::commit_workspace_state(
             state.workspace_router.as_ref(),
@@ -1281,7 +1377,7 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
         {
             Ok(Some(cid)) => {
                 if let Err(err) =
-                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle, &cid)
+                    persist_layerfs_commit_if_unchanged(&state, &tid, &expected_handle_opt, &cid)
                 {
                     errors.push(json!({ "threadId": tid.as_str(), "error": err.message() }));
                     continue;
@@ -1298,8 +1394,10 @@ pub(crate) async fn post_workspace_layerfs_unmount_idle(
             }
         }
 
-        // Revalidate immediately before unmount under the exclusive lock.
-        if revalidate_before_unmount(&state, &tid, &expected_handle, true).is_err() {
+        // Revalidate ALL threads sharing this workspace handle immediately before unmount.
+        if validate_shared_handle_before_unmount(&state, &mut guards, &tid, &expected_handle, true)
+            .is_err()
+        {
             skipped.push(json!({ "threadId": tid.as_str(), "reason": "skipped_busy" }));
             continue;
         }

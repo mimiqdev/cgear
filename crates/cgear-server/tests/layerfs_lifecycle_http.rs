@@ -1957,3 +1957,273 @@ async fn layerfs_unmount_concurrency_race_and_stale_status_probe() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn layerfs_unmount_protects_all_threads_sharing_workspace_handle() {
+    use std::sync::{Arc, Mutex};
+
+    struct SharedHandleStub {
+        commit_started: Arc<tokio::sync::Notify>,
+        commit_release: Arc<tokio::sync::Notify>,
+        pause_commit: Arc<Mutex<bool>>,
+        unmounted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cgear_contracts::WorkspaceBackend for SharedHandleStub {
+        fn kind(&self) -> WorkspaceBackendKind {
+            WorkspaceBackendKind::Layerfs
+        }
+
+        async fn commit_workspace_state(
+            &self,
+            binding: &WorkspaceBinding,
+            _message: &str,
+            _caller: &str,
+        ) -> Result<Option<String>, cgear_contracts::WorkspaceBackendError> {
+            if *self.pause_commit.lock().unwrap() {
+                self.commit_started.notify_one();
+                self.commit_release.notified().await;
+            }
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            Ok(Some(format!("committed-{handle}")))
+        }
+
+        async fn unmount_workspace(
+            &self,
+            binding: &WorkspaceBinding,
+            _caller: &str,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            let handle = binding.layerfs.as_ref().unwrap().workspace_handle.clone();
+            self.unmounted.lock().unwrap().push(handle);
+            Ok(())
+        }
+
+        async fn prepare_worktree(
+            &self,
+            _repo_root: &str,
+            _thread_id: &ThreadId,
+            _base_ref: Option<&str>,
+            _new_branch: Option<&str>,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+
+        async fn remove_worktree(
+            &self,
+            _binding: &WorkspaceBinding,
+        ) -> Result<(), cgear_contracts::WorkspaceBackendError> {
+            Ok(())
+        }
+
+        async fn inspect_workspace(
+            &self,
+            _path: &str,
+        ) -> Result<WorkspaceBinding, cgear_contracts::WorkspaceBackendError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TempDir::new("cgear-lfs-shared-handle");
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let db = Database::open(&temp.path().join("cgear.db")).unwrap();
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+
+    let commit_started = Arc::new(tokio::sync::Notify::new());
+    let commit_release = Arc::new(tokio::sync::Notify::new());
+    let pause_commit = Arc::new(Mutex::new(false));
+    let unmounted = Arc::new(Mutex::new(Vec::new()));
+    let stub = Arc::new(SharedHandleStub {
+        commit_started: commit_started.clone(),
+        commit_release: commit_release.clone(),
+        pause_commit: pause_commit.clone(),
+        unmounted: unmounted.clone(),
+    });
+    let git_backend = Arc::new(cgear_workspace::GitWorktreeBackend::new(temp.path().join("worktrees")));
+    state.workspace_router = Arc::new(
+        cgear_workspace::WorkspaceBackendRouter::new(git_backend).with_layerfs(Some(stub)),
+    );
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let op_token = exchange_token(addr, &orchestrator, default_scopes(), None).await;
+    let project_id = ProjectId::new("proj_shared_handle");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Shared Handle".to_owned(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .unwrap();
+
+    let parent_tid = ThreadId::new("thr_shared_parent");
+    let side_tid = ThreadId::new("thr_shared_side");
+    for t in [&parent_tid, &side_tid] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: t.clone(),
+                project_id: Some(project_id.clone()),
+                title: t.as_str().to_owned(),
+                model_selection: model_selection(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                workspace_backend: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Both parent and settled side-chat share the exact same LayerFS workspace_handle.
+    let shared_ws = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::Layerfs,
+        root_path: temp.path().join("mnt").join("shared").to_string_lossy().into_owned(),
+        branch: Some("feat/shared".to_owned()),
+        base_commit: None,
+        repositories: Vec::new(),
+        layerfs: Some(LayerfsBindingMeta {
+            store: "cgear".to_owned(),
+            store_kind: Some(LayerfsStoreKind::Sqlite),
+            project: "cgear/shared".to_owned(),
+            branch: "branch-shared".to_owned(),
+            parent_branch: Some("main".to_owned()),
+            workspace_handle: "host:cgear-shared-1".to_owned(),
+            workspace_id: Some("id-shared".to_owned()),
+            caller: Some("thread:thr_shared_parent".to_owned()),
+            base_layerfs_commit: None,
+            last_commit_id: None,
+        }),
+    };
+    {
+        let db = orchestrator.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        ProjectionStore::update_thread_workspace(&tx, &parent_tid, &shared_ws).unwrap();
+        ProjectionStore::update_thread_workspace(&tx, &side_tid, &shared_ws).unwrap();
+        // Parent is actively running.
+        tx.execute("UPDATE threads SET status = 'running', active_run_id = 'run_parent_1' WHERE id = 'thr_shared_parent'", []).unwrap();
+        // Side-chat is settled subagent worker.
+        tx.execute("UPDATE threads SET relationship_to_parent = 'subagent' WHERE id = 'thr_shared_side'", []).unwrap();
+        tx.execute("INSERT INTO thread_settlements(thread_id, settled_override, settled_at) VALUES ('thr_shared_side', 'settled', '2027-01-01T00:00:00Z')", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 1. Single-thread unmount on idle side-chat must fail 409 because parent is running.
+    let (u_code, u_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_shared_side/workspace/unmount",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(u_code, 409, "{u_body}");
+    assert_eq!(u_body["code"], "workspace_busy");
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 2. unmount-idle must skip the settled side-chat because parent sharing handle is running.
+    let (i_code, i_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/unmount-idle",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(i_code, 200, "{i_body}");
+    assert_eq!(i_body["unmountedCount"], 0, "{i_body}");
+    assert!(
+        i_body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["threadId"] == "thr_shared_side" && v["reason"] == "skipped_busy"),
+        "expected skipped_busy when sharing parent is active: {i_body}"
+    );
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 3. Even when parent becomes idle (still active, non-settled, non-worker), unmount-idle must keep skipping.
+    {
+        let db = orchestrator.db().lock().unwrap();
+        db.connection()
+            .execute("UPDATE threads SET status = 'idle', active_run_id = NULL WHERE id = 'thr_shared_parent'", [])
+            .unwrap();
+    }
+    let (i2_code, i2_body) = http_request(
+        addr,
+        "POST",
+        "/api/workspace/layerfs/unmount-idle",
+        Some(&op_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(i2_code, 200, "{i2_body}");
+    assert_eq!(i2_body["unmountedCount"], 0, "{i2_body}");
+    assert!(unmounted.lock().unwrap().is_empty());
+
+    // 4. While side-chat unmount is paused in commit, terminal creation on the SHARING parent is blocked (409).
+    *pause_commit.lock().unwrap() = true;
+    let op_tok = op_token.clone();
+    let unmount_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/api/threads/thr_shared_side/workspace/unmount",
+            Some(&op_tok),
+            Some(&json!({})),
+        )
+        .await
+    });
+    commit_started.notified().await;
+
+    let (term_code, term_body) = http_request(
+        addr,
+        "POST",
+        "/api/threads/thr_shared_parent/terminals",
+        Some(&op_token),
+        Some(&json!({ "cols": 80, "rows": 24 })),
+    )
+    .await;
+    assert_eq!(
+        term_code, 409,
+        "terminal creation on sharing parent must be blocked while sibling unmounts: {term_body}"
+    );
+
+    commit_release.notify_one();
+    let (done_code, done_body) = unmount_task.await.unwrap();
+    assert_eq!(done_code, 200, "{done_body}");
+    assert_eq!(unmounted.lock().unwrap().as_slice(), &["host:cgear-shared-1".to_owned()]);
+
+    server.abort();
+}
