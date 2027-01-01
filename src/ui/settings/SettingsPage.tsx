@@ -1440,7 +1440,21 @@ export function SettingsPage(props: SettingsPageProps) {
             settingsLoaded={activeEnvSettings() !== null}
             settingsError={settingsError()}
             onRetryLoadSettings={() => { const id = activeEnvironmentId(); if (id !== null) { resetPendingSettingsSaves(); void loadSettings(id, ++loadGeneration); } }}
-            onSaveProviders={(update) => saveSingleEnvPatch((b) => ({ providers: update(b.providers ?? {}) }), "Providers saved")}
+            onSaveProviders={async (update) => {
+              const envId = activeEnvironmentId();
+              const gen = loadGeneration;
+              const saved = await saveSingleEnvPatch(
+                (b) => ({ providers: update(b.providers ?? {}) }),
+                "Providers saved",
+              );
+              if (saved !== null && envId !== null) {
+                const isCurrent = () => mounted && isSameEnvironment(gen, envId);
+                void props.registry.refreshProviders(envId, isCurrent).catch(() => {
+                  // Ignore best-effort live catalog sync failure after settings were saved.
+                });
+              }
+              return saved;
+            }}
             providers={providers()}
             providersRefreshingAll={providersRefreshingAll()}
             refreshingProviderId={refreshingProviderId()}

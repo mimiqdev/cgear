@@ -175,7 +175,10 @@ pub fn sync_builtin_enabled_only(registry: &ProviderRegistry, settings: &ServerS
     }
 }
 
-/// Returns `true` when `settings.providers` specifies any override targeting a built-in provider.
+/// Returns `true` when `settings.providers` specifies an executable/launch override
+/// (`command`, `args`, `env`, or `options.gemini_dir`) targeting a built-in provider.
+/// Metadata-only preferences (`enabled`, `display_name`, `default_model`) do not require
+/// `--allow-provider-path-refresh`.
 pub fn has_builtin_settings_override(
     instance_id: &ProviderInstanceId,
     settings: &ServerSettings,
@@ -186,12 +189,55 @@ pub fn has_builtin_settings_override(
     let Some(entry) = settings.providers.get(instance_id.as_str()) else {
         return false;
     };
-    !entry.enabled
-        || has_non_empty(&entry.command)
+    has_non_empty(&entry.command)
         || !entry.args.is_empty()
         || !entry.env.is_empty()
-        || has_non_empty(&entry.default_model)
         || has_non_empty(&entry.options.gemini_dir)
+}
+
+/// Applies `ServerSettings.providers[id].default_model` onto a model list when it matches
+/// an existing model ID, marking that model `is_default = Some(true)` and clearing others.
+pub fn apply_configured_default_model_to_models(
+    instance_id: &str,
+    models: &mut [cgear_contracts::ProviderModelInfo],
+    settings: &ServerSettings,
+) {
+    let Some(configured) = settings
+        .providers
+        .get(instance_id)
+        .and_then(|e| e.default_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if models.iter().any(|m| m.id == configured) {
+        for model in models.iter_mut() {
+            model.is_default = Some(model.id == configured);
+        }
+    }
+}
+
+/// Applies configured `default_model` overrides to a single [`ProviderInstanceDescriptor`].
+pub fn apply_configured_default_model(
+    descriptor: &mut ProviderInstanceDescriptor,
+    settings: &ServerSettings,
+) {
+    apply_configured_default_model_to_models(
+        descriptor.instance_id.as_str(),
+        &mut descriptor.models,
+        settings,
+    );
+}
+
+/// Applies configured `default_model` overrides across a list of provider descriptors.
+pub fn apply_configured_default_models_to_descriptors(
+    descriptors: &mut [ProviderInstanceDescriptor],
+    settings: &ServerSettings,
+) {
+    for descriptor in descriptors.iter_mut() {
+        apply_configured_default_model(descriptor, settings);
+    }
 }
 
 /// Returns `true` when any provider configuration or LayerFS path field changed.

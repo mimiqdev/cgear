@@ -1823,3 +1823,188 @@ async fn builtin_enabled_syncs_without_provider_path_refresh_rebuilder() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn default_model_applies_without_path_refresh_flag_or_409() {
+    use cgear_contracts::{
+        ProviderAdapter, ProviderAdapterError, ProviderCapabilities, ProviderDriverKind,
+        ProviderEvent, ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderStartTurnInput,
+        ProviderSteerTurnInput, SessionId,
+    };
+
+    struct CatalogPiAdapter(ProviderInstanceId);
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for CatalogPiAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.0
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            cgear_provider_pi::pi_capabilities()
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            Ok(vec![
+                ProviderModelInfo {
+                    id: "model-a".to_owned(),
+                    label: Some("Model A".to_owned()),
+                    description: None,
+                    options: Vec::new(),
+                    context_window: None,
+                    is_default: Some(true),
+                },
+                ProviderModelInfo {
+                    id: "model-b".to_owned(),
+                    label: Some("Model B".to_owned()),
+                    description: None,
+                    options: Vec::new(),
+                    context_window: None,
+                    is_default: Some(false),
+                },
+            ])
+        }
+        async fn open_session(
+            &self,
+            _input: ProviderOpenSessionInput,
+            _events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn interrupt_turn(
+            &self,
+            _input: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn respond_to_request(
+            &self,
+            _input: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new("cgear-default-model-no-rebuilder");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Default Model Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    // Intentionally omit instance_rebuilder (matches default serve without --allow-provider-path-refresh).
+    registry.register(
+        Arc::new(CatalogPiAdapter(ProviderInstanceId::new("pi"))),
+        "Pi",
+        true,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Set providers.pi.defaultModel = "model-b" (non-default catalog model).
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "providers": {
+                "pi": {
+                    "driver": "pi",
+                    "enabled": true,
+                    "defaultModel": "model-b"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT defaultModel failed: {put_body}");
+
+    // GET /api/providers marks model-b as isDefault: true and model-a as false.
+    let (status, providers_body) =
+        http_request(addr, "GET", "/api/providers", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers failed: {providers_body}");
+    let providers_json: Value = serde_json::from_str(&providers_body).unwrap();
+    let pi_models = providers_json
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "pi")
+        .expect("pi provider")["models"]
+        .as_array()
+        .expect("models array");
+    let model_a = pi_models.iter().find(|m| m["id"] == "model-a").unwrap();
+    let model_b = pi_models.iter().find(|m| m["id"] == "model-b").unwrap();
+    assert_eq!(model_a["isDefault"], false);
+    assert_eq!(model_b["isDefault"], true);
+
+    // POST /api/providers/pi/refresh returns 200 (not 409) and preserves model-b as default.
+    let (status, refresh_body) =
+        http_request(addr, "POST", "/api/providers/pi/refresh", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "POST /api/providers/pi/refresh failed: {refresh_body}");
+    let refreshed: Value = serde_json::from_str(&refresh_body).unwrap();
+    let refreshed_models = refreshed["models"].as_array().expect("refreshed models");
+    assert_eq!(
+        refreshed_models.iter().find(|m| m["id"] == "model-a").unwrap()["isDefault"],
+        false
+    );
+    assert_eq!(
+        refreshed_models.iter().find(|m| m["id"] == "model-b").unwrap()["isDefault"],
+        true
+    );
+
+    server_handle.abort();
+}

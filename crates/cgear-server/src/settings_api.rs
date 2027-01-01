@@ -1530,11 +1530,12 @@ pub(crate) async fn post_provider_refresh(
                 "Provider instance {id} not found."
             )));
         }
-        let descriptor = state
+        let mut descriptor = state
             .registry
             .refresh_instance_with_settings(&instance_id, &settings)
             .await
             .map_err(provider_refresh_err)?;
+        provider_config::apply_configured_default_model(&mut descriptor, &settings);
         return Ok(Json(descriptor));
     }
     if state.registry.get(&instance_id).is_none() {
@@ -1552,11 +1553,12 @@ pub(crate) async fn post_provider_refresh(
             false,
         ));
     }
-    let descriptor = state
+    let mut descriptor = state
         .registry
         .refresh_descriptor(&instance_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("Provider instance {id} not found.")))?;
+    provider_config::apply_configured_default_model(&mut descriptor, &settings);
     Ok(Json(descriptor))
 }
 

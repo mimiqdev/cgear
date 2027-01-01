@@ -137,6 +137,7 @@ export function ProviderCard(props: ProviderCardProps) {
       },
     );
 
+    const submittedArgsText = current.argsText;
     saving.set(true);
     saveError.set(null);
     saveSuccess.set(null);
@@ -145,7 +146,7 @@ export function ProviderCard(props: ProviderCardProps) {
       if (ok) {
         draft.update((prev) => ({
           ...prev,
-          initialArgsText: prev.argsText,
+          initialArgsText: submittedArgsText,
           initialArgs: [...checked.parsedArgs],
           envMode: "keep",
           envText: "",
