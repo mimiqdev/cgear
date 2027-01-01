@@ -1595,6 +1595,9 @@ async fn get_provider_models(
             "Provider instance {id} not found."
         )));
     };
+    if !registered.enabled {
+        return Ok(Json(Vec::new()));
+    }
     let settings = {
         let db = state.db();
         cgear_core::SettingsStore::get_server_settings(db.connection())

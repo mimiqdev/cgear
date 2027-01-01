@@ -2008,3 +2008,141 @@ async fn default_model_applies_without_path_refresh_flag_or_409() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn get_provider_models_short_circuits_when_disabled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use cgear_contracts::{
+        ProviderAdapter, ProviderAdapterError, ProviderCapabilities, ProviderDriverKind,
+        ProviderEvent, ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderStartTurnInput,
+        ProviderSteerTurnInput, SessionId,
+    };
+
+    struct CountingAdapter {
+        id: ProviderInstanceId,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for CountingAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            cgear_provider_pi::pi_capabilities()
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProviderModelInfo {
+                id: "should-not-probe".to_owned(),
+                label: None,
+                description: None,
+                options: Vec::new(),
+                context_window: None,
+                is_default: Some(true),
+            }])
+        }
+        async fn open_session(
+            &self,
+            _input: ProviderOpenSessionInput,
+            _events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn interrupt_turn(
+            &self,
+            _input: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn respond_to_request(
+            &self,
+            _input: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            unimplemented!()
+        }
+        async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new("cgear-disabled-models-endpoint");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Disabled Models Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(CountingAdapter {
+            id: ProviderInstanceId::new("pi"),
+            list_calls: Arc::clone(&list_calls),
+        }),
+        "Pi",
+        false,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, models_body) =
+        http_request(addr, "GET", "/api/providers/pi/models", Some(&admin_token), None).await;
+    assert_eq!(status, 200, "GET /api/providers/pi/models failed: {models_body}");
+    let models_json: Value = serde_json::from_str(&models_body).unwrap();
+    assert_eq!(models_json, json!([]));
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    server_handle.abort();
+}
