@@ -2171,3 +2171,522 @@ async fn failed_session_load_returns_error_instead_of_silent_session_new() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+const FAILING_HANDSHAKE_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+mode = os.environ.get("FAKE_INIT_MODE", "error")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        if mode == "error":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": "authentication required"}
+            }), flush=True)
+        elif mode == "v2":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"protocolVersion": 2, "agentCapabilities": {}}
+            }), flush=True)
+        elif mode == "missing":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"agentCapabilities": {}}
+            }), flush=True)
+"#;
+
+#[tokio::test]
+async fn list_models_propagates_initialize_failure_instead_of_fallback_catalog() {
+    let (dir, script) = write_fake_acp_script("init-err", FAILING_HANDSHAKE_FAKE_ACP);
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_INIT_MODE".to_owned(), "error".to_owned());
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-err"), script.to_string_lossy())
+            .with_env(env),
+    );
+    let err = adapter
+        .list_models()
+        .await
+        .expect_err("list_models must propagate initialize/auth failure");
+    assert!(
+        matches!(err, ProviderAdapterError::SessionOpenFailed(ref msg) if msg.contains("authentication required")),
+        "unexpected error: {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn initialize_rejects_unsupported_protocol_version() {
+    let (dir, script) = write_fake_acp_script("proto-mismatch", FAILING_HANDSHAKE_FAKE_ACP);
+    for mode in ["v2", "missing"] {
+        let mut env = BTreeMap::new();
+        env.insert("FAKE_INIT_MODE".to_owned(), mode.to_owned());
+        let adapter = AcpProviderAdapter::new(
+            AcpAdapterConfig::new(ProviderInstanceId::new("acp-proto"), script.to_string_lossy())
+                .with_env(env),
+        );
+        let list_err = adapter
+            .list_models()
+            .await
+            .expect_err("unsupported protocolVersion must fail list_models");
+        assert!(
+            matches!(list_err, ProviderAdapterError::Protocol(ref msg) if msg.contains("protocolVersion")),
+            "mode={mode} unexpected list_models error: {list_err:?}"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let open_err = adapter
+            .open_session(
+                ProviderOpenSessionInput {
+                    session_id: SessionId::new(format!("sess_{mode}")),
+                    thread_id: ThreadId::new(format!("thread_{mode}")),
+                    model_selection: model_selection("acp-proto", "default"),
+                    runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                    native_thread_id: None,
+                    extra_mcp_servers: Vec::new(),
+                    developer_instructions: None,
+                },
+                tx,
+            )
+            .await
+            .expect_err("unsupported protocolVersion must fail open_session");
+        assert!(
+            matches!(open_err, ProviderAdapterError::Protocol(ref msg) if msg.contains("protocolVersion")),
+            "mode={mode} unexpected open_session error: {open_err:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const STALE_INTERRUPT_AND_LATE_PERM_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+cancel_count = 0
+perm_replies = {}
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "int-sess"}})
+    elif method == "session/cancel":
+        cancel_count += 1
+        # Simulate late permission request arriving after cancel begins.
+        send({
+            "jsonrpc": "2.0",
+            "id": 777,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "int-sess",
+                "toolCall": {"toolCallId": "late-tc", "kind": "read", "title": "late read"},
+                "options": [
+                    {"optionId": "allow_1", "kind": "allow_once", "name": "Allow"},
+                    {"optionId": "reject_1", "kind": "reject_once", "name": "Reject"}
+                ]
+            }
+        })
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "hold":
+            def open_perm(pid):
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 555,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "int-sess",
+                        "toolCall": {"toolCallId": "tc-b", "kind": "execute", "title": "run b"},
+                        "options": [
+                            {"optionId": "allow_b", "kind": "allow_once", "name": "Allow"},
+                            {"optionId": "reject_b", "kind": "reject_once", "name": "Reject"}
+                        ]
+                    }
+                })
+                # Wait briefly for reply or settle on demand.
+                for _ in range(100):
+                    if 555 in perm_replies:
+                        break
+                    threading.Event().wait(0.02)
+                outcome = (perm_replies.get(555) or {}).get("outcome", {}).get("outcome", "none")
+                opt = (perm_replies.get(555) or {}).get("outcome", {}).get("optionId", "")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"cancels={cancel_count};perm={outcome}:{opt}"}
+                        }
+                    }
+                })
+                send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+            threading.Thread(target=open_perm, args=(req_id,), daemon=True).start()
+        elif text == "check-late":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "started-late"}
+                    }
+                }
+            })
+            # Wait for late perm reply after cancel.
+            def wait_late(pid):
+                for _ in range(100):
+                    if 777 in perm_replies:
+                        break
+                    threading.Event().wait(0.02)
+                outcome = (perm_replies.get(777) or {}).get("outcome", {}).get("outcome", "none")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"late_outcome={outcome}"}
+                        }
+                    }
+                })
+                send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "cancelled"}})
+            threading.Thread(target=wait_late, args=(req_id,), daemon=True).start()
+    elif method is None and req_id in (555, 777):
+        perm_replies[req_id] = msg.get("result")
+"#;
+
+#[tokio::test]
+async fn stale_interrupt_for_old_run_does_not_cancel_active_run() {
+    let (dir, script) =
+        write_fake_acp_script("stale-int", STALE_INTERRUPT_AND_LATE_PERM_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-stale-int"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_stale_int");
+    let tid = ThreadId::new("thread_stale_int");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-stale-int", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let active_run = RunId::new("run_b");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: active_run.clone(),
+            model_selection: model_selection("acp-stale-int", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "hold".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start run_b");
+
+    let req_id = match recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::RuntimeRequestOpened { .. })
+    })
+    .await
+    {
+        ProviderEvent::RuntimeRequestOpened { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+
+    // Stale interrupt for run_a MUST be a no-op.
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_a_stale"),
+        })
+        .await
+        .expect("stale interrupt returns Ok");
+
+    // Active run_b permission must still be pending and answerable.
+    adapter
+        .respond_to_request(ProviderRespondRequestInput {
+            session_id: sid.clone(),
+            request_id: req_id,
+            native_request_id: None,
+            decision: Some(ApprovalDecision::Accept),
+            feedback: None,
+            answers: None,
+        })
+        .await
+        .expect("run_b pending permission must not have been drained by stale interrupt");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "cancels=0;perm=selected:allow_b")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn permission_request_after_interrupt_is_cancelled_atomically() {
+    let (dir, script) =
+        write_fake_acp_script("late-perm", STALE_INTERRUPT_AND_LATE_PERM_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-late-perm"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_late_perm");
+    let tid = ThreadId::new("thread_late_perm");
+    let run = RunId::new("run_late");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-late-perm", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::FullAccess),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: run.clone(),
+            model_selection: model_selection("acp-late-perm", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::FullAccess),
+            message: ProviderTurnMessage {
+                text: "check-late".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "started-late")
+    })
+    .await;
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: run,
+        })
+        .await
+        .expect("interrupt turn");
+
+    let mut saw_cancelled_reply = false;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        match ev {
+            ProviderEvent::RuntimeRequestOpened { .. } => {
+                panic!("late permission request during cancellation must not emit RuntimeRequestOpened");
+            }
+            ProviderEvent::TextDelta { delta, .. } if delta == "late_outcome=cancelled" => {
+                saw_cancelled_reply = true;
+            }
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_cancelled_reply);
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const CUSTOM_THINKING_ID_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+seen = []
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "think-sess",
+                "configOptions": [{
+                    "id": "reasoningEffort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }]
+            }
+        }), flush=True)
+    elif method == "session/set_config_option":
+        seen.append(f"{params.get('configId')}={params.get('value')}")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "configOptions": [{
+                    "id": "reasoningEffort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": params.get("value"),
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }]
+            }
+        }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ",".join(seen)}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn thinking_option_uses_negotiated_config_option_id() {
+    use cgear_contracts::provider::{ProviderOptionSelection, ProviderOptionValue};
+
+    let (dir, script) = write_fake_acp_script("custom-think", CUSTOM_THINKING_ID_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-think"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_think");
+    let tid = ThreadId::new("thread_think");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-think", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_think"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-think"),
+                model: "default".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "reasoningEffort".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "think hard".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "reasoningEffort=high")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

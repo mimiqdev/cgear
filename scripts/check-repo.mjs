@@ -620,7 +620,7 @@ function rel(file) {
     ...walkFiles(path.join(REPO_ROOT, "crates/cgear-server/src"), [".rs"]),
   ].filter((file) => !rustAllowlistedFiles.has(rel(file).replaceAll(path.sep, "/")));
   const rustBadRe =
-    /\bProviderDriverKind::(?:Pi|Codex|Antigravity|ClaudeAgent)\b|\bdriver\s*[!=]=\s*"(?:pi|codex|antigravity|claudeAgent|claude)"/;
+    /\bProviderDriverKind::(?:Pi|Codex|Antigravity|ClaudeAgent|Acp)\b|\bdriver\s*[!=]=\s*"(?:pi|codex|antigravity|claudeAgent|claude|acp)"/;
 
   for (const file of rustFiles) {
     const content = stripCfgTestTail(fs.readFileSync(file, "utf8"));
@@ -644,7 +644,7 @@ function rel(file) {
     (file) => !/\.test\.tsx?$/.test(file),
   );
   const tsBadRe =
-    /\bdriver\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude)["']|\binstanceId\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude)["']/;
+    /\bdriver\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude|acp)["']|\binstanceId\s*[!=]==\s*["'](?:pi|codex|antigravity|claudeAgent|claude|acp)["']/;
   for (const file of uiLogicFiles) {
     const lines = fs.readFileSync(file, "utf8").split("\n");
     lines.forEach((text, idx) => {

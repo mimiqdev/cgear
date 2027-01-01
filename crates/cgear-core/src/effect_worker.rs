@@ -677,6 +677,26 @@ pub trait ProviderInstanceRebuilder: Send + Sync {
     ) -> std::result::Result<(), ProviderRefreshError> {
         Ok(())
     }
+
+    /// Returns the current monotonic settings snapshot revision used to reject stale reconciliations.
+    fn current_settings_revision(&self) -> u64 {
+        0
+    }
+
+    /// Advances and returns a new settings snapshot revision (called while persisting newer settings).
+    fn next_settings_revision(&self) -> u64 {
+        0
+    }
+
+    /// Reconciles saved settings only if `revision` is not older than the latest applied revision.
+    async fn sync_providers_at_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &cgear_contracts::ServerSettings,
+        _revision: u64,
+    ) -> std::result::Result<bool, ProviderRefreshError> {
+        self.sync_providers(registry, settings).await.map(|()| true)
+    }
 }
 
 #[derive(Clone)]
@@ -1815,8 +1835,17 @@ impl ProviderSessionManager {
         }
 
         // A persisted handle is meaningful only to an adapter that can resume it.
+        // On cold start, negotiate static capabilities before deciding whether to discard it.
+        let mut adapter_caps = registered.adapter.capabilities();
+        if resume_native_thread_id.is_some()
+            && adapter_caps.source == Some(cgear_contracts::ProviderCapabilitiesSource::Static)
+            && !adapter_caps.sessions.can_resume_after_restart
+        {
+            registered.adapter.list_models().await?;
+            adapter_caps = registered.adapter.capabilities();
+        }
         let needs_handoff = resume_native_thread_id.is_some()
-            && !registered.adapter.capabilities().sessions.can_resume_after_restart;
+            && !adapter_caps.sessions.can_resume_after_restart;
         let is_provider_switch = is_provider_switch || needs_handoff;
         let resume_native_thread_id = if needs_handoff { None } else { resume_native_thread_id };
         let force_fresh_session = force_fresh

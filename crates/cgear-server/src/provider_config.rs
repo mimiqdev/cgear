@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -1011,11 +1012,21 @@ pub struct ConfiguredProviderRebuilder {
     cli_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
     persisted_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
     generations: Arc<RwLock<HashMap<ProviderInstanceId, u64>>>,
+    next_settings_rev: Arc<AtomicU64>,
+    applied_settings_rev: Arc<std::sync::Mutex<u64>>,
 }
 
 impl ConfiguredProviderRebuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn current_settings_revision(&self) -> u64 {
+        self.next_settings_rev.load(Ordering::Acquire)
+    }
+
+    pub fn next_settings_revision(&self) -> u64 {
+        self.next_settings_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn generation(&self, instance_id: &ProviderInstanceId) -> u64 {
@@ -1114,6 +1125,33 @@ impl ConfiguredProviderRebuilder {
         registry: &ProviderRegistry,
         settings: &ServerSettings,
     ) -> Result<(), ProviderRefreshError> {
+        let rev = self.next_settings_revision();
+        let _ = self.rebuild_providers_for_revision(registry, settings, rev)?;
+        Ok(())
+    }
+
+    /// Reconciles persisted `ServerSettings.acp_agents` under a serialized revision lock.
+    /// Returns `Ok(false)` when `snapshot_revision` is older than the latest applied revision.
+    pub fn rebuild_providers_for_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+        snapshot_revision: u64,
+    ) -> Result<bool, ProviderRefreshError> {
+        let mut applied_rev = self
+            .applied_settings_rev
+            .lock()
+            .expect("applied settings rev lock poisoned");
+        if snapshot_revision < *applied_rev {
+            warn!(
+                snapshot_revision,
+                applied_revision = *applied_rev,
+                "discarding stale ServerSettings.acp_agents snapshot during reconciliation"
+            );
+            return Ok(false);
+        }
+        *applied_rev = snapshot_revision;
+
         let cli_ids = self
             .cli_acp_ids
             .read()
@@ -1181,7 +1219,7 @@ impl ConfiguredProviderRebuilder {
             .persisted_acp_ids
             .write()
             .expect("persisted acp ids lock poisoned") = next_persisted_ids;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1198,6 +1236,23 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
         settings: &ServerSettings,
     ) -> Result<(), ProviderRefreshError> {
         self.rebuild_providers(registry, settings)
+    }
+
+    fn current_settings_revision(&self) -> u64 {
+        ConfiguredProviderRebuilder::current_settings_revision(self)
+    }
+
+    fn next_settings_revision(&self) -> u64 {
+        ConfiguredProviderRebuilder::next_settings_revision(self)
+    }
+
+    async fn sync_providers_at_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+        revision: u64,
+    ) -> Result<bool, ProviderRefreshError> {
+        self.rebuild_providers_for_revision(registry, settings, revision)
     }
 
     async fn rebuild_instance(
@@ -1914,5 +1969,75 @@ for line in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_settings_snapshot_cannot_reenable_or_restore_agent() {
+        let registry = ProviderRegistry::new();
+        let rebuilder = ConfiguredProviderRebuilder::new();
+        let id = ProviderInstanceId::new("acp-rev");
+
+        let rev_a = rebuilder.current_settings_revision();
+        let snapshot_a = ServerSettings {
+            acp_agents: vec![AcpAgentConfig {
+                instance_id: id.as_str().to_owned(),
+                display_name: "ACP Rev Enabled".to_owned(),
+                command: "/nonexistent/acp-rev".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                enabled: true,
+            }],
+            ..ServerSettings::default()
+        };
+
+        // Newer admin save B advances revision and disables the agent.
+        let rev_b = rebuilder.next_settings_revision();
+        let snapshot_b = ServerSettings {
+            acp_agents: vec![AcpAgentConfig {
+                instance_id: id.as_str().to_owned(),
+                display_name: "ACP Rev Disabled".to_owned(),
+                command: "/nonexistent/acp-rev".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                enabled: false,
+            }],
+            ..ServerSettings::default()
+        };
+        assert_eq!(
+            rebuilder
+                .rebuild_providers_for_revision(&registry, &snapshot_b, rev_b)
+                .unwrap(),
+            true
+        );
+        assert!(!registry.get(&id).unwrap().enabled);
+
+        // Stale refresh reconciling snapshot A must be discarded without re-enabling the agent.
+        assert_eq!(
+            rebuilder
+                .rebuild_providers_for_revision(&registry, &snapshot_a, rev_a)
+                .unwrap(),
+            false
+        );
+        assert!(!registry.get(&id).unwrap().enabled);
+
+        // Newer save C deletes the agent; stale snapshot A still cannot restore it.
+        let rev_c = rebuilder.next_settings_revision();
+        let snapshot_c = ServerSettings::default();
+        assert_eq!(
+            rebuilder
+                .rebuild_providers_for_revision(&registry, &snapshot_c, rev_c)
+                .unwrap(),
+            true
+        );
+        assert!(registry.get(&id).is_none());
+        assert_eq!(
+            rebuilder
+                .rebuild_providers_for_revision(&registry, &snapshot_a, rev_a)
+                .unwrap(),
+            false
+        );
+        assert!(registry.get(&id).is_none());
     }
 }

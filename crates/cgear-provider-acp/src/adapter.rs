@@ -959,6 +959,20 @@ fn spawn_prompt_completion(
     });
 }
 
+fn validate_initialize_protocol_version(init_response: &Value) -> Result<(), ProviderAdapterError> {
+    let valid = init_response
+        .get("protocolVersion")
+        .is_some_and(|v| v.is_u64() && v.as_u64() == Some(ACP_PROTOCOL_VERSION));
+    if valid {
+        Ok(())
+    } else {
+        Err(ProviderAdapterError::Protocol(format!(
+            "unsupported ACP protocolVersion (expected integer {ACP_PROTOCOL_VERSION}, got {:?})",
+            init_response.get("protocolVersion")
+        )))
+    }
+}
+
 fn initialize_params() -> Value {
     json!({
         "protocolVersion": ACP_PROTOCOL_VERSION,
@@ -1343,7 +1357,12 @@ impl AcpProviderAdapter {
         }
 
         let requested_thought = selection.options.iter().find_map(|opt| {
-            if opt.id == "thought_level" || opt.id == "thinking" {
+            let matches_id = thinking_config_id
+                .as_deref()
+                .is_some_and(|id| opt.id == id)
+                || opt.id == "thought_level"
+                || opt.id == "thinking";
+            if matches_id {
                 match &opt.value {
                     ProviderOptionValue::String(s) if !s.trim().is_empty() => {
                         Some(s.trim().to_owned())
@@ -1439,7 +1458,9 @@ impl ProviderAdapter for AcpProviderAdapter {
         let result = async {
             let init_resp = conn
                 .request_with_timeout("initialize", initialize_params(), LIST_MODELS_TIMEOUT)
-                .await?;
+                .await
+                .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+            validate_initialize_protocol_version(&init_resp)?;
             self.record_initialize_capabilities(&init_resp);
             let session_resp = conn
                 .request_with_timeout(
@@ -1450,27 +1471,20 @@ impl ProviderAdapter for AcpProviderAdapter {
                     }),
                     LIST_MODELS_TIMEOUT,
                 )
-                .await?;
-            Ok::<Value, AcpRpcError>(session_resp)
+                .await
+                .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+            Ok::<Value, ProviderAdapterError>(session_resp)
         }
         .await;
 
         conn.terminate().await;
 
-        match result {
-            Ok(session_resp) => {
-                let catalog =
-                    extract_model_catalog(&session_resp, self.config.default_model.as_deref());
-                if catalog.is_empty() {
-                    Ok(default_model_catalog(self.config.default_model.as_deref()))
-                } else {
-                    Ok(catalog)
-                }
-            }
-            Err(err) => {
-                debug!(error = %err, "falling back to default ACP model catalog");
-                Ok(default_model_catalog(self.config.default_model.as_deref()))
-            }
+        let session_resp = result?;
+        let catalog = extract_model_catalog(&session_resp, self.config.default_model.as_deref());
+        if catalog.is_empty() {
+            Ok(default_model_catalog(self.config.default_model.as_deref()))
+        } else {
+            Ok(catalog)
         }
     }
 
@@ -1511,6 +1525,10 @@ impl ProviderAdapter for AcpProviderAdapter {
                 )));
             }
         };
+        if let Err(err) = validate_initialize_protocol_version(&init_response) {
+            conn.terminate().await;
+            return Err(err);
+        }
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
         let mcp_capabilities = AcpMcpCapabilities::from_initialize(&init_response);
         let lody = self.record_initialize_capabilities(&init_response);
@@ -1967,9 +1985,14 @@ impl ProviderAdapter for AcpProviderAdapter {
         let handle = self.get_session(&input.session_id).await?;
         let (native_session_id, cancel_ids) = {
             let mut st = handle.state.lock().await;
-            if let Some(turn) = st.active_turn.as_mut()
-                && turn.run_id == input.run_id
-            {
+            let matches = st
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.run_id == input.run_id);
+            if !matches {
+                return Ok(());
+            }
+            if let Some(turn) = st.active_turn.as_mut() {
                 turn.interrupted = true;
             }
             let cancel_ids: Vec<Value> = st
@@ -2106,6 +2129,7 @@ impl ProviderAdapter for AcpProviderAdapter {
                 .request_with_timeout("initialize", initialize_params(), self.config.request_timeout)
                 .await
                 .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
+            validate_initialize_protocol_version(&init_resp)?;
             let lody = self.record_initialize_capabilities(&init_resp);
             if !lody.fork_at_turn {
                 return Err(ProviderAdapterError::Unsupported(
@@ -2333,91 +2357,139 @@ async fn handle_permission_request(
         .unwrap_or_default();
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
 
-    let (runtime_mode, lead_gating, active_ids) = {
-        let st = handle.state.lock().await;
-        let ids = st
-            .active_turn
-            .as_ref()
-            .map(|t| (t.thread_id.clone(), t.run_id.clone()));
-        (st.runtime_mode, st.lead_gating, ids)
-    };
+    enum PermissionAction {
+        Respond(Value, Value),
+        Emit(ProviderEvent),
+    }
 
-    match permission_disposition(runtime_mode, lead_gating, params) {
-        PermissionDisposition::Allow => {
-            if let Some(opt_id) = option_id_for_kind(&options, "allow_once") {
-                let _ = handle
-                    .conn
-                    .respond(
+    let action = {
+        let mut st = handle.state.lock().await;
+        let Some(turn) = st.active_turn.as_ref().filter(|t| !t.interrupted) else {
+            drop(st);
+            let _ = handle
+                .conn
+                .respond(native_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                .await;
+            return;
+        };
+        let thread_id = turn.thread_id.clone();
+        let run_id = turn.run_id.clone();
+
+        match permission_disposition(st.runtime_mode, st.lead_gating, params) {
+            PermissionDisposition::Allow => {
+                if let Some(opt_id) = option_id_for_kind(&options, "allow_once") {
+                    PermissionAction::Respond(
                         native_id,
                         json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }),
                     )
-                    .await;
-                return;
+                } else {
+                    let request_id = RequestId::generate();
+                    let native_request_id = match &native_id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let tc_kind = params
+                        .get("subject")
+                        .and_then(|s| json_str(s, "type"))
+                        .and_then(|t| if t == "command" { Some("execute") } else { None })
+                        .or_else(|| json_str(tool_call, "kind"))
+                        .unwrap_or("other");
+                    let kind = match tc_kind {
+                        "execute" => RuntimeRequestKind::Command,
+                        "read" | "search" => RuntimeRequestKind::FileRead,
+                        "edit" | "delete" | "move" => RuntimeRequestKind::FileChange,
+                        _ => RuntimeRequestKind::Permission,
+                    };
+                    let prompt = params
+                        .get("subject")
+                        .and_then(|s| json_str(s, "command"))
+                        .or_else(|| json_str(tool_call, "title"))
+                        .map(ToOwned::to_owned);
+                    let tool_name = json_str(tool_call, "title")
+                        .or_else(|| json_str(tool_call, "kind"))
+                        .map(ToOwned::to_owned);
+                    let input = tool_call.get("rawInput").cloned();
+
+                    st.pending_requests.insert(
+                        request_id.clone(),
+                        PendingPermissionRequest { native_id, options },
+                    );
+                    PermissionAction::Emit(ProviderEvent::RuntimeRequestOpened {
+                        thread_id,
+                        run_id,
+                        request_id,
+                        native_request_id: Some(native_request_id),
+                        kind,
+                        prompt,
+                        reason: None,
+                        tool_name,
+                        input,
+                        questions: Vec::new(),
+                        created_at: IsoDateTime::now(),
+                    })
+                }
+            }
+            PermissionDisposition::Deny => PermissionAction::Respond(
+                native_id,
+                permission_response_for_decision(&options, ApprovalDecision::Decline),
+            ),
+            PermissionDisposition::Ask => {
+                let request_id = RequestId::generate();
+                let native_request_id = match &native_id {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let tc_kind = params
+                    .get("subject")
+                    .and_then(|s| json_str(s, "type"))
+                    .and_then(|t| if t == "command" { Some("execute") } else { None })
+                    .or_else(|| json_str(tool_call, "kind"))
+                    .unwrap_or("other");
+                let kind = match tc_kind {
+                    "execute" => RuntimeRequestKind::Command,
+                    "read" | "search" => RuntimeRequestKind::FileRead,
+                    "edit" | "delete" | "move" => RuntimeRequestKind::FileChange,
+                    _ => RuntimeRequestKind::Permission,
+                };
+                let prompt = params
+                    .get("subject")
+                    .and_then(|s| json_str(s, "command"))
+                    .or_else(|| json_str(tool_call, "title"))
+                    .map(ToOwned::to_owned);
+                let tool_name = json_str(tool_call, "title")
+                    .or_else(|| json_str(tool_call, "kind"))
+                    .map(ToOwned::to_owned);
+                let input = tool_call.get("rawInput").cloned();
+
+                st.pending_requests.insert(
+                    request_id.clone(),
+                    PendingPermissionRequest { native_id, options },
+                );
+                PermissionAction::Emit(ProviderEvent::RuntimeRequestOpened {
+                    thread_id,
+                    run_id,
+                    request_id,
+                    native_request_id: Some(native_request_id),
+                    kind,
+                    prompt,
+                    reason: None,
+                    tool_name,
+                    input,
+                    questions: Vec::new(),
+                    created_at: IsoDateTime::now(),
+                })
             }
         }
-        PermissionDisposition::Deny => {
-            let body = permission_response_for_decision(&options, ApprovalDecision::Decline);
-            let _ = handle.conn.respond(native_id, body).await;
-            return;
+    };
+
+    match action {
+        PermissionAction::Respond(id, body) => {
+            let _ = handle.conn.respond(id, body).await;
         }
-        PermissionDisposition::Ask => {}
+        PermissionAction::Emit(event) => {
+            let _ = handle.events.send(event);
+        }
     }
-
-    let Some((thread_id, run_id)) = active_ids else {
-        let _ = handle
-            .conn
-            .respond(native_id, json!({ "outcome": { "outcome": "cancelled" } }))
-            .await;
-        return;
-    };
-
-    let request_id = RequestId::generate();
-    let native_request_id = match &native_id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-
-    let tc_kind = params
-        .get("subject")
-        .and_then(|s| json_str(s, "type"))
-        .and_then(|t| if t == "command" { Some("execute") } else { None })
-        .or_else(|| json_str(tool_call, "kind"))
-        .unwrap_or("other");
-    let kind = match tc_kind {
-        "execute" => RuntimeRequestKind::Command,
-        "read" | "search" => RuntimeRequestKind::FileRead,
-        "edit" | "delete" | "move" => RuntimeRequestKind::FileChange,
-        _ => RuntimeRequestKind::Permission,
-    };
-
-    let prompt = params
-        .get("subject")
-        .and_then(|s| json_str(s, "command"))
-        .or_else(|| json_str(tool_call, "title"))
-        .map(ToOwned::to_owned);
-    let tool_name = json_str(tool_call, "title")
-        .or_else(|| json_str(tool_call, "kind"))
-        .map(ToOwned::to_owned);
-    let input = tool_call.get("rawInput").cloned();
-
-    handle.state.lock().await.pending_requests.insert(
-        request_id.clone(),
-        PendingPermissionRequest { native_id, options },
-    );
-
-    let _ = handle.events.send(ProviderEvent::RuntimeRequestOpened {
-        thread_id,
-        run_id,
-        request_id,
-        native_request_id: Some(native_request_id),
-        kind,
-        prompt,
-        reason: None,
-        tool_name,
-        input,
-        questions: Vec::new(),
-        created_at: IsoDateTime::now(),
-    });
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {

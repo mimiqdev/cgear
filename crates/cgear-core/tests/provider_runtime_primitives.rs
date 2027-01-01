@@ -509,3 +509,162 @@ async fn native_fork_at_turn_binds_session_only_when_supported() {
         }
     }
 }
+
+struct ColdStartNegotiatingAdapter {
+    instance_id: ProviderInstanceId,
+    negotiated: Arc<std::sync::atomic::AtomicBool>,
+    list_models_calls: Arc<std::sync::atomic::AtomicUsize>,
+    seen_native_thread_id: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl ProviderAdapter for ColdStartNegotiatingAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Acp
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        let is_negotiated = self.negotiated.load(std::sync::atomic::Ordering::Acquire);
+        let mut caps = mock_capabilities(false);
+        caps.sessions.can_resume_after_restart = is_negotiated;
+        caps.source = Some(if is_negotiated {
+            cgear_contracts::ProviderCapabilitiesSource::Negotiated
+        } else {
+            cgear_contracts::ProviderCapabilitiesSource::Static
+        });
+        caps
+    }
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        self.list_models_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.negotiated
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(vec![ProviderModelInfo {
+            id: "default".to_owned(),
+            label: None,
+            description: None,
+            options: Vec::new(),
+            context_window: None,
+            is_default: Some(true),
+        }])
+    }
+    async fn open_session(
+        &self,
+        input: ProviderOpenSessionInput,
+        _events: UnboundedSender<ProviderEvent>,
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        *self.seen_native_thread_id.lock().unwrap() = input.native_thread_id.clone();
+        Ok(ProviderOpenSessionOutput::resumed(
+            input.native_thread_id.unwrap_or_else(|| "new-session".to_owned()),
+        ))
+    }
+    async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn interrupt_turn(
+        &self,
+        _input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn respond_to_request(
+        &self,
+        _input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+    async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cold_start_resume_negotiates_static_capabilities_before_discarding_native_thread() {
+    let orch = new_orchestrator();
+    let instance_id = ProviderInstanceId::new("acp-cold");
+    let negotiated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let list_models_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_native = Arc::new(Mutex::new(None));
+
+    let adapter = Arc::new(ColdStartNegotiatingAdapter {
+        instance_id: instance_id.clone(),
+        negotiated: Arc::clone(&negotiated),
+        list_models_calls: Arc::clone(&list_models_calls),
+        seen_native_thread_id: Arc::clone(&seen_native),
+    });
+    let registry = ProviderRegistry::new();
+    registry.register(adapter, "ACP Cold", true);
+
+    let thread_id = create_thread(&orch, &instance_id).await;
+    let now = IsoDateTime::now();
+    orch.event_sink()
+        .write_internal_with(|conn| {
+        ProjectionStore::upsert_provider_session(
+            conn,
+            &ProviderSessionRecord {
+                session_id: SessionId::generate(),
+                thread_id: thread_id.clone(),
+                session_epoch: 1,
+                provider_instance_id: instance_id.clone(),
+                driver: ProviderDriverKind::Acp,
+                native_thread_id: Some("persisted-native-123".to_owned()),
+                status: "ready".to_owned(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                model_selection: None,
+                cwd: None,
+                lead_gating: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                closed_at: None,
+            },
+        )?;
+        Ok(cgear_core::InternalWrite::default())
+    })
+    .unwrap();
+
+    let worker = cgear_core::EffectWorker::start(orch.clone(), registry.clone());
+    let run_id = RunId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id,
+            text: "continue please".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send message");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    for _ in 0..100 {
+        if seen_native.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    worker.shutdown().await;
+    assert!(
+        list_models_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "expected cold-start capability discovery via list_models()"
+    );
+    assert_eq!(
+        seen_native.lock().unwrap().as_deref(),
+        Some("persisted-native-123"),
+        "cold-start turn must preserve persisted native_thread_id after negotiating loadSession=true"
+    );
+}

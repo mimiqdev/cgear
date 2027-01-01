@@ -643,7 +643,7 @@ pub(crate) async fn put_settings(
             "Settings body must be a JSON object.",
         ));
     };
-    let (current, next, acp_changed) = {
+    let (current, next, acp_changed, save_rev) = {
         let db = state.db();
         let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
         let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
@@ -695,13 +695,20 @@ pub(crate) async fn put_settings(
             require_path_admin(&state, &headers, session.max_runtime_mode)?;
         }
         SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
-        (current, next, acp_changed)
+        let save_rev = acp_changed.then(|| {
+            state
+                .registry
+                .instance_rebuilder()
+                .map(|r| r.next_settings_revision())
+        }).flatten();
+        (current, next, acp_changed, save_rev)
     };
     if acp_changed
         && let Some(rebuilder) = state.registry.instance_rebuilder()
     {
-        rebuilder
-            .sync_providers(&state.registry, &next)
+        let rev = save_rev.unwrap_or_else(|| rebuilder.current_settings_revision());
+        let _ = rebuilder
+            .sync_providers_at_revision(&state.registry, &next, rev)
             .await
             .map_err(provider_refresh_err)?;
     }
@@ -1514,9 +1521,15 @@ pub(crate) async fn post_provider_refresh(
 ) -> ApiResult<ProviderInstanceDescriptor> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::ProvidersManage)?;
     let instance_id = ProviderInstanceId::new(id.clone());
-    let settings = {
+    let (settings, snapshot_rev) = {
         let db = state.db();
-        SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?
+        let settings = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
+        let rev = state
+            .registry
+            .instance_rebuilder()
+            .map(|r| r.current_settings_revision())
+            .unwrap_or(0);
+        (settings, rev)
     };
     let persisted_acp_match = settings
         .acp_agents
@@ -1526,8 +1539,8 @@ pub(crate) async fn post_provider_refresh(
         && (rebuilder.manages_instance(&instance_id) || persisted_acp_match)
     {
         require_path_admin(&state, &headers, session.max_runtime_mode)?;
-        rebuilder
-            .sync_providers(&state.registry, &settings)
+        let _ = rebuilder
+            .sync_providers_at_revision(&state.registry, &settings, snapshot_rev)
             .await
             .map_err(provider_refresh_err)?;
         if state.registry.get(&instance_id).is_none() {
