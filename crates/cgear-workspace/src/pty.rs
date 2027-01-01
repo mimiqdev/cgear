@@ -878,13 +878,31 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn detach_threads(&self, owners: &[ThreadId]) {
+    fn take_sessions(&self, owners: &[ThreadId]) -> Vec<Arc<PtySession>> {
         let owners: std::collections::HashSet<_> = owners.iter().collect();
-        let removed: Vec<_> = self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
             .extract_if(|_, session| owners.contains(&session.thread_id))
             .map(|(_, session)| session)
-            .collect();
-        for session in removed {
+            .collect()
+    }
+
+    /// Called on a blocking worker under the workspace's exclusive permit.
+    pub fn drain_thread(&self, owner: &ThreadId) -> Result<()> {
+        let sessions = self.take_sessions(std::slice::from_ref(owner));
+        for session in &sessions {
+            Self::begin_close(session);
+        }
+        for session in &sessions {
+            Self::finish_close(session);
+        }
+        if sessions.iter().any(|session| lock_state(&session.state).running) {
+            bail!("terminal still running on thread {owner}");
+        }
+        Ok(())
+    }
+
+    pub fn detach_threads(&self, owners: &[ThreadId]) {
+        for session in self.take_sessions(owners) {
             if Self::begin_close(&session) {
                 tokio::task::spawn_blocking(move || Self::finish_close(&session));
             }

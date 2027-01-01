@@ -957,11 +957,20 @@ impl LayerfsBackend {
         branch_prefix: &str,
         caller: &str,
     ) -> Result<(PathBuf, LayerfsBindingMeta), WorkspaceBackendError> {
-        let caller = validate_caller_value(caller)?;
         let lfs_branch = unique_layerfs_name(branch_prefix, thread_id);
-        let ws_name = unique_layerfs_name("cgear", thread_id);
+        let base = self.fork_branch(project_ref, parent_branch, &lfs_branch, at_commit, caller)?;
+        self.mount_fork(project_ref, parent_branch, lfs_branch, base, thread_id, caller)
+    }
 
-        let mut fork_args = vec!["branch", "fork", project_ref, &lfs_branch, parent_branch];
+    fn fork_branch(
+        &self,
+        project_ref: &str,
+        parent_branch: &str,
+        lfs_branch: &str,
+        at_commit: Option<&str>,
+        caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        let mut fork_args = vec!["branch", "fork", project_ref, lfs_branch, parent_branch];
         if let Some(commit) = at_commit {
             let trimmed = commit.trim();
             if trimmed.is_empty() {
@@ -972,12 +981,20 @@ impl LayerfsBackend {
             fork_args.push("--at");
             fork_args.push(trimmed);
         }
-        let fork_val = self.run_json_command(&fork_args, &caller, self.config.command_timeout, None)?;
-        let base_layerfs_commit = fork_val
-            .get("commit")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
+        let fork_val = self.run_json_command(&fork_args, caller, self.config.command_timeout, None)?;
+        Ok(fork_val.get("commit").and_then(|v| v.as_str()).map(str::to_owned))
+    }
 
+    fn mount_fork(
+        &self,
+        project_ref: &str,
+        parent_branch: &str,
+        lfs_branch: String,
+        base_layerfs_commit: Option<String>,
+        thread_id: &ThreadId,
+        caller: &str,
+    ) -> Result<(PathBuf, LayerfsBindingMeta), WorkspaceBackendError> {
+        let ws_name = unique_layerfs_name("cgear", thread_id);
         let mount_dir = match self.prepare_mount_dir(thread_id) {
             Ok(dir) => dir,
             Err(err) => {
@@ -999,7 +1016,7 @@ impl LayerfsBackend {
                 "--name",
                 &ws_name,
             ],
-            &caller,
+            caller,
             self.config.command_timeout,
             Some(&mount_dir_str),
         ) {
@@ -1040,11 +1057,69 @@ impl LayerfsBackend {
             parent_branch: Some(parent_branch.to_owned()),
             workspace_handle,
             workspace_id,
-            caller: Some(caller),
+            caller: Some(caller.to_owned()),
             base_layerfs_commit: mount_commit,
             last_commit_id: None,
         };
         Ok((mount_dir, meta))
+    }
+
+    fn restore_snapshot_blocking(
+        &self,
+        binding: &WorkspaceBinding,
+        thread_id: &ThreadId,
+        commit: &str,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.ensure_supported_store_kind()?;
+        let old = require_layerfs_meta(binding)?;
+        let branch = unique_layerfs_name("thread", thread_id);
+        let base = self.fork_branch(&old.project, &old.branch, &branch, Some(commit), caller)?;
+        // Unmount destroys the writable overlay. Preserve it on the old branch until
+        // the replacement is verified and its binding has been durably published.
+        let detach = || {
+            if base.as_deref() != Some(commit) {
+                return Err(WorkspaceBackendError::CommandFailed(format!(
+                    "LayerFS fork did not return requested snapshot {commit}"
+                )));
+            }
+            self.commit_workspace_blocking(binding, "cgear: before rollback", caller)?;
+            self.run_json_command(
+                &["workspace", "unmount", &old.workspace_handle],
+                caller,
+                self.config.command_timeout,
+                Some(&binding.root_path),
+            )?;
+            Ok(())
+        };
+        if let Err(err) = detach() {
+            self.cleanup_failed_prepare(&old.project, &branch, None, None);
+            return Err(err);
+        }
+
+        let (path, meta) = self.mount_fork(&old.project, &old.branch, branch, base, thread_id, caller)?;
+        let mut restored = binding.clone();
+        restored.layerfs = Some(meta);
+        let meta = restored.layerfs.as_ref().unwrap();
+        let finish = || {
+            if meta.base_layerfs_commit.as_deref() != Some(commit) {
+                return Err(WorkspaceBackendError::CommandFailed(format!(
+                    "LayerFS mount did not restore requested snapshot {commit}"
+                )));
+            }
+            self.verify_live_workspace_binding(meta, &binding.root_path, caller)?;
+            self.commit_workspace_blocking(&restored, "cgear: checkpoint rollback", caller)
+        };
+        match finish() {
+            Ok(result) => {
+                restored.layerfs.as_mut().unwrap().last_commit_id = Some(result.commit);
+                Ok(restored)
+            }
+            Err(err) => {
+                self.cleanup_failed_prepare(&meta.project, &meta.branch, Some(&meta.workspace_handle), Some(&path));
+                Err(err)
+            }
+        }
     }
 
     fn prepare_worktree_blocking(
@@ -2452,6 +2527,45 @@ impl WorkspaceBackend for LayerfsBackend {
         self.commit_workspace(binding, message, caller)
             .await
             .map(|res| Some(res.commit))
+    }
+
+    async fn restore_workspace_snapshot(
+        &self,
+        binding: &WorkspaceBinding,
+        thread_id: &ThreadId,
+        commit: &str,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let backend = self.clone();
+        let binding = binding.clone();
+        let thread_id = thread_id.clone();
+        let commit = commit.to_owned();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || {
+            backend.restore_snapshot_blocking(&binding, &thread_id, &commit, &caller)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+    }
+
+    async fn retire_workspace_branch(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        let backend = self.clone();
+        let meta = require_layerfs_meta(binding)?.clone();
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || {
+            backend.run_json_command(
+                &["branch", "remove", &meta.project, &meta.branch],
+                &caller,
+                backend.config.command_timeout,
+                None,
+            ).map(|_| ())
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
     }
 
     async fn remount_workspace(
@@ -3939,6 +4053,45 @@ else:
                 last_commit_id: None,
             }),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_mount_failure_keeps_original_branch_and_cleans_up_only_the_fork() {
+        let base = std::env::temp_dir().join(format!("cgear-lfs-switch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let binding = status_test_binding(&base);
+        let bin = write_script(
+            &base, "layerfs-switch",
+            r#"#!/bin/sh
+set -eu
+echo "$@" >> "$LAYERFS_ROOT/calls"
+case "$1 $2" in
+  "branch fork") echo '{"commit":"target"}' ;;
+  "workspace commit") echo '{"commit":"backup"}' ;;
+  "workspace unmount"|"branch remove") echo '{"ok":true}' ;;
+  "workspace mount") echo '{"error":"Unavailable","message":"mount failed"}'; exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+        );
+        let backend = LayerfsBackend::new(LayerfsBackendConfig::new(bin, &base, &base));
+        let err = backend.restore_snapshot_blocking(
+            &binding, &ThreadId::new("expected-mount"), "target", "thread:t1",
+        ).unwrap_err();
+        assert!(err.to_string().contains("mount failed"), "{err}");
+        let log = fs::read_to_string(base.join("calls")).unwrap();
+        let calls: Vec<_> = log.lines().collect();
+        assert_eq!(calls.len(), 6, "{log}");
+        let branch = calls[0].split_whitespace().nth(3).unwrap();
+        assert!(calls[0].contains("thread-b1 --at target --caller thread:t1"));
+        assert!(calls[1].starts_with("workspace commit host:ws-1"));
+        assert!(calls[2].starts_with("workspace unmount host:ws-1"));
+        assert!(calls[3].starts_with(&format!("workspace mount cgear/p1 {branch} ")));
+        assert!(calls[..4].iter().all(|line| line.contains("--caller thread:t1")));
+        assert!(calls[4].starts_with("workspace unmount host:cgear-"));
+        assert!(calls[5].starts_with(&format!("branch remove cgear/p1 {branch} ")));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]

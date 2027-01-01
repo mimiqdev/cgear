@@ -237,6 +237,26 @@ impl WorkspaceBackend for WorkspaceBackendRouter {
             .await
     }
 
+    async fn restore_workspace_snapshot(
+        &self,
+        binding: &WorkspaceBinding,
+        thread_id: &ThreadId,
+        commit: &str,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.for_kind(binding.backend)?
+            .restore_workspace_snapshot(binding, thread_id, commit, caller)
+            .await
+    }
+
+    async fn retire_workspace_branch(
+        &self,
+        binding: &WorkspaceBinding,
+        caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        self.for_kind(binding.backend)?.retire_workspace_branch(binding, caller).await
+    }
+
     async fn remount_workspace(
         &self,
         binding: &WorkspaceBinding,

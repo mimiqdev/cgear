@@ -74,6 +74,7 @@ struct RecordingProviderState {
     started_cwds: Vec<Option<String>>,
     started_runs: Vec<(ThreadId, RunId)>,
     auto_settle: bool,
+    rewinds: Vec<cgear_contracts::ProviderCheckpointRewind>,
 }
 
 #[derive(Clone)]
@@ -105,7 +106,19 @@ impl ProviderAdapter for RecordingProvider {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        test_capabilities()
+        ProviderCapabilities { supports_checkpoint_rewind: true, ..test_capabilities() }
+    }
+
+    fn supports_checkpoint_rewind(&self) -> bool {
+        true
+    }
+
+    async fn rewind_checkpoint(
+        &self,
+        input: cgear_contracts::ProviderCheckpointRewind,
+    ) -> Result<(), cgear_contracts::ProviderRewindFailure> {
+        self.state.lock().unwrap().rewinds.push(input);
+        Ok(())
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
@@ -2434,6 +2447,13 @@ async fn turn_boundary_commits_layerfs_workspace_with_caller_and_skips_git_workt
         "GitWorktree thread must not trigger commit_workspace_state"
     );
 
+    let git_run = orch.get_thread_detail(&git_tid).unwrap().unwrap().runs[0].id.clone();
+    orch.execute_checkpoint_rollback(&git_tid, &git_run).await.unwrap();
+    assert_eq!(
+        cp_engine.state.lock().unwrap().rollbacks,
+        vec![(format!("/tmp/git-commit/{git_tid}"), format!("refs/mmq/checkpoints/{git_run}"))]
+    );
+
     let targets = provider.state.lock().unwrap().opened_cargo_targets.clone();
     assert_eq!(targets.len(), 2);
     if std::env::var_os("CARGO_BUILD_TARGET_DIR").is_none() {
@@ -2626,7 +2646,7 @@ async fn turn_boundary_retries_layerfs_commit_without_redoing_git_capture() {
 }
 
 #[tokio::test]
-async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
+async fn turn_start_waits_for_previous_layerfs_commit_retry() {
     let orch = make_orchestrator();
     let backend = FailOnceCommitBackend {
         commits: Arc::new(Mutex::new(Vec::new())),
@@ -2700,7 +2720,7 @@ async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
         .expect("send turn 2");
     assert_eq!(receipt2.status, CommandReceiptStatus::Accepted);
 
-    // Wait until run 2's checkpoint commits AND past run 1's 250ms backoff window.
+    // Run 2 cannot write to the mount until run 1's paired commit has settled.
     wait_until(Duration::from_secs(5), || {
         let db = orch.db().lock().unwrap();
         ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &format!("cp_{run2_id}"))
@@ -2710,22 +2730,16 @@ async fn turn_boundary_skips_superseded_layerfs_commit_retry() {
             == Some("lfs-retry-commit-2")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
-    let commits = backend.commits.lock().unwrap().clone();
     let run1_msg = format!("cgear: turn {} checkpoint", run1_cp.run_id);
     assert_eq!(
-        commits.iter().filter(|m| *m == &run1_msg).count(),
-        1,
-        "superseded run 1 must not retry commit_workspace_state: {commits:?}"
+        *backend.commits.lock().unwrap(),
+        vec![run1_msg.clone(), run1_msg, format!("cgear: turn {run2_id} checkpoint")]
     );
-    let db = orch.db().lock().unwrap();
     assert_eq!(
-        ProjectionStore::get_checkpoint_layerfs_commit(db.connection(), &run1_cp.id).unwrap(),
-        None,
-        "superseded run 1 checkpoint must leave layerfs_commit_id NULL"
+        ProjectionStore::get_checkpoint_layerfs_commit(orch.db().lock().unwrap().connection(), &run1_cp.id)
+            .unwrap().as_deref(),
+        Some("lfs-retry-commit-2")
     );
-    drop(db);
 
     worker.shutdown().await;
 }
@@ -2822,7 +2836,7 @@ async fn turn_boundary_ignores_queued_or_never_started_cancelled_run_when_retryi
 }
 
 #[tokio::test]
-async fn turn_boundary_uses_started_at_order_for_reordered_queued_runs() {
+async fn turn_boundary_preserves_snapshot_after_queue_reordering() {
     let orch = make_orchestrator();
     let backend = FailOnceCommitBackend {
         commits: Arc::new(Mutex::new(Vec::new())),
@@ -2911,8 +2925,16 @@ async fn turn_boundary_uses_started_at_order_for_reordered_queued_runs() {
     worker.shutdown().await;
 }
 
+#[derive(Default)]
+struct SwitchPause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
 #[derive(Clone, Default)]
 struct RecordingChildForkBackend {
+    pause: Option<Arc<SwitchPause>>,
+    fail_switch: Arc<std::sync::atomic::AtomicBool>,
     prewarm_calls: Arc<Mutex<Vec<String>>>,
     prepare_calls: Arc<Mutex<Vec<String>>>,
     child_fork_calls: Arc<Mutex<Vec<(WorkspaceBinding, String, Option<String>, String, Option<String>)>>>,
@@ -2996,6 +3018,49 @@ impl WorkspaceBackend for RecordingChildForkBackend {
                 last_commit_id: at_commit.map(str::to_owned),
             }),
         })
+    }
+
+    async fn restore_workspace_snapshot(
+        &self,
+        binding: &WorkspaceBinding,
+        thread_id: &ThreadId,
+        commit: &str,
+        caller: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        if self.fail_switch.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(WorkspaceBackendError::CommandFailed("mount failed".into()));
+        }
+        assert_eq!(caller, format!("thread:{thread_id}"));
+        let mut ws = binding.clone();
+        let meta = ws.layerfs.as_mut().unwrap();
+        meta.parent_branch = Some(meta.branch.clone());
+        meta.branch.push_str("-restored");
+        meta.workspace_handle.push_str("-restored");
+        meta.base_layerfs_commit = Some(commit.to_owned());
+        meta.last_commit_id = Some(format!("{commit}-restored"));
+        if let Some(pause) = &self.pause {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
+        }
+        Ok(ws)
+    }
+
+    async fn commit_workspace_state(
+        &self,
+        _binding: &WorkspaceBinding,
+        message: &str,
+        _caller: &str,
+    ) -> Result<Option<String>, WorkspaceBackendError> {
+        Ok(Some(format!("snapshot-{message}")))
+    }
+
+    async fn retire_workspace_branch(
+        &self,
+        binding: &WorkspaceBinding,
+        _caller: &str,
+    ) -> Result<(), WorkspaceBackendError> {
+        self.removed_handles.lock().unwrap().push(binding.layerfs.as_ref().unwrap().workspace_handle.clone());
+        Ok(())
     }
 
     async fn remove_worktree(
@@ -3572,8 +3637,169 @@ async fn thread_fork_at_turn_uses_historical_layerfs_commit_and_truncates_histor
     assert_eq!(ProjectionStore::list_turn_items(db.connection(), &source_id).unwrap().len(), 4);
 }
 
+async fn create_layerfs_thread(orch: &Orchestrator) -> ThreadId {
+    let project = create_project(orch, "rollback", "/repo/rollback").await;
+    let thread = ThreadId::new("rollback-thread");
+    let mut create = shared_thread(project, thread.clone());
+    if let OrchestrationCommand::ThreadCreate { workspace_mode, workspace_backend, .. } = &mut create {
+        *workspace_mode = Some(WorkspaceMode::Worktree);
+        *workspace_backend = Some(WorkspaceBackendKind::Layerfs);
+    }
+    assert_eq!(orch.dispatch(create).await.unwrap().status, CommandReceiptStatus::Accepted);
+    thread
+}
+
+async fn wait_for_layerfs_capture(orch: &Orchestrator, thread: &ThreadId, run: &RunId) {
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_captured_run_layerfs_commit(db.connection(), thread, run).unwrap().is_some()
+            && !ProjectionStore::is_run_layerfs_capture_pending(db.connection(), thread, run).unwrap()
+    }).await;
+}
+
 #[tokio::test]
-async fn thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit() {
+async fn dropping_rollback_caller_keeps_mount_reserved_until_publication_and_cleanup() {
+    let orch = make_orchestrator();
+    let pause = Arc::new(SwitchPause::default());
+    let backend = RecordingChildForkBackend { pause: Some(pause.clone()), ..Default::default() };
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let reservation = gate.clone();
+    orch.set_rollback_reservation(move |_| Ok(reservation.clone().try_write_owned()?));
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(RecordingProvider::new("pi-mock", true)), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let run = RunId::generate();
+    orch.dispatch(edit_file(thread.clone(), run.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &run).await;
+
+    // The HTTP handler goes away while the backend is switching the mount.
+    let mut request = Box::pin(orch.execute_checkpoint_rollback(&thread, &run));
+    tokio::select! {
+        result = &mut request => panic!("rollback returned before mount switch: {result:?}"),
+        _ = pause.entered.notified() => {}
+    }
+    drop(request);
+    assert!(gate.try_read().is_err(), "workspace writers must still be excluded");
+    let mut visit = Box::pin(orch.dispatch(OrchestrationCommand::ThreadVisit {
+        command_id: CommandId::generate(),
+        thread_id: thread.clone(),
+    }));
+    assert!(tokio::time::timeout(Duration::ZERO, &mut visit).await.is_err());
+    pause.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), visit).await.unwrap().unwrap();
+    assert!(gate.try_read().is_ok());
+    let detail = orch.get_thread_detail(&thread).unwrap().unwrap();
+    let meta = detail.thread.workspace.unwrap().layerfs.unwrap();
+    assert_eq!(meta.workspace_handle, format!("host:{thread}-restored"));
+    assert_eq!(meta.last_commit_id, Some(format!("snapshot-cgear: turn {run} checkpoint-restored")));
+    assert_eq!(detail.checkpoints[0].layerfs_commit_id, meta.last_commit_id);
+    assert_eq!(*backend.removed_handles.lock().unwrap(), vec![format!("host:{thread}")]);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_layerfs_capture_settlement_retries_without_repeating_capture_or_blocking_next_turn() {
+    let orch = make_orchestrator();
+    let backend = RecordingCommitBackend::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(MockCheckpointEngine::default()));
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(RecordingProvider::new("pi-mock", true)), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let first = RunId::generate();
+    let second = RunId::generate();
+    let sql = |stmt| orch.db().lock().unwrap().connection().execute_batch(stmt).unwrap();
+    sql("CREATE TEMP TRIGGER fail_capture_settlement BEFORE UPDATE OF status ON effect_outbox
+         WHEN OLD.effect_type = 'captureCheckpoint' AND OLD.status = 'running' AND NEW.status = 'succeeded'
+         BEGIN SELECT RAISE(ABORT, 'transient settlement failure'); END;");
+    orch.dispatch(edit_file(thread.clone(), first.clone())).await.unwrap();
+    // On this single-thread runtime the effect attempts settlement immediately
+    // after publishing its commit, before yielding to the retry timer.
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_captured_run_layerfs_commit(db.connection(), &thread, &first).unwrap().is_some()
+    }).await;
+    sql("DROP TRIGGER fail_capture_settlement");
+    let status = || orch.db().lock().unwrap().connection().query_row(
+        "SELECT status FROM effect_outbox WHERE effect_type = 'captureCheckpoint'
+         AND json_extract(payload_json, '$.runId') = ?1",
+        [first.as_str()], |row| row.get::<_, String>(0),
+    ).unwrap();
+    assert_eq!(status(), "running");
+    orch.dispatch(edit_file(thread.clone(), second.clone())).await.unwrap();
+    wait_for_layerfs_capture(&orch, &thread, &second).await;
+    assert_eq!(status(), "succeeded");
+    assert_eq!(backend.commits.lock().unwrap().len(), 2);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn layerfs_rollback_publishes_new_commit_for_repeated_restore_and_fork() {
+    let orch = make_orchestrator();
+    let backend = RecordingChildForkBackend::default();
+    let engine = MockCheckpointEngine::default();
+    orch.set_workspace_backend(Arc::new(backend.clone()));
+    orch.set_checkpoint_engine(Arc::new(engine.clone()));
+    let registry = ProviderRegistry::new();
+    let provider = RecordingProvider::new("pi-mock", true);
+    registry.register(Arc::new(provider.clone()), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let thread = create_layerfs_thread(&orch).await;
+    let run = RunId::generate();
+    let later = RunId::generate();
+    for id in [&run, &later] {
+        orch.dispatch(edit_file(thread.clone(), id.clone())).await.unwrap();
+        wait_for_layerfs_capture(&orch, &thread, id).await;
+    }
+
+    // Native history rewinds once. A failed mount keeps the original binding and
+    // the retry resumes at file restore without rewinding a second time.
+    let original = orch.get_thread_shell(&thread).unwrap().unwrap().workspace;
+    backend.fail_switch.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = orch.execute_checkpoint_rollback(&thread, &run).await.unwrap_err();
+    assert!(error.to_string().contains("mount failed"), "{error}");
+    assert_eq!(orch.get_thread_shell(&thread).unwrap().unwrap().workspace, original);
+    assert!(backend.removed_handles.lock().unwrap().is_empty());
+
+    let mut commit = format!("snapshot-cgear: turn {run} checkpoint");
+    for attempt in 0..2 {
+        let before = orch.get_thread_shell(&thread).unwrap().unwrap().workspace.unwrap();
+        orch.execute_checkpoint_rollback(&thread, &run).await.unwrap();
+        let detail = orch.get_thread_detail(&thread).unwrap().unwrap();
+        let after = detail.thread.workspace.unwrap();
+        assert_eq!(after.root_path, before.root_path);
+        let meta = after.layerfs.unwrap();
+        assert_eq!(meta.base_layerfs_commit.as_ref(), Some(&commit));
+        commit.push_str("-restored");
+        assert_eq!(meta.last_commit_id.as_ref(), Some(&commit));
+        let target = detail.checkpoints.iter().find(|cp| cp.run_id == run).unwrap();
+        assert_eq!(target.layerfs_commit_id.as_ref(), Some(&commit));
+        let db = orch.db().lock().unwrap();
+        assert_eq!(ProjectionStore::get_latest_completed_run_id(db.connection(), &thread).unwrap().as_ref(), Some(&run));
+        let retired = backend.removed_handles.lock().unwrap();
+        if attempt == 0 {
+            assert!(retired.is_empty(), "preserve the later turn for historical forks");
+        } else {
+            assert_eq!(*retired, vec![before.layerfs.unwrap().workspace_handle]);
+        }
+    }
+    assert_eq!(provider.state.lock().unwrap().rewinds.len(), 1);
+    assert!(engine.state.lock().unwrap().rollbacks.is_empty());
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadFork {
+        command_id: CommandId::generate(), source_thread_id: thread, new_thread_id: ThreadId::generate(),
+        up_to_run_id: Some(run), title: None, workspace_mode: None, workspace_backend: None, side_chat: false,
+    }).await.unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    assert_eq!(backend.child_fork_calls.lock().unwrap()[0].2.as_ref(), Some(&commit));
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn historical_fork_and_rollback_reject_missing_layerfs_snapshot() {
     let orch = make_orchestrator();
     let backend = RecordingChildForkBackend::default();
     orch.set_workspace_backend(Arc::new(backend.clone()));
@@ -3619,6 +3845,10 @@ async fn thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit(
     {
         let mut db = orch.db().lock().unwrap();
         db.transaction(|tx| -> anyhow::Result<()> {
+            let mut thread = ProjectionStore::get_thread_shell(tx, &source_id)?.unwrap();
+            thread.active_run_id = None;
+            thread.status = ThreadStatus::Idle;
+            ProjectionStore::upsert_thread(tx, &thread)?;
             let mut run1 = ProjectionStore::get_run(tx, &run1_id)?.expect("run 1");
             run1.status = RunStatus::Completed;
             run1.completed_at = Some(now.clone());
@@ -3669,28 +3899,29 @@ async fn thread_fork_at_turn_without_layerfs_commit_falls_back_to_parent_commit(
         .unwrap();
     }
 
-    backend.child_fork_calls.lock().unwrap().clear();
-    let forked_id = ThreadId::new("thr_forked_lfs_fallback");
-    let fork_receipt = orch
-        .dispatch(OrchestrationCommand::ThreadFork {
-            command_id: CommandId::generate(),
-            source_thread_id: source_id,
-            new_thread_id: forked_id.clone(),
-            up_to_run_id: Some(run1_id),
-            title: Some("Fallback Fork".to_owned()),
-            workspace_mode: None,
-            workspace_backend: None,
-            side_chat: false,
-        })
-        .await
-        .expect("fork fallback");
-    assert_eq!(fork_receipt.status, CommandReceiptStatus::Accepted, "{:?}", fork_receipt.error);
+    let err = orch.execute_checkpoint_rollback(&source_id, &run1_id).await.unwrap_err();
+    assert!(err.to_string().contains("Missing LayerFS snapshot"), "{err}");
+    assert!(err.to_string().contains("latest commit"));
+    let fork = |target| OrchestrationCommand::ThreadFork {
+        command_id: CommandId::generate(),
+        source_thread_id: source_id.clone(),
+        new_thread_id: ThreadId::generate(),
+        up_to_run_id: target,
+        title: None,
+        workspace_mode: None,
+        workspace_backend: None,
+        side_chat: false,
+    };
+    let rejected = orch.dispatch(fork(Some(run1_id))).await.unwrap();
+    assert_eq!(rejected.status, CommandReceiptStatus::Rejected);
+    assert!(rejected.error.unwrap().contains("Missing LayerFS snapshot"));
+    assert!(backend.child_fork_calls.lock().unwrap().is_empty());
 
-    let calls = backend.child_fork_calls.lock().unwrap().clone();
+    let latest = orch.dispatch(fork(None)).await.unwrap();
+    assert_eq!(latest.status, CommandReceiptStatus::Accepted, "{:?}", latest.error);
+    let calls = backend.child_fork_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].2.as_deref(), Some("lfs-commit-latest"));
-    let db = orch.db().lock().unwrap();
-    assert_eq!(ProjectionStore::list_runs(db.connection(), &forked_id).unwrap().len(), 1);
 }
 
 #[tokio::test]

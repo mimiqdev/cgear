@@ -2246,3 +2246,134 @@ async fn layerfs_unmount_protects_all_threads_sharing_workspace_handle() {
 
     server.abort();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires LayerFS 2.0.2, FUSE and a supported SQLite filesystem under ~/.cache"]
+async fn real_layerfs_same_thread_rollback() {
+    use cgear_contracts::{IsoDateTime, ProviderEvent, TerminalCreateRequest};
+    use cgear_core::EffectWorker;
+    use std::fs;
+    use std::time::Duration;
+
+    // LayerFS SQLite stores cannot live on tmpfs. Use a private home and
+    // unmount every workspace (even after a failed assertion) before deleting it.
+    struct Mounts(PathBuf);
+    impl Drop for Mounts {
+        fn drop(&mut self) {
+            let layerfs = |args: &[&str]| Command::new("layerfs")
+                .env("LAYERFS_ROOT", &self.0)
+                .args(args)
+                .args(["--caller", "system:cgear", "--json"])
+                .output().unwrap();
+            let list = layerfs(&["workspace", "list"]);
+            if let Ok(value) = serde_json::from_slice::<Value>(&list.stdout)
+                && let Some(items) = value["items"].as_array()
+            {
+                for handle in items.iter().filter_map(|item| item["workspace"].as_str()) {
+                    layerfs(&["workspace", "unmount", handle]);
+                }
+            }
+        }
+    }
+    let temp = TempDir(PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".cache").join(format!("cgear-rollback-{}", uuid::Uuid::new_v4())));
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    for args in [vec!["add", ".gitignore"], vec!["commit", "-m", "ignore dependencies"]] {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+
+    let _mounts = Mounts(temp.path().join("layerfs"));
+    let orch = Orchestrator::new(Database::open(temp.path().join("cgear.db")).unwrap(), Default::default());
+    let registry = ProviderRegistry::new();
+    let state = AppState::new_with_worktrees_root(
+        orch.clone(), registry.clone(), "127.0.0.1:0".parse().unwrap(), temp.path().join("worktrees"),
+    );
+    let project = ProjectId::generate();
+    let tid = ThreadId::generate();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project.clone(),
+        title: "Rollback".into(),
+        workspace_root: repo.to_string_lossy().into_owned(),
+        default_model_selection: Some(model_selection()),
+    }).await.unwrap();
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: tid.clone(),
+        project_id: Some(project),
+        title: "Rollback".into(),
+        model_selection: model_selection(),
+        runtime_mode: RuntimeMode::ApprovalRequired,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: Some("write source and install dependencies".into()),
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: None,
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        workspace_backend: Some(WorkspaceBackendKind::Layerfs),
+        link_origin: None,
+        output_schema: None,
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    let detail = orch.get_thread_detail(&tid).unwrap().unwrap();
+    let run = detail.runs[0].id.clone();
+    let original = detail.thread.workspace.unwrap();
+    let root = Path::new(&original.root_path);
+    fs::create_dir(root.join("node_modules")).unwrap();
+    fs::write(root.join("node_modules/dep"), "installed").unwrap();
+    fs::write(root.join("README.md"), "turn one").unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: tid.clone(), run_id: run.clone(), native_turn_id: None,
+        summary: None, usage: None, completed_at: IsoDateTime::now(),
+    }).await.unwrap();
+    let worker = EffectWorker::start(orch.clone(), registry);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while ProjectionStore::is_run_layerfs_capture_pending(orch.db().lock().unwrap().connection(), &tid, &run).unwrap() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let mut before = orch.get_thread_shell(&tid).unwrap().unwrap().workspace.unwrap().layerfs.unwrap();
+    for _ in 0..2 {
+        fs::remove_file(root.join("node_modules/dep")).unwrap();
+        fs::write(root.join("README.md"), "tampered").unwrap();
+        state.pty_manager.create_session(&tid, root, TerminalCreateRequest {
+            cols: 80, rows: 24, shell: Some("/bin/sh".into()), stop_on_settle: None,
+        }).unwrap();
+        let receipt = orch.dispatch(OrchestrationCommand::CheckpointRollback {
+            command_id: CommandId::generate(), thread_id: tid.clone(), run_id: run.clone(),
+        }).await.unwrap();
+        assert_eq!(receipt.error, None);
+        assert!(state.pty_manager.list_sessions(&tid).is_empty());
+        let detail = orch.get_thread_detail(&tid).unwrap().unwrap();
+        let restored = detail.thread.workspace.unwrap();
+        assert_eq!(restored.root_path, original.root_path);
+        let after = restored.layerfs.unwrap();
+        assert_ne!(after.workspace_handle, before.workspace_handle);
+        assert_ne!(after.branch, before.branch);
+        assert_eq!(after.parent_branch.as_ref(), Some(&before.branch));
+        assert_eq!(after.base_layerfs_commit, before.last_commit_id);
+        assert_eq!(after.last_commit_id, detail.checkpoints[0].layerfs_commit_id);
+        assert!(after.last_commit_id.is_some());
+        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "turn one");
+        assert_eq!(fs::read_to_string(root.join("node_modules/dep")).unwrap(), "installed");
+        eprintln!("Restored tracked README.md and ignored node_modules/dep on {} at {:?}", after.branch, after.last_commit_id);
+        before = after;
+    }
+    let child = ThreadId::generate();
+    let receipt = orch.dispatch(OrchestrationCommand::ThreadFork {
+        command_id: CommandId::generate(), source_thread_id: tid, new_thread_id: child.clone(),
+        up_to_run_id: Some(run), title: None, workspace_mode: None, workspace_backend: None, side_chat: false,
+    }).await.unwrap();
+    assert_eq!(receipt.error, None);
+    let fork = orch.get_thread_shell(&child).unwrap().unwrap().workspace.unwrap();
+    assert_eq!(fork.layerfs.unwrap().base_layerfs_commit, before.last_commit_id);
+    assert_eq!(fs::read_to_string(Path::new(&fork.root_path).join("node_modules/dep")).unwrap(), "installed");
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "hello\n");
+    worker.shutdown().await;
+}

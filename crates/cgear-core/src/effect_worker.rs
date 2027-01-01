@@ -3019,7 +3019,7 @@ async fn run_lane_loop(
         let effect = match claimed {
             Ok(Some(eff)) => eff,
             Ok(None) => {
-                // Already-due rows were skipped only for busy threads. Their
+                // Already-due rows wait for busy threads or LayerFS capture. Their
                 // completion notifies us, so only future rows need a timer.
                 let delay = match orchestrator.with_read_connection(|conn| {
                     ProjectionStore::next_outbox_deadline(conn, lane, &now)
@@ -3105,16 +3105,28 @@ async fn run_lane_loop(
                     warn!(%error, effect_id = %effect.effect_id, "failed to settle delegated delivery");
                 }
             } else {
-                let mut db = orch_exec.db().lock().expect("database mutex poisoned");
-                let _ = db.transaction(|tx| -> Result<()> {
-                    ProjectionStore::settle_outbox_effect(
-                        tx,
-                        &effect.effect_id,
-                        err_msg.is_none(),
-                        err_msg.as_deref(),
-                        &now,
-                    )
-                });
+                let settle = || {
+                    let mut db = orch_exec.db().lock().expect("database mutex poisoned");
+                    db.transaction(|tx| {
+                        ProjectionStore::settle_outbox_effect(
+                            tx, &effect.effect_id, err_msg.is_none(), err_msg.as_deref(), &now,
+                        )
+                    })
+                };
+                // A running capture gates the next LayerFS turn. Keep its lane
+                // reservation and retry only the SQLite write, never the capture.
+                let mut delay = WORKER_CLAIM_ERROR_BACKOFF;
+                while let Err(error) = settle() {
+                    warn!(%error, effect_id = %effect.effect_id, "failed to settle outbox effect");
+                    if !matches!(effect.effect, OutboxEffect::CaptureCheckpoint { .. }) {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                    if orch_exec.is_shutting_down() {
+                        break;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
             }
 
             {
@@ -3124,6 +3136,9 @@ async fn run_lane_loop(
                 {
                     list.swap_remove(pos);
                 }
+            }
+            if matches!(effect.effect, OutboxEffect::CaptureCheckpoint { .. }) {
+                orch_exec.hub().lane_notifier(EffectLane::TurnStart).notify_one();
             }
             notify_done.notify_waiters();
         });
@@ -4732,64 +4747,6 @@ fn is_transient_layerfs_commit_error(err: &cgear_contracts::WorkspaceBackendErro
     )
 }
 
-fn is_layerfs_checkpoint_run_superseded(
-    conn: &rusqlite::Connection,
-    thread_id: &ThreadId,
-    run_id: &RunId,
-) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-        return Ok(true);
-    };
-    let current_started_at: Option<Option<String>> = conn
-        .query_row(
-            "SELECT started_at FROM runs WHERE id = ?1 AND thread_id = ?2",
-            params![run_id.as_str(), thread_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(current_started_at) = current_started_at else {
-        return Ok(true);
-    };
-    let active_other = thread
-        .active_run_id
-        .as_ref()
-        .map(RunId::as_str)
-        .filter(|active| *active != run_id.as_str())
-        .unwrap_or("");
-    let newer_started_run: Option<i64> = match current_started_at.as_deref() {
-        Some(started_at) => conn
-            .query_row(
-                "SELECT 1 FROM runs
-                 WHERE thread_id = ?1
-                   AND id != ?2
-                   AND started_at IS NOT NULL
-                   AND (started_at > ?3 OR (?4 != '' AND id = ?4))
-                 LIMIT 1",
-                params![thread_id.as_str(), run_id.as_str(), started_at, active_other],
-                |row| row.get(0),
-            )
-            .optional()?,
-        None => {
-            if active_other.is_empty() {
-                None
-            } else {
-                conn.query_row(
-                    "SELECT 1 FROM runs
-                     WHERE thread_id = ?1
-                       AND id = ?2
-                       AND started_at IS NOT NULL
-                     LIMIT 1",
-                    params![thread_id.as_str(), active_other],
-                    |row| row.get(0),
-                )
-                .optional()?
-            }
-        }
-    };
-    Ok(newer_started_run.is_some())
-}
-
 async fn commit_layerfs_checkpoint(
     orchestrator: &Orchestrator,
     stored: &StoredOutboxEffect,
@@ -4802,18 +4759,6 @@ async fn commit_layerfs_checkpoint(
     let Some(backend) = orchestrator.workspace_backend() else {
         return Ok(EffectOutcome::Completed);
     };
-    let superseded = orchestrator.with_read_connection(|conn| {
-        is_layerfs_checkpoint_run_superseded(conn, thread_id, run_id)
-    })?;
-    if superseded {
-        tracing::warn!(
-            thread_id = %thread_id,
-            run_id = %run_id,
-            checkpoint_id = %checkpoint_id,
-            "skipping LayerFS turn-boundary commit because a newer run superseded this checkpoint"
-        );
-        return Ok(EffectOutcome::Completed);
-    }
     let message = format!("cgear: turn {run_id} checkpoint");
     match backend.commit_workspace_state(ws, &message, caller).await {
         Ok(Some(commit_id)) => {

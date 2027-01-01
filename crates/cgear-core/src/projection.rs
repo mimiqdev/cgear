@@ -1645,7 +1645,7 @@ impl ProjectionStore {
     ) -> Result<Vec<CheckpointRecord>> {
         let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at, layerfs_commit_id
-             FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC",
+             FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_checkpoint_row)?;
         let mut out = Vec::new();
@@ -1696,24 +1696,6 @@ impl ProjectionStore {
         )
         .optional()
         .context("failed to query checkpoint")
-    }
-
-    pub fn get_run_layerfs_commit(
-        conn: &Connection,
-        thread_id: &ThreadId,
-        run_id: &RunId,
-    ) -> Result<Option<String>> {
-        conn.query_row(
-            "SELECT layerfs_commit_id FROM checkpoints
-             WHERE thread_id = ?1 AND run_id = ?2
-               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT 1",
-            params![thread_id.as_str(), run_id.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .context("failed to query run checkpoint layerfs commit")
     }
 
     pub fn get_checkpoint_layerfs_commit(
@@ -1786,18 +1768,35 @@ impl ProjectionStore {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<Option<String>> {
+        // Resolve the same checkpoint as rollback, even if a previous capture
+        // for this run succeeded and the current one has no filesystem commit.
         conn.query_row(
-            "SELECT layerfs_commit_id FROM checkpoints
-             WHERE thread_id = ?1 AND run_id = ?2
-               AND status = 'captured'
-               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''
+            "SELECT CASE WHEN status = 'captured' THEN NULLIF(TRIM(layerfs_commit_id), '') END
+             FROM checkpoints WHERE thread_id = ?1 AND run_id = ?2
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
             params![thread_id.as_str(), run_id.as_str()],
-            |row| row.get::<_, String>(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .optional()
+        .map(Option::flatten)
         .context("failed to query captured run checkpoint layerfs commit")
+    }
+
+    // Git capture can already be marked "captured" while its paired LayerFS
+    // commit is still running or waiting for a retry in the notification lane.
+    pub(crate) fn has_pending_layerfs_capture(conn: &Connection, thread: &ThreadId) -> Result<bool> {
+        Ok(query_row_cached(
+            conn,
+            "SELECT EXISTS (
+                SELECT 1 FROM effect_outbox e JOIN threads t ON t.id = e.thread_id
+                WHERE e.thread_id = ?1 AND e.effect_type = 'captureCheckpoint'
+                  AND e.status IN ('pending', 'running')
+                  AND json_extract(t.workspace_json, '$.backend') = 'layerfs'
+             )",
+            [thread.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn is_run_layerfs_capture_pending(
@@ -1839,9 +1838,9 @@ impl ProjectionStore {
         thread_id: &ThreadId,
     ) -> Result<Option<RunId>> {
         conn.query_row(
-            "SELECT id FROM runs
-             WHERE thread_id = ?1 AND status = 'completed'
-             ORDER BY ordinal DESC, completed_at DESC, rowid DESC
+            "SELECT r.id FROM runs r LEFT JOIN provider_turn_bindings b ON b.run_id = r.id
+             WHERE r.thread_id = ?1 AND r.status = 'completed' AND b.rewound_to IS NULL
+             ORDER BY b.dispatch_order DESC, r.ordinal DESC, r.completed_at DESC, r.rowid DESC
              LIMIT 1",
             [thread_id.as_str()],
             |row| row.get::<_, String>(0),
@@ -4610,10 +4609,14 @@ impl ProjectionStore {
         let mut chosen = None;
         for row in rows {
             let eff = row?;
-            if !busy_threads.iter().any(|t| t == &eff.thread_id) {
-                chosen = Some(eff);
-                break;
+            if busy_threads.contains(&eff.thread_id) {
+                continue;
             }
+            if lane == EffectLane::TurnStart && Self::has_pending_layerfs_capture(tx, &eff.thread_id)? {
+                continue;
+            }
+            chosen = Some(eff);
+            break;
         }
         drop(stmt);
 
