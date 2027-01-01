@@ -75,11 +75,11 @@ pub fn option_id_for_kind(options: &[Value], kind: &str) -> Option<String> {
 
 pub fn permission_response_for_decision(options: &[Value], decision: ApprovalDecision) -> Value {
     let selected = match decision {
-        ApprovalDecision::Accept => option_id_for_kind(options, "allow_once"),
-        ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => {
-            option_id_for_kind(options, "allow_always")
-                .or_else(|| option_id_for_kind(options, "allow_once"))
+        ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => {
+            option_id_for_kind(options, "allow_once")
         }
+        ApprovalDecision::AcceptAlways => option_id_for_kind(options, "allow_always")
+            .or_else(|| option_id_for_kind(options, "allow_once")),
         ApprovalDecision::Decline => option_id_for_kind(options, "reject_once")
             .or_else(|| option_id_for_kind(options, "reject_always")),
         ApprovalDecision::Cancel => None,
@@ -690,6 +690,28 @@ mod tests {
                 }
             })),
             Some(Some("auto-threshold".to_owned()))
+        );
+    }
+
+    #[test]
+    fn accept_for_session_maps_to_allow_once_never_allow_always() {
+        let options = vec![
+            json!({ "optionId": "once_id", "kind": "allow_once" }),
+            json!({ "optionId": "always_id", "kind": "allow_always" }),
+            json!({ "optionId": "reject_id", "kind": "reject_once" }),
+        ];
+
+        assert_eq!(
+            permission_response_for_decision(&options, ApprovalDecision::AcceptForSession),
+            json!({ "outcome": { "outcome": "selected", "optionId": "once_id" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&options, ApprovalDecision::Accept),
+            json!({ "outcome": { "outcome": "selected", "optionId": "once_id" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&options, ApprovalDecision::AcceptAlways),
+            json!({ "outcome": { "outcome": "selected", "optionId": "always_id" } })
         );
     }
 }

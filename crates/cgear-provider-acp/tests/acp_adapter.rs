@@ -1831,7 +1831,9 @@ async fn lody_method_steer_rejects_applied_false() {
 }
 
 const BUILTIN_MCP_ECHO_FAKE_ACP: &str = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+
+mcp_http = os.environ.get("FAKE_MCP_HTTP", "1") == "1"
 
 for line in sys.stdin:
     line = line.strip()
@@ -1847,11 +1849,15 @@ for line in sys.stdin:
             "id": req_id,
             "result": {
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": True}
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "mcpCapabilities": {"http": mcp_http}
+                }
             }
         }), flush=True)
     elif method in ("session/new", "session/load"):
         servers = params.get("mcpServers") or []
+        names = ",".join(s.get("name", "") for s in servers)
         cgear = [s for s in servers if s.get("name") == "cgear"]
         auth = ""
         url = ""
@@ -1864,7 +1870,7 @@ for line in sys.stdin:
         print(json.dumps({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"sessionId": f"{method}|{url}|{auth}"}
+            "result": {"sessionId": f"{method}|{names}|{url}|{auth}"}
         }), flush=True)
 "#;
 
@@ -1884,7 +1890,7 @@ async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
         .env
         .insert("CGEAR_MCP_BEARER_TOKEN".to_owned(), "tok-123".to_owned());
 
-    // session/new
+    // session/new with mcpCapabilities.http: true
     let (tx1, _rx1) = mpsc::unbounded_channel();
     let sid1 = SessionId::new("sess_mcp_new");
     let opened_new = adapter
@@ -1904,11 +1910,11 @@ async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
         .expect("open session/new");
     assert_eq!(
         opened_new.native_thread_id,
-        "session/new|http://127.0.0.1:7319/mcp|Bearer tok-123"
+        "session/new|cgear|http://127.0.0.1:7319/mcp|Bearer tok-123"
     );
     adapter.close_session(&sid1).await.expect("close sid1");
 
-    // session/load
+    // session/load with mcpCapabilities.http: true
     let (tx2, _rx2) = mpsc::unbounded_channel();
     let sid2 = SessionId::new("sess_mcp_load");
     let opened_load = adapter
@@ -1917,7 +1923,7 @@ async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
                 session_id: sid2.clone(),
                 thread_id: ThreadId::new("thread_mcp_load"),
                 model_selection: model_selection("acp-mcp", "default"),
-                runtime_policy: policy,
+                runtime_policy: policy.clone(),
                 native_thread_id: Some("prev-sess".to_owned()),
                 extra_mcp_servers: Vec::new(),
                 developer_instructions: None,
@@ -1928,9 +1934,44 @@ async fn builtin_cgear_mcp_server_passed_on_session_new_and_load() {
         .expect("open session/load");
     assert_eq!(
         opened_load.native_thread_id,
-        "session/load|http://127.0.0.1:7319/mcp|Bearer tok-123"
+        "session/load|cgear|http://127.0.0.1:7319/mcp|Bearer tok-123"
     );
     adapter.close_session(&sid2).await.expect("close sid2");
+
+    // stdio-only agent (mcpCapabilities.http: false) receives NO HTTP MCP entries and opens cleanly.
+    let mut stdio_policy = policy;
+    stdio_policy.env.insert("FAKE_MCP_HTTP".to_owned(), "0".to_owned());
+    let extra_stdio = cgear_contracts::settings::McpServerConfig {
+        id: "mcp_stdio".to_owned(),
+        name: "local-stdio".to_owned(),
+        transport: cgear_contracts::settings::McpTransport::Stdio {
+            command: "echo".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        enabled: true,
+        created_at: cgear_contracts::ids::IsoDateTime::now(),
+        updated_at: cgear_contracts::ids::IsoDateTime::now(),
+    };
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let sid3 = SessionId::new("sess_mcp_stdio_only");
+    let opened_stdio = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid3.clone(),
+                thread_id: ThreadId::new("thread_mcp_stdio_only"),
+                model_selection: model_selection("acp-mcp", "default"),
+                runtime_policy: stdio_policy,
+                native_thread_id: None,
+                extra_mcp_servers: vec![extra_stdio],
+                developer_instructions: None,
+            },
+            tx3,
+        )
+        .await
+        .expect("open stdio-only session");
+    assert_eq!(opened_stdio.native_thread_id, "session/new|local-stdio||");
+    adapter.close_session(&sid3).await.expect("close sid3");
 
     let _ = fs::remove_dir_all(&dir);
 }

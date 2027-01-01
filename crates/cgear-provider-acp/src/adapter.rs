@@ -976,7 +976,36 @@ fn initialize_params() -> Value {
     })
 }
 
-fn build_builtin_mcp_servers(env: &BTreeMap<String, String>) -> Vec<Value> {
+#[derive(Debug, Clone, Copy, Default)]
+struct AcpMcpCapabilities {
+    http: bool,
+    #[allow(dead_code)]
+    sse: bool,
+}
+
+impl AcpMcpCapabilities {
+    fn from_initialize(response: &Value) -> Self {
+        let caps = response.pointer("/agentCapabilities/mcpCapabilities");
+        Self {
+            http: caps
+                .and_then(|c| c.get("http"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            sse: caps
+                .and_then(|c| c.get("sse"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+fn build_builtin_mcp_servers(
+    env: &BTreeMap<String, String>,
+    mcp_caps: AcpMcpCapabilities,
+) -> Vec<Value> {
+    if !mcp_caps.http {
+        return Vec::new();
+    }
     let url = env
         .get(CGEAR_MCP_URL_ENV)
         .map(String::as_str)
@@ -1005,8 +1034,9 @@ fn build_builtin_mcp_servers(env: &BTreeMap<String, String>) -> Vec<Value> {
 fn build_mcp_servers(
     env: &BTreeMap<String, String>,
     extra_servers: &[McpServerConfig],
+    mcp_caps: AcpMcpCapabilities,
 ) -> Vec<Value> {
-    let mut servers = build_builtin_mcp_servers(env);
+    let mut servers = build_builtin_mcp_servers(env, mcp_caps);
     for server in extra_servers {
         if !server.enabled {
             continue;
@@ -1017,6 +1047,13 @@ fn build_mcp_servers(
         }
         let entry = match &server.transport {
             McpTransport::Http { url, headers } => {
+                if !mcp_caps.http {
+                    debug!(
+                        server = name,
+                        "omitting HTTP MCP server because agent did not negotiate mcpCapabilities.http"
+                    );
+                    continue;
+                }
                 let header_entries: Vec<Value> = headers
                     .iter()
                     .map(|(key, value)| json!({ "name": key, "value": value }))
@@ -1455,13 +1492,8 @@ impl ProviderAdapter for AcpProviderAdapter {
 
         let is_lead =
             input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
-        let mcp_servers = if is_lead {
-            build_builtin_mcp_servers(&merged_env)
-        } else {
-            build_mcp_servers(&merged_env, &input.extra_mcp_servers)
-        };
 
-        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
+        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env.clone());
         let (conn, mut incoming_rx) = AcpRpcConnection::spawn(options)
             .await
             .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
@@ -1480,7 +1512,14 @@ impl ProviderAdapter for AcpProviderAdapter {
             }
         };
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
+        let mcp_capabilities = AcpMcpCapabilities::from_initialize(&init_response);
         let lody = self.record_initialize_capabilities(&init_response);
+
+        let mcp_servers = if is_lead {
+            build_builtin_mcp_servers(&merged_env, mcp_capabilities)
+        } else {
+            build_mcp_servers(&merged_env, &input.extra_mcp_servers, mcp_capabilities)
+        };
 
         let (native_session_id, session_response, disposition) = if let Some(requested_id) = input
             .native_thread_id
