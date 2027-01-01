@@ -2411,6 +2411,7 @@ export type OrchestrationCommand =
       contextPolicy?: ThreadContextPolicy;
       acceptance?: DelegatedAcceptancePolicy;
       reviewsTaskId?: DelegatedTaskId;
+      fromSnapshot?: WorkspaceSnapshotRef | null;
     }
   | {
       type: "delegatedTaskCancel";

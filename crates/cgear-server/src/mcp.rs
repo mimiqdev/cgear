@@ -3344,6 +3344,7 @@ impl OrchestratorMcpService {
         let task_id = DelegatedTaskId::generate();
         let child_thread_id = target_thread_id.clone().unwrap_or_else(ThreadId::generate);
         let child_run_id = RunId::generate();
+        let client_request_id_lookup = client_request_id.clone();
         let cmd = OrchestrationCommand::DelegatedTaskCreate {
             command_id: CommandId::generate(),
             task_id: task_id.clone(),
@@ -3382,13 +3383,36 @@ impl OrchestratorMcpService {
                     .unwrap_or_else(|| "delegated task was rejected".to_owned()),
             ));
         }
-        let task_record = self
+        let task_record = match self
             .orchestrator
             .get_delegated_task(&task_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
-            .ok_or_else(|| {
-                McpToolError::internal(format!("Delegated task {task_id} was not persisted."))
-            })?;
+        {
+            Some(record) => record,
+            None => {
+                let Some(ref req_id) = client_request_id_lookup else {
+                    return Err(McpToolError::internal(format!(
+                        "Delegated task {task_id} was not persisted."
+                    )));
+                };
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::find_delegated_task_by_client_request(
+                    db.connection(),
+                    &self.scope.parent_run_id,
+                    req_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .ok_or_else(|| {
+                    McpToolError::internal(format!(
+                        "Delegated task for clientRequestId `{req_id}` was not persisted."
+                    ))
+                })?
+            }
+        };
         task_json_with(
             &task_record,
             json!({

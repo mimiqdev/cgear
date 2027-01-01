@@ -2600,6 +2600,74 @@ impl Orchestrator {
         } else {
             None
         };
+        let pre_prepared_snapshot = if let OrchestrationCommand::DelegatedTaskCreate {
+            command_id,
+            parent_thread_id,
+            isolation,
+            workspace_backend,
+            target_thread_id: None,
+            from_snapshot: Some(_),
+            ..
+        } = &command
+            && *isolation != Some(WorkspaceMode::Shared)
+            && *workspace_backend != Some(WorkspaceBackendKind::GitWorktree)
+            && let Some(backend) = self.workspace_backend()
+        {
+            if let Some(existing) = self.with_read_connection(|conn| {
+                if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
+                    verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
+                    return Ok(Some(existing));
+                }
+                Ok(None)
+            })? {
+                return Ok(existing);
+            }
+            match self.resolve_workspace_target(
+                &command,
+                pre_lock_fencing_origin,
+                max_mode_pre_lock,
+                caller_session_id.as_deref(),
+            ) {
+                Ok(Some((target_child_id, _root))) => {
+                    match self.resolve_layerfs_parent_fork(&command) {
+                        Ok(Some((parent_binding, at_commit, caller))) => {
+                            let created_fresh = backend.worktree_path_exists_for(
+                                WorkspaceBackendKind::Layerfs,
+                                &target_child_id,
+                            ) == Some(false);
+                            let result = backend
+                                .prepare_child_from_parent_for(
+                                    WorkspaceBackendKind::Layerfs,
+                                    &parent_binding,
+                                    &target_child_id,
+                                    at_commit.as_deref(),
+                                    &caller,
+                                    None,
+                                )
+                                .await
+                                .map(|ws| Some((ws, created_fresh)))
+                                .map_err(|err| {
+                                    (
+                                        parent_thread_id.to_string(),
+                                        format!("{}: failed to prepare worktree: {err}", err.code()),
+                                    )
+                                });
+                            Some(result)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pre_prepared_for_cleanup = pre_prepared_snapshot
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|opt| opt.as_ref())
+            .filter(|(ws, created_fresh)| *created_fresh && ws.mode == WorkspaceMode::Worktree)
+            .map(|(ws, _)| ws.clone());
         let _guard = self.command_lock.lock().await;
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
@@ -2681,6 +2749,7 @@ impl Orchestrator {
                 fencing_origin,
                 pr_base,
                 layerfs_prewarm,
+                pre_prepared_snapshot,
                 max_mode,
                 caller_session_id.as_deref(),
             )
@@ -2702,6 +2771,10 @@ impl Orchestrator {
                         })
                     },
                 )?;
+                drop(_guard);
+                if let Some(ws) = pre_prepared_for_cleanup {
+                    self.cleanup_unused_prepared_workspace(&ws).await;
+                }
                 return Ok(outcome.receipt);
             }
         };
@@ -2712,7 +2785,7 @@ impl Orchestrator {
                 .filter(|ws| ws.mode == WorkspaceMode::Worktree)
                 .cloned()
         } else {
-            None
+            pre_prepared_for_cleanup
         };
         let prepared = prepared_workspace.is_some() && fencing_origin.is_none();
         let mut setup_owner = None;
@@ -2836,6 +2909,10 @@ impl Orchestrator {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&req_id);
                 }
+                drop(_guard);
+                if let Some(ws) = prepared_workspace_for_cleanup {
+                    self.cleanup_unused_prepared_workspace(&ws).await;
+                }
                 return Err(err);
             }
         };
@@ -2893,27 +2970,14 @@ impl Orchestrator {
             self.maybe_native_fork_at_turn(&source_tid, &new_tid, up_to_run_id.as_ref())
                 .await;
         }
-        if outcome.receipt.status == CommandReceiptStatus::Rejected
-            && worktree_created_fresh
+        let prepared_unused = outcome.receipt.status == CommandReceiptStatus::Rejected
+            || outcome.already_applied
+            || (outcome.receipt.status == CommandReceiptStatus::Accepted
+                && outcome.stored_events.is_empty());
+        if prepared_unused
             && let Some(ws) = prepared_workspace_for_cleanup
-            && ws.mode == WorkspaceMode::Worktree
-            && let Some(backend) = self.workspace_backend()
         {
-            let still_referenced = self
-                .with_read_connection(|conn| {
-                    let count: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1",
-                        [ws.root_path.as_str()],
-                        |row| row.get(0),
-                    )?;
-                    Ok(count > 0)
-                })
-                .unwrap_or(true);
-            if !still_referenced
-                && let Err(err) = backend.remove_worktree(&ws).await
-            {
-                tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up rejected worktree");
-            }
+            self.cleanup_unused_prepared_workspace(&ws).await;
         }
         if let (Some(owner), Some(setup)) = (setup_owner, self.worktree_setup()) {
             tokio::spawn(async move {
@@ -3440,12 +3504,37 @@ impl Orchestrator {
         })
     }
 
+    async fn cleanup_unused_prepared_workspace(&self, ws: &WorkspaceBinding) {
+        let Some(backend) = self.workspace_backend() else {
+            return;
+        };
+        let handle = ws.layerfs.as_ref().map(|m| m.workspace_handle.as_str());
+        let still_referenced = self
+            .with_read_connection(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM threads
+                     WHERE json_extract(workspace_json, '$.rootPath') = ?1
+                        OR (?2 IS NOT NULL AND json_extract(workspace_json, '$.layerfs.workspaceHandle') = ?2)",
+                    rusqlite::params![ws.root_path.as_str(), handle],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .unwrap_or(true);
+        if !still_referenced
+            && let Err(err) = backend.remove_worktree(ws).await
+        {
+            tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up unused prepared worktree");
+        }
+    }
+
     async fn prepare_workspace_if_needed(
         &self,
         command: &OrchestrationCommand,
         fencing_origin: Option<&LinkOrigin>,
         pr_base: Option<(String, std::result::Result<String, cgear_contracts::WorkspaceBackendError>)>,
         layerfs_prewarm: Option<(String, std::result::Result<(), cgear_contracts::WorkspaceBackendError>)>,
+        pre_prepared_snapshot: Option<std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)>>,
         max_mode: RuntimeMode,
         caller_session_id: Option<&str>,
     ) -> std::result::Result<Option<(WorkspaceBinding, bool)>, (String, String)> {
@@ -3570,6 +3659,35 @@ impl Orchestrator {
         } else {
             None
         };
+        if let Some(pre_prepared) = pre_prepared_snapshot {
+            let (ws, created_fresh) = match pre_prepared {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let Some((parent_binding, at_commit, _caller)) = &parent_fork else {
+                return Err((
+                    receipt_aggregate_id,
+                    "fromSnapshot source changed before commit; retry delegation".to_owned(),
+                ));
+            };
+            let expected_branch = parent_binding
+                .layerfs
+                .as_ref()
+                .map(|m| m.branch.as_str());
+            let actual_meta = ws.layerfs.as_ref();
+            if actual_meta.and_then(|m| m.parent_branch.as_deref()) != expected_branch
+                || actual_meta.and_then(|m| m.base_layerfs_commit.as_deref())
+                    != at_commit.as_deref()
+            {
+                return Err((
+                    receipt_aggregate_id,
+                    "fromSnapshot source changed while preparing workspace; retry delegation"
+                        .to_owned(),
+                ));
+            }
+            return Ok(Some((ws, created_fresh)));
+        }
         if parent_fork.is_none()
             && requested_backend == WorkspaceBackendKind::Layerfs
             && let Some((prewarm_root, Err(err))) = layerfs_prewarm

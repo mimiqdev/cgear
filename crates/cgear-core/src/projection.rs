@@ -1777,10 +1777,37 @@ impl ProjectionStore {
         Ok(found.is_some())
     }
 
+    pub fn get_captured_run_layerfs_commit(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT layerfs_commit_id FROM checkpoints
+             WHERE thread_id = ?1 AND run_id = ?2
+               AND status = 'captured'
+               AND layerfs_commit_id IS NOT NULL AND TRIM(layerfs_commit_id) != ''
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![thread_id.as_str(), run_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query captured run checkpoint layerfs commit")
+    }
+
     pub fn resolve_task_workspace_snapshot(
         conn: &Connection,
         task: &DelegatedTaskRecord,
     ) -> Result<Option<cgear_contracts::TaskWorkspaceSnapshot>> {
+        let Some(run_id) = task.child_run_id.as_ref() else {
+            return Ok(None);
+        };
+        let Some(layerfs_commit_id) =
+            Self::get_captured_run_layerfs_commit(conn, &task.child_thread_id, run_id)?
+        else {
+            return Ok(None);
+        };
         let Some(thread) = Self::get_thread_shell(conn, &task.child_thread_id)? else {
             return Ok(None);
         };
@@ -1798,28 +1825,6 @@ impl ProjectionStore {
         if workspace_handle.is_empty() {
             return Ok(None);
         }
-        let run_commit = match task.child_run_id.as_ref() {
-            Some(run_id) => Self::get_run_layerfs_commit(conn, &task.child_thread_id, run_id)?,
-            None => None,
-        };
-        let layerfs_commit_id = run_commit
-            .or_else(|| {
-                meta.last_commit_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .or_else(|| {
-                meta.base_layerfs_commit
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            });
-        let Some(layerfs_commit_id) = layerfs_commit_id else {
-            return Ok(None);
-        };
         let branch = (!meta.branch.trim().is_empty())
             .then(|| meta.branch.trim().to_owned())
             .or_else(|| {
