@@ -668,6 +668,35 @@ pub trait ProviderInstanceRebuilder: Send + Sync {
         current: &RegisteredProvider,
         settings: &cgear_contracts::ServerSettings,
     ) -> std::result::Result<RebuiltProviderInstance, ProviderRefreshError>;
+
+    /// Optionally reconciles dynamically configured provider instances from saved settings.
+    async fn sync_providers(
+        &self,
+        _registry: &ProviderRegistry,
+        _settings: &cgear_contracts::ServerSettings,
+    ) -> std::result::Result<(), ProviderRefreshError> {
+        Ok(())
+    }
+
+    /// Returns the current monotonic settings snapshot revision used to reject stale reconciliations.
+    fn current_settings_revision(&self) -> u64 {
+        0
+    }
+
+    /// Advances and returns a new settings snapshot revision (called while persisting newer settings).
+    fn next_settings_revision(&self) -> u64 {
+        0
+    }
+
+    /// Reconciles saved settings only if `revision` is not older than the latest applied revision.
+    async fn sync_providers_at_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &cgear_contracts::ServerSettings,
+        _revision: u64,
+    ) -> std::result::Result<bool, ProviderRefreshError> {
+        self.sync_providers(registry, settings).await.map(|()| true)
+    }
 }
 
 #[derive(Clone)]
@@ -755,6 +784,11 @@ impl ProviderRegistry {
     pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<RegisteredProvider> {
         let map = self.providers.read().expect("providers lock poisoned");
         map.get(instance_id).map(|entry| entry.provider.clone())
+    }
+
+    pub fn unregister(&self, instance_id: &ProviderInstanceId) -> bool {
+        let mut map = self.providers.write().expect("providers lock poisoned");
+        map.remove(instance_id).is_some()
     }
 
     fn weak_providers(&self) -> Weak<RwLock<HashMap<ProviderInstanceId, RegistryEntry>>> {
@@ -933,9 +967,13 @@ impl ProviderRegistry {
     ) -> std::result::Result<ProviderInstanceDescriptor, ProviderRefreshError> {
         let lock = self.instance_refresh_lock(instance_id);
         let _guard = lock.lock().await;
-        let current = self
-            .get(instance_id)
-            .ok_or_else(|| ProviderRefreshError::NotFound(instance_id.clone()))?;
+        let (current, initial_generation) = {
+            let map = self.providers.read().expect("providers lock poisoned");
+            let entry = map
+                .get(instance_id)
+                .ok_or_else(|| ProviderRefreshError::NotFound(instance_id.clone()))?;
+            (entry.provider.clone(), entry.generation)
+        };
         let rebuilder = self.instance_rebuilder().ok_or_else(|| {
             ProviderRefreshError::ReconfigureUnavailable {
                 instance_id: instance_id.clone(),
@@ -982,6 +1020,12 @@ impl ProviderRegistry {
                     instance_id: instance_id.clone(),
                     expected: expected_driver,
                     actual: live.provider.adapter.driver(),
+                });
+            }
+            if live.generation != initial_generation {
+                return Err(ProviderRefreshError::ReconfigureUnavailable {
+                    instance_id: instance_id.clone(),
+                    reason: "provider configuration changed during refresh; discarding stale rebuild".to_owned(),
                 });
             }
             let cached_descriptor = if rebuilt.enabled {
@@ -1791,8 +1835,23 @@ impl ProviderSessionManager {
         }
 
         // A persisted handle is meaningful only to an adapter that can resume it.
+        // Negotiate workspace-scoped capabilities before deciding whether to discard it
+        // (zero-cost default for adapters that do not override `negotiate_capabilities`).
+        let mut adapter_caps = registered.adapter.capabilities();
+        if resume_native_thread_id.is_some() {
+            let probe_cwd = input
+                .runtime_policy
+                .cwd
+                .as_deref()
+                .map(std::path::Path::new)
+                .unwrap_or_else(|| std::path::Path::new("."));
+            adapter_caps = registered
+                .adapter
+                .negotiate_capabilities(probe_cwd)
+                .await?;
+        }
         let needs_handoff = resume_native_thread_id.is_some()
-            && !registered.adapter.capabilities().sessions.can_resume_after_restart;
+            && !adapter_caps.sessions.can_resume_after_restart;
         let is_provider_switch = is_provider_switch || needs_handoff;
         let resume_native_thread_id = if needs_handoff { None } else { resume_native_thread_id };
         let force_fresh_session = force_fresh

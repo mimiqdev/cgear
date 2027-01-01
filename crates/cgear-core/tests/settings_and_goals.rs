@@ -165,6 +165,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         custom_instructions: Some("Be concise.".to_owned()),
         auto_compact_threshold_tokens: None,
         auto_compact_idle_minutes: None,
+        acp_agents: Vec::new(),
     };
     SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
     assert_eq!(

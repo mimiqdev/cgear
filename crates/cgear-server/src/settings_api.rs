@@ -22,7 +22,7 @@ use crate::auth::{
     purge_revoked_sessions, require_scope, revoke_session, runtime_mode_from_str,
 };
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
-use crate::provider_config;
+use crate::{acp_registry, provider_config};
 use crate::scheduler::{self, SchedulerError};
 
 fn storage_err(err: anyhow::Error) -> ApiError {
@@ -593,6 +593,12 @@ fn parse_json_body(body: String) -> Result<Value, ApiError> {
 
 // --- Settings ---
 
+/// Strips raw `env` maps from ACP agent entries before returning settings over HTTP.
+fn redact_server_settings(mut settings: ServerSettings) -> ServerSettings {
+    acp_registry::redact_acp_env(&mut settings.acp_agents);
+    settings
+}
+
 pub(crate) async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -600,7 +606,7 @@ pub(crate) async fn get_settings(
     authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
     let db = state.db();
     let settings = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
-    Ok(Json(settings))
+    Ok(Json(redact_server_settings(settings)))
 }
 
 fn require_path_admin(
@@ -635,29 +641,59 @@ pub(crate) async fn put_settings(
             "Settings body must be a JSON object.",
         ));
     };
-    let db = state.db();
-    let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
-    let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
-    if let Value::Object(map) = &mut merged {
-        for (key, value) in obj {
-            map.insert(key.clone(), value.clone());
+    let (current, next, acp_changed, save_rev) = {
+        let db = state.db();
+        let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
+        let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
+        if let Value::Object(map) = &mut merged {
+            for (key, value) in obj {
+                if key == "acpAgents"
+                    && let Value::Array(incoming_agents) = value
+                {
+                    let patched = acp_registry::preserve_omitted_acp_env(
+                        incoming_agents,
+                        &current.acp_agents,
+                    )
+                    .map_err(|err| storage_err(err.into()))?;
+                    map.insert(key.clone(), Value::Array(patched));
+                    continue;
+                }
+                map.insert(key.clone(), value.clone());
+            }
         }
+        let mut next: ServerSettings = serde_json::from_value(merged)
+            .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
+        if (1..1000).contains(&next.automatic_git_fetch_interval) {
+            return Err(ApiError::bad_request("Git fetch interval must be zero or at least one second."));
+        }
+        provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
+        let acp_changed = current.acp_agents != next.acp_agents;
+        if provider_config::provider_settings_changed(&current, &next) {
+            require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;
+            require_path_admin(&state, &headers, session.max_runtime_mode)?;
+        }
+        SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
+        let save_rev = acp_changed.then(|| {
+            state
+                .registry
+                .instance_rebuilder()
+                .map(|r| r.next_settings_revision())
+        }).flatten();
+        (current, next, acp_changed, save_rev)
+    };
+    if acp_changed
+        && let Some(rebuilder) = state.registry.instance_rebuilder()
+    {
+        let rev = save_rev.unwrap_or_else(|| rebuilder.current_settings_revision());
+        let _ = rebuilder
+            .sync_providers_at_revision(&state.registry, &next, rev)
+            .await
+            .map_err(provider_refresh_err)?;
     }
-    let mut next: ServerSettings = serde_json::from_value(merged)
-        .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
-    if (1..1000).contains(&next.automatic_git_fetch_interval) {
-        return Err(ApiError::bad_request("Git fetch interval must be zero or at least one second."));
-    }
-    provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
-    if provider_config::provider_settings_changed(&current, &next) {
-        require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;
-        require_path_admin(&state, &headers, session.max_runtime_mode)?;
-    }
-    SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
     if current.keep_awake_while_agents_work != next.keep_awake_while_agents_work {
         state.keep_awake_notify.notify_one();
     }
-    Ok(Json(next))
+    Ok(Json(redact_server_settings(next)))
 }
 
 // --- MCP servers ---
@@ -1463,25 +1499,44 @@ pub(crate) async fn post_provider_refresh(
 ) -> ApiResult<ProviderInstanceDescriptor> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::ProvidersManage)?;
     let instance_id = ProviderInstanceId::new(id.clone());
-    if state.registry.get(&instance_id).is_none() {
-        return Err(ApiError::not_found(format!(
-            "Provider instance {id} not found."
-        )));
-    }
-    let settings = {
+    let (settings, snapshot_rev) = {
         let db = state.db();
-        SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?
+        let settings = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
+        let rev = state
+            .registry
+            .instance_rebuilder()
+            .map(|r| r.current_settings_revision())
+            .unwrap_or(0);
+        (settings, rev)
     };
+    let persisted_acp_match = settings
+        .acp_agents
+        .iter()
+        .any(|a| a.instance_id.trim() == instance_id.as_str());
     if let Some(rebuilder) = state.registry.instance_rebuilder()
-        && rebuilder.manages_instance(&instance_id)
+        && (rebuilder.manages_instance(&instance_id) || persisted_acp_match)
     {
         require_path_admin(&state, &headers, session.max_runtime_mode)?;
+        let _ = rebuilder
+            .sync_providers_at_revision(&state.registry, &settings, snapshot_rev)
+            .await
+            .map_err(provider_refresh_err)?;
+        if state.registry.get(&instance_id).is_none() {
+            return Err(ApiError::not_found(format!(
+                "Provider instance {id} not found."
+            )));
+        }
         let descriptor = state
             .registry
             .refresh_instance_with_settings(&instance_id, &settings)
             .await
             .map_err(provider_refresh_err)?;
         return Ok(Json(descriptor));
+    }
+    if state.registry.get(&instance_id).is_none() {
+        return Err(ApiError::not_found(format!(
+            "Provider instance {id} not found."
+        )));
     }
     if provider_config::has_builtin_settings_override(&instance_id, &settings) {
         return Err(ApiError::new(

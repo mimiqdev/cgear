@@ -17,13 +17,21 @@ use cgear_contracts::{
     ProviderStatus, ServerSettings,
 };
 use cgear_core::effect_worker::{
-    ProviderInstanceRebuilder, ProviderRefreshError, RebuiltProviderInstance, RegisteredProvider,
+    ProviderInstanceRebuilder, ProviderRefreshError, ProviderRegistry, RebuiltProviderInstance,
+    RegisteredProvider,
 };
 use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
 use cgear_provider_claude::ClaudeAdapter;
 use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
 use cgear_provider_pi::{PiAdapterConfig, PiMcpConfig, PiProviderAdapter};
 use tracing::warn;
+
+use crate::acp_registry::{self, AcpRegistry};
+
+pub use crate::acp_registry::{
+    AcpLaunchSpec, merge_acp_agent_configs, parse_acp_agent_arg, resolve_startup_acp_agents,
+    validate_acp_agent_configs, validate_acp_instance_id,
+};
 
 pub const PI_INSTANCE_ID: &str = "pi";
 pub const CODEX_INSTANCE_ID: &str = "codex";
@@ -57,6 +65,7 @@ pub fn provider_settings_changed(current: &ServerSettings, next: &ServerSettings
         || current.agy_gemini_dir != next.agy_gemini_dir
         || current.layerfs_bin != next.layerfs_bin
         || current.layerfs_root != next.layerfs_root
+        || current.acp_agents != next.acp_agents
 }
 
 /// Validates and trims optional provider executable and profile directory fields on save.
@@ -72,6 +81,7 @@ pub fn sanitize_server_settings_paths(settings: &mut ServerSettings) -> Result<(
         normalize_optional_setting_path("layerfsBin", settings.layerfs_bin.take(), true)?;
     settings.layerfs_root =
         normalize_optional_setting_path("layerfsRoot", settings.layerfs_root.take(), false)?;
+    acp_registry::sanitize_acp_agent_settings(&mut settings.acp_agents)?;
     Ok(())
 }
 
@@ -387,6 +397,7 @@ pub enum ProviderLaunchSpec {
     Codex(CodexLaunchSpec),
     Antigravity(AntigravityLaunchSpec),
     Claude(ClaudeLaunchSpec),
+    Acp(AcpLaunchSpec),
 }
 
 impl ProviderLaunchSpec {
@@ -396,6 +407,7 @@ impl ProviderLaunchSpec {
             Self::Codex(spec) => &spec.instance_id,
             Self::Antigravity(spec) => &spec.instance_id,
             Self::Claude(spec) => &spec.instance_id,
+            Self::Acp(spec) => &spec.instance_id,
         }
     }
 
@@ -405,6 +417,7 @@ impl ProviderLaunchSpec {
             Self::Codex(_) => ProviderDriverKind::Codex,
             Self::Antigravity(_) => ProviderDriverKind::Antigravity,
             Self::Claude(_) => ProviderDriverKind::ClaudeAgent,
+            Self::Acp(_) => ProviderDriverKind::Acp,
         }
     }
 }
@@ -636,7 +649,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn validate_binary_candidate(
+pub(crate) fn validate_binary_candidate(
     instance_id: &ProviderInstanceId,
     binary_path: &str,
     env: &BTreeMap<String, String>,
@@ -684,7 +697,7 @@ fn validate_binary_candidate(
     })
 }
 
-fn ensure_probe_ready(
+pub(crate) fn ensure_probe_ready(
     instance_id: &ProviderInstanceId,
     status: ProviderStatus,
 ) -> Result<ProviderStatus, ProviderRefreshError> {
@@ -701,10 +714,12 @@ fn ensure_probe_ready(
     }
 }
 
-/// [`ProviderInstanceRebuilder`] backed by per-instance startup [`ProviderLaunchSpec`]s.
+/// [`ProviderInstanceRebuilder`] backed by per-instance startup [`ProviderLaunchSpec`]s
+/// and a dedicated [`AcpRegistry`] for multi-instance ACP reconciliation.
 #[derive(Clone, Default)]
 pub struct ConfiguredProviderRebuilder {
     specs: Arc<RwLock<HashMap<ProviderInstanceId, ProviderLaunchSpec>>>,
+    acp: AcpRegistry,
 }
 
 impl ConfiguredProviderRebuilder {
@@ -712,9 +727,39 @@ impl ConfiguredProviderRebuilder {
         Self::default()
     }
 
+    pub fn acp_registry(&self) -> &AcpRegistry {
+        &self.acp
+    }
+
+    pub fn current_settings_revision(&self) -> u64 {
+        self.acp.current_settings_revision()
+    }
+
+    pub fn next_settings_revision(&self) -> u64 {
+        self.acp.next_settings_revision()
+    }
+
+    pub fn generation(&self, instance_id: &ProviderInstanceId) -> u64 {
+        self.acp.generation(instance_id)
+    }
+
     pub fn register(&self, spec: ProviderLaunchSpec) {
+        if let ProviderLaunchSpec::Acp(acp_spec) = spec {
+            self.acp.register_persisted(acp_spec);
+            return;
+        }
         let mut map = self.specs.write().expect("provider specs lock poisoned");
         map.insert(spec.instance_id().clone(), spec);
+    }
+
+    /// Registers a startup CLI ACP spec whose `instance_id` takes precedence over persisted settings.
+    pub fn register_cli_acp(&self, spec: AcpLaunchSpec) {
+        self.acp.register_cli(spec);
+    }
+
+    /// Registers a persisted ACP spec loaded from `ServerSettings.acp_agents`.
+    pub fn register_persisted_acp(&self, spec: AcpLaunchSpec) {
+        self.acp.register_persisted(spec);
     }
 
     pub fn with_spec(self, spec: ProviderLaunchSpec) -> Self {
@@ -723,21 +768,76 @@ impl ConfiguredProviderRebuilder {
     }
 
     pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<ProviderLaunchSpec> {
+        if let Some(acp_spec) = self.acp.get(instance_id) {
+            return Some(ProviderLaunchSpec::Acp(acp_spec));
+        }
         let map = self.specs.read().expect("provider specs lock poisoned");
         map.get(instance_id).cloned()
     }
 
     pub fn remove(&self, instance_id: &ProviderInstanceId) -> Option<ProviderLaunchSpec> {
+        if let Some(acp_spec) = self.acp.remove(instance_id) {
+            return Some(ProviderLaunchSpec::Acp(acp_spec));
+        }
         let mut map = self.specs.write().expect("provider specs lock poisoned");
         map.remove(instance_id)
+    }
+
+    /// Reconciles persisted `ServerSettings.acp_agents` into the ACP registry and `registry`.
+    pub fn rebuild_providers(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+    ) -> Result<(), ProviderRefreshError> {
+        self.acp.reconcile_settings(registry, settings)
+    }
+
+    /// Reconciles persisted `ServerSettings.acp_agents` under a serialized revision lock.
+    /// Returns `Ok(false)` when `snapshot_revision` is older than the latest applied revision.
+    pub fn rebuild_providers_for_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+        snapshot_revision: u64,
+    ) -> Result<bool, ProviderRefreshError> {
+        self.acp
+            .reconcile_settings_at_revision(registry, settings, snapshot_revision)
     }
 }
 
 #[async_trait]
 impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
     fn manages_instance(&self, instance_id: &ProviderInstanceId) -> bool {
+        if self.acp.contains(instance_id) {
+            return true;
+        }
         let map = self.specs.read().expect("provider specs lock poisoned");
         map.contains_key(instance_id)
+    }
+
+    async fn sync_providers(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+    ) -> Result<(), ProviderRefreshError> {
+        self.rebuild_providers(registry, settings)
+    }
+
+    fn current_settings_revision(&self) -> u64 {
+        ConfiguredProviderRebuilder::current_settings_revision(self)
+    }
+
+    fn next_settings_revision(&self) -> u64 {
+        ConfiguredProviderRebuilder::next_settings_revision(self)
+    }
+
+    async fn sync_providers_at_revision(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+        revision: u64,
+    ) -> Result<bool, ProviderRefreshError> {
+        self.rebuild_providers_for_revision(registry, settings, revision)
     }
 
     async fn rebuild_instance(
@@ -746,6 +846,7 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
         settings: &ServerSettings,
     ) -> Result<RebuiltProviderInstance, ProviderRefreshError> {
         let instance_id = current.adapter.instance_id().clone();
+        let expected_generation = self.generation(&instance_id);
         let spec = self.get(&instance_id).ok_or_else(|| {
             ProviderRefreshError::ReconfigureUnavailable {
                 instance_id: instance_id.clone(),
@@ -856,6 +957,12 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
                     status,
                 )
             }
+            ProviderLaunchSpec::Acp(acp_spec) => {
+                let (adapter, status) =
+                    acp_registry::build_acp_adapter(&instance_id, &acp_spec, current.enabled)
+                        .await?;
+                (adapter, status)
+            }
         };
 
         let models = if !current.enabled {
@@ -868,6 +975,14 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
                 }
             })?
         };
+
+        if self.generation(&instance_id) != expected_generation {
+            return Err(ProviderRefreshError::ReconfigureUnavailable {
+                instance_id,
+                reason: "provider configuration changed during refresh; discarding stale rebuild"
+                    .to_owned(),
+            });
+        }
 
         let descriptor = ProviderInstanceDescriptor {
             instance_id: adapter.instance_id().clone(),
@@ -906,7 +1021,10 @@ mod tests {
         let descriptors = registry.list_descriptors().await;
         assert_eq!(descriptors.len(), 1);
         let desc = &descriptors[0];
-        assert!(desc.models.is_empty(), "expected no fallback models when agy is missing");
+        assert!(
+            desc.models.is_empty(),
+            "expected no fallback models when agy is missing"
+        );
         match &desc.status {
             ProviderStatus::Error { message } => {
                 assert!(

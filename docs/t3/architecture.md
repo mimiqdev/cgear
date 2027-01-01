@@ -113,6 +113,14 @@
 - **一致性与运维状态**：单机 SQLite Store（`<data_dir>/layerfs`，`StoreKind::Sqlite`，预留 `StoreKind::Postgres`；SQLite `synchronous=NORMAL` 无掉电保证，回合边界成对提交，卸载前 drain 写入）。区分 `60s` 空闲守护进程退出（正常）、`workspace_capacity_exceeded` 与 `workspace_mount_broken`，并提供 `POST /api/threads/{id}/workspace/remount`、`POST /api/projects/{id}/layerfs/refresh-base`（非破坏性刷新基线快照，不改写活跃线程分支）以及 `GET /api/workspace/backends` / `GET /api/threads/{id}/workspace/provenance`。
 - **客户端控制面（Phase 4A）**：`src/runtime/rpcClient.ts` 与 `src/runtime/registry.ts` 接入上述 HTTP 接口；`Settings → General` 内置 `LayerfsSettingsSection`（状态探测、默认后端切换、`layerfsBin`/`layerfsRoot` 配置并提示重启 `cgear` 生效、按项目 Refresh Base）；`BranchToolbar`、`ThreadDetailsPanel` 与 `Timeline` 展示 `LayerFS` 徽章、分支/父分支/短提交摘要、一键 Remount、Export Git Branch 与无宿主机回退的挂载错误恢复横幅。
 
+### 通用 ACP + `_meta.lody` 扩展适配器（#453）
+
+2027-01-01 新增 `crates/cgear-provider-acp`（实现 `ProviderAdapter`，驱动标识 `ProviderDriverKind::Acp` / `"acp"`），用于以统一适配器承接多 Harness 生态的标准 ACP v1 agent。**现有四个原生适配器（`Pi`、`Codex`、`Antigravity`、`ClaudeAgent`）继续作为一等实现保留，行为不变且不强制迁移。**
+
+- **标准 ACP v1 基线与严格能力协商**：`initialize` 握手后按 `agentCapabilities` 生成 `ProviderCapabilities` 并标记 `source: "negotiated"`。未携带 `_meta.lody` 的标准 ACP agent 可正常完成 `session/new` / `session/load`、`session/prompt`、`session/update`（文本、思考、工具调用、计划、`usage_update` 且保留 #241 `context_tokens` 独立口径）、`session/request_permission` 与 `session/cancel`。
+- **`_meta.lody` v1 扩展（严格精确整数 `version === 1`）**：仅当 `agentCapabilities._meta.lody` 逐项声明精确整数 `version: 1` 时才点亮对应能力位（`steering`、`usage`、`rateLimits`、`compaction`、`sessionActivity`、`subagentEvents`、`forkAtTurn`）；缺失、非整数或未知版本一律按不支持处理。已声明的扩展事件分别映射至 `SessionActivityChanged`（进程退出/关闭时重置为 `Idle` 与 `0` 后台任务）、`UsageUpdated`（含 `modelUsage`/`delta`/`scopeId`）、`RateLimitsUpdated`（缓存供 `query_rate_limits()` 返回）、`SubagentEvent`、`_meta.lody.activity` 完成态 `ContextCompacted`、`steering`（支持 `_lody/session/steer` 与 `_meta.lody.steer` 两种 `transport`，未声明时返回 `Unsupported` 回退排队）及 `session/fork` 原生 `native_fork_at_turn`。
+- **多实例配置与工作区边界**：通过 `ProviderLaunchSpec::Acp`、`ServerSettings.acp_agents`（`AcpAgentConfig`）与可选 CLI `--acp-agent` 注册多个独立实例，按 `instance_id` 校验并禁止与内置实例 ID（`pi`/`codex`/`antigravity`/`claude`）冲突或重复，统一走 `ConfiguredProviderRebuilder` 刷新/重建路径；持久化 ACP agent 的启动加载与管理员显式刷新均要求同时启用 `--allow-provider-path-refresh` 且宿主权限上限为 `full-access`。`cwd` 始终使用会话传入的工作区路径，可选 `_meta.lody.worktreeProject.originProjectPath` 仅作为元数据传递，不改变 #432 的后端归属与 fail-closed 规则。
+
 2026-12-23 模型目录按环境和实例隔离。全量刷新和单实例更新按请求顺序合并，重连复用同一路径。空模型列表清除对应缓存，输入框不借用其他实例的同名模型参数。
 
 2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)

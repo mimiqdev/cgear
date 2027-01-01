@@ -1,5 +1,6 @@
 //! Headless direct-IP server for c-gear.
 
+pub mod acp_registry;
 pub mod agent_sessions;
 pub mod auth;
 pub mod cors;
@@ -58,8 +59,9 @@ pub use pr_watcher::{
     PrWatcherRunner, WatchPullRequestOutcome, evaluate_pull_request_watch,
 };
 pub use provider_config::{
-    AntigravityLaunchSpec, CLAUDE_INSTANCE_ID, ClaudeLaunchSpec, CodexLaunchSpec,
-    ConfiguredProviderRebuilder, PiLaunchSpec, ProviderLaunchSpec,
+    AcpLaunchSpec, AntigravityLaunchSpec, CLAUDE_INSTANCE_ID, ClaudeLaunchSpec, CodexLaunchSpec,
+    ConfiguredProviderRebuilder, PiLaunchSpec, ProviderLaunchSpec, merge_acp_agent_configs,
+    parse_acp_agent_arg, resolve_startup_acp_agents, validate_acp_agent_configs,
 };
 pub use resource_telemetry::{
     MAX_HISTORY_SAMPLES, ResourceTelemetrySampler, ResourceTelemetryStore, SAMPLE_INTERVAL,

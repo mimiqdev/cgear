@@ -35,6 +35,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Configuration for a generic ACP v1 (+ optional `_meta.lody` v1) provider instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentConfig {
+    pub instance_id: String,
+    pub display_name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
@@ -77,6 +94,8 @@ pub struct ServerSettings {
     pub auto_compact_threshold_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_idle_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_agents: Vec<AcpAgentConfig>,
 }
 
 impl Default for ServerSettings {
@@ -99,6 +118,7 @@ impl Default for ServerSettings {
             custom_instructions: None,
             auto_compact_threshold_tokens: None,
             auto_compact_idle_minutes: None,
+            acp_agents: Vec::new(),
         }
     }
 }

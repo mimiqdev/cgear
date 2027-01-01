@@ -90,6 +90,9 @@ struct ServeArgs {
     /// Register the optional Claude Code driver with this executable.
     #[arg(long)]
     claude_bin: Option<String>,
+    /// Register an optional generic ACP agent (`id[\\:display_name]=command` or JSON `AcpAgentConfig`; repeatable).
+    #[arg(long = "acp-agent")]
+    acp_agents: Vec<String>,
     /// Optional Antigravity `--gemini-dir` profile directory (also read from `CGEAR_AGY_GEMINI_DIR`).
     #[arg(long)]
     agy_gemini_dir: Option<PathBuf>,
@@ -405,6 +408,46 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         cgear_server::ClaudeLaunchSpec::from_startup(instance_id, Some(binary))
     });
 
+    let mut cli_acp_agents = Vec::with_capacity(args.acp_agents.len());
+    for raw in &args.acp_agents {
+        let cfg = cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        cli_acp_agents.push(cfg);
+    }
+    cgear_server::validate_acp_agent_configs(&cli_acp_agents)
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let cli_acp_ids: std::collections::HashSet<String> = cli_acp_agents
+        .iter()
+        .map(|cfg| cfg.instance_id.trim().to_owned())
+        .collect();
+
+    let saved_settings = {
+        let db = orchestrator.db().lock().expect("database mutex poisoned");
+        cgear_core::SettingsStore::get_server_settings(db.connection())?
+    };
+    let (merged_acp_agents, acp_warnings) = cgear_server::resolve_startup_acp_agents(
+        &cli_acp_agents,
+        &saved_settings.acp_agents,
+        args.allow_provider_path_refresh,
+        args.max_permission,
+    );
+    for warning in acp_warnings {
+        tracing::warn!("{warning}");
+    }
+
+    let mut cli_acp_specs = Vec::new();
+    let mut persisted_acp_specs = Vec::new();
+    for cfg in &merged_acp_agents {
+        let spec = cgear_server::AcpLaunchSpec::from_config(cfg)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let adapter = cgear_provider_acp::AcpProviderAdapter::new(spec.to_adapter_config());
+        registry.register(Arc::new(adapter), spec.display_name.clone(), cfg.enabled);
+        if cli_acp_ids.contains(spec.instance_id.as_str()) {
+            cli_acp_specs.push(spec);
+        } else {
+            persisted_acp_specs.push(spec);
+        }
+    }
+
     // Never execute a previously stored path just because the host restarted.
     if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {
         use cgear_server::{
@@ -426,6 +469,12 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             ));
         if let Some(spec) = claude_spec {
             rebuilder.register(ProviderLaunchSpec::Claude(spec));
+        }
+        for spec in cli_acp_specs {
+            rebuilder.register_cli_acp(spec);
+        }
+        for spec in persisted_acp_specs {
+            rebuilder.register_persisted_acp(spec);
         }
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }

@@ -324,6 +324,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cgear-provider-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cgear-contracts",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cgear-provider-antigravity"
 version = "0.1.0"
 dependencies = [
@@ -392,6 +408,7 @@ dependencies = [
  "base64",
  "cgear-contracts",
  "cgear-core",
+ "cgear-provider-acp",
  "cgear-provider-antigravity",
  "cgear-provider-claude",
  "cgear-provider-codex",

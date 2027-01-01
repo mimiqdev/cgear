@@ -22,6 +22,7 @@ hkdf.workspace = true
 libc.workspace = true
 cgear-contracts.workspace = true
 cgear-core.workspace = true
+cgear-provider-acp.workspace = true
 cgear-provider-antigravity.workspace = true
 cgear-provider-claude.workspace = true
 cgear-provider-codex.workspace = true
