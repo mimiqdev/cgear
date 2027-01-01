@@ -583,6 +583,7 @@ async fn native_fork_at_turn_binds_session_only_when_supported() {
 struct ColdStartNegotiatingAdapter {
     instance_id: ProviderInstanceId,
     negotiated: Arc<std::sync::atomic::AtomicBool>,
+    negotiate_calls: Arc<std::sync::atomic::AtomicUsize>,
     list_models_calls: Arc<std::sync::atomic::AtomicUsize>,
     seen_native_thread_id: Arc<Mutex<Option<String>>>,
 }
@@ -606,11 +607,19 @@ impl ProviderAdapter for ColdStartNegotiatingAdapter {
         });
         caps
     }
-    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
-        self.list_models_calls
+    async fn negotiate_capabilities(
+        &self,
+        _cwd: &std::path::Path,
+    ) -> Result<ProviderCapabilities, ProviderAdapterError> {
+        self.negotiate_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.negotiated
             .store(true, std::sync::atomic::Ordering::Release);
+        Ok(self.capabilities())
+    }
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        self.list_models_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(vec![ProviderModelInfo {
             id: "default".to_owned(),
             label: None,
@@ -658,12 +667,14 @@ async fn cold_start_resume_negotiates_static_capabilities_before_discarding_nati
     let orch = new_orchestrator();
     let instance_id = ProviderInstanceId::new("acp-cold");
     let negotiated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let negotiate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let list_models_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen_native = Arc::new(Mutex::new(None));
 
     let adapter = Arc::new(ColdStartNegotiatingAdapter {
         instance_id: instance_id.clone(),
         negotiated: Arc::clone(&negotiated),
+        negotiate_calls: Arc::clone(&negotiate_calls),
         list_models_calls: Arc::clone(&list_models_calls),
         seen_native_thread_id: Arc::clone(&seen_native),
     });
@@ -729,8 +740,13 @@ async fn cold_start_resume_negotiates_static_capabilities_before_discarding_nati
 
     worker.shutdown().await;
     assert!(
-        list_models_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "expected cold-start capability discovery via list_models()"
+        negotiate_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "expected cold-start capability discovery via negotiate_capabilities()"
+    );
+    assert_eq!(
+        list_models_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "cold-start capability discovery must not call list_models()"
     );
     assert_eq!(
         seen_native.lock().unwrap().as_deref(),

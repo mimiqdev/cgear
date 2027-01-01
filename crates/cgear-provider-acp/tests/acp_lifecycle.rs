@@ -2432,3 +2432,177 @@ for line in sys.stdin:
     adapter.close_session(&sid).await.expect("close session");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn auto_edit_fails_closed_under_approval_required_without_default() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"auto-edit-only-1",
+                "modes":{
+                    "currentModeId":"acceptEdits",
+                    "availableModes":[{"id":"acceptEdits"},{"id":"yolo"}]
+                }
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"MUST_NOT_RUN"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("auto-edit-fc", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-ae-fc"),
+        script.to_string_lossy(),
+    ));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_ae_fc");
+    let tid = ThreadId::new("thread_ae_fc");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-ae-fc", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::AutoAcceptEdits),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session in AutoAcceptEdits succeeds");
+
+    let err = adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_ae_fc"),
+            model_selection: model_selection("acp-ae-fc", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "must fail closed".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("ApprovalRequired must fail closed when acceptEdits cannot be lowered");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref msg) if msg.contains("acceptEdits")),
+        "unexpected error: {err:?}"
+    );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn negotiate_capabilities_uses_real_cwd_and_skips_session_new() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["PROBE_LOG"]
+def log(msg):
+    with open(log_path, "a") as f:
+        f.write(msg + "\n")
+
+log(f"cwd={os.getcwd()}")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    log(f"method={m}")
+    if m == "initialize":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession":True}
+            }
+        }), flush=True)
+    elif m == "session/load":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{"sessionId": msg["params"]["sessionId"]}
+        }), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"session/new must not be called"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("neg-caps", script_body);
+    let workspace = dir.join("real-workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let log_file = dir.join("probe.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PROBE_LOG".to_owned(),
+        log_file.to_string_lossy().into_owned(),
+    );
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-neg-caps"), script.to_string_lossy())
+            .with_env(env),
+    );
+
+    let caps = adapter
+        .negotiate_capabilities(&workspace)
+        .await
+        .expect("negotiate_capabilities succeeds");
+    assert!(caps.sessions.can_resume_after_restart);
+    assert!(adapter.capabilities().sessions.can_resume_after_restart);
+
+    let logged = fs::read_to_string(&log_file).expect("read probe log");
+    let expected_cwd = fs::canonicalize(&workspace).unwrap();
+    let cwd_line = logged
+        .lines()
+        .find_map(|l| l.strip_prefix("cwd="))
+        .expect("cwd recorded");
+    assert_eq!(fs::canonicalize(cwd_line).unwrap(), expected_cwd);
+    assert!(
+        !logged.contains("method=session/new"),
+        "negotiate_capabilities must not invoke session/new, log:\n{logged}"
+    );
+
+    // Subsequent open_session with persisted native_thread_id uses session/load.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let opened = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_neg_load"),
+                thread_id: ThreadId::new("thread_neg_load"),
+                model_selection: model_selection("acp-neg-caps", "default"),
+                runtime_policy: runtime_policy(&workspace.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: Some("persisted-abc".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session resumes via session/load");
+    assert_eq!(opened.native_thread_id, "persisted-abc");
+    assert_eq!(
+        opened.disposition,
+        cgear_contracts::adapter::SessionOpenDisposition::Resumed
+    );
+
+    adapter
+        .close_session(&SessionId::new("sess_neg_load"))
+        .await
+        .expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

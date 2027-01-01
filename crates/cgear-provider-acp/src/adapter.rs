@@ -28,7 +28,7 @@ use crate::event_pump::{
 };
 use crate::handshake::{
     OpenSessionParams, discover_models, extract_non_empty_session_id, fork_with_fresh_connection,
-    open_or_load_session,
+    initialize_agent, open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
 use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
@@ -427,6 +427,21 @@ impl ProviderAdapter for AcpProviderAdapter {
             return caps.clone();
         }
         base_acp_capabilities()
+    }
+
+    async fn negotiate_capabilities(
+        &self,
+        cwd: &Path,
+    ) -> Result<ProviderCapabilities, ProviderAdapterError> {
+        let options = self.spawn_options(Some(cwd.to_path_buf()), self.config.env.clone());
+        let mut negotiated = None;
+        let agent = initialize_agent(options, self.config.request_timeout, |caps, lody| {
+            self.record_negotiated(caps, lody);
+            negotiated = Some(caps.clone());
+        })
+        .await?;
+        agent.conn.terminate().await;
+        Ok(negotiated.unwrap_or_else(|| self.capabilities()))
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {

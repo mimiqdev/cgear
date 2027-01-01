@@ -1841,8 +1841,16 @@ impl ProviderSessionManager {
             && adapter_caps.source == Some(cgear_contracts::ProviderCapabilitiesSource::Static)
             && !adapter_caps.sessions.can_resume_after_restart
         {
-            registered.adapter.list_models().await?;
-            adapter_caps = registered.adapter.capabilities();
+            let probe_cwd = input
+                .runtime_policy
+                .cwd
+                .as_deref()
+                .map(std::path::Path::new)
+                .unwrap_or_else(|| std::path::Path::new("."));
+            adapter_caps = registered
+                .adapter
+                .negotiate_capabilities(probe_cwd)
+                .await?;
         }
         let needs_handoff = resume_native_thread_id.is_some()
             && !adapter_caps.sessions.can_resume_after_restart;

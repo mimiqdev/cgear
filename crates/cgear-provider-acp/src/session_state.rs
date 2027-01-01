@@ -337,7 +337,8 @@ impl SessionState {
     /// Records completion of one in-flight `session/prompt` request.
     ///
     /// Transitions to `TurnPhase::Idle` and returns [`SettledTurn`] when `in_flight_prompts`
-    /// reaches `0`, or immediately when the agent responds with `stopReason == "cancelled"`.
+    /// Transitions to `TurnPhase::Idle` and returns [`SettledTurn`] only when `in_flight_prompts`
+    /// reaches `0`.
     pub(crate) fn complete_prompt(
         &mut self,
         run_id: &RunId,
@@ -349,7 +350,6 @@ impl SessionState {
                 _ => return None,
             };
             turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
-            let mut settle_now = false;
             match outcome {
                 PromptOutcome::Ok(resp) => {
                     let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
@@ -361,7 +361,6 @@ impl SessionState {
                     }
                     if stop_reason == "cancelled" {
                         turn.interrupted = true;
-                        settle_now = true;
                     }
                 }
                 PromptOutcome::Err { message, code } => {
@@ -371,7 +370,7 @@ impl SessionState {
                 }
             }
 
-            if turn.in_flight_prompts == 0 || settle_now {
+            if turn.in_flight_prompts == 0 {
                 if turn.interrupted {
                     Some((None, None))
                 } else {
@@ -619,10 +618,21 @@ impl SessionState {
     }
 
     /// Merges an incoming usage snapshot (context-only or cumulative) into the active turn.
-    pub(crate) fn record_usage_update(&mut self, mut usage: TokenUsage) -> Option<TokenUsage> {
+    /// When `event_run_id` is `Some`, it must match the active turn's `run_id` so late events
+    /// from an older run never pollute the current turn.
+    pub(crate) fn record_usage_update(
+        &mut self,
+        event_run_id: Option<&RunId>,
+        mut usage: TokenUsage,
+    ) -> Option<TokenUsage> {
         let TurnPhase::Active(turn) = &mut self.turn_phase else {
             return None;
         };
+        if let Some(rid) = event_run_id
+            && rid != &turn.run_id
+        {
+            return None;
+        }
         if let Some(prev) = turn.usage {
             let has_cumulative = usage.input_tokens > 0
                 || usage.output_tokens > 0
@@ -702,29 +712,29 @@ impl SessionState {
         runtime_mode: RuntimeMode,
         interaction_mode: InteractionMode,
     ) -> Result<Option<ModeApplyPlan>, ProviderAdapterError> {
-        let current_is_permissive = self
+        let max_level = requested_permission_level(runtime_mode, interaction_mode);
+        let current_exceeds = self
             .current_mode
             .as_deref()
-            .is_some_and(is_permissive_native_mode);
-        let requires_non_permissive = requires_non_permissive_mode(runtime_mode, interaction_mode);
+            .is_some_and(|m| native_mode_permission_level(m) > max_level);
 
         let target = pick_mode_candidate(runtime_mode, interaction_mode, &self.available_modes);
 
         let Some(target) = target else {
-            if current_is_permissive && requires_non_permissive {
+            if current_exceeds {
                 let current = self.current_mode.as_deref().unwrap_or("unknown");
                 return Err(ProviderAdapterError::TurnStartFailed(format!(
-                    "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent is in permissive native mode `{current}` and advertises no compatible safer mode"
+                    "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent is in more permissive native mode `{current}` and advertises no compatible safer mode"
                 )));
             }
             self.runtime_mode = runtime_mode;
             return Ok(None);
         };
 
-        if current_is_permissive && requires_non_permissive && is_permissive_native_mode(&target) {
+        if current_exceeds && native_mode_permission_level(&target) > max_level {
             let current = self.current_mode.as_deref().unwrap_or("unknown");
             return Err(ProviderAdapterError::TurnStartFailed(format!(
-                "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent is in permissive native mode `{current}` and candidate mode `{target}` is also permissive"
+                "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent is in more permissive native mode `{current}` and candidate mode `{target}` exceeds requested policy"
             )));
         }
 
@@ -747,20 +757,19 @@ impl SessionState {
         target_mode: String,
         config_options: Option<Vec<Value>>,
     ) -> Result<(), ProviderAdapterError> {
-        let requires_non_permissive = requires_non_permissive_mode(runtime_mode, interaction_mode);
+        let max_level = requested_permission_level(runtime_mode, interaction_mode);
         self.current_mode = Some(target_mode);
         if let Some(opts) = config_options {
             self.update_config_options(opts);
         }
-        if requires_non_permissive
-            && self
-                .current_mode
-                .as_deref()
-                .is_some_and(is_permissive_native_mode)
+        if self
+            .current_mode
+            .as_deref()
+            .is_some_and(|m| native_mode_permission_level(m) > max_level)
         {
             let effective = self.current_mode.as_deref().unwrap_or("unknown");
             return Err(ProviderAdapterError::TurnStartFailed(format!(
-                "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent remained in permissive native mode `{effective}` after mode switch"
+                "cannot enforce {runtime_mode:?} ({interaction_mode:?}) because ACP agent remained in more permissive native mode `{effective}` after mode switch"
             )));
         }
         self.runtime_mode = runtime_mode;
@@ -1085,29 +1094,48 @@ fn extract_native_turn_id(resp: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn is_permissive_native_mode(mode_id: &str) -> bool {
-    let normalized = mode_id.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    matches!(
-        normalized.as_str(),
-        "yolo"
-            | "bypass"
-            | "bypass_permissions"
-            | "bypasspermissions"
-            | "full_access"
-            | "fullaccess"
-            | "dangerously_skip_permissions"
-            | "dangerouslyskippermissions"
-            | "unrestricted"
-            | "allow_all"
-            | "allowall"
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NativePermissionLevel {
+    Plan,
+    ApprovalRequired,
+    AutoAcceptEdits,
+    FullAccess,
 }
 
-fn requires_non_permissive_mode(
+fn native_mode_permission_level(mode_id: &str) -> NativePermissionLevel {
+    let normalized = mode_id.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match normalized.as_str() {
+        "plan" => NativePermissionLevel::Plan,
+        "yolo"
+        | "bypass"
+        | "bypass_permissions"
+        | "bypasspermissions"
+        | "full_access"
+        | "fullaccess"
+        | "dangerously_skip_permissions"
+        | "dangerouslyskippermissions"
+        | "unrestricted"
+        | "allow_all"
+        | "allowall" => NativePermissionLevel::FullAccess,
+        "auto_edit" | "autoedit" | "accept_edits" | "acceptedits" => {
+            NativePermissionLevel::AutoAcceptEdits
+        }
+        _ => NativePermissionLevel::ApprovalRequired,
+    }
+}
+
+fn requested_permission_level(
     runtime_mode: RuntimeMode,
     interaction_mode: InteractionMode,
-) -> bool {
-    runtime_mode != RuntimeMode::FullAccess || interaction_mode == InteractionMode::Plan
+) -> NativePermissionLevel {
+    if interaction_mode == InteractionMode::Plan {
+        return NativePermissionLevel::Plan;
+    }
+    match runtime_mode {
+        RuntimeMode::FullAccess => NativePermissionLevel::FullAccess,
+        RuntimeMode::AutoAcceptEdits => NativePermissionLevel::AutoAcceptEdits,
+        RuntimeMode::Auto | RuntimeMode::ApprovalRequired => NativePermissionLevel::ApprovalRequired,
+    }
 }
 
 fn pick_mode_candidate(
@@ -1115,24 +1143,16 @@ fn pick_mode_candidate(
     interaction_mode: InteractionMode,
     available_modes: &[String],
 ) -> Option<String> {
+    let max_level = requested_permission_level(runtime_mode, interaction_mode);
     if interaction_mode == InteractionMode::Plan {
-        if let Some(plan) = available_modes
+        return available_modes
             .iter()
             .find(|m| m.eq_ignore_ascii_case("plan"))
-        {
-            return Some(plan.clone());
-        }
-        return runtime_mode_to_acp_mode(runtime_mode, available_modes)
-            .filter(|m| !is_permissive_native_mode(m));
+            .cloned();
     }
 
-    let candidate = runtime_mode_to_acp_mode(runtime_mode, available_modes)?;
-    if requires_non_permissive_mode(runtime_mode, interaction_mode)
-        && is_permissive_native_mode(&candidate)
-    {
-        return None;
-    }
-    Some(candidate)
+    runtime_mode_to_acp_mode(runtime_mode, available_modes)
+        .filter(|m| native_mode_permission_level(m) <= max_level)
 }
 
 fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Option<String> {
@@ -1405,11 +1425,11 @@ mod tests {
             st.begin_turn(ThreadId::new("thread_1"), RunId::new("run_1"))
                 .unwrap();
             let merged = if cumulative_first {
-                st.record_usage_update(cumulative);
-                st.record_usage_update(context_only).unwrap()
+                st.record_usage_update(None, cumulative);
+                st.record_usage_update(None, context_only).unwrap()
             } else {
-                st.record_usage_update(context_only);
-                st.record_usage_update(cumulative).unwrap()
+                st.record_usage_update(None, context_only);
+                st.record_usage_update(None, cumulative).unwrap()
             };
             assert_eq!(merged.input_tokens, 300);
             assert_eq!(merged.output_tokens, 70);
@@ -1718,5 +1738,120 @@ mod tests {
                 .plan_mode_change(RuntimeMode::FullAccess, InteractionMode::Plan)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ordered_permission_levels_fail_closed_for_auto_edit_under_approval_required_or_plan() {
+        for mode in ["auto_edit", "acceptEdits"] {
+            let mut st = SessionState::new(SessionStateInit {
+                session_id: SessionId::new("sess_auto_edit"),
+                thread_id: ThreadId::new("thread_auto_edit"),
+                native_session_id: "native_auto_edit".to_owned(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                lead_gating: None,
+                available_modes: vec![mode.to_owned(), "yolo".to_owned()],
+                current_mode: Some(mode.to_owned()),
+                config_options: Vec::new(),
+                initial_model_id: None,
+                pending_developer_instructions: None,
+                prompt_capabilities: AcpPromptCapabilities::default(),
+                lody: LodyCapabilities::default(),
+            });
+
+            assert!(
+                st.plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+                    .is_err(),
+                "{mode} must fail closed under ApprovalRequired without default/ask/manual"
+            );
+            assert!(
+                st.plan_mode_change(RuntimeMode::Auto, InteractionMode::Default)
+                    .is_err(),
+                "{mode} must fail closed under Auto without default/auto"
+            );
+            assert!(
+                st.plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Plan)
+                    .is_err(),
+                "{mode} must fail closed under Plan without native plan mode"
+            );
+            assert!(
+                st.record_mode_applied(
+                    RuntimeMode::ApprovalRequired,
+                    InteractionMode::Default,
+                    "default".to_owned(),
+                    Some(vec![json!({
+                        "id": "mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": mode,
+                        "options": [{"value": mode}, {"value": "default"}]
+                    })]),
+                )
+                .is_err(),
+                "remaining in {mode} after switch must fail closed under ApprovalRequired"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_prompt_waits_for_all_in_flight_prompts_before_settling() {
+        let mut st = make_state(RuntimeMode::Auto, Vec::new());
+        let tid = ThreadId::new("thread_1");
+        let run = RunId::new("run_1");
+        st.begin_turn(tid, run.clone()).unwrap();
+        st.begin_prompt_steer(&run).unwrap();
+
+        // First prompt returns cancelled while steer prompt is still in flight.
+        assert!(
+            st.complete_prompt(&run, PromptOutcome::Ok(json!({"stopReason": "cancelled"})))
+                .is_none()
+        );
+        assert!(st.is_turn_active());
+
+        // Second prompt completes -> now turn settles as Interrupted/Cancelled.
+        let settled = st
+            .complete_prompt(&run, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
+            .expect("must settle once all in-flight prompts complete");
+        assert!(!st.is_turn_active());
+        assert!(matches!(
+            settled.events.last(),
+            Some(ProviderEvent::TurnSettled { summary: Some(s), .. }) if s == "Interrupted"
+        ));
+    }
+
+    #[test]
+    fn record_usage_update_ignores_stale_run_id() {
+        let mut st = make_state(RuntimeMode::Auto, Vec::new());
+        let tid = ThreadId::new("thread_1");
+        let run_a = RunId::new("run_a");
+        let run_b = RunId::new("run_b");
+        st.begin_turn(tid, run_b.clone()).unwrap();
+
+        let run_b_usage = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 120,
+            context_tokens: Some(4000),
+        };
+        let stale_usage = TokenUsage {
+            input_tokens: 9999,
+            output_tokens: 9999,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 19998,
+            context_tokens: Some(99999),
+        };
+        assert_eq!(st.record_usage_update(Some(&run_b), run_b_usage), Some(run_b_usage));
+        assert_eq!(st.record_usage_update(Some(&run_a), stale_usage), None);
+
+        let settled = st
+            .settle_turn(Some(&run_b), None, None)
+            .expect("settle run_b");
+        assert!(matches!(
+            settled.events.last(),
+            Some(ProviderEvent::TurnSettled { usage: Some(u), .. })
+                if u.total_tokens == 120 && u.context_tokens == Some(4000)
+        ));
     }
 }

@@ -618,12 +618,29 @@ async fn read_stdout(
                 match read_res {
                     Ok(0) => {
                         let flushed = framer.flush();
-                        route_batch(flushed, max_line_bytes, &state, &events_tx).await;
+                        if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await
+                        {
+                            #[cfg(unix)]
+                            if let Some(child_pid) = pid
+                                && process_group_alive(child_pid)
+                            {
+                                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                            }
+                            return;
+                        }
                         break;
                     }
                     Ok(n) => {
                         let batch = framer.push(&buf[..n]);
-                        route_batch(batch, max_line_bytes, &state, &events_tx).await;
+                        if !route_batch(batch, max_line_bytes, &state, &down_tx, &events_tx).await {
+                            #[cfg(unix)]
+                            if let Some(child_pid) = pid
+                                && process_group_alive(child_pid)
+                            {
+                                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                            }
+                            return;
+                        }
                     }
                     Err(err) => {
                         #[cfg(unix)]
@@ -660,7 +677,15 @@ async fn read_stdout(
                 }
             }, if exit_deadline.is_some() => {
                 let flushed = framer.flush();
-                route_batch(flushed, max_line_bytes, &state, &events_tx).await;
+                if !route_batch(flushed, max_line_bytes, &state, &down_tx, &events_tx).await {
+                    #[cfg(unix)]
+                    if let Some(child_pid) = pid
+                        && process_group_alive(child_pid)
+                    {
+                        let _ = signal_process_group(child_pid, libc::SIGKILL);
+                    }
+                    return;
+                }
                 break;
             }
         }
@@ -714,18 +739,32 @@ fn id_to_key(id: &Value) -> Option<String> {
     }
 }
 
+fn oversized_record_error(max_line_bytes: usize, byte_len: usize) -> AcpRpcError {
+    if max_line_bytes == MAX_ACP_RECORD_BYTES {
+        AcpRpcError::Protocol(format!(
+            "ACP RPC record exceeded 16 MiB limit ({byte_len} bytes)"
+        ))
+    } else {
+        AcpRpcError::Protocol(format!(
+            "ACP RPC record exceeded {max_line_bytes} byte limit ({byte_len} bytes)"
+        ))
+    }
+}
+
 async fn route_batch(
     batch: FramedBatch,
     max_line_bytes: usize,
     state: &Arc<Mutex<TransportState>>,
+    down_tx: &watch::Sender<Option<AcpRpcError>>,
     events_tx: &mpsc::UnboundedSender<AcpIncomingEvent>,
-) {
-    for dropped in batch.dropped {
-        debug!(
-            record_bytes = dropped.byte_len,
-            max_bytes = max_line_bytes,
-            "dropping oversized ACP stdout record"
-        );
+) -> bool {
+    if let Some(dropped) = batch.dropped.first() {
+        let err = oversized_record_error(max_line_bytes, dropped.byte_len);
+        let mut st = state.lock().await;
+        if st.fail_transport(err.clone()) {
+            let _ = down_tx.send(Some(err));
+        }
+        return false;
     }
 
     for line in batch.lines {
@@ -779,6 +818,8 @@ async fn route_batch(
             (false, false) => {}
         }
     }
+
+    true
 }
 
 fn summarize_acp_error(error: &Value) -> String {
@@ -809,4 +850,34 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 fn process_group_alive(pid: u32) -> bool {
     signal_process_group(pid, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_rpc_record_fails_pending_request_immediately() {
+        let mut opts = AcpRpcSpawnOptions::new(
+            "sh",
+            vec![
+                "-c".to_owned(),
+                "read _line; printf '%0512d\\n' 0; sleep 30".to_owned(),
+            ],
+        );
+        opts.max_line_bytes = 256;
+        let (conn, _rx) = AcpRpcConnection::spawn(opts).await.expect("spawn");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.request("test/ping", json!({})),
+        )
+        .await
+        .expect("oversized record must fail pending request promptly")
+        .expect_err("oversized record must return error");
+        assert!(
+            matches!(err, AcpRpcError::Protocol(ref m) if m.contains("exceeded")),
+            "unexpected error: {err:?}"
+        );
+        conn.terminate().await;
+    }
 }

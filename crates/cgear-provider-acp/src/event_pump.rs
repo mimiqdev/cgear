@@ -285,8 +285,8 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                     let active_run_id = st.active_run_id();
                     let mut ev =
                         parse_lody_usage_update(session_id, thread_id, active_run_id, &params);
-                    if let Some(ProviderEvent::UsageUpdated { usage, .. }) = ev.as_mut()
-                        && let Some(merged) = st.record_usage_update(*usage)
+                    if let Some(ProviderEvent::UsageUpdated { usage, run_id, .. }) = ev.as_mut()
+                        && let Some(merged) = st.record_usage_update(run_id.as_ref(), *usage)
                     {
                         *usage = merged;
                     }
@@ -357,7 +357,7 @@ fn emit_usage_update(handle: &Arc<AcpSessionHandle>, update: &Value) {
     };
     let event = {
         let mut st = handle.lock_state();
-        st.record_usage_update(usage)
+        st.record_usage_update(None, usage)
             .map(|recorded| ProviderEvent::UsageUpdated {
                 session_id: st.session_id().clone(),
                 thread_id: st.thread_id().clone(),

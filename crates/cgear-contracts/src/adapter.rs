@@ -426,6 +426,14 @@ pub trait ProviderAdapter: Send + Sync {
     fn driver(&self) -> ProviderDriverKind;
     fn capabilities(&self) -> ProviderCapabilities;
 
+    /// Negotiates runtime capabilities for `cwd` without opening a full model-list probe session.
+    async fn negotiate_capabilities(
+        &self,
+        _cwd: &std::path::Path,
+    ) -> Result<ProviderCapabilities, ProviderAdapterError> {
+        Ok(self.capabilities())
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError>;
 
     /// Opens or resumes a provider session and streams normalized events to `events`.
