@@ -82,6 +82,7 @@ pub struct CommitOutcome {
 /// Holds in-process broadcast channels for streams and per-lane wakeup notifications
 /// for the `EffectWorker`. Publishing always happens after SQLite commit.
 pub struct StreamHub {
+    last_attention: Mutex<Option<Arc<ShellStreamMessage>>>,
     shell_tx: broadcast::Sender<Arc<ShellStreamMessage>>,
     thread_txs: Mutex<HashMap<ThreadId, broadcast::Sender<Arc<ThreadStreamMessage>>>>,
     turn_start_notify: Arc<Notify>,
@@ -93,6 +94,7 @@ impl StreamHub {
     pub fn new() -> Self {
         let (shell_tx, _) = broadcast::channel(SHELL_CHANNEL_CAPACITY);
         Self {
+            last_attention: Mutex::new(None),
             shell_tx,
             thread_txs: Mutex::new(HashMap::new()),
             turn_start_notify: Arc::new(Notify::new()),
@@ -102,6 +104,9 @@ impl StreamHub {
     }
 
     pub fn subscribe_shell_raw(&self) -> broadcast::Receiver<Arc<ShellStreamMessage>> {
+        // A joining client gets its own DB snapshot, possibly between two refreshes.
+        let mut last = self.last_attention.lock().expect("attention cache poisoned");
+        *last = None;
         self.shell_tx.subscribe()
     }
 
@@ -122,7 +127,19 @@ impl StreamHub {
         if self.shell_tx.receiver_count() == 0 {
             return;
         }
-        let _ = self.shell_tx.send(Arc::new(msg));
+        if let ShellStreamMessage::AttentionUpdated { items, .. } = &msg {
+            let mut last = self.last_attention.lock().expect("attention cache poisoned");
+            if let Some(ShellStreamMessage::AttentionUpdated { items: previous, .. }) = last.as_deref()
+                && items == previous
+            {
+                return;
+            }
+            let msg = Arc::new(msg);
+            *last = Some(Arc::clone(&msg));
+            let _ = self.shell_tx.send(msg);
+        } else {
+            let _ = self.shell_tx.send(Arc::new(msg));
+        }
     }
 
     pub fn publish_thread(&self, thread_id: &ThreadId, msg: ThreadStreamMessage) {
@@ -200,6 +217,8 @@ pub struct EventSink {
     db: Arc<Mutex<Database>>,
     read_pool: ReadPool,
     latest_seq: Arc<AtomicU64>,
+    publish_order: Arc<Mutex<u64>>,
+    attention_refresh: Arc<Mutex<()>>,
     pruned_through_seq: Arc<AtomicU64>,
     commits_since_prune: Arc<AtomicU64>,
     hub: Arc<StreamHub>,
@@ -219,6 +238,8 @@ impl EventSink {
             db,
             read_pool,
             latest_seq: Arc::new(AtomicU64::new(initial_seq)),
+            publish_order: Arc::new(Mutex::new(initial_seq)),
+            attention_refresh: Arc::new(Mutex::new(())),
             pruned_through_seq: Arc::new(AtomicU64::new(initial_pruned)),
             commits_since_prune: Arc::new(AtomicU64::new(0)),
             hub,
@@ -313,7 +334,7 @@ impl EventSink {
                 |tx| -> Result<(
                     CommitOutcome,
                     Vec<EffectLane>,
-                    Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                    bool,
                     PruneOutcome,
                     u64,
                 )> {
@@ -326,7 +347,7 @@ impl EventSink {
                                 already_applied: true,
                             },
                             Vec::new(),
-                            None,
+                            false,
                             PruneOutcome::Skipped,
                             0,
                         ));
@@ -334,11 +355,12 @@ impl EventSink {
 
                     match build(tx)? {
                         CommandDecision::Commit(mut commit) => {
-                            let (stored_events, last_seq) = append_and_apply(
+                            let (stored_events, last_seq, attention) = append_and_apply(
                                 tx,
                                 Some(&commit.command_id),
                                 &mut commit.events,
                                 &now,
+                                ProjectedItems::default(),
                             )?;
                             for entry in &commit.notifications {
                                 ProjectionStore::insert_notification_mailbox(tx, entry)?;
@@ -369,11 +391,6 @@ impl EventSink {
                                 } else {
                                     PruneOutcome::Skipped
                                 };
-                            let attention = if events_may_change_attention(&stored_events) {
-                                Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
-                            } else {
-                                None
-                            };
                             let receipt = CommandReceipt {
                                 command_id: commit.command_id,
                                 aggregate_kind: commit.aggregate_kind,
@@ -422,7 +439,7 @@ impl EventSink {
                                     already_applied: false,
                                 },
                                 Vec::new(),
-                                None,
+                                false,
                                 PruneOutcome::Skipped,
                                 0,
                             ))
@@ -434,16 +451,14 @@ impl EventSink {
                                 already_applied: true,
                             },
                             Vec::new(),
-                            None,
+                            false,
                             PruneOutcome::Skipped,
                             0,
                         )),
                     }
                 },
             )?;
-            if let Some(last) = res.0.stored_events.last() {
-                self.latest_seq.fetch_max(last.seq, Ordering::Release);
-            }
+            self.publish_committed(db, &res.0.stored_events);
             res
         };
         self.record_prune_result(
@@ -454,15 +469,11 @@ impl EventSink {
         );
 
         // Publish and wake strictly after commit and mutex release.
-        if !outcome.stored_events.is_empty() {
-            self.hub.publish_events(&outcome.stored_events);
-        }
-        if let Some((seq, items)) = attention_update {
-            self.hub
-                .publish_shell(ShellStreamMessage::AttentionUpdated { seq, items });
-        }
         for lane in lanes_to_wake {
             self.hub.notify_lane(lane);
+        }
+        if attention_update {
+            self.publish_attention_snapshot();
         }
         Ok(outcome)
     }
@@ -486,6 +497,24 @@ impl EventSink {
     where
         F: FnOnce(&Transaction<'_>) -> Result<InternalWrite>,
     {
+        self.write_internal(receipt, |tx, _| build(tx))
+    }
+
+    pub(crate) fn write_provider_with<F>(&self, build: F) -> Result<Vec<StoredEvent>>
+    where
+        F: FnOnce(&Transaction<'_>, &mut ProjectedItems) -> Result<InternalWrite>,
+    {
+        self.write_internal(None, build)
+    }
+
+    fn write_internal<F>(
+        &self,
+        receipt: Option<(AggregateKind, &str, &str)>,
+        build: F,
+    ) -> Result<Vec<StoredEvent>>
+    where
+        F: FnOnce(&Transaction<'_>, &mut ProjectedItems) -> Result<InternalWrite>,
+    {
         let now = IsoDateTime::now();
         let retention = self.event_retention;
         let synthetic_cmd = CommandId::generate();
@@ -496,19 +525,20 @@ impl EventSink {
                 |tx| -> Result<(
                     Vec<StoredEvent>,
                     Vec<EffectLane>,
-                    Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                    bool,
                     PruneOutcome,
                     u64,
                 )> {
-                    let mut write = build(tx)?;
+                    let mut projected = ProjectedItems::default();
+                    let mut write = build(tx, &mut projected)?;
                     if write.events.is_empty()
                         && write.effects.is_empty()
                         && write.notifications.is_empty()
                     {
-                        return Ok((Vec::new(), Vec::new(), None, PruneOutcome::Skipped, 0));
+                        return Ok((Vec::new(), Vec::new(), false, PruneOutcome::Skipped, 0));
                     }
-                    let (stored, last_seq) =
-                        append_and_apply(tx, write.command_id.as_ref(), &mut write.events, &now)?;
+                    let (stored, last_seq, attention) =
+                        append_and_apply(tx, write.command_id.as_ref(), &mut write.events, &now, projected)?;
                     if let (Some((kind, id, command_type)), Some(command_id)) =
                         (receipt, &write.command_id)
                     {
@@ -555,17 +585,10 @@ impl EventSink {
                         } else {
                             PruneOutcome::Skipped
                         };
-                    let attention = if events_may_change_attention(&stored) {
-                        Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
-                    } else {
-                        None
-                    };
                     Ok((stored, lanes, attention, prune_outcome, last_seq))
                 },
             )?;
-            if let Some(last) = res.0.last() {
-                self.latest_seq.fetch_max(last.seq, Ordering::Release);
-            }
+            self.publish_committed(db, &res.0);
             res
         };
         self.record_prune_result(
@@ -575,17 +598,53 @@ impl EventSink {
             prune_outcome,
         );
 
-        if !stored_events.is_empty() {
-            self.hub.publish_events(&stored_events);
-        }
-        if let Some((seq, items)) = attention_update {
-            self.hub
-                .publish_shell(ShellStreamMessage::AttentionUpdated { seq, items });
-        }
         for lane in lanes_to_wake {
             self.hub.notify_lane(lane);
         }
+        if attention_update {
+            self.publish_attention_snapshot();
+        }
         Ok(stored_events)
+    }
+
+    fn publish_committed(&self, db: std::sync::MutexGuard<'_, Database>, events: &[StoredEvent]) {
+        let Some(last) = events.last() else { return };
+        // Reserve the publication slot in commit order, release SQLite before
+        // waking subscribers, then advance the cursor used by attention frames.
+        let mut published = self.publish_order.lock().expect("publication lock poisoned");
+        drop(db);
+        self.latest_seq.store(last.seq, Ordering::Release);
+        self.hub.publish_events(events);
+        *published = last.seq;
+        // A settling sibling can advance existing delivery deadlines without
+        // enqueuing a new effect (including cancellation and thread deletion).
+        if events.iter().any(|e| matches!(&e.event,
+            OrchestrationEvent::DelegatedTaskUpdated { task } if task.status.is_terminal()
+        )) {
+            self.hub.notify_lane(EffectLane::Notification);
+        }
+    }
+
+    pub(crate) fn publish_attention_snapshot(&self) {
+        if self.hub.shell_tx.receiver_count() == 0 {
+            return;
+        }
+        // Serialize refreshes, never writers. A later unrelated commit can publish
+        // during the read. Use the published cursor so live dedup keeps this frame
+        // without advancing past a durable event that has not been broadcast yet.
+        let _refresh = self.attention_refresh.lock().expect("attention refresh poisoned");
+        match self.read_pool.with_read_transaction(&self.db, |tx| {
+            ProjectionStore::list_pending_attention(tx)
+        }) {
+            Ok(items) => {
+                let published = self.publish_order.lock().expect("publication lock poisoned");
+                self.hub.publish_shell(ShellStreamMessage::AttentionUpdated {
+                    seq: *published,
+                    items,
+                });
+            }
+            Err(error) => tracing::warn!(%error, "failed to refresh attention after commit"),
+        }
     }
 
     /// Broadcasts an ephemeral streaming chunk (e.g. token delta) without persisting
@@ -640,21 +699,52 @@ pub struct InternalWrite {
     pub notifications: Vec<NotificationMailboxEntry>,
 }
 
+/// Provider settlement reads its own writes (summaries, compaction and
+/// continuation prompts). Keep the encoded item at its event position so the
+/// append pass can log it without applying it or serializing it again.
+#[derive(Default)]
+pub(crate) struct ProjectedItems(HashMap<usize, String>);
+
+impl ProjectedItems {
+    pub(crate) fn push(
+        &mut self,
+        tx: &Transaction<'_>,
+        events: &mut Vec<PendingEvent>,
+        thread: &mut cgear_contracts::ThreadShell,
+        item: TurnItem,
+    ) -> Result<()> {
+        let json = serde_json::to_string(&item)?;
+        if ProjectionStore::upsert_turn_item_json(tx, &item, &json)? {
+            thread.item_count += 1;
+        }
+        self.0.insert(events.len(), json);
+        events.push(PendingEvent {
+            aggregate_kind: AggregateKind::Thread,
+            stream_id: thread.id.to_string(),
+            event: OrchestrationEvent::TurnItemUpserted { item },
+        });
+        Ok(())
+    }
+}
+
 fn append_and_apply(
     tx: &Transaction<'_>,
     command_id: Option<&CommandId>,
     events: &mut [PendingEvent],
     now: &IsoDateTime,
-) -> Result<(Vec<StoredEvent>, u64)> {
+    projected: ProjectedItems,
+) -> Result<(Vec<StoredEvent>, u64, bool)> {
     if events.is_empty() {
-        return Ok((Vec::new(), ProjectionStore::latest_seq(tx)?));
+        return Ok((Vec::new(), ProjectionStore::latest_seq(tx)?, false));
     }
+    let mut attention = false;
     let mut stored = Vec::with_capacity(events.len());
-    for pending in events.iter_mut() {
+    for (index, pending) in events.iter_mut().enumerate() {
         if let OrchestrationEvent::ThreadUpdated { thread } = &mut pending.event {
-            ProjectionStore::stamp_thread_activity(tx, thread, now)?;
+            attention |= ProjectionStore::stamp_thread_activity(tx, thread, now)?;
         }
-        let (saved, promoted_item) = append_and_apply_one(tx, command_id, pending, now)?;
+        let (saved, promoted_item) =
+            append_and_apply_one(tx, command_id, pending, now, projected.0.get(&index).map(String::as_str))?;
         stored.push(saved);
         // Emit the moved user_message separately so live clients with paginated
         // snapshots receive it at the tail, without feeding it into stale_updates.
@@ -664,17 +754,18 @@ fn append_and_apply(
                 stream_id: pending.stream_id.clone(),
                 event: OrchestrationEvent::TurnItemUpserted { item },
             };
-            let (item_saved, _) = append_and_apply_one(tx, command_id, &item_event, now)?;
+            let (item_saved, _) = append_and_apply_one(tx, command_id, &item_event, now, None)?;
             stored.push(item_saved);
         }
     }
     // Contexts this commit's own events made stale follow them in the same transaction.
     for pending in &crate::delegation_context::stale_updates(tx, events)? {
-        let (saved, _) = append_and_apply_one(tx, command_id, pending, now)?;
+        let (saved, _) = append_and_apply_one(tx, command_id, pending, now, None)?;
         stored.push(saved);
     }
     let last_seq = stored.last().map_or(0, |event| event.seq);
-    Ok((stored, last_seq))
+    attention |= events_may_change_attention(&stored);
+    Ok((stored, last_seq, attention))
 }
 
 fn append_and_apply_one(
@@ -682,8 +773,27 @@ fn append_and_apply_one(
     command_id: Option<&CommandId>,
     pending: &PendingEvent,
     now: &IsoDateTime,
+    projected: Option<&str>,
 ) -> Result<(StoredEvent, Option<TurnItem>)> {
     let event_id = format!("evt_{}", Uuid::new_v4());
+    if let OrchestrationEvent::TurnItemUpserted { item } = &pending.event {
+        let encoded;
+        let json = if let Some(json) = projected {
+            json
+        } else {
+            encoded = serde_json::to_string(item)?;
+            &encoded
+        };
+        let payload = format!(r#"{{"type":"turnItemUpserted","item":{json}}}"#);
+        let saved = ProjectionStore::append_encoded_event(
+            tx, &event_id, pending.aggregate_kind, &pending.stream_id, &pending.event,
+            command_id, now, &payload,
+        )?;
+        if projected.is_none() {
+            ProjectionStore::upsert_turn_item_json(tx, item, json)?;
+        }
+        return Ok((saved, None));
+    }
     let saved = ProjectionStore::append_event(
         tx,
         &event_id,
@@ -707,7 +817,13 @@ fn events_may_change_attention(events: &[StoredEvent]) -> bool {
                 | OrchestrationEvent::DelegatedTaskUpdated { .. }
                 | OrchestrationEvent::ProjectDeleted { .. }
                 | OrchestrationEvent::ThreadDeleted { .. }
-                | OrchestrationEvent::ThreadUpdated { .. }
+                | OrchestrationEvent::TopicThreadAttachmentChanged { .. }
+                | OrchestrationEvent::TurnItemUpserted {
+                    item: TurnItem::UserMessage {
+                        notification: Some(cgear_contracts::DelegatedNotification::ResultRecovery { .. }),
+                        ..
+                    }
+                }
                 | OrchestrationEvent::TurnItemUpserted {
                     item: cgear_contracts::TurnItem::SecretRequest { .. }
                 }

@@ -42,6 +42,8 @@ use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscri
 use crate::thread_title;
 use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
+mod tool_updates;
+
 const MAX_PORTABLE_ITEMS: usize = 100;
 const MAX_PORTABLE_BYTES: usize = 32_000;
 const MAX_SUBAGENT_EVENTS_PER_THREAD: usize = 200;
@@ -384,6 +386,89 @@ fn sweep_expired_secret_answers(map: &mut HashMap<RequestId, PendingSecretAnswer
     map.retain(|_, entry| entry.expires_at > now);
 }
 
+#[derive(Default)]
+struct ThreadLocks(StdMutex<HashMap<ThreadId, std::sync::Weak<AsyncMutex<()>>>>);
+
+impl ThreadLocks {
+    fn for_thread(&self, id: &ThreadId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.0.lock().expect("thread lock map poisoned");
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[derive(Default)]
+struct CommandLocks {
+    gate: tokio::sync::RwLock<()>,
+    threads: ThreadLocks,
+}
+
+enum CommandGuard<'a> {
+    Thread {
+        _thread: tokio::sync::OwnedMutexGuard<()>,
+        _shared: tokio::sync::RwLockReadGuard<'a, ()>,
+    },
+    Global {
+        _exclusive: tokio::sync::RwLockWriteGuard<'a, ()>,
+    },
+}
+
+impl CommandLocks {
+    async fn thread(&self, id: &ThreadId) -> CommandGuard<'_> {
+        // Queue on the thread first, so its backlog never holds up a global writer.
+        CommandGuard::Thread {
+            _thread: self.threads.for_thread(id).lock_owned().await,
+            _shared: self.gate.read().await,
+        }
+    }
+
+    async fn global(&self) -> CommandGuard<'_> {
+        CommandGuard::Global { _exclusive: self.gate.write().await }
+    }
+
+    async fn for_command(&self, command: &OrchestrationCommand) -> CommandGuard<'_> {
+        use OrchestrationCommand::*;
+        match command {
+            ThreadCreate { thread_id, .. }
+            | ThreadUpdate { thread_id, .. }
+            | ThreadSettle { thread_id, .. }
+            | ThreadUnsettle { thread_id, .. }
+            | ThreadSnooze { thread_id, .. }
+            | ThreadUnsnooze { thread_id, .. }
+            | ThreadVisit { thread_id, .. }
+            | ThreadMarkUnread { thread_id, .. }
+            | ThreadTagSet { thread_id, .. }
+            | ThreadGroupSet { thread_id, .. }
+            | RunSendMessage { thread_id, .. }
+            | RunSubmitOutput { thread_id, .. }
+            | RunSteer { thread_id, .. }
+            | RunInterrupt { thread_id, .. }
+            | ThreadForceStop { thread_id, .. }
+            | QueueResume { thread_id, .. }
+            | RunStartQueued { thread_id, .. }
+            | RunCancelQueued { thread_id, .. }
+            | RunPromoteQueuedToSteer { thread_id, .. }
+            | RunEditQueued { thread_id, .. }
+            | RunReorderQueued { thread_id, .. }
+            | RuntimeRequestRespond { thread_id, .. }
+            | ThreadUserInputDismiss { thread_id, .. }
+            | SecretRequestRecord { thread_id, .. }
+            | CheckpointRollback { thread_id, .. }
+            | ThreadGoalUpdate { thread_id, .. }
+            | ThreadCompact { thread_id, .. }
+            | LeadResummarize { thread_id, .. } => self.thread(thread_id).await,
+            // Lifecycle commands cascade into side chats. Forks, delegations,
+            // topics and project changes also span multiple thread identities.
+            _ => self.global().await,
+        }
+    }
+}
+
 /// Core orchestration engine that serializes commands, enforces unified permission
 /// narrowing, manages delegations and the notification mailbox, and commits every state
 /// transition atomically through `EventSink`.
@@ -396,8 +481,9 @@ pub struct Orchestrator {
     sink: EventSink,
     shell_stream: ShellStream,
     thread_stream: ThreadStream,
-    command_lock: Arc<AsyncMutex<()>>,
-    snapshot_prep_locks: Arc<StdMutex<HashMap<ThreadId, std::sync::Weak<AsyncMutex<()>>>>>,
+    command_lock: Arc<CommandLocks>,
+    snapshot_prep_locks: Arc<ThreadLocks>,
+    tool_windows: Arc<tool_updates::ToolWindows>,
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
@@ -436,8 +522,9 @@ impl Orchestrator {
             sink,
             shell_stream,
             thread_stream,
-            command_lock: Arc::new(AsyncMutex::new(())),
-            snapshot_prep_locks: Arc::new(StdMutex::new(HashMap::new())),
+            command_lock: Arc::default(),
+            snapshot_prep_locks: Arc::default(),
+            tool_windows: Arc::default(),
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
             workspace_backend: Arc::new(RwLock::new(None)),
             checkpoint_engine: Arc::new(RwLock::new(None)),
@@ -976,18 +1063,7 @@ impl Orchestrator {
     }
 
     pub fn publish_attention_snapshot(&self) {
-        let payload = self
-            .with_read_transaction(|tx| {
-                let seq = ProjectionStore::latest_seq(tx).unwrap_or(0);
-                let items = ProjectionStore::list_pending_attention(tx).unwrap_or_default();
-                Ok((seq, items))
-            })
-            .unwrap_or_default();
-        self.hub
-            .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
-                seq: payload.0,
-                items: payload.1,
-            });
+        self.sink.publish_attention_snapshot();
     }
 
     pub fn list_topic_ask_grants(
@@ -1056,7 +1132,7 @@ impl Orchestrator {
         target_topic_id: &TopicId,
         question: &str,
     ) -> Result<TopicAskSubmitOutcome> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let trimmed = question.trim();
         if trimmed.is_empty() {
             return Ok(TopicAskSubmitOutcome::Rejected {
@@ -1274,7 +1350,7 @@ impl Orchestrator {
         ask_id: &cgear_contracts::TopicAskId,
         decision: cgear_contracts::TopicAskApprovalDecision,
     ) -> Result<Result<cgear_contracts::TopicAskRecord, (u16, String)>> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let mut response: Option<Result<cgear_contracts::TopicAskRecord, (u16, String)>> = None;
         self.sink.write_internal_with(|tx| {
@@ -1506,7 +1582,7 @@ impl Orchestrator {
         &self,
         input: SubmitTopicHandoffInput,
     ) -> Result<TopicHandoffSubmitOutcome> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let task_brief = input.task_brief.trim();
         let expected_output = input.expected_output.trim();
         if task_brief.is_empty() {
@@ -1771,7 +1847,7 @@ impl Orchestrator {
         handoff_id: &cgear_contracts::TopicHandoffId,
         decision: cgear_contracts::TopicHandoffApprovalDecision,
     ) -> Result<Result<cgear_contracts::TopicHandoffRecord, (u16, String)>> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let mut response: Option<Result<cgear_contracts::TopicHandoffRecord, (u16, String)>> = None;
         self.sink.write_internal_with(|tx| {
@@ -2322,7 +2398,7 @@ impl Orchestrator {
     /// Returns `Ok(true)` when a pending recovery was cancelled, or `Ok(false)` when none
     /// was active.
     pub async fn cancel_limit_recovery(&self, thread_id: ThreadId) -> Result<bool> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(&thread_id).await;
         let now = IsoDateTime::now();
         let mut cancelled = false;
         self.sink.write_internal_with(|tx| {
@@ -2511,7 +2587,7 @@ impl Orchestrator {
         }
         let expected_receipt = CommandReceiptExpectation::from_command(&command);
         // A host lookup or git fetch may stall. Only the final local checkout belongs
-        // under the global command lock. Recheck the receipt and project afterwards.
+        // under the thread lock. Recheck the receipt and project afterwards.
         let pr_base = if let OrchestrationCommand::ThreadCreate {
             command_id, project_id: Some(project_id), thread_id, worktree_pull_request: Some(selection),
             workspace_mode, workspace_backend, worktree_base_ref: None,
@@ -2617,7 +2693,7 @@ impl Orchestrator {
             && *workspace_backend != Some(WorkspaceBackendKind::GitWorktree)
             && let Some(backend) = self.workspace_backend()
         {
-            let prep_lock = self.snapshot_prep_lock_for(child_thread_id);
+            let prep_lock = self.snapshot_prep_locks.for_thread(child_thread_id);
             _snapshot_prep_guard = Some(prep_lock.lock_owned().await);
             if let Some(existing) = self.with_read_connection(|conn| {
                 if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
@@ -2675,7 +2751,20 @@ impl Orchestrator {
             .and_then(|opt| opt.as_ref())
             .filter(|(ws, created_fresh)| *created_fresh && ws.mode == WorkspaceMode::Worktree)
             .map(|(ws, _)| ws.clone());
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.for_command(&command).await;
+        match &command {
+            OrchestrationCommand::RunInterrupt { thread_id, .. }
+            | OrchestrationCommand::ThreadForceStop { thread_id, .. }
+            | OrchestrationCommand::RunSendMessage { thread_id, restart_active: true, .. } => {
+                self.flush_tool_updates(Some(thread_id))?;
+            }
+            OrchestrationCommand::ThreadArchive { .. }
+            | OrchestrationCommand::ThreadDelete { .. }
+            | OrchestrationCommand::ProjectDelete { .. }
+            | OrchestrationCommand::TopicArchive { .. }
+            | OrchestrationCommand::DelegatedTaskCancel { .. } => self.flush_tool_updates(None)?,
+            _ => {}
+        }
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
             thread_id,
@@ -3511,20 +3600,6 @@ impl Orchestrator {
         })
     }
 
-    fn snapshot_prep_lock_for(&self, child_thread_id: &ThreadId) -> Arc<AsyncMutex<()>> {
-        let mut map = self
-            .snapshot_prep_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = map.get(child_thread_id).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        map.insert(child_thread_id.clone(), Arc::downgrade(&lock));
-        lock
-    }
-
     async fn cleanup_unused_prepared_workspace(&self, ws: &WorkspaceBinding) {
         let Some(backend) = self.workspace_backend() else {
             return;
@@ -3853,7 +3928,7 @@ impl Orchestrator {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<()> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(thread_id).await;
         self.rollback_locked(thread_id, run_id, None).await
     }
 
@@ -4030,7 +4105,7 @@ impl Orchestrator {
         thread_id: &ThreadId,
         expected_link: &PeerLinkId,
     ) -> Result<ThreadShell> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(thread_id).await;
         let mut result = None;
         self.sink.write_internal_with(|tx| {
             let mut thread = ProjectionStore::get_thread_shell(tx, thread_id)?
@@ -4074,7 +4149,7 @@ impl Orchestrator {
         target_project_id: Option<ProjectId>,
         summary: Option<HandoffWorkspaceSummary>,
     ) -> Result<ThreadHandoffRecord> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(thread_id).await;
         let now = IsoDateTime::now();
         let display_name = self.config.display_name.clone();
         let mut created: Option<ThreadHandoffRecord> = None;
@@ -4187,7 +4262,7 @@ impl Orchestrator {
     ) -> Result<ThreadHandoffRecord> {
         let handoff_id = &payload.handoff_id;
         let bytes = serde_json::to_vec(payload)?;
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let mut updated: Option<ThreadHandoffRecord> = None;
 
@@ -4251,7 +4326,7 @@ impl Orchestrator {
         handoff_id: &HandoffId,
         error: Option<String>,
     ) -> Result<ThreadHandoffRecord> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let mut updated = None;
         self.sink.write_internal_with(|tx| {
             let mut record = PeerStore::get_handoff(tx, handoff_id)?.context("handoff missing")?;
@@ -4283,7 +4358,7 @@ impl Orchestrator {
 
     /// Cancels a handoff before it reaches `Released` and clears the lock on the source thread.
     pub async fn cancel_handoff(&self, handoff_id: &HandoffId) -> Result<ThreadHandoffRecord> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let mut updated: Option<ThreadHandoffRecord> = None;
 
@@ -4332,7 +4407,7 @@ impl Orchestrator {
         handoff_id: &HandoffId,
         error: String,
     ) -> Result<ThreadHandoffRecord> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let mut updated: Option<ThreadHandoffRecord> = None;
 
@@ -4393,7 +4468,7 @@ impl Orchestrator {
         can_retry: bool,
         has_active_session: bool,
     ) -> Result<()> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(thread_id).await;
         let now = IsoDateTime::now();
         let message = message.to_owned();
 
@@ -4493,7 +4568,6 @@ impl Orchestrator {
                         created_at,
                         resolved_at: if reopen { None } else { Some(now.clone()) },
                     };
-                    ProjectionStore::upsert_turn_item(tx, &updated_item)?;
                     events.push(thread_event(
                         thread_id,
                         OrchestrationEvent::TurnItemUpserted { item: updated_item },
@@ -4625,7 +4699,7 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<ThreadShell> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let display_name = self.config.display_name.clone();
         let effective_ceiling =
@@ -4886,7 +4960,7 @@ impl Orchestrator {
         text: String,
         delegated_task_id: Option<DelegatedTaskId>,
     ) -> Result<CommandReceipt> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(&thread_id).await;
         let max_mode = self.config.host_max_runtime_mode;
         let session_active = self.session_active_check();
         let command_id = CommandId::generate();
@@ -5225,7 +5299,7 @@ impl Orchestrator {
         &self,
         input: CreateDelegatedTaskInput,
     ) -> Result<(DelegatedTaskRecord, CommandReceipt)> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let max_mode = self.config.host_max_runtime_mode;
 
         if let Some(ref req_id) = input.client_request_id {
@@ -5379,7 +5453,7 @@ impl Orchestrator {
         task_id: &DelegatedTaskId,
         observer_run_id: Option<&RunId>,
     ) -> Result<Option<DelegatedTaskRecord>> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let observer = observer_run_id.cloned();
         let mut updated_task = None;
@@ -5447,7 +5521,7 @@ impl Orchestrator {
         run_id: &RunId,
         lookup: crate::acceptance::EvidenceLookup,
     ) -> Result<()> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         self.sink.write_internal_with(|tx| {
             let Some((run, mut task)) = pending_evidence_task(tx, run_id)? else {
@@ -5479,7 +5553,7 @@ impl Orchestrator {
     pub(crate) async fn hold_unstarted_completion(
         &self, effect_id: &str, thread_id: &ThreadId, run_id: &RunId, error: &str,
     ) -> Result<bool> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let mut held = false;
         self.sink.write_internal_with(|tx| {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
@@ -5515,7 +5589,7 @@ impl Orchestrator {
         &self, effect_id: &str, parent: &ThreadId, run_id: &RunId,
         ids: &[DelegatedTaskId], now: &IsoDateTime,
     ) -> Result<()> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         self.sink.write_internal_with(|tx| {
             ProjectionStore::settle_outbox_effect(tx, effect_id, true, None, now)?;
             let mut events = Vec::new();
@@ -5544,7 +5618,7 @@ impl Orchestrator {
         thread_id: &ThreadId,
         run_id: &RunId,
     ) -> Result<bool> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.thread(thread_id).await;
         let now = IsoDateTime::now();
         let mut requeued = false;
         self.sink.write_internal_with(|tx| {
@@ -5598,7 +5672,7 @@ impl Orchestrator {
         task_id: &DelegatedTaskId,
         steerable_session_id: Option<&SessionId>,
     ) -> Result<DelegatedResultDeliveryOutcome> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.command_lock.global().await;
         let now = IsoDateTime::now();
         let max_mode = self.config.host_max_runtime_mode;
         let steerable_session = steerable_session_id.cloned();
@@ -6037,7 +6111,6 @@ impl Orchestrator {
     /// the last compaction exceeds `ServerSettings::auto_compact_threshold_tokens`,
     /// honoring `ServerSettings::auto_compact_idle_minutes` when configured.
     pub async fn maybe_idle_compact(&self) -> Result<usize> {
-        let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
         let (threshold, idle_minutes) = self.with_read_connection(|conn| {
             let settings = SettingsStore::get_server_settings(conn)?;
@@ -6070,6 +6143,9 @@ impl Orchestrator {
 
         let mut compacted = 0usize;
         for thread_id in candidate_ids {
+            // Eligibility is checked again inside the transaction. No need to
+            // hold up the other threads while processing this candidate.
+            let _guard = self.command_lock.thread(&thread_id).await;
             let did_compact = self.sink.write_internal_with(|tx| {
                 let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                     return Ok(InternalWrite::default());
@@ -6156,7 +6232,7 @@ impl Orchestrator {
                 native_turn_id,
                 started_at,
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
                 self.sink.write_internal_with(|tx| {
                     if self.is_shutting_down() {
                         return Ok(InternalWrite::default());
@@ -6227,20 +6303,17 @@ impl Orchestrator {
                 input,
                 started_at,
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
+                self.flush_tool_updates(Some(&thread_id))?;
                 let flushed = self.flush_buffered_items(&thread_id, false, &started_at);
-                self.sink.write_internal_with(|tx| {
+                self.sink.write_provider_with(|tx, projected| {
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
                         return Ok(InternalWrite::default());
                     };
                     let mut events = Vec::new();
                     for item in flushed {
-                        ProjectionStore::upsert_turn_item(tx, &item)?;
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item },
-                        ));
+                        projected.push(tx, &mut events, &mut thread, item)?;
                     }
                     let next_activity = if thread.status == ThreadStatus::Running {
                         Some(crate::activity::classify_tool_call_activity(&tool_name, &input))
@@ -6262,12 +6335,7 @@ impl Orchestrator {
                         completed_at: None,
                         updated_at: started_at.clone(),
                     };
-                    ProjectionStore::upsert_turn_item(tx, &tool_item)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item: tool_item },
-                    ));
-                    thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                    projected.push(tx, &mut events, &mut thread, tool_item)?;
                     thread.active_activity = next_activity;
                     thread.updated_at = started_at;
                     events.push(thread_event(
@@ -6282,216 +6350,15 @@ impl Orchestrator {
                 Ok(())
             }
             ProviderEvent::ToolCallUpdated {
-                thread_id,
-                run_id,
-                item_id,
-                output,
-                status,
-                updated_at,
-            } => {
-                let _guard = self.command_lock.lock().await;
-                self.sink.write_internal_with(|tx| {
-                    let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
-                    else {
-                        return Ok(InternalWrite::default());
-                    };
-                    let existing = ProjectionStore::get_turn_item(tx, &item_id)?;
-                    let updated = match existing {
-                        Some(TurnItem::ToolCall {
-                            id,
-                            thread_id: tid,
-                            run_id: rid,
-                            native_item_id,
-                            tool_name,
-                            input,
-                            output: prev_out,
-                            exit_code,
-                            started_at,
-                            completed_at,
-                            ..
-                        }) => {
-                            let sanitized_output =
-                                redact_secret_tool_output(&tool_name, &input, output.or(prev_out));
-                            TurnItem::ToolCall {
-                                id,
-                                thread_id: tid,
-                                run_id: rid.or(Some(run_id)),
-                                native_item_id,
-                                tool_name,
-                                input,
-                                output: sanitized_output,
-                                status,
-                                exit_code,
-                                details_truncated: false,
-                                started_at,
-                                completed_at,
-                                updated_at: updated_at.clone(),
-                            }
-                        }
-                        _ => TurnItem::ToolCall {
-                            id: item_id.clone(),
-                            thread_id: thread_id.clone(),
-                            run_id: Some(run_id),
-                            native_item_id: None,
-                            tool_name: "tool".to_owned(),
-                            input: json!({}),
-                            output: redact_secret_tool_output("tool", &json!({}), output),
-                            status,
-                            exit_code: None,
-                            details_truncated: false,
-                            started_at: Some(updated_at.clone()),
-                            completed_at: None,
-                            updated_at: updated_at.clone(),
-                        },
-                    };
-                    let next_activity = if thread.status == ThreadStatus::Running {
-                        if crate::activity::is_active_tool_status(status) {
-                            match &updated {
-                                TurnItem::ToolCall {
-                                    tool_name, input, ..
-                                } => Some(crate::activity::classify_tool_call_activity(
-                                    tool_name, input,
-                                )),
-                                _ => None,
-                            }
-                        } else {
-                            crate::activity::derive_thread_active_activity(
-                                tx,
-                                &thread_id,
-                                thread.status,
-                                thread.active_run_id.as_ref(),
-                                Some(item_id.as_str()),
-                            )?
-                        }
-                    } else {
-                        None
-                    };
-                    let mut events = vec![thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item: updated },
-                    )];
-                    if next_activity != thread.active_activity {
-                        thread.active_activity = next_activity;
-                        if updated_at > thread.updated_at {
-                            thread.updated_at = updated_at;
-                        }
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::ThreadUpdated { thread },
-                        ));
-                    }
-                    Ok(InternalWrite {
-                        events,
-                        ..Default::default()
-                    })
-                })?;
-                Ok(())
-            }
+                thread_id, run_id, item_id, output, status, updated_at,
+            } => self.ingest_tool_update((thread_id, item_id), tool_updates::ToolUpdate {
+                run_id, output, status, at: updated_at, completed: false, exit_code: None,
+            }).await,
             ProviderEvent::ToolCallCompleted {
-                thread_id,
-                run_id,
-                item_id,
-                output,
-                exit_code,
-                status,
-                completed_at,
-            } => {
-                let _guard = self.command_lock.lock().await;
-                self.sink.write_internal_with(|tx| {
-                    let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
-                    else {
-                        return Ok(InternalWrite::default());
-                    };
-                    let existing = ProjectionStore::get_turn_item(tx, &item_id)?;
-                    let updated = match existing {
-                        Some(TurnItem::ToolCall {
-                            id,
-                            thread_id: tid,
-                            run_id: rid,
-                            native_item_id,
-                            tool_name,
-                            input,
-                            output: prev_out,
-                            started_at,
-                            ..
-                        }) => {
-                            let sanitized_output =
-                                redact_secret_tool_output(&tool_name, &input, output.or(prev_out));
-                            TurnItem::ToolCall {
-                                id,
-                                thread_id: tid,
-                                run_id: rid.or(Some(run_id)),
-                                native_item_id,
-                                tool_name,
-                                input,
-                                output: sanitized_output,
-                                status,
-                                exit_code,
-                                details_truncated: false,
-                                started_at,
-                                completed_at: Some(completed_at.clone()),
-                                updated_at: completed_at.clone(),
-                            }
-                        }
-                        _ => TurnItem::ToolCall {
-                            id: item_id.clone(),
-                            thread_id: thread_id.clone(),
-                            run_id: Some(run_id),
-                            native_item_id: None,
-                            tool_name: "tool".to_owned(),
-                            input: json!({}),
-                            output: redact_secret_tool_output("tool", &json!({}), output),
-                            status,
-                            exit_code,
-                            details_truncated: false,
-                            started_at: Some(completed_at.clone()),
-                            completed_at: Some(completed_at.clone()),
-                            updated_at: completed_at.clone(),
-                        },
-                    };
-                    let next_activity = if thread.status == ThreadStatus::Running {
-                        if crate::activity::is_active_tool_status(status) {
-                            match &updated {
-                                TurnItem::ToolCall {
-                                    tool_name, input, ..
-                                } => Some(crate::activity::classify_tool_call_activity(
-                                    tool_name, input,
-                                )),
-                                _ => None,
-                            }
-                        } else {
-                            crate::activity::derive_thread_active_activity(
-                                tx,
-                                &thread_id,
-                                thread.status,
-                                thread.active_run_id.as_ref(),
-                                Some(item_id.as_str()),
-                            )?
-                        }
-                    } else {
-                        None
-                    };
-                    let mut events = vec![thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item: updated },
-                    )];
-                    if next_activity != thread.active_activity {
-                        thread.active_activity = next_activity;
-                        if completed_at > thread.updated_at {
-                            thread.updated_at = completed_at;
-                        }
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::ThreadUpdated { thread },
-                        ));
-                    }
-                    Ok(InternalWrite {
-                        events,
-                        ..Default::default()
-                    })
-                })?;
-                Ok(())
-            }
+                thread_id, run_id, item_id, output, status, exit_code, completed_at,
+            } => self.ingest_tool_update((thread_id, item_id), tool_updates::ToolUpdate {
+                run_id, output, status, at: completed_at, completed: true, exit_code,
+            }).await,
             ProviderEvent::RuntimeRequestOpened {
                 thread_id,
                 run_id,
@@ -6505,9 +6372,10 @@ impl Orchestrator {
                 questions,
                 created_at,
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
+                self.flush_tool_updates(Some(&thread_id))?;
                 let flushed = self.flush_buffered_items(&thread_id, false, &created_at);
-                self.sink.write_internal_with(|tx| {
+                self.sink.write_provider_with(|tx, projected| {
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
                         return Ok(InternalWrite::default());
@@ -6520,11 +6388,7 @@ impl Orchestrator {
                     let mut notifications = Vec::new();
 
                     for item in flushed {
-                        ProjectionStore::upsert_turn_item(tx, &item)?;
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item },
-                        ));
+                        projected.push(tx, &mut events, &mut thread, item)?;
                     }
 
                     let turn_item_id = TurnItemId::generate();
@@ -6564,12 +6428,7 @@ impl Orchestrator {
                         resolved_at: None,
                     };
                     // Persist item before request because runtime_requests.turn_item_id references turn_items.id.
-                    ProjectionStore::upsert_turn_item(tx, &item)?;
-                    ProjectionStore::upsert_runtime_request(tx, &req)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item },
-                    ));
+                    projected.push(tx, &mut events, &mut thread, item)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RuntimeRequestUpdated {
@@ -6577,9 +6436,11 @@ impl Orchestrator {
                         },
                     ));
 
-                    thread.pending_request_count =
-                        ProjectionStore::count_pending_requests(tx, &thread_id)?;
-                    thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                    // The request event below replaces any prior row with this ID.
+                    thread.pending_request_count = tx.prepare_cached(
+                        "SELECT COUNT(*) + 1 FROM runtime_requests
+                         WHERE thread_id = ?1 AND status = 'pending' AND id != ?2",
+                    )?.query_row(params![thread_id.as_str(), request_id.as_str()], |r| r.get(0))?;
                     thread.status = ThreadStatus::WaitingApproval;
                     thread.updated_at = created_at.clone();
                     events.push(thread_event(
@@ -6660,9 +6521,10 @@ impl Orchestrator {
                 usage,
                 completed_at,
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
+                self.flush_tool_updates(Some(&thread_id))?;
                 let flushed = self.flush_buffered_items(&thread_id, false, &completed_at);
-                self.sink.write_internal_with(|tx| {
+                self.sink.write_provider_with(|tx, projected| {
                     if self.is_shutting_down() {
                         return Ok(InternalWrite::default());
                     }
@@ -6695,11 +6557,7 @@ impl Orchestrator {
                             latest_preview = Some(preview_text(text));
                             latest_assistant_text = Some(text.clone());
                         }
-                        ProjectionStore::upsert_turn_item(tx, &item)?;
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item },
-                        ));
+                        projected.push(tx, &mut events, &mut thread, item)?;
                     }
                     if latest_assistant_text.is_none() {
                         latest_assistant_text = ProjectionStore::latest_assistant_text_for_run(
@@ -6759,6 +6617,9 @@ impl Orchestrator {
                         &completed_at,
                         &mut events,
                     )?;
+                    // Reconcile once at the turn boundary. A provider can send
+                    // output without ToolCallStarted or close a partial stream
+                    // without a corresponding shell update.
                     thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
                     thread.pending_request_count = 0;
                     thread.last_error = None;
@@ -6884,18 +6745,13 @@ impl Orchestrator {
                                     created_at: completed_at.clone(),
                                 };
                                 ProjectionStore::upsert_run(tx, &cont_run)?;
-                                ProjectionStore::upsert_turn_item(tx, &cont_item)?;
                                 events.push(thread_event(
                                     &thread_id,
                                     OrchestrationEvent::RunUpdated {
                                         run: cont_run.clone(),
                                     },
                                 ));
-                                events.push(thread_event(
-                                    &thread_id,
-                                    OrchestrationEvent::TurnItemUpserted { item: cont_item },
-                                ));
-                                thread.item_count = thread.item_count.saturating_add(1);
+                                projected.push(tx, &mut events, &mut thread, cont_item)?;
                                 continuation = Some((cont_run, continuation_text));
                                 }
                             }
@@ -7263,9 +7119,10 @@ impl Orchestrator {
                 retryable,
                 failed_at,
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
+                self.flush_tool_updates(Some(&thread_id))?;
                 let flushed = self.flush_buffered_items(&thread_id, false, &failed_at);
-                self.sink.write_internal_with(|tx| {
+                self.sink.write_provider_with(|tx, projected| {
                     if self.is_shutting_down() {
                         return Ok(InternalWrite::default());
                     }
@@ -7292,11 +7149,7 @@ impl Orchestrator {
                     let mut notifications = Vec::new();
 
                     for item in flushed {
-                        ProjectionStore::upsert_turn_item(tx, &item)?;
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item },
-                        ));
+                        projected.push(tx, &mut events, &mut thread, item)?;
                     }
 
                     let err_item = TurnItem::Error {
@@ -7308,11 +7161,7 @@ impl Orchestrator {
                         retryable,
                         created_at: failed_at.clone(),
                     };
-                    ProjectionStore::upsert_turn_item(tx, &err_item)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item: err_item },
-                    ));
+                    projected.push(tx, &mut events, &mut thread, err_item)?;
 
                     run.status = RunStatus::Failed;
                     run.completed_at = Some(failed_at.clone());
@@ -7450,7 +7299,8 @@ impl Orchestrator {
                 closed_at,
                 ..
             } => {
-                let _guard = self.command_lock.lock().await;
+                let _guard = self.command_lock.thread(&thread_id).await;
+                self.flush_tool_updates(Some(&thread_id))?;
                 let flushed = self.flush_buffered_items(&thread_id, false, &closed_at);
                 self.sink.write_internal_with(|tx| {
                     tx.execute(
@@ -7464,7 +7314,6 @@ impl Orchestrator {
                     }
                     let mut events = Vec::new();
                     for item in flushed {
-                        ProjectionStore::upsert_turn_item(tx, &item)?;
                         events.push(thread_event(
                             &thread_id,
                             OrchestrationEvent::TurnItemUpserted { item },
@@ -7577,20 +7426,15 @@ impl Orchestrator {
         let now = IsoDateTime::now();
         let flushed_opposite = self.take_opposite_kind_buffers(&thread_id, is_reasoning, &now);
         if !flushed_opposite.is_empty() {
-            let _guard = self.command_lock.lock().await;
-            let flushed_ok = self.sink.write_internal_with(|tx| {
+            let _guard = self.command_lock.thread(&thread_id).await;
+            let flushed_ok = self.sink.write_provider_with(|tx, projected| {
                 let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                     return Ok(InternalWrite::default());
                 };
                 let mut events = Vec::new();
                 for item in flushed_opposite {
-                    ProjectionStore::upsert_turn_item(tx, &item)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item },
-                    ));
+                    projected.push(tx, &mut events, &mut thread, item)?;
                 }
-                thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
                 thread.updated_at = now.clone();
                 events.push(thread_event(
                     &thread_id,
@@ -7786,7 +7630,6 @@ fn cancel_pending_requests_for_thread(
                 created_at,
                 resolved_at: Some(resolved_at.clone()),
             };
-            ProjectionStore::upsert_turn_item(tx, &updated_item)?;
             events.push(thread_event(
                 thread_id,
                 OrchestrationEvent::TurnItemUpserted { item: updated_item },
@@ -12377,7 +12220,6 @@ fn build_command(
                         created_at,
                         resolved_at: Some(now.clone()),
                     };
-                    ProjectionStore::upsert_turn_item(tx, &updated_item)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::TurnItemUpserted { item: updated_item },
@@ -18559,3 +18401,35 @@ fn turn_item_preview(item: &TurnItem) -> Option<String> {
 
 #[path = "thread_import.rs"]
 pub mod thread_import;
+
+#[cfg(test)]
+mod command_lock_tests {
+    use super::*;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn independent_threads_overlap_but_lifecycle_and_same_thread_commands_wait() {
+        let locks = CommandLocks::default();
+        let id = ThreadId::generate();
+        let visit = |thread_id| OrchestrationCommand::ThreadVisit {
+            command_id: CommandId::generate(),
+            thread_id,
+        };
+        let first = locks.thread(&id).await;
+        let other = visit(ThreadId::generate());
+        let second = timeout(Duration::from_secs(1), locks.for_command(&other))
+            .await
+            .expect("unrelated thread");
+        assert!(timeout(Duration::ZERO, locks.for_command(&visit(id.clone()))).await.is_err());
+        let archive = OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: id.clone(),
+        };
+        assert!(timeout(Duration::ZERO, locks.for_command(&archive)).await.is_err());
+        drop((first, second));
+        let global = locks.for_command(&archive).await;
+        assert!(timeout(Duration::ZERO, locks.thread(&id)).await.is_err());
+        drop(global);
+        let _next = locks.for_command(&visit(id)).await;
+    }
+}

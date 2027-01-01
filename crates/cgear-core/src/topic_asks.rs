@@ -103,7 +103,7 @@ const ASK_SELECT_SQL: &str = "
            a.question, a.status, a.answer_summary, a.answer_truncated,
            a.answer_total_bytes, a.answer_item_id, a.error, a.grant_id,
            a.created_at, a.updated_at, a.answered_at,
-           st.title, tt.title
+           st.title, tt.title, COALESCE(tt.automation_paused, 0) AS target_paused
     FROM topic_asks a
     LEFT JOIN topics st ON st.id = a.source_topic_id
     LEFT JOIN topics tt ON tt.id = a.target_topic_id
@@ -384,22 +384,13 @@ pub fn list_pending_approval_attention(conn: &Connection) -> Result<Vec<PendingA
          WHERE a.status = 'pending_approval'
          ORDER BY a.created_at ASC"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map([], |row| {
-        let ask = map_ask_row(row)?;
-        Ok(ask)
+        Ok((map_ask_row(row)?, row.get::<_, bool>("target_paused")?))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let ask = row?;
-        let target_paused = conn
-            .query_row(
-                "SELECT automation_paused FROM topics WHERE id = ?1",
-                [ask.target_topic_id.as_str()],
-                |r| Ok(r.get::<_, i64>(0)? != 0),
-            )
-            .optional()?
-            .unwrap_or(false);
+        let (ask, target_paused) = row?;
         let (preview_slice, preview_truncated) =
             utf8_safe_truncate(ask.question.trim(), MAX_APPROVAL_PREVIEW_BYTES);
         let preview = if preview_truncated {

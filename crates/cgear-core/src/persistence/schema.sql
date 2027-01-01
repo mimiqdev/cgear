@@ -144,6 +144,10 @@ CREATE TABLE IF NOT EXISTS runs (
     UNIQUE (thread_id, ordinal)
 );
 
+CREATE INDEX IF NOT EXISTS idx_runs_usage_time
+    ON runs(date(substr(COALESCE(NULLIF(completed_at, ''), NULLIF(started_at, ''), requested_at), 1, 10) || 'T00:00:00'))
+    WHERE usage_json IS NOT NULL AND trim(usage_json) != '';
+
 CREATE INDEX IF NOT EXISTS idx_runs_thread_status
     ON runs(thread_id, status, ordinal);
 
@@ -196,6 +200,10 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_merge_fork_note
     WHERE item_type = 'system_note'
       AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork ';
 
+CREATE INDEX IF NOT EXISTS idx_turn_items_pending_secret
+    ON turn_items(created_at ASC)
+    WHERE item_type = 'secret_request' AND json_extract(payload_json, '$.status') = 'pending';
+
 CREATE INDEX IF NOT EXISTS idx_turn_items_active_tool
     ON turn_items(thread_id, run_id, ordinal DESC)
     WHERE item_type = 'tool_call'
@@ -217,6 +225,9 @@ CREATE TABLE IF NOT EXISTS runtime_requests (
     created_at TEXT NOT NULL,
     resolved_at TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_runtime_requests_pending
+    ON runtime_requests(created_at ASC) WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_runtime_requests_thread_status
     ON runtime_requests(thread_id, status, created_at ASC);
@@ -684,6 +695,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_delegations_client_request
     ON remote_delegations(parent_run_id, client_request_id)
     WHERE client_request_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS idx_remote_delegations_attention
+    ON remote_delegations(parent_thread_id) WHERE pending_attention_json IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_remote_delegations_parent
     ON remote_delegations(parent_thread_id, created_at ASC);
 
@@ -850,6 +864,9 @@ CREATE TABLE IF NOT EXISTS topic_asks (
     CHECK (source_topic_id != target_topic_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_topic_asks_pending
+    ON topic_asks(created_at ASC) WHERE status = 'pending_approval';
+
 CREATE INDEX IF NOT EXISTS idx_topic_asks_source
     ON topic_asks(source_topic_id, created_at DESC);
 
@@ -907,6 +924,9 @@ CREATE TABLE IF NOT EXISTS topic_handoffs (
     replied_at TEXT,
     CHECK (source_topic_id != target_topic_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_topic_handoffs_pending
+    ON topic_handoffs(created_at ASC) WHERE status = 'pending_approval';
 
 CREATE INDEX IF NOT EXISTS idx_topic_handoffs_source
     ON topic_handoffs(source_topic_id, created_at DESC);

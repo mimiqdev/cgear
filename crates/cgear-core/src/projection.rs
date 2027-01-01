@@ -640,7 +640,7 @@ impl ProjectionStore {
                         json_extract(i.payload_json, '$.label'),
                         json_extract(i.payload_json, '$.reason'),
                         i.created_at
-                 FROM turn_items i
+                 FROM turn_items i INDEXED BY idx_turn_items_pending_secret
                  JOIN threads t ON t.id = i.thread_id
                  WHERE i.item_type = 'secret_request'
                    AND json_extract(i.payload_json, '$.status') = 'pending'
@@ -1145,26 +1145,30 @@ impl ProjectionStore {
     /// Sets `last_activity_at` on a thread shell about to be persisted. New
     /// items or a busy run settling count as activity stamped at `now`; any
     /// other update (rename, pin, visit, ...) keeps the stored value.
+    /// Reports changes affecting attention visibility or a pending request's fallback title.
     pub fn stamp_thread_activity(
         conn: &Connection,
         thread: &mut ThreadShell,
         now: &IsoDateTime,
-    ) -> Result<()> {
-        let Some((status, item_count, last_activity_at)) = query_row_cached(
+    ) -> Result<bool> {
+        let Some((status, item_count, last_activity_at, attention_changed)) = query_row_cached(
             conn,
-            "SELECT status, item_count, last_activity_at FROM threads WHERE id = ?1",
-            [thread.id.as_str()],
+            "SELECT status, item_count, last_activity_at,
+                    archived_at IS NOT ?2 OR (pending_request_count > 0 AND title != ?3)
+             FROM threads WHERE id = ?1",
+            params![thread.id.as_str(), thread.archived_at.as_ref().map(IsoDateTime::as_str), thread.title],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let was_busy = status == "running" || status == "waiting_approval";
         let settled = was_busy
@@ -1178,7 +1182,7 @@ impl ProjectionStore {
         } else {
             last_activity_at.map(IsoDateTime::new)
         };
-        Ok(())
+        Ok(attention_changed)
     }
 
     pub fn get_thread_shell(
@@ -2364,7 +2368,12 @@ impl ProjectionStore {
 
             let raw_item_bytes = row.payload_json.len();
             let item: TurnItem = serde_json::from_str(&row.payload_json)?;
-            let item = compact_tool_call_for_page(item);
+            // The stored envelope already bounds the encoded input + output.
+            let item = if raw_item_bytes <= TOOL_CALL_COMPACT_THRESHOLD_BYTES {
+                item
+            } else {
+                compact_tool_call_for_page(item)
+            };
             let item_bytes = match &item {
                 TurnItem::ToolCall {
                     details_truncated: true,
@@ -2599,13 +2608,12 @@ impl ProjectionStore {
     }
 
     pub fn get_turn_item(conn: &Connection, item_id: &TurnItemId) -> Result<Option<TurnItem>> {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM turn_items WHERE id = ?1",
-                [item_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let raw: Option<String> = query_row_cached(
+            conn,
+            "SELECT payload_json FROM turn_items WHERE id = ?1",
+            [item_id.as_str()],
+            |row| row.get(0),
+        ).optional()?;
         raw.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
     }
 
@@ -2678,8 +2686,17 @@ impl ProjectionStore {
     }
 
     pub fn upsert_turn_item(tx: &Transaction<'_>, item: &TurnItem) -> Result<()> {
+        Self::upsert_turn_item_json(tx, item, &serde_json::to_string(item)?)?;
+        Ok(())
+    }
+
+    /// True only when the item grew the timeline. Provider IDs may be repeated.
+    pub(crate) fn upsert_turn_item_json(
+        tx: &Transaction<'_>,
+        item: &TurnItem,
+        payload_json: &str,
+    ) -> Result<bool> {
         let (id, thread_id, run_id, item_type, created_at, updated_at) = turn_item_meta(item);
-        let payload_json = serde_json::to_string(item)?;
         let existing_ordinal: Option<i64> = query_row_cached(
             tx,
             "SELECT ordinal FROM turn_items WHERE id = ?1",
@@ -2732,7 +2749,7 @@ impl ProjectionStore {
                 ],
             )?;
         }
-        Ok(())
+        Ok(existing_ordinal.is_none())
     }
 
     /// Moves an unstarted run's user message to the end of its thread's timeline
@@ -3560,10 +3577,25 @@ impl ProjectionStore {
         command_id: Option<&CommandId>,
         occurred_at: &IsoDateTime,
     ) -> Result<StoredEvent> {
+        Self::append_encoded_event(
+            tx, event_id, aggregate_kind, stream_id, event, command_id, occurred_at,
+            &serde_json::to_string(event)?,
+        )
+    }
+
+    pub(crate) fn append_encoded_event(
+        tx: &Transaction<'_>,
+        event_id: &str,
+        aggregate_kind: AggregateKind,
+        stream_id: &str,
+        event: &OrchestrationEvent,
+        command_id: Option<&CommandId>,
+        occurred_at: &IsoDateTime,
+        payload_json: &str,
+    ) -> Result<StoredEvent> {
         let stream_version = Self::next_stream_version(tx, aggregate_kind, stream_id)?;
         let kind_str = enum_to_str(&aggregate_kind)?;
         let event_type = orchestration_event_type(event);
-        let payload_json = serde_json::to_string(event)?;
 
         execute_cached(
             tx,
@@ -4543,6 +4575,21 @@ impl ProjectionStore {
         Ok(())
     }
 
+    pub(crate) fn next_outbox_deadline(
+        conn: &Connection,
+        lane: EffectLane,
+        after: &IsoDateTime,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let next: Option<String> = query_row_cached(
+            conn,
+            "SELECT MIN(available_at) FROM effect_outbox
+             WHERE lane = ?1 AND status = 'pending' AND available_at > ?2",
+            params![enum_to_str(&lane)?, after.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(next.map(|at| at.parse()).transpose()?)
+    }
+
     pub fn claim_next_outbox_effect(
         tx: &Transaction<'_>,
         lane: EffectLane,
@@ -5330,7 +5377,19 @@ impl ProjectionStore {
             sql.push_str(&format!(" AND r.provider_instance_id = ?{}", bound.len()));
         }
 
-        let mut stmt = conn.prepare(&sql)?;
+        if let Some((cutoff, today)) = &date_range {
+            // A local calendar day can differ from UTC by one day. Index the
+            // date prefix, then let chrono resolve offsets and non-ISO dates.
+            // Separate seeks keep SQLite from scanning the whole index for OR.
+            let day = "date(substr(COALESCE(NULLIF(r.completed_at, ''), NULLIF(r.started_at, ''), r.requested_at), 1, 10) || 'T00:00:00')";
+            sql = format!(
+                "{sql} AND {day} BETWEEN date(?, '-1 day') AND date(?, '+1 day')
+                 UNION ALL {sql} AND {day} IS NULL"
+            );
+            bound.extend([cutoff.clone(), today.clone()]);
+        }
+
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -7581,6 +7640,16 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+
+        let small = sample_tool_call(
+            "tc-small", thread_id.as_str(), "bash", json!({"command": "pwd"}),
+            Some(json!("ok")), ToolCallStatus::Completed,
+        );
+        db.transaction(|tx| ProjectionStore::upsert_turn_item(tx, &small)).unwrap();
+        let page = ProjectionStore::list_turn_items_with_policy(
+            db.connection(), &thread_id, None, policy,
+        ).unwrap();
+        assert_eq!(page.items.last(), Some(&small));
     }
 
     #[test]
@@ -8183,6 +8252,30 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" | ")
         };
+
+        for (index, sql) in [
+            ("idx_runtime_requests_pending",
+             "SELECT id FROM runtime_requests WHERE status = 'pending' ORDER BY created_at"),
+            ("idx_turn_items_pending_secret",
+             "SELECT i.thread_id FROM turn_items i INDEXED BY idx_turn_items_pending_secret
+              JOIN threads t ON t.id = i.thread_id WHERE i.item_type = 'secret_request'
+              AND json_extract(i.payload_json, '$.status') = 'pending'
+              AND t.archived_at IS NULL ORDER BY i.created_at"),
+            ("idx_topic_asks_pending",
+             "SELECT id FROM topic_asks WHERE status = 'pending_approval' ORDER BY created_at"),
+            ("idx_topic_handoffs_pending",
+             "SELECT id FROM topic_handoffs WHERE status = 'pending_approval' ORDER BY created_at"),
+            ("idx_remote_delegations_attention",
+             "SELECT parent_thread_id, pending_attention_json FROM remote_delegations
+              WHERE pending_attention_json IS NOT NULL"),
+            ("SEARCH runs USING INDEX idx_runs_usage_time",
+             "SELECT usage_json FROM runs WHERE usage_json IS NOT NULL AND trim(usage_json) != ''
+              AND date(substr(COALESCE(NULLIF(completed_at, ''), NULLIF(started_at, ''), requested_at), 1, 10) || 'T00:00:00')
+              BETWEEN date('2026-12-01', '-1 day') AND date('2026-12-31', '+1 day')"),
+        ] {
+            let plan = explain(sql);
+            assert!(plan.contains(index), "expected {index} in {plan}");
+        }
 
         let active_tool_plan = explain(
             "SELECT thread_id, run_id, payload_json

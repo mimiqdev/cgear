@@ -124,7 +124,7 @@ use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffe
 use crate::settings_store::SettingsStore;
 use crate::workspace_hooks::CheckpointEngine;
 
-const WORKER_IDLE_FALLBACK_POLL: Duration = Duration::from_millis(250);
+const WORKER_CLAIM_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 const PORTABLE_HANDOFF_MAX_BYTES: usize = 16_000;
 pub const MAX_USAGE_LIMIT_RETRIES: u32 = 2;
@@ -1537,13 +1537,7 @@ impl ProviderSessionManager {
         let (stale, stale_session_id, transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver, current_session_epoch) = {
             let mut map = self.sessions.lock().await;
             let live_exists = map.contains_key(thread_id);
-            let (thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note) = {
-                let db = self
-                    .orchestrator
-                    .db()
-                    .lock()
-                    .expect("database mutex poisoned");
-                let conn = db.connection();
+            let (thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note) = self.orchestrator.with_read_transaction(|conn| {
                 let thread_check = check_thread_accepts_session(conn, thread_id);
                 let current_session_epoch = ProjectionStore::get_thread_shell(conn, thread_id)?
                     .map(|t| t.session_epoch)
@@ -1580,8 +1574,8 @@ impl ProviderSessionManager {
                     }
                     _ => None,
                 };
-                (thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note)
-            };
+                Ok((thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note))
+            })?;
             if let Err(err) = thread_check {
                 let stale = map.remove(thread_id);
                 drop(map);
@@ -2112,12 +2106,11 @@ fn refresh_delegation_context(
     run: &cgear_contracts::RunRecord,
 ) -> Result<Option<(cgear_contracts::DelegationContextRecord, bool)>> {
     let Some(task_id) = run.delegated_task_id.as_ref() else {
-        let db = orchestrator.db().lock().expect("database mutex poisoned");
-        return Ok(
-            ProjectionStore::list_delegation_contexts_for_child(db.connection(), thread_id, 1)?
+        return orchestrator.with_read_connection(|conn| {
+            Ok(ProjectionStore::list_delegation_contexts_for_child(conn, thread_id, 1)?
                 .pop()
-                .map(|context| (context, false)),
-        );
+                .map(|context| (context, false)))
+        });
     };
     let mut overflow = None;
     let mut assembled = None;
@@ -2712,12 +2705,10 @@ fn reconcile_interrupted_state(
 }
 
 async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) -> Result<usize> {
-    let candidates: Vec<RestartContinuationCandidate> = {
-        let db = orchestrator.db().lock().expect("database mutex poisoned");
-        let conn = db.connection();
+    let candidates = orchestrator.with_read_transaction(|conn| {
         let settings = SettingsStore::get_server_settings(conn)?;
         if !settings.continue_threads_after_server_update {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let states = ProjectionStore::list_restart_recovery_states(conn)?;
         let mut candidates = Vec::new();
@@ -2831,8 +2822,8 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                 interrupted_children,
             });
         }
-        candidates
-    };
+        Ok(candidates)
+    })?;
 
     let mut continued = 0usize;
     for candidate in candidates {
@@ -2897,6 +2888,7 @@ impl EffectWorkerShutdownHandle {
             let _ = handle.await;
         }
         self.session_manager.abort_ingestors().await;
+        self.orchestrator.flush_tools_on_shutdown().await;
     }
 }
 
@@ -3012,12 +3004,12 @@ async fn run_lane_loop(
         let notified = notifier.notified();
         tokio::pin!(notified);
 
+        let now = IsoDateTime::now();
         let claimed = {
             let busy_list = {
                 let map = busy_threads.lock().expect("busy_threads mutex poisoned");
                 map.get(&lane).cloned().unwrap_or_default()
             };
-            let now = IsoDateTime::now();
             let mut db = orchestrator.db().lock().expect("database mutex poisoned");
             db.transaction(|tx| -> Result<Option<StoredOutboxEffect>> {
                 ProjectionStore::claim_next_outbox_effect(tx, lane, &worker_id, &busy_list, &now)
@@ -3027,9 +3019,27 @@ async fn run_lane_loop(
         let effect = match claimed {
             Ok(Some(eff)) => eff,
             Ok(None) => {
+                // Already-due rows were skipped only for busy threads. Their
+                // completion notifies us, so only future rows need a timer.
+                let delay = match orchestrator.with_read_connection(|conn| {
+                    ProjectionStore::next_outbox_deadline(conn, lane, &now)
+                }) {
+                    Ok(deadline) => deadline.map(|at| {
+                        (at - chrono::Utc::now()).to_std().unwrap_or_default()
+                    }),
+                    Err(err) => {
+                        error!(?lane, %err, "failed to read outbox deadline");
+                        Some(WORKER_CLAIM_ERROR_BACKOFF)
+                    }
+                };
                 tokio::select! {
                     _ = &mut notified => {}
-                    _ = tokio::time::sleep(WORKER_IDLE_FALLBACK_POLL) => {}
+                    _ = async {
+                        match delay {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             break;
@@ -3040,7 +3050,7 @@ async fn run_lane_loop(
             }
             Err(err) => {
                 error!(lane = ?lane, error = %err, "failed to claim outbox effect");
-                tokio::time::sleep(WORKER_IDLE_FALLBACK_POLL).await;
+                tokio::time::sleep(WORKER_CLAIM_ERROR_BACKOFF).await;
                 continue;
             }
         };
@@ -4388,10 +4398,8 @@ async fn execute_effect(
             ..
         } => {
             const MAX_SNAPSHOT_CAPTURE_DEFERRALS: u32 = 20;
-            let pending_snapshot_capture = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                match ProjectionStore::get_delegated_task(conn, task_id)? {
+            let pending_snapshot_capture = orchestrator.with_read_transaction(|conn| {
+                Ok(match ProjectionStore::get_delegated_task(conn, task_id)? {
                     Some(task) => match task.child_run_id.as_ref() {
                         Some(child_run_id) => {
                             let child_is_layerfs =
@@ -4410,8 +4418,8 @@ async fn execute_effect(
                         None => false,
                     },
                     None => false,
-                }
-            };
+                })
+            })?;
             if pending_snapshot_capture && stored.attempt_count < MAX_SNAPSHOT_CAPTURE_DEFERRALS {
                 let next = (chrono::Utc::now() + chrono::Duration::milliseconds(150))
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -4483,14 +4491,12 @@ async fn execute_effect(
                 return Ok(EffectOutcome::Completed);
             };
 
-            let (request, task) = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                (
+            let (request, task) = orchestrator.with_read_transaction(|conn| {
+                Ok((
                     ProjectionStore::get_runtime_request(conn, request_id)?,
                     ProjectionStore::get_delegated_task(conn, task_id)?,
-                )
-            };
+                ))
+            })?;
 
             if let Some(req) = request.filter(|r| r.status == RequestStatus::Pending)
                 && task.as_ref().is_none_or(|t| !t.status.is_terminal())
@@ -4555,11 +4561,9 @@ async fn execute_effect(
                 return Ok(EffectOutcome::Completed);
             };
 
-            let (existing_cp, existing_layerfs_commit, root_path, layerfs_commit_target) = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                let conn = db.connection();
+            let checkpoint_input = orchestrator.with_read_transaction(|conn| {
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-                    return Ok(EffectOutcome::Completed);
+                    return Ok(None);
                 };
                 let project = match thread.project_id.as_ref() {
                     Some(pid) => ProjectionStore::get_project_shell(conn, pid)?,
@@ -4587,7 +4591,10 @@ async fn execute_effect(
                     }
                     _ => None,
                 };
-                (existing, existing_layerfs_commit, root_path, layerfs_commit_target)
+                Ok(Some((existing, existing_layerfs_commit, root_path, layerfs_commit_target)))
+            })?;
+            let Some((existing_cp, existing_layerfs_commit, root_path, layerfs_commit_target)) = checkpoint_input else {
+                return Ok(EffectOutcome::Completed);
             };
 
             if let Some(cp) = existing_cp
