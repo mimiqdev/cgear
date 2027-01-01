@@ -17,7 +17,8 @@ use cgear_contracts::{
     ProviderInstanceId, ProviderStatus, ServerSettings,
 };
 use cgear_core::effect_worker::{
-    ProviderInstanceRebuilder, ProviderRefreshError, RebuiltProviderInstance, RegisteredProvider,
+    ProviderInstanceRebuilder, ProviderRefreshError, ProviderRegistry, RebuiltProviderInstance,
+    RegisteredProvider,
 };
 use cgear_provider_acp::{AcpAdapterConfig, AcpProviderAdapter};
 use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
@@ -212,6 +213,45 @@ pub fn parse_acp_agent_arg(raw: &str) -> Result<AcpAgentConfig, String> {
     };
     validate_acp_agent_configs(std::slice::from_ref(&cfg))?;
     Ok(cfg)
+}
+
+/// Merges CLI `--acp-agent` configs (higher precedence) with persisted `ServerSettings.acp_agents`.
+/// Invalid, duplicate, or built-in-colliding persisted entries are skipped with warning messages.
+pub fn merge_acp_agent_configs(
+    cli_agents: &[AcpAgentConfig],
+    persisted_agents: &[AcpAgentConfig],
+) -> (Vec<AcpAgentConfig>, Vec<String>) {
+    let mut merged = Vec::with_capacity(cli_agents.len() + persisted_agents.len());
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+
+    for agent in cli_agents {
+        let id = agent.instance_id.trim().to_owned();
+        if seen.insert(id) {
+            merged.push(agent.clone());
+        }
+    }
+
+    for agent in persisted_agents {
+        if let Err(err) = validate_acp_agent_configs(std::slice::from_ref(agent)) {
+            warnings.push(format!(
+                "skipping invalid persisted ACP agent `{}`: {err}",
+                agent.instance_id.trim()
+            ));
+            continue;
+        }
+        let id = agent.instance_id.trim().to_owned();
+        if seen.contains(&id) {
+            warnings.push(format!(
+                "skipping persisted ACP agent `{id}` because a CLI or earlier entry takes precedence"
+            ));
+            continue;
+        }
+        seen.insert(id);
+        merged.push(agent.clone());
+    }
+
+    (merged, warnings)
 }
 
 /// Validates a single optional path setting against NUL bytes, control characters,
@@ -937,6 +977,8 @@ fn ensure_probe_ready(
 #[derive(Clone, Default)]
 pub struct ConfiguredProviderRebuilder {
     specs: Arc<RwLock<HashMap<ProviderInstanceId, ProviderLaunchSpec>>>,
+    cli_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
+    persisted_acp_ids: Arc<RwLock<HashSet<ProviderInstanceId>>>,
 }
 
 impl ConfiguredProviderRebuilder {
@@ -947,6 +989,38 @@ impl ConfiguredProviderRebuilder {
     pub fn register(&self, spec: ProviderLaunchSpec) {
         let mut map = self.specs.write().expect("provider specs lock poisoned");
         map.insert(spec.instance_id().clone(), spec);
+    }
+
+    /// Registers a startup CLI ACP spec whose `instance_id` takes precedence over persisted settings.
+    pub fn register_cli_acp(&self, spec: AcpLaunchSpec) {
+        let id = spec.instance_id.clone();
+        self.register(ProviderLaunchSpec::Acp(spec));
+        self.cli_acp_ids
+            .write()
+            .expect("cli acp ids lock poisoned")
+            .insert(id.clone());
+        self.persisted_acp_ids
+            .write()
+            .expect("persisted acp ids lock poisoned")
+            .remove(&id);
+    }
+
+    /// Registers a persisted ACP spec loaded from `ServerSettings.acp_agents` so later refreshes can update or remove it.
+    pub fn register_persisted_acp(&self, spec: AcpLaunchSpec) {
+        let id = spec.instance_id.clone();
+        if self
+            .cli_acp_ids
+            .read()
+            .expect("cli acp ids lock poisoned")
+            .contains(&id)
+        {
+            return;
+        }
+        self.register(ProviderLaunchSpec::Acp(spec));
+        self.persisted_acp_ids
+            .write()
+            .expect("persisted acp ids lock poisoned")
+            .insert(id);
     }
 
     pub fn with_spec(self, spec: ProviderLaunchSpec) -> Self {
@@ -963,6 +1037,72 @@ impl ConfiguredProviderRebuilder {
         let mut map = self.specs.write().expect("provider specs lock poisoned");
         map.remove(instance_id)
     }
+
+    /// Reconciles persisted `ServerSettings.acp_agents` into both this rebuilder and `registry`.
+    /// Startup CLI ACP specs always keep precedence over persisted entries.
+    pub fn rebuild_providers(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+    ) -> Result<(), ProviderRefreshError> {
+        let cli_ids = self
+            .cli_acp_ids
+            .read()
+            .expect("cli acp ids lock poisoned")
+            .clone();
+        let mut desired_persisted = HashMap::<ProviderInstanceId, (AcpLaunchSpec, bool)>::new();
+
+        for agent in &settings.acp_agents {
+            let spec = match AcpLaunchSpec::from_config(agent) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    warn!(instance_id = %agent.instance_id, error = %err, "skipping invalid persisted ACP agent");
+                    continue;
+                }
+            };
+            if cli_ids.contains(&spec.instance_id) {
+                warn!(
+                    instance_id = %spec.instance_id,
+                    "ignoring persisted ACP agent because a startup CLI --acp-agent takes precedence"
+                );
+                continue;
+            }
+            if desired_persisted.contains_key(&spec.instance_id) {
+                warn!(
+                    instance_id = %spec.instance_id,
+                    "skipping duplicate persisted ACP agent entry"
+                );
+                continue;
+            }
+            desired_persisted.insert(spec.instance_id.clone(), (spec, agent.enabled));
+        }
+
+        let previous_persisted = self
+            .persisted_acp_ids
+            .read()
+            .expect("persisted acp ids lock poisoned")
+            .clone();
+
+        for stale_id in previous_persisted.difference(&desired_persisted.keys().cloned().collect()) {
+            self.remove(stale_id);
+            registry.unregister(stale_id);
+        }
+
+        let mut next_persisted_ids = HashSet::with_capacity(desired_persisted.len());
+        for (id, (spec, enabled)) in desired_persisted {
+            let adapter = Arc::new(AcpProviderAdapter::new(spec.to_adapter_config()));
+            let display_name = spec.display_name.clone();
+            self.register(ProviderLaunchSpec::Acp(spec));
+            registry.register(adapter, display_name, enabled);
+            next_persisted_ids.insert(id);
+        }
+
+        *self
+            .persisted_acp_ids
+            .write()
+            .expect("persisted acp ids lock poisoned") = next_persisted_ids;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -970,6 +1110,14 @@ impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
     fn manages_instance(&self, instance_id: &ProviderInstanceId) -> bool {
         let map = self.specs.read().expect("provider specs lock poisoned");
         map.contains_key(instance_id)
+    }
+
+    async fn sync_providers(
+        &self,
+        registry: &ProviderRegistry,
+        settings: &ServerSettings,
+    ) -> Result<(), ProviderRefreshError> {
+        self.rebuild_providers(registry, settings)
     }
 
     async fn rebuild_instance(
@@ -1319,5 +1467,107 @@ mod tests {
         .unwrap();
         assert_eq!(parsed_json.instance_id, "acp-omp");
         assert_eq!(parsed_json.args, vec!["--acp"]);
+    }
+
+    #[tokio::test]
+    async fn persisted_acp_agents_sync_on_rebuild_providers() {
+        let registry = ProviderRegistry::new();
+        let rebuilder = ConfiguredProviderRebuilder::new();
+
+        let cli_spec = AcpLaunchSpec::from_startup(
+            ProviderInstanceId::new("acp-cli"),
+            "CLI ACP",
+            "/nonexistent/cli-acp",
+        );
+        registry.register(
+            Arc::new(AcpProviderAdapter::new(cli_spec.to_adapter_config())),
+            "CLI ACP",
+            true,
+        );
+        rebuilder.register_cli_acp(cli_spec);
+
+        let initial_settings = ServerSettings {
+            acp_agents: vec![
+                AcpAgentConfig {
+                    instance_id: "acp-cli".to_owned(),
+                    display_name: "Persisted Shadow".to_owned(),
+                    command: "/nonexistent/shadow".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    instance_id: "pi".to_owned(),
+                    display_name: "Illegal Collision".to_owned(),
+                    command: "/nonexistent/pi".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    instance_id: "acp-saved-1".to_owned(),
+                    display_name: "Saved One".to_owned(),
+                    command: "/nonexistent/saved-1".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    instance_id: "acp-saved-2".to_owned(),
+                    display_name: "Saved Two".to_owned(),
+                    command: "/nonexistent/saved-2".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+            ],
+            ..ServerSettings::default()
+        };
+
+        rebuilder
+            .rebuild_providers(&registry, &initial_settings)
+            .expect("initial rebuild_providers succeeds");
+
+        assert_eq!(
+            registry
+                .get(&ProviderInstanceId::new("acp-cli"))
+                .unwrap()
+                .display_name,
+            "CLI ACP",
+            "startup CLI ACP spec must keep precedence over persisted entry"
+        );
+        assert!(registry.get(&ProviderInstanceId::new("pi")).is_none());
+        assert!(registry.get(&ProviderInstanceId::new("acp-saved-1")).is_some());
+        assert!(registry.get(&ProviderInstanceId::new("acp-saved-2")).is_some());
+
+        let updated_settings = ServerSettings {
+            acp_agents: vec![AcpAgentConfig {
+                instance_id: "acp-saved-1".to_owned(),
+                display_name: "Saved One Disabled".to_owned(),
+                command: "/nonexistent/saved-1-v2".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model: None,
+                enabled: false,
+            }],
+            ..ServerSettings::default()
+        };
+
+        rebuilder
+            .rebuild_providers(&registry, &updated_settings)
+            .expect("updated rebuild_providers succeeds");
+
+        let saved_one = registry
+            .get(&ProviderInstanceId::new("acp-saved-1"))
+            .expect("acp-saved-1 still registered");
+        assert_eq!(saved_one.display_name, "Saved One Disabled");
+        assert!(!saved_one.enabled);
+        assert!(registry.get(&ProviderInstanceId::new("acp-saved-2")).is_none());
+        assert!(!rebuilder.manages_instance(&ProviderInstanceId::new("acp-saved-2")));
+        assert!(registry.get(&ProviderInstanceId::new("acp-cli")).is_some());
     }
 }

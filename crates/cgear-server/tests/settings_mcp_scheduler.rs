@@ -1440,3 +1440,202 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
     worker.shutdown().await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn acp_env_secrets_are_redacted_from_settings_reads_and_preserved_on_omit() {
+    let dir = TempDir::new("cgear-acp-env-redact");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "ACP Secret Server".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+    registry.set_instance_rebuilder(Arc::new(cgear_server::ConfiguredProviderRebuilder::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let admin_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("admin".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )
+        .expect("admin invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": admin_invite.code, "deviceLabel": "admin" })),
+    )
+    .await;
+    assert_eq!(status, 200, "admin pairing failed: {body}");
+    let admin_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let readonly_invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("reader".to_owned()),
+            vec![cgear_contracts::AuthScope::AccessRead],
+            RuntimeMode::ApprovalRequired,
+            600,
+        )
+        .expect("readonly invite")
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": readonly_invite.code, "deviceLabel": "reader" })),
+    )
+    .await;
+    assert_eq!(status, 200, "readonly pairing failed: {body}");
+    let readonly_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Admin saves an ACP agent with secret env via PUT /api/settings.
+    let (status, put_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "acpAgents": [{
+                "instanceId": "acp-secret",
+                "displayName": "Secret ACP",
+                "command": "/nonexistent/secret-acp",
+                "args": [],
+                "env": { "ACP_API_KEY": "super-secret-xyz" },
+                "enabled": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT /api/settings failed: {put_body}");
+    assert!(
+        !put_body.contains("super-secret-xyz"),
+        "PUT /api/settings leaked env secret: {put_body}"
+    );
+    assert!(
+        registry.get(&ProviderInstanceId::new("acp-secret")).is_some(),
+        "PUT /api/settings must sync persisted ACP agent into registry"
+    );
+
+    // AccessRead-only token must never see env secrets.
+    let (status, ro_body) = http_request(
+        addr,
+        "GET",
+        "/api/settings",
+        Some(&readonly_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "GET /api/settings failed: {ro_body}");
+    assert!(
+        !ro_body.contains("super-secret-xyz"),
+        "GET /api/settings leaked env secret to AccessRead token: {ro_body}"
+    );
+    let ro_json: Value = serde_json::from_str(&ro_body).unwrap();
+    assert_eq!(ro_json["acpAgents"][0]["env"], json!({}));
+
+    // Admin GET /api/settings also redacts env secrets.
+    let (status, admin_body) = http_request(
+        addr,
+        "GET",
+        "/api/settings",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!admin_body.contains("super-secret-xyz"));
+
+    // Updating displayName with `env` omitted preserves the stored secret.
+    let (status, update_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "acpAgents": [{
+                "instanceId": "acp-secret",
+                "displayName": "Secret ACP v2",
+                "command": "/nonexistent/secret-acp",
+                "args": [],
+                "enabled": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT omit env failed: {update_body}");
+    let stored = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert_eq!(
+        stored.acp_agents[0].env.get("ACP_API_KEY").map(String::as_str),
+        Some("super-secret-xyz")
+    );
+    assert_eq!(
+        registry
+            .get(&ProviderInstanceId::new("acp-secret"))
+            .unwrap()
+            .display_name,
+        "Secret ACP v2"
+    );
+
+    // Explicit `env: {}` clears the secret.
+    let (status, clear_body) = http_request(
+        addr,
+        "PUT",
+        "/api/settings",
+        Some(&admin_token),
+        Some(&json!({
+            "acpAgents": [{
+                "instanceId": "acp-secret",
+                "displayName": "Secret ACP v2",
+                "command": "/nonexistent/secret-acp",
+                "args": [],
+                "env": {},
+                "enabled": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT clear env failed: {clear_body}");
+    let stored_after = {
+        let db = orchestrator.db().lock().expect("db lock");
+        cgear_core::SettingsStore::get_server_settings(db.connection()).expect("get settings")
+    };
+    assert!(stored_after.acp_agents[0].env.is_empty());
+
+    server_handle.abort();
+}

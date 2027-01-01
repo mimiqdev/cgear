@@ -668,6 +668,15 @@ pub trait ProviderInstanceRebuilder: Send + Sync {
         current: &RegisteredProvider,
         settings: &cgear_contracts::ServerSettings,
     ) -> std::result::Result<RebuiltProviderInstance, ProviderRefreshError>;
+
+    /// Optionally reconciles dynamically configured provider instances from saved settings.
+    async fn sync_providers(
+        &self,
+        _registry: &ProviderRegistry,
+        _settings: &cgear_contracts::ServerSettings,
+    ) -> std::result::Result<(), ProviderRefreshError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -755,6 +764,11 @@ impl ProviderRegistry {
     pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<RegisteredProvider> {
         let map = self.providers.read().expect("providers lock poisoned");
         map.get(instance_id).map(|entry| entry.provider.clone())
+    }
+
+    pub fn unregister(&self, instance_id: &ProviderInstanceId) -> bool {
+        let mut map = self.providers.write().expect("providers lock poisoned");
+        map.remove(instance_id).is_some()
     }
 
     fn weak_providers(&self) -> Weak<RwLock<HashMap<ProviderInstanceId, RegistryEntry>>> {

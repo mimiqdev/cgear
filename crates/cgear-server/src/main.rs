@@ -408,21 +408,40 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         cgear_server::ClaudeLaunchSpec::from_startup(instance_id, Some(binary))
     });
 
-    let mut parsed_acp_agents = Vec::with_capacity(args.acp_agents.len());
+    let mut cli_acp_agents = Vec::with_capacity(args.acp_agents.len());
     for raw in &args.acp_agents {
         let cfg = cgear_server::parse_acp_agent_arg(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
-        parsed_acp_agents.push(cfg);
+        cli_acp_agents.push(cfg);
     }
-    cgear_server::validate_acp_agent_configs(&parsed_acp_agents)
+    cgear_server::validate_acp_agent_configs(&cli_acp_agents)
         .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let cli_acp_ids: std::collections::HashSet<String> = cli_acp_agents
+        .iter()
+        .map(|cfg| cfg.instance_id.trim().to_owned())
+        .collect();
 
-    let mut acp_specs = Vec::with_capacity(parsed_acp_agents.len());
-    for cfg in &parsed_acp_agents {
+    let saved_settings = {
+        let db = orchestrator.db().lock().expect("database mutex poisoned");
+        cgear_core::SettingsStore::get_server_settings(db.connection())?
+    };
+    let (merged_acp_agents, acp_warnings) =
+        cgear_server::merge_acp_agent_configs(&cli_acp_agents, &saved_settings.acp_agents);
+    for warning in acp_warnings {
+        tracing::warn!("{warning}");
+    }
+
+    let mut cli_acp_specs = Vec::new();
+    let mut persisted_acp_specs = Vec::new();
+    for cfg in &merged_acp_agents {
         let spec = cgear_server::AcpLaunchSpec::from_config(cfg)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let adapter = cgear_provider_acp::AcpProviderAdapter::new(spec.to_adapter_config());
         registry.register(Arc::new(adapter), spec.display_name.clone(), cfg.enabled);
-        acp_specs.push(spec);
+        if cli_acp_ids.contains(spec.instance_id.as_str()) {
+            cli_acp_specs.push(spec);
+        } else {
+            persisted_acp_specs.push(spec);
+        }
     }
 
     // Never execute a previously stored path just because the host restarted.
@@ -447,8 +466,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         if let Some(spec) = claude_spec {
             rebuilder.register(ProviderLaunchSpec::Claude(spec));
         }
-        for spec in acp_specs {
-            rebuilder.register(ProviderLaunchSpec::Acp(spec));
+        for spec in cli_acp_specs {
+            rebuilder.register_cli_acp(spec);
+        }
+        for spec in persisted_acp_specs {
+            rebuilder.register_persisted_acp(spec);
         }
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }

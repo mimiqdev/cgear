@@ -605,7 +605,7 @@ for line in sys.stdin:
         if prompt_id is not None:
             pid = prompt_id
             prompt_id = None
-            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn", "turnId": "lody-turn-7"}})
 "#;
 
 #[tokio::test]
@@ -755,25 +755,47 @@ async fn lody_v1_agent_negotiates_capabilities_and_maps_all_extensions() {
         matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "steered:focus")
     })
     .await;
-    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+    let settled_ev = recv_until(&mut rx, Duration::from_secs(5), |ev| {
         matches!(ev, ProviderEvent::TurnSettled { .. })
     })
     .await;
+    let emitted_turn_id = match settled_ev {
+        ProviderEvent::TurnSettled { native_turn_id, .. } => {
+            assert_eq!(native_turn_id.as_deref(), Some("lody-turn-7"));
+            native_turn_id.expect("emitted native_turn_id")
+        }
+        _ => unreachable!(),
+    };
 
-    // Native forkAtTurn via `session/fork`
+    // Historical fork without a recorded native_turn_id must fail closed with Unsupported.
+    let missing_turn_err = adapter
+        .native_fork_at_turn(NativeForkAtTurnRequest {
+            source_session_id: Some(sid.clone()),
+            source_native_thread_id: opened.native_thread_id.clone(),
+            target_thread_id: ThreadId::new("thread_forked_bad"),
+            up_to_run_id: Some(run.clone()),
+            up_to_native_turn_id: None,
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            model_selection: model_selection("acp-kimi", "default"),
+        })
+        .await
+        .expect_err("historical fork without native_turn_id must return Unsupported");
+    assert!(matches!(missing_turn_err, ProviderAdapterError::Unsupported(_)));
+
+    // Native forkAtTurn via `session/fork` using the captured native_turn_id.
     let forked = adapter
         .native_fork_at_turn(NativeForkAtTurnRequest {
             source_session_id: Some(sid.clone()),
             source_native_thread_id: opened.native_thread_id.clone(),
             target_thread_id: ThreadId::new("thread_forked"),
-            up_to_run_id: None,
-            up_to_native_turn_id: Some("turn-7".to_owned()),
+            up_to_run_id: Some(run),
+            up_to_native_turn_id: Some(emitted_turn_id),
             runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
             model_selection: model_selection("acp-kimi", "default"),
         })
         .await
         .expect("native forkAtTurn succeeds");
-    assert_eq!(forked.native_thread_id, "lody-forked:turn-7");
+    assert_eq!(forked.native_thread_id, "lody-forked:lody-turn-7");
 
     // Closing resets sessionActivity to Idle / 0 background tasks before SessionClosed
     adapter.close_session(&sid).await.expect("close session");
@@ -1063,6 +1085,306 @@ async fn lody_session_activity_resets_to_idle_on_unexpected_exit() {
         )
     })
     .await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const LOAD_REPLAY_FAKE_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True}
+            }
+        }), flush=True)
+    elif method == "session/load":
+        # Emit historical replay updates before returning session/load response.
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "hist-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "OLD_THOUGHT"}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "hist-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "old-tc",
+                    "kind": "execute",
+                    "title": "old-tc",
+                    "status": "in_progress"
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "hist-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "OLD_REPLAY"}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "hist-1"}
+        }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "hist-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "FRESH_REPLY"}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+#[tokio::test]
+async fn session_load_replay_is_drained_and_does_not_contaminate_next_turn() {
+    let (dir, script) = write_fake_acp_script("load-replay", LOAD_REPLAY_FAKE_ACP);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-replay"),
+        script.to_string_lossy(),
+    ));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_replay");
+    let tid = ThreadId::new("thread_replay");
+    let opened = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-replay", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: Some("hist-1".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open resumed session");
+    assert_eq!(opened.disposition, SessionOpenDisposition::Resumed);
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_fresh"),
+            model_selection: model_selection("acp-replay", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "fresh".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start fresh turn");
+
+    let mut saw_fresh = false;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        match ev {
+            ProviderEvent::TextDelta { delta, .. } => {
+                assert!(!delta.contains("OLD_REPLAY"), "replay leaked into turn: {delta}");
+                if delta == "FRESH_REPLY" {
+                    saw_fresh = true;
+                }
+            }
+            ProviderEvent::ReasoningDelta { delta, .. } => {
+                assert!(!delta.contains("OLD_THOUGHT"), "replay thought leaked: {delta}");
+            }
+            ProviderEvent::ToolCallStarted { tool_name, .. } => {
+                assert_ne!(tool_name, "old-tc", "replay tool call leaked");
+            }
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_fresh);
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const GRANDCHILD_HOLDING_STDOUT_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+pidfile = os.environ["GRANDCHILD_PIDFILE"]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "_meta": {"lody": {"sessionActivity": {"version": 1}}}
+                }
+            }
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "gc-sess"}
+        }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "_lody/session/activity_update",
+            "params": {"state": "running", "backgroundTaskCount": 1}
+        }), flush=True)
+        # Spawn a descendant inheriting stdout so pipe EOF never arrives when the leader exits.
+        child = subprocess.Popen(
+            ["sleep", "30"],
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+            close_fds=False,
+        )
+        with open(pidfile, "w") as f:
+            f.write(str(child.pid))
+        sys.exit(1)
+"#;
+
+#[tokio::test]
+async fn child_exit_with_grandchild_holding_stdout_fails_prompt_promptly() {
+    let (dir, script) =
+        write_fake_acp_script("grandchild-stdout", GRANDCHILD_HOLDING_STDOUT_SCRIPT);
+    let pidfile = dir.join("grandchild.pid");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "GRANDCHILD_PIDFILE".to_owned(),
+        pidfile.to_string_lossy().into_owned(),
+    );
+
+    let adapter = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-gc"), script.to_string_lossy())
+            .with_env(env),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_gc");
+    let tid = ThreadId::new("thread_gc");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-gc", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let start = tokio::time::Instant::now();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid,
+            thread_id: tid,
+            run_id: RunId::new("run_gc"),
+            model_selection: model_selection("acp-gc", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "crash-with-child".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    let mut saw_failed = false;
+    let mut saw_idle = false;
+    let mut saw_closed = false;
+    while !(saw_failed && saw_idle && saw_closed) {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must settle promptly despite grandchild holding stdout")
+            .expect("channel open");
+        match ev {
+            ProviderEvent::TurnFailed { .. } => saw_failed = true,
+            ProviderEvent::SessionActivityChanged {
+                state: SessionActivityState::Idle,
+                background_task_count: 0,
+                ..
+            } => saw_idle = true,
+            ProviderEvent::SessionClosed { .. } => saw_closed = true,
+            _ => {}
+        }
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "turn failure took too long: {:?}",
+        start.elapsed()
+    );
+
+    if let Ok(raw_pid) = fs::read_to_string(&pidfile)
+        && let Ok(gc_pid) = raw_pid.trim().parse::<i32>()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Ensure grandchild was killed along with the process group.
+        // SAFETY: signal 0 only checks liveness.
+        let alive = unsafe { libc::kill(gc_pid, 0) == 0 };
+        if alive {
+            unsafe {
+                libc::kill(gc_pid, libc::SIGKILL);
+            }
+            panic!("grandchild process {gc_pid} survived leader exit");
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

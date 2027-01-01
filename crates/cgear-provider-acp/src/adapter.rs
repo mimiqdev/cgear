@@ -191,6 +191,7 @@ enum StreamKind {
 struct ActiveTurnState {
     thread_id: ThreadId,
     run_id: RunId,
+    native_turn_id: Option<String>,
     interrupted: bool,
     in_flight_prompts: usize,
     pending_failure: Option<(String, Option<String>)>,
@@ -206,6 +207,7 @@ impl ActiveTurnState {
         Self {
             thread_id,
             run_id,
+            native_turn_id: None,
             interrupted: false,
             in_flight_prompts: 1,
             pending_failure: None,
@@ -335,7 +337,7 @@ impl AcpSessionHandle {
                 out.push(ProviderEvent::TurnFailed {
                     thread_id: turn.thread_id,
                     run_id: turn.run_id,
-                    native_turn_id: None,
+                    native_turn_id: turn.native_turn_id,
                     message,
                     code,
                     retryable: false,
@@ -355,7 +357,7 @@ impl AcpSessionHandle {
                 out.push(ProviderEvent::TurnSettled {
                     thread_id: turn.thread_id,
                     run_id: turn.run_id,
-                    native_turn_id: None,
+                    native_turn_id: turn.native_turn_id,
                     summary: if interrupted {
                         Some("Interrupted".to_owned())
                     } else {
@@ -427,6 +429,17 @@ fn record_usage_update(turn: &mut ActiveTurnState, mut usage: TokenUsage) {
     turn.usage = Some(usage);
 }
 
+fn extract_native_turn_id(resp: &Value) -> Option<String> {
+    json_str(resp, "turnId")
+        .or_else(|| json_str(resp, "turn_id"))
+        .or_else(|| resp.pointer("/_meta/lody/turnId").and_then(Value::as_str))
+        .or_else(|| resp.pointer("/_meta/lody/turn_id").and_then(Value::as_str))
+        .or_else(|| json_str(resp, "id"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn spawn_prompt_completion(
     prompt_handle: Arc<AcpSessionHandle>,
     run_id: RunId,
@@ -450,6 +463,9 @@ fn spawn_prompt_completion(
             match result {
                 Ok(resp) => {
                     let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
+                    if let Some(turn_id) = extract_native_turn_id(&resp) {
+                        turn.native_turn_id = Some(turn_id);
+                    }
                     if let Some(usage) = parse_usage(&resp) {
                         turn.prompt_usage = Some(add_token_usage(turn.prompt_usage.take(), usage));
                     }
@@ -933,7 +949,7 @@ impl ProviderAdapter for AcpProviderAdapter {
         let session_meta = build_session_meta(origin_project_path.as_deref());
 
         let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
-        let (conn, incoming_rx) = AcpRpcConnection::spawn(options)
+        let (conn, mut incoming_rx) = AcpRpcConnection::spawn(options)
             .await
             .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
         let conn = Arc::new(conn);
@@ -1051,15 +1067,65 @@ impl ProviderAdapter for AcpProviderAdapter {
         };
 
         let available_modes = parse_available_modes(&session_response);
-        let current_mode = session_response
-            .get("modes")
-            .and_then(|m| json_str(m, "currentModeId"))
-            .map(ToOwned::to_owned);
-        let config_options = session_response
+        let mut config_options = session_response
             .get("configOptions")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let mut current_mode = session_response
+            .get("modes")
+            .and_then(|m| json_str(m, "currentModeId"))
+            .map(ToOwned::to_owned);
+
+        // Drain any replay frames emitted during `session/load` before starting the live event pump
+        // so historical chunks never contaminate a subsequent turn.
+        if disposition == SessionOpenDisposition::Resumed {
+            let mut cancel_replay_reqs = Vec::new();
+            while let Ok(ev) = incoming_rx.try_recv() {
+                match ev {
+                    AcpIncomingEvent::Notification { method, params } => {
+                        if method == "session/update"
+                            && let Some(update) = params.get("update")
+                        {
+                            match json_str(update, "sessionUpdate") {
+                                Some("config_option_update") => {
+                                    if let Some(opts) =
+                                        update.get("configOptions").and_then(Value::as_array)
+                                    {
+                                        config_options = opts.clone();
+                                    }
+                                }
+                                Some("current_mode_update") => {
+                                    if let Some(mode_id) = json_str(update, "currentModeId") {
+                                        current_mode = Some(mode_id.to_owned());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if method == "_lody/rate_limits/update"
+                            && lody.rate_limits
+                            && let Some((windows, _)) = parse_lody_rate_limits_update(
+                                self.config.instance_id.clone(),
+                                &params,
+                            )
+                            && let Ok(mut guard) = self.cached_rate_limits.write()
+                        {
+                            *guard = Some(windows);
+                        }
+                    }
+                    AcpIncomingEvent::Request { id, method, .. } => {
+                        if method == "session/request_permission" {
+                            cancel_replay_reqs.push(id);
+                        }
+                    }
+                }
+            }
+            for id in cancel_replay_reqs {
+                let _ = conn
+                    .respond(id, json!({ "outcome": { "outcome": "cancelled" } }))
+                    .await;
+            }
+        }
         let initial_model = find_model_config_option_id(&config_options)
             .and_then(|id| {
                 config_options.iter().find_map(|opt| {
@@ -1433,6 +1499,13 @@ impl ProviderAdapter for AcpProviderAdapter {
         &self,
         req: NativeForkAtTurnRequest,
     ) -> Result<NativeForkAtTurnResult, ProviderAdapterError> {
+        if req.up_to_run_id.is_some() && req.up_to_native_turn_id.is_none() {
+            return Err(ProviderAdapterError::Unsupported(
+                "ACP native forkAtTurn requires a recorded native_turn_id for historical turn fork"
+                    .into(),
+            ));
+        }
+
         let cwd_str = req.runtime_policy.cwd.clone().unwrap_or_else(|| {
             std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -1449,14 +1522,6 @@ impl ProviderAdapter for AcpProviderAdapter {
                 "lody": {
                     "forkAtTurn": {
                         "upToTurnId": up_to_turn,
-                    }
-                }
-            });
-        } else if let Some(ref up_to_run) = req.up_to_run_id {
-            params["_meta"] = json!({
-                "lody": {
-                    "forkAtTurn": {
-                        "upToRunId": up_to_run.as_str(),
                     }
                 }
             });

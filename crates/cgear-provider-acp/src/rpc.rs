@@ -20,6 +20,7 @@ const DROPPED_RECORD_HEAD_BYTES: usize = 256;
 const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 const TERMINATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDOUT_CLOSE_EXIT_WAIT: Duration = Duration::from_millis(250);
+const CHILD_EXIT_DRAIN_WAIT: Duration = Duration::from_millis(100);
 const ACP_ERROR_DETAIL_MAX_CHARS: usize = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +314,7 @@ impl AcpRpcConnection {
         tokio::spawn(async move {
             read_stdout(
                 stdout,
+                pid,
                 max_line_bytes,
                 reader_state,
                 reader_down_tx,
@@ -539,23 +541,28 @@ impl AcpRpcConnection {
             return;
         };
 
-        if self.exit_rx.borrow().is_some() {
-            return;
-        }
-
         #[cfg(unix)]
         {
+            if self.exit_rx.borrow().is_some() {
+                if process_group_alive(pid) {
+                    let _ = signal_process_group(pid, libc::SIGKILL);
+                }
+                return;
+            }
             if !signal_process_group(pid, libc::SIGTERM) {
                 return;
             }
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
                 if self.exit_rx.borrow().is_some() || !process_group_alive(pid) {
+                    if process_group_alive(pid) {
+                        let _ = signal_process_group(pid, libc::SIGKILL);
+                    }
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            if self.exit_rx.borrow().is_none() && process_group_alive(pid) {
+            if process_group_alive(pid) {
                 let _ = signal_process_group(pid, libc::SIGKILL);
             }
         }
@@ -598,6 +605,7 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
 
 async fn read_stdout(
     mut stdout: tokio::process::ChildStdout,
+    pid: Option<u32>,
     max_line_bytes: usize,
     state: Arc<Mutex<TransportState>>,
     down_tx: watch::Sender<Option<AcpRpcError>>,
@@ -606,34 +614,77 @@ async fn read_stdout(
 ) {
     let mut framer = JsonlFramer::new(max_line_bytes);
     let mut buf = [0u8; 16 * 1024];
+    let mut exited_code: Option<Option<i32>> = *exit_rx.borrow();
+    let mut exit_deadline: Option<tokio::time::Instant> =
+        exited_code.map(|_| tokio::time::Instant::now() + CHILD_EXIT_DRAIN_WAIT);
 
     loop {
-        match stdout.read(&mut buf).await {
-            Ok(0) => {
+        tokio::select! {
+            read_res = stdout.read(&mut buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let flushed = framer.flush();
+                        route_batch(flushed, max_line_bytes, &state, &events_tx).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        let batch = framer.push(&buf[..n]);
+                        route_batch(batch, max_line_bytes, &state, &events_tx).await;
+                    }
+                    Err(err) => {
+                        #[cfg(unix)]
+                        if let Some(child_pid) = pid
+                            && process_group_alive(child_pid)
+                        {
+                            let _ = signal_process_group(child_pid, libc::SIGKILL);
+                        }
+                        let rpc_err = AcpRpcError::Read(err.to_string());
+                        let mut st = state.lock().await;
+                        if st.fail_transport(rpc_err.clone()) {
+                            let _ = down_tx.send(Some(rpc_err));
+                        }
+                        return;
+                    }
+                }
+            }
+            changed = exit_rx.changed(), if exit_deadline.is_none() => {
+                let code = if changed.is_ok() {
+                    *exit_rx.borrow()
+                } else {
+                    Some(None)
+                };
+                if let Some(code) = code {
+                    exited_code = Some(code);
+                    exit_deadline = Some(tokio::time::Instant::now() + CHILD_EXIT_DRAIN_WAIT);
+                }
+            }
+            _ = async {
+                if let Some(deadline) = exit_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if exit_deadline.is_some() => {
                 let flushed = framer.flush();
                 route_batch(flushed, max_line_bytes, &state, &events_tx).await;
                 break;
             }
-            Ok(n) => {
-                let batch = framer.push(&buf[..n]);
-                route_batch(batch, max_line_bytes, &state, &events_tx).await;
-            }
-            Err(err) => {
-                let rpc_err = AcpRpcError::Read(err.to_string());
-                let mut st = state.lock().await;
-                if st.fail_transport(rpc_err.clone()) {
-                    let _ = down_tx.send(Some(rpc_err));
-                }
-                return;
-            }
         }
+    }
+
+    // Reap any surviving descendants in the child's process group (e.g. a grandchild holding stdout open).
+    #[cfg(unix)]
+    if let Some(child_pid) = pid
+        && process_group_alive(child_pid)
+    {
+        let _ = signal_process_group(child_pid, libc::SIGKILL);
     }
 
     {
         state.lock().await.diagnosing_stdout_close = true;
     }
 
-    let maybe_code = if let Some(code) = *exit_rx.borrow() {
+    let maybe_code = if let Some(code) = exited_code.or(*exit_rx.borrow()) {
         code
     } else {
         tokio::time::timeout(STDOUT_CLOSE_EXIT_WAIT, async {
