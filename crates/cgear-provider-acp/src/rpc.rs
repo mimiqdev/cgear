@@ -504,22 +504,15 @@ impl AcpRpcConnection {
         _key: &str,
         rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
     ) -> Result<Value, AcpRpcError> {
-        let mut down_rx = self.down_rx.clone();
-        tokio::select! {
-            biased;
-            res = rx => res.unwrap_or_else(|_| Err(AcpRpcError::Closed("response channel dropped".into()))),
-            _ = async {
-                loop {
-                    if down_rx.borrow().is_some() {
-                        break;
-                    }
-                    if down_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {
-                Err(down_rx.borrow().clone().unwrap_or_else(|| AcpRpcError::Closed("ACP transport closed".into())))
-            }
+        // `fail_transport()` resolves every pending sender with an error, so awaiting
+        // `rx` directly guarantees an already-delivered response is never discarded.
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(self
+                .down_rx
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| AcpRpcError::Closed("response channel dropped".into()))),
         }
     }
 

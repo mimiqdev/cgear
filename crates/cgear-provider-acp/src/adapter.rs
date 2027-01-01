@@ -14,7 +14,7 @@ use cgear_contracts::adapter::{
 };
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, SessionId};
 use cgear_contracts::orchestration::ApprovalDecision;
-use cgear_contracts::permissions::RuntimeMode;
+use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{
     ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo, ProviderStatus,
 };
@@ -245,8 +245,12 @@ impl AcpProviderAdapter {
         &self,
         handle: &Arc<AcpSessionHandle>,
         runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
     ) -> Result<(), ProviderAdapterError> {
-        let Some(plan) = handle.lock_state().plan_mode_change(runtime_mode) else {
+        let Some(plan) = handle
+            .lock_state()
+            .plan_mode_change(runtime_mode, interaction_mode)?
+        else {
             return Ok(());
         };
 
@@ -280,10 +284,12 @@ impl AcpProviderAdapter {
         match response {
             Ok(resp) => {
                 let config_options = resp.get("configOptions").and_then(Value::as_array).cloned();
-                handle
-                    .lock_state()
-                    .record_mode_applied(runtime_mode, plan.target_mode, config_options);
-                Ok(())
+                handle.lock_state().record_mode_applied(
+                    runtime_mode,
+                    interaction_mode,
+                    plan.target_mode,
+                    config_options,
+                )
             }
             Err(err) => Err(ProviderAdapterError::SessionOpenFailed(format!(
                 "failed to set session mode `{}`: {err}",
@@ -522,7 +528,11 @@ impl ProviderAdapter for AcpProviderAdapter {
         );
 
         if let Err(err) = self
-            .apply_mode(&handle, input.runtime_policy.runtime_mode)
+            .apply_mode(
+                &handle,
+                input.runtime_policy.runtime_mode,
+                input.runtime_policy.interaction_mode,
+            )
             .await
         {
             conn.terminate().await;
@@ -548,9 +558,16 @@ impl ProviderAdapter for AcpProviderAdapter {
         let handle = self.get_session(&input.session_id).await?;
         handle.lock_state().ensure_idle()?;
 
-        self.apply_mode(&handle, input.runtime_policy.runtime_mode)
-            .await
-            .map_err(|err| ProviderAdapterError::TurnStartFailed(err.to_string()))?;
+        self.apply_mode(
+            &handle,
+            input.runtime_policy.runtime_mode,
+            input.runtime_policy.interaction_mode,
+        )
+        .await
+        .map_err(|err| match err {
+            ProviderAdapterError::TurnStartFailed(_) => err,
+            other => ProviderAdapterError::TurnStartFailed(other.to_string()),
+        })?;
         self.apply_model_selection(&handle, &input.model_selection)
             .await?;
 

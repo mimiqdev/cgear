@@ -1931,3 +1931,234 @@ for line in sys.stdin:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn model_switch_skips_invalid_or_missing_reasoning_option() {
+    use cgear_contracts::provider::{ProviderOptionSelection, ProviderOptionValue};
+
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+seen = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"think-validate-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a"},{"value":"model-b"},{"value":"model-c"}]},
+                    {"id":"reasoningEffort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        seen.append(f"{cid}={val}")
+        if cid == "model" and val == "model-b":
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":rid,
+                "result":{
+                    "configOptions":[
+                        {"id":"model","category":"model","type":"select","currentValue":"model-b","options":[{"value":"model-a"},{"value":"model-b"},{"value":"model-c"}]},
+                        {"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"medium"},{"value":"high"}]}
+                    ]
+                }
+            }), flush=True)
+        elif cid == "model" and val == "model-c":
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":rid,
+                "result":{
+                    "configOptions":[
+                        {"id":"model","category":"model","type":"select","currentValue":"model-c","options":[{"value":"model-a"},{"value":"model-b"},{"value":"model-c"}]}
+                    ]
+                }
+            }), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":f"unexpected config update: {cid}={val}"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(seen)}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("think-validate", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-think-validate"),
+        script.to_string_lossy(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_think_validate");
+    let tid = ThreadId::new("thread_think_validate");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-think-validate", "model-a"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    // (a) Carrying over "low" to model-b (which only allows medium/high) skips reasoning update.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid.clone(),
+            run_id: RunId::new("run_tv_1"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-think-validate"),
+                model: "model-b".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "reasoningEffort".to_owned(),
+                    value: ProviderOptionValue::String("low".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go-b".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("turn 1 must succeed without sending invalid reasoning level");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "model=model-b")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    // (b) Switching to model-c (no thought_level option) must not fabricate thought_level.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_tv_2"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("acp-think-validate"),
+                model: "model-c".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "reasoningEffort".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::Auto),
+            message: ProviderTurnMessage {
+                text: "go-c".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("turn 2 must succeed without fabricating thought_level");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "model=model-b,model=model-c")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn permissive_mode_fails_closed_when_approval_required_cannot_lower() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"yolo-only-1",
+                "modes":{
+                    "currentModeId":"yolo",
+                    "availableModes":[{"id":"yolo"},{"id":"plan"}]
+                }
+            }
+        }), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"MUST_NOT_RUN"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("yolo-fail-closed", script_body);
+    let adapter = AcpProviderAdapter::new(AcpAdapterConfig::new(
+        ProviderInstanceId::new("acp-yolo-fc"),
+        script.to_string_lossy(),
+    ));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_yolo_fc");
+    let tid = ThreadId::new("thread_yolo_fc");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-yolo-fc", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::FullAccess),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session in FullAccess succeeds");
+
+    let err = adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_yolo_fc"),
+            model_selection: model_selection("acp-yolo-fc", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "must fail closed".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("ApprovalRequired must fail closed when yolo cannot be lowered");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref msg) if msg.contains("yolo")),
+        "unexpected error: {err:?}"
+    );
+
+    adapter.close_session(&sid).await.expect("close session");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -13,7 +13,7 @@ use cgear_contracts::ids::{IsoDateTime, RequestId, RunId, SessionId, ThreadId, T
 use cgear_contracts::orchestration::{
     ApprovalDecision, RuntimeRequestKind, TokenUsage, ToolCallStatus,
 };
-use cgear_contracts::permissions::RuntimeMode;
+use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{ModelSelection, ProviderOptionValue};
 use serde_json::{Value, json};
 
@@ -697,33 +697,85 @@ impl SessionState {
         self.current_mode = Some(mode_id);
     }
 
-    pub(crate) fn plan_mode_change(&mut self, runtime_mode: RuntimeMode) -> Option<ModeApplyPlan> {
-        let Some(target) = runtime_mode_to_acp_mode(runtime_mode, &self.available_modes) else {
-            self.runtime_mode = runtime_mode;
-            return None;
+    pub(crate) fn plan_mode_change(
+        &mut self,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+    ) -> Result<Option<ModeApplyPlan>, ProviderAdapterError> {
+        let current_is_permissive = self
+            .current_mode
+            .as_deref()
+            .is_some_and(is_permissive_native_mode);
+        let requires_non_permissive = is_restrictive_runtime_mode(runtime_mode)
+            || interaction_mode == InteractionMode::Plan;
+
+        let target = if interaction_mode == InteractionMode::Plan && current_is_permissive {
+            runtime_mode_to_acp_mode(runtime_mode, &self.available_modes).or_else(|| {
+                self.available_modes
+                    .iter()
+                    .find(|m| m.eq_ignore_ascii_case("plan"))
+                    .cloned()
+            })
+        } else {
+            runtime_mode_to_acp_mode(runtime_mode, &self.available_modes)
         };
+
+        let Some(target) = target else {
+            if current_is_permissive && requires_non_permissive {
+                let current = self.current_mode.as_deref().unwrap_or("unknown");
+                return Err(ProviderAdapterError::TurnStartFailed(format!(
+                    "cannot enforce {runtime_mode:?} because ACP agent is in permissive native mode `{current}` and advertises no compatible safer mode"
+                )));
+            }
+            self.runtime_mode = runtime_mode;
+            return Ok(None);
+        };
+
+        if current_is_permissive && requires_non_permissive && is_permissive_native_mode(&target) {
+            let current = self.current_mode.as_deref().unwrap_or("unknown");
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "cannot enforce {runtime_mode:?} because ACP agent is in permissive native mode `{current}` and candidate mode `{target}` is also permissive"
+            )));
+        }
+
         if self.current_mode.as_deref() == Some(target.as_str()) {
             self.runtime_mode = runtime_mode;
-            return None;
+            return Ok(None);
         }
-        Some(ModeApplyPlan {
+
+        Ok(Some(ModeApplyPlan {
             native_session_id: self.native_session_id.clone(),
             target_mode: target,
             config_option_id: find_mode_config_option_id(&self.config_options),
-        })
+        }))
     }
 
     pub(crate) fn record_mode_applied(
         &mut self,
         runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
         target_mode: String,
         config_options: Option<Vec<Value>>,
-    ) {
-        self.runtime_mode = runtime_mode;
+    ) -> Result<(), ProviderAdapterError> {
+        let requires_non_permissive = is_restrictive_runtime_mode(runtime_mode)
+            || interaction_mode == InteractionMode::Plan;
         self.current_mode = Some(target_mode);
         if let Some(opts) = config_options {
             self.update_config_options(opts);
         }
+        if requires_non_permissive
+            && self
+                .current_mode
+                .as_deref()
+                .is_some_and(is_permissive_native_mode)
+        {
+            let effective = self.current_mode.as_deref().unwrap_or("unknown");
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "cannot enforce {runtime_mode:?} because ACP agent remained in permissive native mode `{effective}` after mode switch"
+            )));
+        }
+        self.runtime_mode = runtime_mode;
+        Ok(())
     }
 
     pub(crate) fn plan_model_change(
@@ -808,10 +860,25 @@ impl SessionState {
         selection: &ModelSelection,
         pre_switch_requested: Option<&str>,
     ) -> Option<ThinkingApplyPlan> {
-        let (thinking_config_id, current_thought) = self.resolve_thinking_config_option();
+        // If the target model advertises no thought_level option, never fabricate one.
+        let (thinking_config_id, thinking_opt) =
+            find_thinking_config_option(&self.config_options)?;
+        let current_thought = json_str(thinking_opt, "currentValue")
+            .map(ToOwned::to_owned)
+            .or_else(|| self.applied_thought_level.clone());
         let requested_thought = self
             .extract_requested_thinking(selection)
             .or_else(|| pre_switch_requested.map(ToOwned::to_owned))?;
+
+        // Validate against the refreshed post-switch allowed values when non-empty.
+        let allowed = flatten_select_option_values(thinking_opt);
+        if !allowed.is_empty()
+            && !allowed
+                .iter()
+                .any(|(value, _, _)| value == &requested_thought)
+        {
+            return None;
+        }
 
         if current_thought.as_deref() == Some(requested_thought.as_str()) {
             return None;
@@ -819,7 +886,7 @@ impl SessionState {
 
         Some(ThinkingApplyPlan {
             native_session_id: self.native_session_id.clone(),
-            config_option_id: thinking_config_id.unwrap_or_else(|| "thought_level".to_owned()),
+            config_option_id: thinking_config_id,
             target_level: requested_thought,
         })
     }
@@ -1027,6 +1094,31 @@ fn extract_native_turn_id(resp: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn is_permissive_native_mode(mode_id: &str) -> bool {
+    let normalized = mode_id.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    matches!(
+        normalized.as_str(),
+        "yolo"
+            | "bypass"
+            | "bypass_permissions"
+            | "bypasspermissions"
+            | "full_access"
+            | "fullaccess"
+            | "dangerously_skip_permissions"
+            | "dangerouslyskippermissions"
+            | "unrestricted"
+            | "allow_all"
+            | "allowall"
+    )
+}
+
+fn is_restrictive_runtime_mode(mode: RuntimeMode) -> bool {
+    matches!(
+        mode,
+        RuntimeMode::ApprovalRequired | RuntimeMode::AutoAcceptEdits
+    )
 }
 
 fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Option<String> {
@@ -1432,13 +1524,15 @@ mod tests {
 
         // Requesting ApprovalRequired (default) must plan a switch back from auto_edit.
         let mode_plan = st
-            .plan_mode_change(RuntimeMode::ApprovalRequired)
+            .plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+            .expect("mode plan succeeds")
             .expect("must switch mode back to default");
         assert_eq!(mode_plan.target_mode, "default");
 
         // Newly advertised mode ("yolo") must also be available.
         let yolo_plan = st
-            .plan_mode_change(RuntimeMode::FullAccess)
+            .plan_mode_change(RuntimeMode::FullAccess, InteractionMode::Default)
+            .expect("mode plan succeeds")
             .expect("must pick up newly advertised yolo mode");
         assert_eq!(yolo_plan.target_mode, "yolo");
 
@@ -1446,6 +1540,105 @@ mod tests {
         assert_eq!(
             st.resolve_thinking_config_option(),
             (Some("effort".to_owned()), Some("high".to_owned()))
+        );
+    }
+
+    #[test]
+    fn plan_thinking_change_skips_invalid_or_missing_post_switch_option() {
+        let mut st = make_state(
+            RuntimeMode::Auto,
+            vec![json!({
+                "id": "reasoningEffort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "high"}]
+            })],
+        );
+
+        let selection = ModelSelection {
+            instance_id: ProviderInstanceId::new("acp-test"),
+            model: "model-b".to_owned(),
+            options: vec![ProviderOptionSelection {
+                id: "reasoningEffort".to_owned(),
+                value: ProviderOptionValue::String("low".to_owned()),
+            }],
+        };
+        let pre_switch = st.extract_requested_thinking(&selection);
+        assert_eq!(pre_switch.as_deref(), Some("low"));
+
+        // (a) Target model only supports medium/high -> invalid "low" must be skipped.
+        st.record_model_applied(
+            "model-b".to_owned(),
+            Some(vec![json!({
+                "id": "effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [{"value": "medium"}, {"value": "high"}]
+            })]),
+        );
+        assert!(
+            st.plan_thinking_change(&selection, pre_switch.as_deref())
+                .is_none()
+        );
+
+        // (b) Target model has no thought_level option -> must not fabricate one.
+        st.record_model_applied("model-c".to_owned(), Some(Vec::new()));
+        assert!(
+            st.plan_thinking_change(&selection, pre_switch.as_deref())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plan_mode_change_fails_closed_when_permissive_mode_cannot_be_lowered() {
+        let mut st = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_yolo"),
+            thread_id: ThreadId::new("thread_yolo"),
+            native_session_id: "native_yolo".to_owned(),
+            runtime_mode: RuntimeMode::FullAccess,
+            lead_gating: None,
+            available_modes: vec!["yolo".to_owned(), "plan".to_owned()],
+            current_mode: Some("yolo".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+
+        let err = st
+            .plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+            .err()
+            .expect("must fail closed when yolo cannot be lowered for ApprovalRequired");
+        assert!(matches!(err, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("yolo")));
+
+        let err_edit = st
+            .plan_mode_change(RuntimeMode::AutoAcceptEdits, InteractionMode::Default)
+            .err()
+            .expect("must fail closed when yolo cannot be lowered for AutoAcceptEdits");
+        assert!(
+            matches!(err_edit, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("yolo"))
+        );
+
+        // Server remaining in permissive mode after set_mode must also fail closed.
+        let err_after = st
+            .record_mode_applied(
+                RuntimeMode::ApprovalRequired,
+                InteractionMode::Default,
+                "default".to_owned(),
+                Some(vec![json!({
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "bypassPermissions",
+                    "options": [{"value": "bypassPermissions"}, {"value": "default"}]
+                })]),
+            )
+            .expect_err("must fail closed when server stays in permissive mode");
+        assert!(
+            matches!(err_after, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("bypassPermissions"))
         );
     }
 }

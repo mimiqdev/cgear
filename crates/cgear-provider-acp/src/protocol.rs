@@ -80,8 +80,7 @@ pub fn permission_response_for_decision(options: &[Value], decision: ApprovalDec
         }
         ApprovalDecision::AcceptAlways => option_id_for_kind(options, "allow_always")
             .or_else(|| option_id_for_kind(options, "allow_once")),
-        ApprovalDecision::Decline => option_id_for_kind(options, "reject_once")
-            .or_else(|| option_id_for_kind(options, "reject_always")),
+        ApprovalDecision::Decline => option_id_for_kind(options, "reject_once"),
         ApprovalDecision::Cancel => None,
     };
 
@@ -742,6 +741,19 @@ mod tests {
         assert_eq!(
             permission_response_for_decision(&options, ApprovalDecision::AcceptAlways),
             json!({ "outcome": { "outcome": "selected", "optionId": "always_id" } })
+        );
+        assert_eq!(
+            permission_response_for_decision(&options, ApprovalDecision::Decline),
+            json!({ "outcome": { "outcome": "selected", "optionId": "reject_id" } })
+        );
+
+        let only_reject_always = vec![
+            json!({ "optionId": "once_id", "kind": "allow_once" }),
+            json!({ "optionId": "reject_always_id", "kind": "reject_always" }),
+        ];
+        assert_eq!(
+            permission_response_for_decision(&only_reject_always, ApprovalDecision::Decline),
+            json!({ "outcome": { "outcome": "cancelled" } })
         );
     }
 }
