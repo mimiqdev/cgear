@@ -96,6 +96,22 @@ impl AcpSessionHandle {
     }
 }
 
+pub(crate) fn prompt_outcome_from_rpc(result: Result<Value, AcpRpcError>) -> PromptOutcome {
+    match result {
+        Ok(resp) => PromptOutcome::Ok(resp),
+        Err(err) => {
+            let code = match &err {
+                AcpRpcError::Remote { code, .. } => code.map(|c| c.to_string()),
+                _ => None,
+            };
+            PromptOutcome::Err {
+                message: err.to_string(),
+                code,
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_prompt_completion(
     handle: Arc<AcpSessionHandle>,
     run_id: RunId,
@@ -105,20 +121,7 @@ pub(crate) fn spawn_prompt_completion(
 ) {
     tokio::spawn(async move {
         let result = handle.conn.await_response(&key, rx).await;
-
-        let outcome = match result {
-            Ok(resp) => PromptOutcome::Ok(resp),
-            Err(err) => {
-                let code = match &err {
-                    AcpRpcError::Remote { code, .. } => code.map(|c| c.to_string()),
-                    _ => None,
-                };
-                PromptOutcome::Err {
-                    message: err.to_string(),
-                    code,
-                }
-            }
-        };
+        let outcome = prompt_outcome_from_rpc(result);
 
         // Route prompt settlement through the event pump so preceding notifications
         // and valid responses arriving right before stdout EOF settle in order.
@@ -256,17 +259,35 @@ fn emit_compaction_if_negotiated(handle: &Arc<AcpSessionHandle>, params: &Value,
     let _ = handle.events.send(event);
 }
 
+fn session_id_matches(handle: &Arc<AcpSessionHandle>, params: &Value) -> bool {
+    match params.get("sessionId").and_then(Value::as_str) {
+        Some(sid) => handle.lock_state().native_session_id() == sid,
+        None => true,
+    }
+}
+
 async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomingEvent) {
     match event {
         AcpIncomingEvent::Notification { method, params } => match method.as_str() {
             "session/update" => {
+                if !session_id_matches(handle, &params) {
+                    debug!("dropping session/update with mismatched sessionId");
+                    return;
+                }
                 handle_session_update(handle, &params);
             }
             "usage_update" => {
+                if !session_id_matches(handle, &params) {
+                    debug!("dropping usage_update with mismatched sessionId");
+                    return;
+                }
                 let update = params.get("update").unwrap_or(&params);
                 emit_usage_update(handle, update);
             }
             "_lody/session/activity_update" => {
+                if !session_id_matches(handle, &params) {
+                    return;
+                }
                 let event = {
                     let st = handle.lock_state();
                     if !st.lody().session_activity {
@@ -283,6 +304,9 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 }
             }
             "_lody/session/usage_update" => {
+                if !session_id_matches(handle, &params) {
+                    return;
+                }
                 let event = {
                     let mut st = handle.lock_state();
                     if !st.lody().usage {
@@ -293,14 +317,23 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                     let active_run_id = st.active_run_id();
                     let mut ev =
                         parse_lody_usage_update(session_id, thread_id, active_run_id.clone(), &params);
-                    if let Some(ProviderEvent::UsageUpdated { usage, run_id, .. }) = ev.as_mut() {
+                    if let Some(ProviderEvent::UsageUpdated {
+                        usage,
+                        delta,
+                        run_id,
+                        ..
+                    }) = ev.as_mut()
+                    {
                         if let Some(rid) = run_id.as_ref()
                             && active_run_id.as_ref().is_some_and(|active| active != rid)
                         {
                             // Drop stale usage event from an older run instead of forwarding.
                             return;
                         }
-                        if let Some(merged) = st.record_usage_update(run_id.as_ref(), *usage) {
+                        if let Some(merged) =
+                            st.record_usage_update(run_id.as_ref(), *usage, *delta)
+                            && delta.is_none()
+                        {
                             *usage = merged;
                         }
                     }
@@ -308,6 +341,14 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 };
                 if let Some(ev) = event {
                     let _ = handle.events.send(ev);
+                }
+            }
+            "_lody/session/steer_applied" => {
+                if !session_id_matches(handle, &params) {
+                    return;
+                }
+                if let Some(steer_id) = json_str(&params, "steerId") {
+                    handle.lock_state().ack_steer_applied(steer_id);
                 }
             }
             "_lody/rate_limits/update" => {
@@ -324,6 +365,9 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
                 }
             }
             "_lody/subagents/event" => {
+                if !session_id_matches(handle, &params) {
+                    return;
+                }
                 let event = {
                     let st = handle.lock_state();
                     if !st.lody().subagent_events {
@@ -345,6 +389,14 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
         },
         AcpIncomingEvent::Request { id, method, params } => {
             if method == "session/request_permission" {
+                if !session_id_matches(handle, &params) {
+                    debug!("cancelling session/request_permission with mismatched sessionId");
+                    let _ = handle
+                        .conn
+                        .respond(id, json!({ "outcome": { "outcome": "cancelled" } }))
+                        .await;
+                    return;
+                }
                 let decision = handle.lock_state().decide_permission_request(id, &params);
                 match decision {
                     PermissionDecision::Respond { native_id, body } => {
@@ -370,7 +422,7 @@ fn emit_usage_update(handle: &Arc<AcpSessionHandle>, update: &Value) {
     };
     let event = {
         let mut st = handle.lock_state();
-        st.record_usage_update(None, usage)
+        st.record_usage_update(None, usage, None)
             .map(|recorded| ProviderEvent::UsageUpdated {
                 session_id: st.session_id().clone(),
                 thread_id: st.thread_id().clone(),

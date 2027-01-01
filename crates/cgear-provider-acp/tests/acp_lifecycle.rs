@@ -2677,3 +2677,122 @@ for line in sys.stdin:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn codex_modes_lower_to_read_only_and_fail_closed_without_read_only() {
+    let script_body = r#"#!/usr/bin/env python3
+import json, os, sys
+
+include_ro = os.environ.get("INCLUDE_RO", "1") == "1"
+cur_mode = "agent-full-access"
+modes = [{"id":"agent"},{"id":"agent-auto-review"},{"id":"agent-full-access"}]
+if include_ro:
+    modes.insert(0, {"id":"read-only"})
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{
+                "sessionId":"codex-mode-1",
+                "modes":{"currentModeId":cur_mode,"availableModes":modes}
+            }
+        }), flush=True)
+    elif m == "session/set_mode":
+        cur_mode = params.get("modeId")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"mode={cur_mode}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+    let (dir, script) = write_fake_acp_script("codex-modes", script_body);
+
+    // (a) With read-only available, ApprovalRequired lowers from agent-full-access -> read-only.
+    let mut env_ro = BTreeMap::new();
+    env_ro.insert("INCLUDE_RO".to_owned(), "1".to_owned());
+    let adapter_ro = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-codex-ro"), script.to_string_lossy())
+            .with_env(env_ro),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sid = SessionId::new("sess_codex_ro");
+    let tid = ThreadId::new("thread_codex_ro");
+    adapter_ro
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid.clone(),
+                thread_id: tid.clone(),
+                model_selection: model_selection("acp-codex-ro", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open lowers to read-only");
+    adapter_ro
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid.clone(),
+            thread_id: tid,
+            run_id: RunId::new("run_codex_ro"),
+            model_selection: model_selection("acp-codex-ro", "default"),
+            runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+            message: ProviderTurnMessage {
+                text: "check mode".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn in read-only");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TextDelta { delta, .. } if delta == "mode=read-only")
+    })
+    .await;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, ProviderEvent::TurnSettled { .. })
+    })
+    .await;
+    adapter_ro.close_session(&sid).await.expect("close");
+
+    // (b) Without read-only, ApprovalRequired fails closed against agent / agent-full-access.
+    let mut env_noro = BTreeMap::new();
+    env_noro.insert("INCLUDE_RO".to_owned(), "0".to_owned());
+    let adapter_noro = AcpProviderAdapter::new(
+        AcpAdapterConfig::new(ProviderInstanceId::new("acp-codex-noro"), script.to_string_lossy())
+            .with_env(env_noro),
+    );
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let err = adapter_noro
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::new("sess_codex_noro"),
+                thread_id: ThreadId::new("thread_codex_noro"),
+                model_selection: model_selection("acp-codex-noro", "default"),
+                runtime_policy: runtime_policy(&dir.to_string_lossy(), RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx2,
+        )
+        .await
+        .expect_err("must fail closed without read-only");
+    assert!(
+        matches!(err, ProviderAdapterError::TurnStartFailed(ref m) if m.contains("agent-full-access")),
+        "unexpected error: {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

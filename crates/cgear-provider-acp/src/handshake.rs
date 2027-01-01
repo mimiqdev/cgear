@@ -415,12 +415,15 @@ where
     })
 }
 
-/// Runs the shared ACP handshake, verifies `_meta.lody.forkAtTurn` v1, invokes `session/fork`,
-/// and always terminates the subprocess before returning.
+/// Runs the shared ACP handshake, verifies `_meta.lody.forkAtTurn` v1, attaches negotiated
+/// `_meta.lody.worktreeProject` metadata, invokes `session/fork`, and always terminates the
+/// subprocess before returning.
 pub(crate) async fn fork_with_fresh_connection<F>(
     options: AcpRpcSpawnOptions,
     timeout: Duration,
-    fork_params: Value,
+    mut fork_params: Value,
+    origin_project_path: Option<&str>,
+    merged_env: &BTreeMap<String, String>,
     on_negotiated: F,
 ) -> Result<String, ProviderAdapterError>
 where
@@ -432,6 +435,21 @@ where
             return Err(ProviderAdapterError::Unsupported(
                 "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
             ));
+        }
+        if agent.lody.worktree_project {
+            let origin = extract_origin_project_path(origin_project_path, merged_env);
+            if let Some(wp_meta) = build_session_meta(origin.as_deref())
+                && let Some(wp) = wp_meta.pointer("/lody/worktreeProject").cloned()
+                && let Some(params_obj) = fork_params.as_object_mut()
+            {
+                let meta_entry = params_obj.entry("_meta").or_insert_with(|| json!({}));
+                if let Some(meta_obj) = meta_entry.as_object_mut() {
+                    let lody_entry = meta_obj.entry("lody").or_insert_with(|| json!({}));
+                    if let Some(lody_obj) = lody_entry.as_object_mut() {
+                        lody_obj.insert("worktreeProject".to_owned(), wp);
+                    }
+                }
+            }
         }
         let resp = agent
             .conn

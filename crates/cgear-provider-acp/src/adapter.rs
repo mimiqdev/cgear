@@ -19,16 +19,17 @@ use cgear_contracts::provider::{
     ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo, ProviderStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use crate::attachments::build_acp_prompt_blocks;
 use crate::capabilities::{LodyCapabilities, LodySteeringTransport, base_acp_capabilities};
 use crate::event_pump::{
-    AcpSessionHandle, SessionRegistry, spawn_event_pump, spawn_prompt_completion,
+    AcpSessionHandle, PromptCompletion, SessionRegistry, prompt_outcome_from_rpc, spawn_event_pump,
+    spawn_prompt_completion,
 };
 use crate::handshake::{
-    OpenSessionParams, discover_models, extract_non_empty_session_id, fork_with_fresh_connection,
-    initialize_agent, open_or_load_session,
+    OpenSessionParams, discover_models, fork_with_fresh_connection, initialize_agent,
+    open_or_load_session,
 };
 use crate::protocol::permission_response_for_decision;
 use crate::rpc::{AcpRpcSpawnOptions, DEFAULT_REQUEST_TIMEOUT};
@@ -403,24 +404,6 @@ impl AcpProviderAdapter {
             ))),
         }
     }
-
-    async fn find_session_for_fork(
-        &self,
-        req: &NativeForkAtTurnRequest,
-    ) -> Option<Arc<AcpSessionHandle>> {
-        let map = self.sessions.lock().await;
-        if let Some(ref sid) = req.source_session_id
-            && let Some(handle) = map.get(sid)
-        {
-            return Some(Arc::clone(handle));
-        }
-        for handle in map.values() {
-            if handle.lock_state().native_session_id() == req.source_native_thread_id {
-                return Some(Arc::clone(handle));
-            }
-        }
-        None
-    }
 }
 
 #[async_trait]
@@ -737,7 +720,12 @@ impl ProviderAdapter for AcpProviderAdapter {
             }
             LodySteeringTransport::Prompt => {
                 let steer_id = RequestId::generate().as_str().to_owned();
-                handle.lock_state().begin_prompt_steer(&input.run_id)?;
+                let (ack_tx, mut ack_rx) = oneshot::channel();
+                handle.lock_state().begin_prompt_steer_with_waiter(
+                    &input.run_id,
+                    steer_id.clone(),
+                    ack_tx,
+                )?;
 
                 let prompt_params = json!({
                     "sessionId": native_session_id,
@@ -745,13 +733,14 @@ impl ProviderAdapter for AcpProviderAdapter {
                     "_meta": { "lody": { "steer": { "id": steer_id } } },
                 });
 
-                let (key, rx) = match handle
+                let (key, mut rx) = match handle
                     .conn
                     .register_and_send("session/prompt", prompt_params)
                     .await
                 {
                     Ok(registered) => registered,
                     Err(err) => {
+                        handle.lock_state().remove_steer_waiter(&steer_id);
                         let settled = handle.lock_state().rollback_prompt_steer(&input.run_id);
                         if let Some(settled) = settled {
                             handle.notify_turn_state_changed();
@@ -761,8 +750,44 @@ impl ProviderAdapter for AcpProviderAdapter {
                     }
                 };
 
-                spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
-                Ok(())
+                tokio::select! {
+                    biased;
+                    ack_res = &mut ack_rx => {
+                        if ack_res.is_ok() {
+                            spawn_prompt_completion(Arc::clone(&handle), input.run_id, true, key, rx);
+                            return Ok(());
+                        }
+                        let result = handle.conn.await_response(&key, rx).await;
+                        handle.lock_state().remove_steer_waiter(&steer_id);
+                        let err_msg = result.as_ref().err().map(ToString::to_string);
+                        let _ = handle.prompt_done_tx.send(PromptCompletion {
+                            run_id: input.run_id,
+                            is_steering: true,
+                            outcome: prompt_outcome_from_rpc(result),
+                        });
+                        match err_msg {
+                            Some(msg) => Err(ProviderAdapterError::SteerFailed(msg)),
+                            None => Ok(()),
+                        }
+                    }
+                    raw_res = &mut rx => {
+                        handle.lock_state().remove_steer_waiter(&steer_id);
+                        let result = match raw_res {
+                            Ok(inner) => inner,
+                            Err(_) => Err(handle.conn.closed_error()),
+                        };
+                        let err_msg = result.as_ref().err().map(ToString::to_string);
+                        let _ = handle.prompt_done_tx.send(PromptCompletion {
+                            run_id: input.run_id,
+                            is_steering: true,
+                            outcome: prompt_outcome_from_rpc(result),
+                        });
+                        match err_msg {
+                            Some(msg) => Err(ProviderAdapterError::SteerFailed(msg)),
+                            None => Ok(()),
+                        }
+                    }
+                }
             }
         }
     }
@@ -859,37 +884,14 @@ impl ProviderAdapter for AcpProviderAdapter {
             });
         }
 
-        if let Some(handle) = self.find_session_for_fork(&req).await {
-            if !handle.lock_state().lody().fork_at_turn {
-                return Err(ProviderAdapterError::Unsupported(
-                    "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
-                ));
-            }
-            let resp = handle
-                .conn
-                .request_with_timeout("session/fork", params, self.config.request_timeout)
-                .await
-                .map_err(|err| {
-                    ProviderAdapterError::Protocol(format!("session/fork failed: {err}"))
-                })?;
-            let native_thread_id = extract_non_empty_session_id(&resp).ok_or_else(|| {
-                ProviderAdapterError::Protocol("session/fork response missing sessionId".into())
-            })?;
-            return Ok(NativeForkAtTurnResult { native_thread_id });
-        }
-
-        if !self.negotiated_lody().fork_at_turn {
-            return Err(ProviderAdapterError::Unsupported(
-                "ACP agent did not negotiate _meta.lody.forkAtTurn v1".into(),
-            ));
-        }
-
         let merged_env = self.merged_env(&req.runtime_policy.env);
-        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env);
+        let options = self.spawn_options(Some(PathBuf::from(&cwd_str)), merged_env.clone());
         let native_thread_id = fork_with_fresh_connection(
             options,
             self.config.request_timeout,
             params,
+            self.config.origin_project_path.as_deref(),
+            &merged_env,
             |caps, lody| self.record_negotiated(caps, lody),
         )
         .await?;

@@ -499,6 +499,13 @@ impl AcpRpcConnection {
         Ok((key, rx))
     }
 
+    pub(crate) fn closed_error(&self) -> AcpRpcError {
+        self.down_rx
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| AcpRpcError::Closed("response channel dropped".into()))
+    }
+
     pub(crate) async fn await_response(
         &self,
         _key: &str,
@@ -508,11 +515,7 @@ impl AcpRpcConnection {
         // `rx` directly guarantees an already-delivered response is never discarded.
         match rx.await {
             Ok(result) => result,
-            Err(_) => Err(self
-                .down_rx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| AcpRpcError::Closed("response channel dropped".into()))),
+            Err(_) => Err(self.closed_error()),
         }
     }
 

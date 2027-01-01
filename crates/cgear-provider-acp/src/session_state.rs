@@ -16,6 +16,7 @@ use cgear_contracts::orchestration::{
 use cgear_contracts::permissions::{InteractionMode, RuntimeMode};
 use cgear_contracts::provider::{ModelSelection, ProviderOptionValue};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::attachments::AcpPromptCapabilities;
 use crate::capabilities::{LodyCapabilities, LodySteeringCapability};
@@ -55,6 +56,7 @@ pub(crate) struct ActiveTurn {
     pub plan_item_id: Option<TurnItemId>,
     pub open_tools: HashMap<String, OpenToolCall>,
     pub emitted_compaction_ids: HashSet<String>,
+    pub pending_steer_acks: HashMap<String, oneshot::Sender<()>>,
     pub usage: Option<TokenUsage>,
     pub prompt_usage: Option<TokenUsage>,
 }
@@ -72,6 +74,7 @@ impl ActiveTurn {
             plan_item_id: None,
             open_tools: HashMap::new(),
             emitted_compaction_ids: HashSet::new(),
+            pending_steer_acks: HashMap::new(),
             usage: None,
             prompt_usage: None,
         }
@@ -392,8 +395,14 @@ impl SessionState {
         Ok((self.native_session_id.clone(), self.lody.steering))
     }
 
-    /// Atomically increments `in_flight_prompts` for an overlapping `_meta.lody.steer` prompt.
-    pub(crate) fn begin_prompt_steer(&mut self, run_id: &RunId) -> Result<(), ProviderAdapterError> {
+    /// Atomically increments `in_flight_prompts` for an overlapping `prompt` steering request
+    /// and optionally registers a `_lody/session/steer_applied` waiter.
+    pub(crate) fn begin_prompt_steer_with_waiter(
+        &mut self,
+        run_id: &RunId,
+        steer_id: String,
+        ack_tx: oneshot::Sender<()>,
+    ) -> Result<(), ProviderAdapterError> {
         let turn = match &mut self.turn_phase {
             TurnPhase::Idle | TurnPhase::Starting { .. } => {
                 return Err(ProviderAdapterError::SteerFailed(
@@ -413,7 +422,28 @@ impl SessionState {
             TurnPhase::Active(turn) => turn,
         };
         turn.in_flight_prompts += 1;
+        turn.pending_steer_acks.insert(steer_id, ack_tx);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_prompt_steer(&mut self, run_id: &RunId) -> Result<(), ProviderAdapterError> {
+        let (tx, _rx) = oneshot::channel();
+        self.begin_prompt_steer_with_waiter(run_id, format!("test-steer-{}", run_id), tx)
+    }
+
+    pub(crate) fn remove_steer_waiter(&mut self, steer_id: &str) {
+        if let TurnPhase::Active(turn) = &mut self.turn_phase {
+            turn.pending_steer_acks.remove(steer_id);
+        }
+    }
+
+    pub(crate) fn ack_steer_applied(&mut self, steer_id: &str) {
+        if let TurnPhase::Active(turn) = &mut self.turn_phase
+            && let Some(tx) = turn.pending_steer_acks.remove(steer_id)
+        {
+            let _ = tx.send(());
+        }
     }
 
     /// Rolls back a failed overlapping steer send, settling the turn if `in_flight_prompts` reaches `0`.
@@ -757,13 +787,14 @@ impl SessionState {
         self.pending_requests.remove(request_id)
     }
 
-    /// Merges an incoming usage snapshot (context-only or cumulative) into the active turn.
+    /// Merges an incoming usage snapshot (delta, context-only, or cumulative) into the active turn.
     /// When `event_run_id` is `Some`, it must match the active turn's `run_id` so late events
     /// from an older run never pollute the current turn.
     pub(crate) fn record_usage_update(
         &mut self,
         event_run_id: Option<&RunId>,
         mut usage: TokenUsage,
+        delta: Option<TokenUsage>,
     ) -> Option<TokenUsage> {
         let TurnPhase::Active(turn) = &mut self.turn_phase else {
             return None;
@@ -772,6 +803,18 @@ impl SessionState {
             && rid != &turn.run_id
         {
             return None;
+        }
+        if let Some(step) = delta {
+            let mut next = match turn.usage {
+                Some(prev) => prev.accumulate(step),
+                None => step,
+            };
+            next.context_tokens = usage
+                .context_tokens
+                .or(step.context_tokens)
+                .or_else(|| turn.usage.and_then(|u| u.context_tokens));
+            turn.usage = Some(next);
+            return turn.usage;
         }
         if let Some(prev) = turn.usage {
             let has_cumulative = usage.input_tokens > 0
@@ -1254,27 +1297,42 @@ enum NativePermissionLevel {
     ApprovalRequired,
     AutoAcceptEdits,
     FullAccess,
+    /// Unrecognized mode IDs are treated as potentially permissive so restrictive
+    /// policies fail closed when no recognized safer mode can be enforced.
+    Unknown,
 }
 
 fn native_mode_permission_level(mode_id: &str) -> NativePermissionLevel {
     let normalized = mode_id.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     match normalized.as_str() {
-        "plan" => NativePermissionLevel::Plan,
+        "plan" | "read_only" | "readonly" => NativePermissionLevel::Plan,
+        "default"
+        | "ask"
+        | "manual"
+        | "approval"
+        | "approval_required"
+        | "approvalrequired"
+        | "suggest"
+        | "safe"
+        | "restricted" => NativePermissionLevel::ApprovalRequired,
+        "auto_edit" | "auto_edits" | "autoedit" | "autoedits" | "accept_edits" | "acceptedits"
+        | "agent" | "agent_auto_review" | "agentautoreview" => {
+            NativePermissionLevel::AutoAcceptEdits
+        }
         "yolo"
         | "bypass"
         | "bypass_permissions"
         | "bypasspermissions"
         | "full_access"
         | "fullaccess"
+        | "agent_full_access"
+        | "agentfullaccess"
         | "dangerously_skip_permissions"
         | "dangerouslyskippermissions"
         | "unrestricted"
         | "allow_all"
         | "allowall" => NativePermissionLevel::FullAccess,
-        "auto_edit" | "autoedit" | "accept_edits" | "acceptedits" => {
-            NativePermissionLevel::AutoAcceptEdits
-        }
-        _ => NativePermissionLevel::ApprovalRequired,
+        _ => NativePermissionLevel::Unknown,
     }
 }
 
@@ -1299,10 +1357,12 @@ fn pick_mode_candidate(
 ) -> Option<String> {
     let max_level = requested_permission_level(runtime_mode, interaction_mode);
     if interaction_mode == InteractionMode::Plan {
-        return available_modes
-            .iter()
-            .find(|m| m.eq_ignore_ascii_case("plan"))
-            .cloned();
+        for cand in ["plan", "read-only", "read_only", "readonly"] {
+            if let Some(found) = available_modes.iter().find(|m| m.eq_ignore_ascii_case(cand)) {
+                return Some(found.clone());
+            }
+        }
+        return None;
     }
 
     runtime_mode_to_acp_mode(runtime_mode, available_modes)
@@ -1311,15 +1371,30 @@ fn pick_mode_candidate(
 
 fn runtime_mode_to_acp_mode(mode: RuntimeMode, available_modes: &[String]) -> Option<String> {
     let candidates: &[&str] = match mode {
-        RuntimeMode::FullAccess => &["yolo", "bypass", "full-access", "default"],
-        RuntimeMode::AutoAcceptEdits => &["auto_edit", "acceptEdits", "default"],
-        RuntimeMode::Auto => &["auto", "default"],
-        RuntimeMode::ApprovalRequired => &["default", "ask", "manual"],
+        RuntimeMode::FullAccess => &[
+            "agent-full-access",
+            "agent_full_access",
+            "yolo",
+            "bypass",
+            "full-access",
+            "default",
+        ],
+        RuntimeMode::AutoAcceptEdits => &[
+            "auto_edit",
+            "acceptEdits",
+            "agent",
+            "agent-auto-review",
+            "default",
+        ],
+        RuntimeMode::Auto => &["auto", "default", "read-only", "read_only"],
+        RuntimeMode::ApprovalRequired => &["default", "ask", "manual", "read-only", "read_only"],
     };
-    candidates
-        .iter()
-        .find(|cand| available_modes.iter().any(|m| m == **cand))
-        .map(|s| (*s).to_owned())
+    candidates.iter().find_map(|cand| {
+        available_modes
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(cand))
+            .cloned()
+    })
 }
 
 fn parse_tool_status(status: Option<&str>, kind: &str, exit_code: Option<i32>) -> ToolCallStatus {
@@ -1581,11 +1656,11 @@ mod tests {
             st.begin_turn(ThreadId::new("thread_1"), RunId::new("run_1"))
                 .unwrap();
             let merged = if cumulative_first {
-                st.record_usage_update(None, cumulative);
-                st.record_usage_update(None, context_only).unwrap()
+                st.record_usage_update(None, cumulative, None);
+                st.record_usage_update(None, context_only, None).unwrap()
             } else {
-                st.record_usage_update(None, context_only);
-                st.record_usage_update(None, cumulative).unwrap()
+                st.record_usage_update(None, context_only, None);
+                st.record_usage_update(None, cumulative, None).unwrap()
             };
             assert_eq!(merged.input_tokens, 300);
             assert_eq!(merged.output_tokens, 70);
@@ -2002,8 +2077,8 @@ mod tests {
             total_tokens: 19998,
             context_tokens: Some(99999),
         };
-        assert_eq!(st.record_usage_update(Some(&run_b), run_b_usage), Some(run_b_usage));
-        assert_eq!(st.record_usage_update(Some(&run_a), stale_usage), None);
+        assert_eq!(st.record_usage_update(Some(&run_b), run_b_usage, None), Some(run_b_usage));
+        assert_eq!(st.record_usage_update(Some(&run_a), stale_usage, None), None);
 
         let settled = st
             .settle_turn(Some(&run_b), None, None)
@@ -2071,6 +2146,117 @@ mod tests {
         assert!(matches!(
             settled.events.last(),
             Some(ProviderEvent::TurnSettled { summary: None, .. })
+        ));
+    }
+
+    #[test]
+    fn codex_modes_and_unknown_modes_enforce_ordered_levels_fail_closed() {
+        let mut st = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_codex"),
+            thread_id: ThreadId::new("thread_codex"),
+            native_session_id: "native_codex".to_owned(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            lead_gating: None,
+            available_modes: vec![
+                "read-only".to_owned(),
+                "agent".to_owned(),
+                "agent-auto-review".to_owned(),
+                "agent-full-access".to_owned(),
+            ],
+            current_mode: Some("agent-full-access".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+
+        let plan = st
+            .plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+            .expect("ApprovalRequired lowers to read-only")
+            .expect("must switch mode");
+        assert_eq!(plan.target_mode, "read-only");
+
+        let mut no_ro = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_codex_noro"),
+            thread_id: ThreadId::new("thread_codex_noro"),
+            native_session_id: "native_codex_noro".to_owned(),
+            runtime_mode: RuntimeMode::AutoAcceptEdits,
+            interaction_mode: InteractionMode::Default,
+            lead_gating: None,
+            available_modes: vec!["agent".to_owned(), "agent-full-access".to_owned()],
+            current_mode: Some("agent".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+        assert!(
+            no_ro
+                .plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+                .is_err()
+        );
+
+        let mut unknown = SessionState::new(SessionStateInit {
+            session_id: SessionId::new("sess_unknown"),
+            thread_id: ThreadId::new("thread_unknown"),
+            native_session_id: "native_unknown".to_owned(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            lead_gating: None,
+            available_modes: vec!["custom-opaque-mode".to_owned()],
+            current_mode: Some("custom-opaque-mode".to_owned()),
+            config_options: Vec::new(),
+            initial_model_id: None,
+            pending_developer_instructions: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
+            lody: LodyCapabilities::default(),
+        });
+        assert!(
+            unknown
+                .plan_mode_change(RuntimeMode::ApprovalRequired, InteractionMode::Default)
+                .is_err(),
+            "unknown mode must fail closed under ApprovalRequired"
+        );
+    }
+
+    #[test]
+    fn record_usage_update_accumulates_deltas_across_multi_request_turn() {
+        let mut st = make_state(RuntimeMode::Auto, Vec::new());
+        let tid = ThreadId::new("thread_1");
+        let run = RunId::new("run_1");
+        st.begin_turn(tid, run.clone()).unwrap();
+
+        let d1 = TokenUsage {
+            input_tokens: 80,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 100,
+            context_tokens: None,
+        };
+        let d2 = TokenUsage {
+            input_tokens: 150,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 200,
+            context_tokens: None,
+        };
+        st.record_usage_update(Some(&run), d1, Some(d1));
+        let acc = st.record_usage_update(Some(&run), d2, Some(d2)).unwrap();
+        assert_eq!(acc.input_tokens, 230);
+        assert_eq!(acc.output_tokens, 70);
+        assert_eq!(acc.total_tokens, 300);
+
+        let settled = st
+            .complete_prompt(&run, false, PromptOutcome::Ok(json!({"stopReason": "end_turn"})))
+            .expect("settle turn");
+        assert!(matches!(
+            settled.events.last(),
+            Some(ProviderEvent::TurnSettled { usage: Some(u), .. }) if u.total_tokens == 300
         ));
     }
 }
