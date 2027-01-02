@@ -6,12 +6,23 @@ import processModule, {
   type ExitResult,
 } from "process";
 
-import type { EnvironmentId } from "../contracts";
+import type { AdvertisedEndpointsResponse, EnvironmentId } from "../contracts";
+import { uiStorage, type CachedNshStorage } from "../ui/nshPersistence";
+import {
+  DEFAULT_LOCAL_BACKEND_CONFIG,
+  LOCAL_BACKEND_CONFIG_KEY,
+  bindHost,
+  connectHost,
+  localServeArgs,
+  parseBindIp,
+  readLocalBackendConfig,
+  type LocalBackendConfig,
+} from "./localBackendConfig";
+import { formatHost } from "./rpcClient";
 import type { PairAndConnectInput } from "./registry";
 import type { SavedEnvironment } from "./storage";
 
-export const DEFAULT_LOCAL_BACKEND_HOST = "127.0.0.1";
-export const DEFAULT_LOCAL_BACKEND_PORT = 7319;
+export { DEFAULT_LOCAL_BACKEND_HOST, DEFAULT_LOCAL_BACKEND_PORT } from "./localBackendConfig";
 export const DEFAULT_TRUSTED_CGEAR_PATHS = [
   "asset:/bin/cgear",
   "/opt/homebrew/bin/cgear",
@@ -98,6 +109,7 @@ export interface LocalBackendDeps {
   ) => Promise<LocalBackendProcessRunResult>;
   fetch: typeof globalThis.fetch;
   storage: LocalBackendStorage;
+  configStorage: Pick<CachedNshStorage, "readPersistedItem" | "setItem">;
   setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
   now: () => number;
@@ -107,11 +119,11 @@ export interface LocalBackendRegistry {
   init(): Promise<void>;
   environments(): readonly SavedEnvironment[];
   missingCredentialEnvironmentIds(): readonly EnvironmentId[];
+  fetchAdvertisedEndpoints(environmentId: EnvironmentId): Promise<AdvertisedEndpointsResponse>;
   pairAndConnect(input: PairAndConnectInput): Promise<SavedEnvironment>;
 }
 
 export interface LocalBackendManagerOptions {
-  port?: number;
   binaryPath?: string;
   binaryPaths?: readonly string[];
   maxLogLines?: number;
@@ -233,7 +245,7 @@ function parseReadyEvent(
       "Local server ready event rejected: missing required host.",
     );
   }
-  if (host !== expectedHost) {
+  if (parseBindIp(host) !== expectedHost) {
     throw new LocalBackendSecurityError(
       `Local server ready event host mismatch (expected ${expectedHost}, got ${host}).`,
     );
@@ -348,17 +360,11 @@ function buildDefaultDeps(overrides?: Partial<LocalBackendDeps>): LocalBackendDe
     run: overrides?.run ?? ((cmd, args, opts) => processRun(cmd, args, opts)),
     fetch: overrides?.fetch ?? ((input, init) => globalThis.fetch(input, init)),
     storage: overrides?.storage ?? Storage,
+    configStorage: overrides?.configStorage ?? uiStorage,
     setTimeout: overrides?.setTimeout ?? ((fn, ms) => globalThis.setTimeout(fn, ms)),
     clearTimeout: overrides?.clearTimeout ?? ((handle) => globalThis.clearTimeout(handle)),
     now: overrides?.now ?? (() => Date.now()),
   };
-}
-
-function validatePort(port: number): number {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid local backend port: ${port}`);
-  }
-  return port;
 }
 
 function isValidBinaryPath(entry: string): boolean {
@@ -385,7 +391,7 @@ function validateBinaryPaths(paths: readonly string[]): readonly string[] {
 }
 
 /**
- * Manages the desktop app's local loopback `cgear serve` daemon with:
+ * Manages the desktop app's local `cgear serve` daemon with:
  * - pinned absolute trusted binary resolution shared by `serve` and `invite`
  * - probing & adoption of an already-running local instance with mandatory `serverPublicKey`
  * - strict E2E `serverPublicKey` pinning via `cgear invite --json`
@@ -394,8 +400,7 @@ function validateBinaryPaths(paths: readonly string[]): readonly string[] {
  * - safe no-op behavior on non-desktop (Web) hosts
  */
 export class LocalBackendManager {
-  readonly host = DEFAULT_LOCAL_BACKEND_HOST;
-  readonly port: number;
+  readonly launchConfig = signal(DEFAULT_LOCAL_BACKEND_CONFIG);
   readonly isSupported: boolean;
 
   readonly status: Signal<LocalBackendStatus>;
@@ -431,12 +436,13 @@ export class LocalBackendManager {
   private healthySinceMs: number | null = null;
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly cycleConfig = signal(DEFAULT_LOCAL_BACKEND_CONFIG);
+  private configLoaded = false;
   private preferencesLoaded = false;
   private preferenceMutationGen = 0;
 
   constructor(registry: LocalBackendRegistry, options?: LocalBackendManagerOptions) {
     this.registry = registry;
-    this.port = validatePort(options?.port ?? DEFAULT_LOCAL_BACKEND_PORT);
     this.deps = buildDefaultDeps(options?.deps);
     this.isSupported = this.deps.desktopAvailable;
     const configuredPaths =
@@ -468,12 +474,27 @@ export class LocalBackendManager {
     }));
   }
 
-  private healthzUrl(): string {
-    return `http://${this.host}:${this.port}/healthz`;
+  /** The current process keeps its launch settings until the next start cycle. */
+  runningConfig(): LocalBackendConfig | null {
+    return this.status() === "running" && !this.adopted() ? this.cycleConfig() : null;
   }
 
-  private environmentUrl(): string {
-    return `http://${this.host}:${this.port}/api/environment`;
+  private currentConfig(): LocalBackendConfig {
+    return this.status() === "stopped" || this.status() === "error"
+      ? this.launchConfig()
+      : this.cycleConfig();
+  }
+
+  get host(): string {
+    return bindHost(this.currentConfig());
+  }
+
+  get port(): number {
+    return this.currentConfig().port;
+  }
+
+  private probeUrl(path: string): string {
+    return `http://${formatHost(connectHost(this.host))}:${this.port}${path}`;
   }
 
   private candidateBinaryPaths(): readonly string[] {
@@ -574,7 +595,44 @@ export class LocalBackendManager {
     this.clearRetryTimer();
   }
 
-  private async loadPreferences(): Promise<void> {
+  private async loadLaunchConfig(gen: number): Promise<void> {
+    if (this.configLoaded) return;
+    const raw = await this.deps.configStorage.readPersistedItem(LOCAL_BACKEND_CONFIG_KEY);
+    if (gen !== this.activeGeneration) return;
+    const config = readLocalBackendConfig(raw);
+    if (config) this.launchConfig.set(config);
+    this.configLoaded = true;
+  }
+
+  private async loadPreferences(gen: number): Promise<void> {
+    try {
+      await Promise.all([this.loadLaunchConfig(gen), this.loadQuitPreference()]);
+    } catch (error) {
+      if (gen !== this.activeGeneration) return;
+      const message = `Could not read local server settings. Press Start to retry. ${describeError(error)}`;
+      this.appendLog("stderr", message);
+      this.handleFailure(gen, message, true);
+    }
+  }
+
+  async saveLaunchConfig(config: LocalBackendConfig): Promise<void> {
+    if (!this.isSupported) return;
+    const storage = this.deps.configStorage;
+    const value = JSON.stringify(config);
+    storage.setItem(LOCAL_BACKEND_CONFIG_KEY, value);
+    // Confirm persistence before stopping a working server.
+    if (await storage.readPersistedItem(LOCAL_BACKEND_CONFIG_KEY) !== value) {
+      throw new Error("Could not save local server settings.");
+    }
+    this.launchConfig.set(config);
+    if (this.desiredRunning && !this.adopted()) await this.restart();
+  }
+
+  fetchAdvertisedEndpoints(environmentId: EnvironmentId): Promise<AdvertisedEndpointsResponse> {
+    return this.registry.fetchAdvertisedEndpoints(environmentId);
+  }
+
+  private async loadQuitPreference(): Promise<void> {
     if (!this.isSupported || this.preferencesLoaded) return;
     const prefGen = this.preferenceMutationGen;
     try {
@@ -632,7 +690,7 @@ export class LocalBackendManager {
     const gen = ++this.activeGeneration;
     this.status.set("starting");
 
-    await this.loadPreferences();
+    await this.loadPreferences(gen);
     if (gen !== this.activeGeneration || !this.desiredRunning) return;
     await this.runStartCycle(gen, "starting");
   }
@@ -674,7 +732,7 @@ export class LocalBackendManager {
     this.lastError.set(null);
     this.status.set("restarting");
 
-    await this.loadPreferences();
+    await this.loadPreferences(gen);
     if (gen !== this.activeGeneration || !this.desiredRunning) return;
 
     if (this.adopted() && this.activeChild === null) {
@@ -736,6 +794,8 @@ export class LocalBackendManager {
     initialStatus: "starting" | "restarting",
   ): Promise<void> {
     if (gen !== this.activeGeneration || !this.desiredRunning) return;
+    const config = this.launchConfig();
+    this.cycleConfig.set(config);
     this.status.set(initialStatus);
 
     let existing: ProbedEnvironment | null;
@@ -757,13 +817,13 @@ export class LocalBackendManager {
       this.environmentId.set(existing.environmentId);
       this.appendLog(
         "system",
-        `Adopted existing local server at ${this.host}:${this.port} (${existing.environmentId}).`,
+        `Adopted existing local server at ${formatHost(this.host)}:${this.port} (${existing.environmentId}).`,
       );
       await this.finishReady(gen, existing, null);
       return;
     }
 
-    const args = ["serve", "--host", this.host, "--port", String(this.port), "--ready-json"];
+    const args = localServeArgs(config);
     let child: ChildProcessLike;
     try {
       child = this.spawnTrustedServe(args);
@@ -790,7 +850,7 @@ export class LocalBackendManager {
     this.pid.set(child.pid);
     this.appendLog(
       "system",
-      `Started managed local server (pid ${child.pid}) on ${this.host}:${this.port}.`,
+      `Started managed local server (pid ${child.pid}) on ${formatHost(this.host)}:${this.port}.`,
     );
 
     child.on("stdout", (line) => {
@@ -798,7 +858,7 @@ export class LocalBackendManager {
         this.appendLog("stdout", line);
         if (owned.readyEvent === null && owned.readyError === null) {
           try {
-            const ready = parseReadyEvent(line, this.host, this.port);
+            const ready = parseReadyEvent(line, bindHost(config), config.port);
             if (ready !== null) {
               owned.readyEvent = ready;
               wakeReadyWaiters(owned);
@@ -845,7 +905,7 @@ export class LocalBackendManager {
       if (owned.exited) {
         return;
       }
-      const message = `Timed out after ${this.readinessTimeoutMs}ms waiting for ${this.host}:${this.port}.`;
+      const message = `Timed out after ${this.readinessTimeoutMs}ms waiting for ${formatHost(this.host)}:${this.port}.`;
       this.appendLog("system", message);
       await this.terminateManagedChild(
         owned,
@@ -997,11 +1057,12 @@ export class LocalBackendManager {
     await this.registry.init();
     if (gen !== this.activeGeneration || !this.desiredRunning) return null;
 
+    const host = connectHost(this.host);
     const missingIds = new Set(this.registry.missingCredentialEnvironmentIds());
     const saved = this.registry.environments().find(
       (env) =>
         env.environmentId === probed.environmentId &&
-        env.host.trim() === this.host &&
+        env.host.trim() === host &&
         env.port === this.port &&
         env.useTls === false,
     );
@@ -1049,7 +1110,7 @@ export class LocalBackendManager {
     }
 
     const paired = await this.registry.pairAndConnect({
-      host: this.host,
+      host,
       port: this.port,
       useTls: false,
       code: bootstrap.code,
@@ -1109,7 +1170,7 @@ export class LocalBackendManager {
     };
 
     try {
-      let response = await raceAbort(this.deps.fetch(this.healthzUrl(), fetchInit));
+      let response = await raceAbort(this.deps.fetch(this.probeUrl("/healthz"), fetchInit));
       if (response.status === 404) {
         try {
           void response.body?.cancel?.().catch(() => {});
@@ -1119,7 +1180,7 @@ export class LocalBackendManager {
         if (controller?.signal.aborted || externalSignal?.aborted || this.deps.now() >= deadline) {
           return null;
         }
-        response = await raceAbort(this.deps.fetch(this.environmentUrl(), fetchInit));
+        response = await raceAbort(this.deps.fetch(this.probeUrl("/api/environment"), fetchInit));
       }
       if (!response.ok) return null;
       const body = (await raceAbort(response.json())) as unknown;

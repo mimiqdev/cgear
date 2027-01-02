@@ -1,10 +1,11 @@
-import { mount, signal, View } from "nsh";
+import { mount, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
+import type { ExitResult } from "process";
 
-import type {
-  LocalBackendLogEntry,
+import {
   LocalBackendManager,
-  LocalBackendStatus,
+  type ChildProcessLike,
+  type LocalBackendLogEntry,
 } from "../runtime/localBackendManager";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 
@@ -15,38 +16,54 @@ const INITIAL_LOGS: readonly LocalBackendLogEntry[] = [
 ];
 
 function LocalServerSettingsCardFixture() {
-  const status = signal<LocalBackendStatus>("running");
-  const pid = signal<number | null>(12345);
-  const adopted = signal(false);
-  const lastError = signal<string | null>(null);
-  const keepRunningOnQuit = signal(true);
-  const logs = signal<readonly LocalBackendLogEntry[]>(INITIAL_LOGS);
-
-  const manager = {
-    host: "127.0.0.1",
-    port: 4242,
-    status,
-    pid,
-    adopted,
-    lastError,
-    keepRunningOnQuit,
-    logs,
-    start: async () => {
-      status.set("running");
+  let nextPid = 12345;
+  let listening = false;
+  const identity = { environmentId: "local", serverPublicKey: "fixture-key" };
+  const manager = new LocalBackendManager({
+    init: async () => {},
+    environments: () => [],
+    missingCredentialEnvironmentIds: () => [],
+    pairAndConnect: async ({ host, port, useTls }) => ({
+      ...identity, host, port, useTls, displayName: "Local", sessionId: "fixture",
+      token: "fixture", maxRuntimeMode: "full-access",
+    }),
+    fetchAdvertisedEndpoints: async () => ({
+      endpoints: [
+        { kind: "loopback", label: "This machine", url: "http://127.0.0.1:7319", tls: false },
+        { kind: "lan", label: "Local network", url: "http://192.168.1.2:7319", tls: false },
+        { kind: "tailscale", label: "Tailscale", url: "http://100.64.1.2:7319", tls: false },
+      ],
+    }),
+  }, {
+    deps: {
+      desktopAvailable: true,
+      spawn: () => {
+        listening = true;
+        let onExit: (result: ExitResult) => void;
+        const child: ChildProcessLike = {
+          pid: nextPid++,
+          on(event, handler) {
+            if (event === "exit") onExit = handler as (result: ExitResult) => void;
+            return child;
+          },
+          kill() {
+            listening = false;
+            onExit({ signal: "SIGTERM" });
+          },
+          dispose() {},
+        };
+        return child;
+      },
+      fetch: async () => {
+        if (!listening) throw new Error("Not listening");
+        return new Response(JSON.stringify({ ...identity, ok: true }));
+      },
+      run: async () => ({
+        code: 0, stdout: JSON.stringify({ ...identity, code: "fixture" }), stderr: "",
+      }),
     },
-    stop: async () => {
-      status.set("stopped");
-    },
-    restart: async () => {
-      status.set("running");
-    },
-    setKeepRunningOnQuit: async (value: boolean) => {
-      keepRunningOnQuit.set(value);
-    },
-    clearLogs: () => {
-      logs.set([]);
-    },
-  } as unknown as LocalBackendManager;
+  });
+  void manager.start().then(() => manager.logs.set(INITIAL_LOGS));
 
   return (
     <View class="flex-1 bg-background p-6">
