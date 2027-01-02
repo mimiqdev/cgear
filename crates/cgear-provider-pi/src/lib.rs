@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod binary;
+mod isolated;
 pub mod mcp_extension;
 pub mod models;
 pub mod rpc;

@@ -719,6 +719,7 @@ async fn recovery_is_a_human_turn_that_respects_ceilings_and_cannot_delegate() {
             lead_mode: None,
             strict_enforcement: None,
             worker_runtime_ceiling: None,
+            auto_dream_enabled: None,
             automation_paused: Some(true),
             max_auto_turns_per_human_turn: None,
             default_model_selection: None,

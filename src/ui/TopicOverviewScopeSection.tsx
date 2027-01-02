@@ -50,6 +50,7 @@ export interface TopicOverviewScopeSectionProps {
     strictEnforcement?: boolean;
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
+    autoDreamEnabled?: boolean;
     maxAutoTurnsPerHumanTurn?: number;
     defaultModelSelection?: ModelSelection;
     clearDefaultModel?: boolean;
@@ -417,6 +418,23 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           </View>
         </If>
 
+        <View class="h-px bg-border/40" />
+
+        <View class="flex-row items-center justify-between gap-4 py-3">
+          <View class="min-w-0 flex-1 flex-col gap-0.5">
+            <Text class="text-xs font-medium text-foreground">Auto-Dreaming</Text>
+            <Text class="text-[11px] leading-relaxed text-muted-foreground">
+              Let Pi consolidate memory while idle, at most once a day after 5 Workers finish or 10 human turns.
+            </Text>
+          </View>
+          <Switch
+            testID="topic-settings-auto-dream"
+            accessibilityLabel="Auto-Dreaming"
+            checked={props.topic().autoDreamEnabled}
+            disabled={props.scopeBusy()}
+            onCheckedChange={({ checked }) => props.onUpdateTopicSetting({ autoDreamEnabled: checked })}
+          />
+        </View>
         <View class="h-px bg-border/40" />
 
         {/* Automation Paused */}

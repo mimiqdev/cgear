@@ -24,7 +24,7 @@ A **Topic** pairs a long-lived goal, structured memory, and 0..N bound projects 
 
 Authoritative DDL lives in [crates/cgear-core/src/persistence/schema.sql](../crates/cgear-core/src/persistence/schema.sql). Key tables and extensions:
 
-- **`topics`**: `id`, `slug`, `title`, `brief_md`, `brief_revision`, `lead_thread_id` (UNIQUE), `lead_mode` (`read_only | full`), `strict_enforcement`, `worker_runtime_ceiling`, `automation_paused`, `automation_pause_reason` (`manual | auto_turn_budget`), `max_auto_turns_per_human_turn` (default 15, 0 = unlimited), `default_model_selection_json`, `status`, `revision`.
+- **`topics`**: `id`, `slug`, `title`, `brief_md`, `brief_revision`, `lead_thread_id` (UNIQUE), `lead_mode` (`read_only | full`), `strict_enforcement`, `worker_runtime_ceiling`, `auto_dream_enabled`, `last_dream_at`, `last_dream_run_ordinal`, `dream_state`, `automation_paused`, `automation_pause_reason` (`manual | auto_turn_budget`), `max_auto_turns_per_human_turn` (default 15, 0 = unlimited), `default_model_selection_json`, `status`, `revision`.
 - **`topic_projects`**: Many-to-many bindings `(topic_id, project_id)` with single `is_primary = 1` unique partial index and `ON DELETE RESTRICT` on `project_id`.
 - **`topic_memory_entries` & `topic_memory_history`**: Slug-keyed structured entries (`decision | constraint | fact | open_question`), `status` (`active | superseded`), `locked`, optional `project_id` scope, `source_anchors_json`, optimistic-lock `revision`, and full revision snapshots keyed by `topic_revision`.
 - **Core table extensions**:
@@ -70,6 +70,16 @@ The Overview editor and `cgear_topic_memory_upsert` accept a one-line `summary` 
 Index rows show slug, kind, summary and any review date. Fetch relevant bodies by slug with `cgear_topic_memory_get`. Workers cannot list, read or retrieve history for Lead-only notes. The Lead snapshot flags due entries with `[needs_review]`. Overview shows **Needs review** and counts saved task contexts that included the row or body in the prompt, once per task. Counts exclude budget omissions, Lead turns and retrievals.
 
 The Lead saves user corrections, preferences and cross-task decisions immediately with a summary and source anchor. Keep one-off implementation details, repository facts, secrets and transient state out of memory. Supersede stage-specific decisions and resolved questions when their Issue or PR merges.
+
+#### Auto-Dreaming (#231)
+
+**Settings → Auto-Dreaming** defaults to on. An active Topic qualifies after 24 hours since creation or the last successful consolidation, with at least 10 new human Lead turns or 5 newly settled Workers. Automation must be unpaused, the Lead idle and Workers inactive. **Memory → Consolidate Now** also works with automatic consolidation disabled or paused. Archived Topics cannot start a run. The header shows progress and the time of the last success.
+
+The server uses the enabled Pi instance and defaults to `auto/deepseek-v4.1-flash`. Set `CGEAR_DREAM_MODEL` on the server to choose a different Pi model. The model receives human messages, Worker outcomes, active memory including locked and Lead-only entries, injection counts and cached closed Issue/PR links. The run has no tools, repository context or persistent session. This is a C-Gear extension. Comparison with `t3code@ac5b1a90c1f54f702863aa65dd91047645248774` found no equivalent Topic loop.
+
+One completion extracts missed durable rules with source anchors, consolidates overlapping entries and resolves relative dates, identifies obsolete entries to supersede, then suggests frequently injected constraints. Pruning requires an elapsed review date or a matching closed Issue or closed/merged PR in the saved snapshots. The model judges relevance. The server enforces locked-entry immutability and rejects stale batches.
+
+**Promote to Always + Locked** is offered only for unchanged, active, unlocked `on_demand` constraints injected in at least two saved task contexts. **Accept** records a human revision that also shares the body with blind Workers. **Dismiss** suppresses further suggestions for that revision. Editing the entry invalidates an outstanding suggestion.
 
 ### 4.2 Bounded Authoritative Snapshot Injection (`assemble_lead_prompt`)
 - **L0 (static prefix)**: Lead role contract + MCP tool rules, delivered via each provider's native system/developer instruction channel.

@@ -479,6 +479,10 @@ CREATE TABLE IF NOT EXISTS topics (
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    auto_dream_enabled INTEGER NOT NULL DEFAULT 1 CHECK (auto_dream_enabled IN (0, 1)),
+    last_dream_at TEXT,
+    last_dream_run_ordinal INTEGER NOT NULL DEFAULT 0,
+    dream_state TEXT CHECK (dream_state IN ('queued', 'running', 'failed')),
     automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
     max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
     default_model_selection_json TEXT,
@@ -489,6 +493,8 @@ CREATE TABLE IF NOT EXISTS topics (
     updated_at TEXT NOT NULL,
     archived_at TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_topics_dream_queue ON topics(updated_at) WHERE dream_state = 'queued';
 
 CREATE TABLE IF NOT EXISTS topic_projects (
     topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
@@ -528,6 +534,19 @@ CREATE TABLE IF NOT EXISTS topic_memory_entries (
 
 CREATE INDEX IF NOT EXISTS idx_topic_memory_topic_status
     ON topic_memory_entries(topic_id, status, kind);
+
+-- A decision applies only to the exact text reviewed.
+CREATE TABLE IF NOT EXISTS topic_memory_promotions (
+    entry_id TEXT PRIMARY KEY REFERENCES topic_memory_entries(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    dismissed INTEGER NOT NULL DEFAULT 0
+);
+
+-- Worker settlement order is independent of Lead run order.
+CREATE TABLE IF NOT EXISTS topic_dream_settlements (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    completed_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS topic_memory_history (
     id TEXT PRIMARY KEY NOT NULL,

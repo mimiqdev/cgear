@@ -28,6 +28,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { reviewMemoryPromotion, topicDreamNow } from "../runtime/rpcClient";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { UiButton, UiErrorBanner } from "./primitives";
 import {
@@ -922,11 +923,27 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const dispatchMemoryAction = async (
+    command: ReturnType<typeof topicDreamNow> | ReturnType<typeof reviewMemoryPromotion>,
+  ) => {
+    const envId = props.environmentId;
+    memBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, envId, command);
+      await refreshDetail(envId, command.topicId);
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      memBusy.set(false);
+    }
+  };
+
   const updateTopicSetting = async (patch: {
     leadMode?: TopicLeadMode;
     strictEnforcement?: boolean;
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
+    autoDreamEnabled?: boolean;
     maxAutoTurnsPerHumanTurn?: number;
     defaultModelSelection?: ModelSelection;
     clearDefaultModel?: boolean;
@@ -1494,6 +1511,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       {/* Tab 2: Memory (Master-Detail) */}
       <If when={activeTab() === "memory"}>
         <TopicOverviewMemorySection
+          topic={liveTopic}
+          onConsolidate={() => void dispatchMemoryAction(topicDreamNow(liveTopic().id))}
+          promotionIds={() => detail()?.memoryPromotionIds ?? []}
+          onReviewPromotion={(entry, accept) =>
+            void dispatchMemoryAction(reviewMemoryPromotion(entry.topicId, entry.id, entry.revision, accept))
+          }
           allMemories={allSortedMemories}
           projectTitleById={projectTitleById}
           leadThreadId={() => liveTopic().leadThreadId}

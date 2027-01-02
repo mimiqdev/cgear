@@ -115,6 +115,11 @@ impl ProviderAdapter for Streaming {
     fn capabilities(&self) -> ProviderCapabilities {
         self.0.capabilities()
     }
+    async fn generate_isolated(
+        &self, model: &str, instructions: &str, data: &str,
+    ) -> Result<String, ProviderAdapterError> {
+        self.0.generate_isolated(model, instructions, data).await
+    }
     async fn negotiate_capabilities(
         &self,
         cwd: &std::path::Path,

@@ -26,6 +26,7 @@ pub mod provider_stream;
 pub mod resource_telemetry;
 pub mod saved_secrets;
 pub mod scheduler;
+pub mod topic_dream;
 pub mod secret_exec;
 pub mod secret_requests;
 pub mod secrets;
@@ -101,9 +102,11 @@ pub async fn start_server(listener: TcpListener, state: AppState) -> Result<()> 
         let _ = stream.set_nodelay(true);
     });
     let lifecycle = workspace_api::layerfs_lifecycle(state.clone());
+    let dreams = topic_dream::scheduler(state.orchestrator.clone(), state.registry.clone());
     tokio::select! {
         served = async { axum::serve(listener, build_router(state)).await } => served?,
         _ = lifecycle => unreachable!("LayerFS lifecycle loop terminated"),
+        result = dreams => result?,
     }
     Ok(())
 }
@@ -141,10 +144,12 @@ where
         let _ = stream.set_nodelay(true);
     });
     let lifecycle = workspace_api::layerfs_lifecycle(state.clone());
+    let dreams = topic_dream::scheduler(state.orchestrator.clone(), state.registry.clone());
     let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
     let served = tokio::select! {
         result = async { server.await } => result,
         _ = lifecycle => unreachable!("LayerFS lifecycle loop terminated"),
+        result = dreams => result.map_err(std::io::Error::other),
         _ = recovery => unreachable!("handoff recovery loop terminated"),
     };
     preview_browser.shutdown().await;

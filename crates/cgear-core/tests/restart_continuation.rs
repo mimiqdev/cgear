@@ -1566,6 +1566,7 @@ async fn topic_worker_restart_continuation_clamps_to_lowered_topic_and_session_c
             lead_mode: None,
             strict_enforcement: None,
             worker_runtime_ceiling: Some(RuntimeMode::AutoAcceptEdits),
+            auto_dream_enabled: None,
             automation_paused: None,
             max_auto_turns_per_human_turn: None,
             default_model_selection: None,

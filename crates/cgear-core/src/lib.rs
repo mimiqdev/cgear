@@ -23,6 +23,7 @@ mod thread_search;
 mod thread_title;
 pub mod topic_asks;
 pub mod topic_commands;
+pub mod topic_dream;
 pub mod topic_export;
 pub mod topic_handoffs;
 pub mod topic_memory_candidates;

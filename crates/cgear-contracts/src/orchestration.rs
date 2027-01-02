@@ -1037,6 +1037,14 @@ pub struct TopicMemoryHistoryRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum TopicDreamState {
+    Queued,
+    Running,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TopicShell {
     pub id: TopicId,
     pub slug: String,
@@ -1052,6 +1060,12 @@ pub struct TopicShell {
     pub worker_runtime_ceiling: RuntimeMode,
     #[serde(default)]
     pub automation_paused: bool,
+    pub auto_dream_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dream_at: Option<IsoDateTime>,
+    pub last_dream_run_ordinal: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dream_state: Option<TopicDreamState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_pause_reason: Option<AutomationPauseReason>,
     pub max_auto_turns_per_human_turn: u32,
@@ -1125,6 +1139,8 @@ pub struct TopicDetail {
     pub topic: TopicShell,
     #[serde(default)]
     pub memory_entries: Vec<TopicMemoryEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub memory_promotion_ids: Vec<TopicMemoryEntryId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memory_injection_counts: BTreeMap<TopicMemoryEntryId, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2488,6 +2504,19 @@ pub enum OrchestrationCommand {
         projects: Vec<TopicProjectLinkInput>,
     },
     #[serde(rename_all = "camelCase")]
+    TopicDreamNow {
+        command_id: CommandId,
+        topic_id: TopicId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryPromotionReview {
+        command_id: CommandId,
+        topic_id: TopicId,
+        entry_id: TopicMemoryEntryId,
+        expected_revision: u64,
+        accept: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     TopicUpdate {
         command_id: CommandId,
         topic_id: TopicId,
@@ -2503,6 +2532,7 @@ pub enum OrchestrationCommand {
         worker_runtime_ceiling: Option<RuntimeMode>,
         #[serde(default)]
         automation_paused: Option<bool>,
+        auto_dream_enabled: Option<bool>,
         #[serde(default)]
         max_auto_turns_per_human_turn: Option<u32>,
         #[serde(default)]
@@ -2701,6 +2731,8 @@ impl OrchestrationCommand {
             | Self::ThreadGoalUpdate { command_id, .. }
             | Self::ThreadCompact { command_id, .. }
             | Self::TopicCreate { command_id, .. }
+            | Self::TopicDreamNow { command_id, .. }
+            | Self::TopicMemoryPromotionReview { command_id, .. }
             | Self::TopicUpdate { command_id, .. }
             | Self::TopicArchive { command_id, .. }
             | Self::TopicBriefUpdate { command_id, .. }
@@ -2764,6 +2796,8 @@ impl OrchestrationCommand {
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
             Self::ThreadCompact { .. } => "threadCompact",
             Self::TopicCreate { .. } => "topicCreate",
+            Self::TopicDreamNow { .. } => "topicDreamNow",
+            Self::TopicMemoryPromotionReview { .. } => "topicMemoryPromotionReview",
             Self::TopicUpdate { .. } => "topicUpdate",
             Self::TopicArchive { .. } => "topicArchive",
             Self::TopicBriefUpdate { .. } => "topicBriefUpdate",

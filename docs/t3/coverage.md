@@ -30,6 +30,10 @@ Live tracker of current NSH framework limitations (`DELAY`) and open product gap
 
 The server portion of A19 is implemented for macOS Keychain and Linux Secret Service. Provider environment references also support 1Password and both Bitwarden CLIs. See [Server secret providers](architecture.md#server-secret-providers). Comparison used `t3code@ac5b1a90`, `apps/web/src/components/settings/SecretsSettings.tsx` and `packages/secret-provider-onepassword/src/server/driver.ts`. Tests cover simulated managers, process injection, E2E scopes, redaction and single-server UI state. Live vault access and desktop unlock prompts remain unverified.
 
+## Topic memory consolidation
+
+[Auto-Dreaming](../topic-lead.md#auto-dreaming-231) is C-Gear-specific. No corresponding feature was found at `t3code@ac5b1a90c1f54f702863aa65dd91047645248774`. Offline tests cover trigger gates, concurrency, anchors, locked entries, history, promotion decisions and the isolated Pi launch. NSH tests exercise the Overview controls. Real model judgments about contradictions, dates and relevance remain unverified.
+
 ## Current Known Gaps & Roadmap
 
 - **LayerFS multi-host storage** would extend single-host SQLite with shared PostgreSQL stores (`StoreKind::Postgres`).

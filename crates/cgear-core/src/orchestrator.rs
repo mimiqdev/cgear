@@ -8831,6 +8831,8 @@ impl CommandReceiptExpectation {
                 None,
             ),
             OrchestrationCommand::TopicCreate { topic_id, .. }
+            | OrchestrationCommand::TopicDreamNow { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryPromotionReview { topic_id, .. }
             | OrchestrationCommand::TopicUpdate { topic_id, .. }
             | OrchestrationCommand::TopicArchive { topic_id, .. }
             | OrchestrationCommand::TopicBriefUpdate { topic_id, .. }
@@ -15436,6 +15438,8 @@ fn build_command(
             now,
         ),
         cmd @ (OrchestrationCommand::TopicCreate { .. }
+        | OrchestrationCommand::TopicDreamNow { .. }
+        | OrchestrationCommand::TopicMemoryPromotionReview { .. }
         | OrchestrationCommand::TopicUpdate { .. }
         | OrchestrationCommand::TopicArchive { .. }
         | OrchestrationCommand::TopicBriefUpdate { .. }

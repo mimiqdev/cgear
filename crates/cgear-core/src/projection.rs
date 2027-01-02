@@ -3860,8 +3860,9 @@ impl ProjectionStore {
                 id, slug, title, brief_md, brief_revision, lead_thread_id,
                 lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                 max_auto_turns_per_human_turn, default_model_selection_json,
-                status, revision, created_at, updated_at, archived_at, automation_pause_reason
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 brief_md = excluded.brief_md,
@@ -3869,6 +3870,10 @@ impl ProjectionStore {
                 lead_mode = excluded.lead_mode,
                 strict_enforcement = excluded.strict_enforcement,
                 worker_runtime_ceiling = excluded.worker_runtime_ceiling,
+                auto_dream_enabled = excluded.auto_dream_enabled,
+                last_dream_at = excluded.last_dream_at,
+                last_dream_run_ordinal = excluded.last_dream_run_ordinal,
+                dream_state = excluded.dream_state,
                 automation_paused = excluded.automation_paused,
                 automation_pause_reason = excluded.automation_pause_reason,
                 max_auto_turns_per_human_turn = excluded.max_auto_turns_per_human_turn,
@@ -3900,6 +3905,10 @@ impl ProjectionStore {
                     .as_ref()
                     .map(enum_to_str)
                     .transpose()?,
+                topic.auto_dream_enabled,
+                topic.last_dream_at.as_ref().map(IsoDateTime::as_str),
+                topic.last_dream_run_ordinal,
+                topic.dream_state.as_ref().map(enum_to_str).transpose()?,
             ],
         )?;
         Ok(())
@@ -3924,13 +3933,15 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
              FROM topics ORDER BY updated_at DESC"
         } else {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
              FROM topics WHERE status != 'archived' ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
@@ -3981,7 +3992,8 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
              FROM topics WHERE id = ?1",
             [topic_id.as_str()],
             map_topic_row,
@@ -4001,7 +4013,8 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
              FROM topics WHERE slug = ?1",
             [slug],
             map_topic_row,
@@ -4056,7 +4069,8 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason,
+                    auto_dream_enabled, last_dream_at, last_dream_run_ordinal, dream_state
              FROM topics WHERE lead_thread_id = ?1",
             [thread_id.as_str()],
             map_topic_row,
@@ -4077,6 +4091,12 @@ impl ProjectionStore {
         let memory_entries = Self::list_topic_memory_entries(conn, topic_id, true)?;
         let memory_candidates = Self::list_topic_memory_candidates(conn, topic_id, true)?;
         Ok(Some(TopicDetail {
+            memory_promotion_ids: conn.prepare_cached(
+                "SELECT e.id FROM topic_memory_promotions p JOIN topic_memory_entries e
+                 ON e.id = p.entry_id AND e.revision = p.revision
+                 WHERE e.topic_id = ?1 AND NOT p.dismissed"
+            )?.query_map([topic_id.as_str()], |row| Ok(TopicMemoryEntryId::new(row.get::<_, String>(0)?)))?
+              .collect::<rusqlite::Result<_>>()?,
             memory_injection_counts: Default::default(),
             candidate_groups: Self::candidate_groups(conn, &topic.lead_thread_id)?,
             topic,
@@ -4087,6 +4107,11 @@ impl ProjectionStore {
 
     /// Overview-only aggregate. Avoid scanning prior task contexts on each Lead turn.
     pub fn load_memory_injection_counts(conn: &Connection, detail: &mut TopicDetail) -> Result<()> {
+        detail.memory_injection_counts = Self::memory_injection_counts(conn, &detail.topic.lead_thread_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn memory_injection_counts(conn: &Connection, lead: &ThreadId) -> Result<std::collections::BTreeMap<TopicMemoryEntryId, u64>> {
         // One stored context per task. Reassembly replaces it, so retries cannot inflate usage.
         let mut counts = conn.prepare_cached(
             "SELECT item.value ->> 'entryId', count(*)
@@ -4094,12 +4119,11 @@ impl ProjectionStore {
              WHERE d.parent_thread_id = ?1 AND item.value ->> 'injected'
              GROUP BY item.value ->> 'entryId'",
         )?;
-        detail.memory_injection_counts = counts
-            .query_map([detail.topic.lead_thread_id.as_str()], |row| {
+        Ok(counts
+            .query_map([lead.as_str()], |row| {
                 Ok((TopicMemoryEntryId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?))
             })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(())
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_topic_projects(
@@ -6207,6 +6231,10 @@ fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
         worker_runtime_ceiling,
         automation_paused: row.get::<_, i64>(9)? != 0,
         automation_pause_reason,
+        auto_dream_enabled: row.get(18)?,
+        last_dream_at: row.get::<_, Option<String>>(19)?.map(IsoDateTime::new),
+        last_dream_run_ordinal: row.get(20)?,
+        dream_state: row.get::<_, Option<String>>(21)?.map(|s| enum_from_str(&s)).transpose().map_err(from_sql_err)?,
         max_auto_turns_per_human_turn: row.get::<_, i64>(10)?.max(0) as u32,
         default_model_selection,
         status,
@@ -7980,6 +8008,10 @@ mod tests {
             lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: RuntimeMode::FullAccess,
+            auto_dream_enabled: true,
+            last_dream_at: None,
+            last_dream_run_ordinal: 0,
+            dream_state: None,
             automation_paused: paused,
             automation_pause_reason: paused.then_some(cgear_contracts::AutomationPauseReason::Manual),
             max_auto_turns_per_human_turn: 15,
