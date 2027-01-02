@@ -1630,3 +1630,106 @@ if test -f rotate; then test "$SERVICE_TOKEN" = second; else test "$SERVICE_TOKE
         "secret://1password/Vault/Service/token"
     );
 }
+
+#[test]
+fn invalid_antigravity_settings_with_secret_leave_server_running_and_provider_disabled() {
+    use cgear_contracts::{ProviderDriverKind, ProviderSettingsEntry};
+
+    let root = TempDir::new("invalid-agy-settings");
+    let data_dir = root.path();
+    let file = data_dir.join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Antigravity);
+    entry.enabled = false;
+    entry.options.gemini_dir = Some(file.display().to_string());
+    entry
+        .env
+        .insert("API_KEY".into(), "secret://keyring/private-item".into());
+    let mut settings = ServerSettings::default();
+    settings.providers.insert("antigravity".into(), entry);
+    let db = Database::open(data_dir.join("cgear.db")).unwrap();
+    SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    checkpoint_and_close(db);
+
+    let port = pick_free_port();
+    let log = data_dir.join("serve.log");
+    let child = base_cmd(data_dir)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--allow-provider-path-refresh",
+        ])
+        .env("PATH", data_dir)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut server = ChildGuard::new(child);
+    let descriptor = wait_for_environment_http(&mut server, port, Duration::from_secs(10));
+    let providers = descriptor["providers"].as_array().unwrap();
+    let agy = providers
+        .iter()
+        .find(|p| p["instanceId"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy["enabled"], false);
+    assert!(
+        providers
+            .iter()
+            .any(|p| p["instanceId"] == "pi" && p["enabled"] == true)
+    );
+    let logs = std::fs::read_to_string(log).unwrap();
+    assert!(logs.contains("not a directory"), "{logs}");
+    assert!(!logs.contains("private-item"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_secret_launch_finds_executable_only_available_through_mise_which() {
+    use cgear_contracts::{ProviderDriverKind, ProviderInstanceId, ProviderSettingsEntry};
+    use cgear_server::provider_config::{PiLaunchSpec, resolve_pi_config};
+
+    let tmp = TempDir::new("pi-mise-secret");
+    let bin = tmp.path();
+    let mise = write_fake_executable(bin, "mise");
+    std::fs::write(
+        mise,
+        r#"#!/bin/sh
+test "$*" = "which pi" && test -z "$SERVICE_TOKEN" || exit 1
+printf '%s\n' "$HOME/installed-pi"
+"#,
+    )
+    .unwrap();
+    let pi = write_fake_executable(bin, "installed-pi");
+    std::fs::write(
+        pi,
+        r#"#!/bin/sh
+test "$1" = "--version" && test "$SERVICE_TOKEN" = "resolved" && test -z "$CGEAR_SECRET_LAUNCH" || exit 1
+printf installed-pi
+"#,
+    )
+    .unwrap();
+    let op = write_fake_executable(bin, "op");
+    std::fs::write(op, "#!/bin/sh\nprintf resolved\n").unwrap();
+
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+    for key in ["PATH", "HOME", "MISE_DATA_DIR", "XDG_DATA_HOME"] {
+        entry.env.insert(key.into(), bin.display().to_string());
+    }
+    entry
+        .env
+        .insert("SERVICE_TOKEN".into(), "op://Work/Pi/token".into());
+    let mut settings = ServerSettings::default();
+    settings.providers.insert("pi".into(), entry);
+    let spec = PiLaunchSpec::from_startup(ProviderInstanceId::new("pi"), None, bin.join("ext"));
+    let config = resolve_pi_config(&spec, &settings).unwrap();
+    let output = Command::new(CGEAR_BIN)
+        .envs(config.env)
+        .env_remove("SERVICE_TOKEN")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"installed-pi");
+}

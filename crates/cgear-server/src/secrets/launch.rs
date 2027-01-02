@@ -11,8 +11,15 @@ use std::{
 pub const LAUNCH_ENV: &str = "CGEAR_SECRET_LAUNCH";
 
 #[derive(Serialize, Deserialize)]
+pub(crate) enum BinaryLookup {
+    Direct,
+    WithMise,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Launch {
     binary: String,
+    lookup: BinaryLookup,
     references: BTreeMap<String, String>,
 }
 
@@ -21,6 +28,14 @@ pub fn has_references(env: &BTreeMap<String, String>) -> bool {
 }
 
 pub(crate) fn prepare(binary: &mut String, env: &mut BTreeMap<String, String>) {
+    prepare_with_lookup(binary, env, BinaryLookup::Direct);
+}
+
+pub(crate) fn prepare_with_lookup(
+    binary: &mut String,
+    env: &mut BTreeMap<String, String>,
+    lookup: BinaryLookup,
+) {
     let references: BTreeMap<_, _> = env
         .extract_if(.., |_, value| route(value).is_some())
         .collect();
@@ -30,6 +45,7 @@ pub(crate) fn prepare(binary: &mut String, env: &mut BTreeMap<String, String>) {
     let launcher = std::env::current_exe().expect("running cgear executable");
     let launch = Launch {
         binary: std::mem::replace(binary, launcher.to_string_lossy().into_owned()),
+        lookup,
         references,
     };
     env.insert(LAUNCH_ENV.into(), serde_json::to_string(&launch).unwrap());
@@ -37,7 +53,18 @@ pub(crate) fn prepare(binary: &mut String, env: &mut BTreeMap<String, String>) {
 
 impl Launch {
     async fn command(&self, registry: &SecretProviderRegistry) -> Result<Command> {
-        let mut cmd = Command::new(&self.binary);
+        // The launcher already inherited the adapter's environment. Complete
+        // executable lookup before injecting any secrets into the target.
+        let mut cmd = match self.lookup {
+            BinaryLookup::Direct => Command::new(&self.binary),
+            BinaryLookup::WithMise => {
+                let resolved =
+                    cgear_provider_pi::resolve_pi_binary_async(&self.binary, &BTreeMap::new())
+                        .await
+                        .map_err(|_| SecretError::Unavailable)?;
+                Command::new(resolved.path)
+            }
+        };
         cmd.env_remove(LAUNCH_ENV);
         for (name, reference) in &self.references {
             let secret = registry.resolve(reference).await?;

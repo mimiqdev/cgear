@@ -845,12 +845,11 @@ pub fn resolve_pi_config(
     )?;
     let extra_args = merge_provider_args(&spec.extra_args, saved_entry.map(|e| e.args.as_slice()));
     let mut env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
-    if crate::secrets::launch::has_references(&env)
-        && let Ok(resolved) = cgear_provider_pi::resolve_pi_binary_from_path_and_shims(&binary_path, &env)
-    {
-        binary_path = resolved.path.to_string_lossy().into_owned();
-    }
-    crate::secrets::launch::prepare(&mut binary_path, &mut env);
+    crate::secrets::launch::prepare_with_lookup(
+        &mut binary_path,
+        &mut env,
+        crate::secrets::launch::BinaryLookup::WithMise,
+    );
     let mut config = PiAdapterConfig::new(spec.instance_id.clone())
         .with_binary_path(binary_path)
         .with_extra_args(extra_args)
