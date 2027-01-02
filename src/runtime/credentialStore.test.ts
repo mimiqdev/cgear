@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 
@@ -217,6 +218,7 @@ function deferred<T>(): {
 const sampleEnvA: SavedEnvironment = {
   environmentId: "env-a",
   displayName: "Synthetic Host A",
+  routes: [manualRoute("http://10.0.0.1:8081")],
   host: " 10.0.0.1 ",
   port: 8081,
   useTls: false,
@@ -281,6 +283,7 @@ test("profile and credential helpers clone, validate, and strip tokens", async (
   expect(profile).toEqual({
     environmentId: "env-a",
     displayName: "Synthetic Host A",
+    routes: sampleEnvA.routes,
     host: "10.0.0.1",
     port: 8081,
     useTls: false,
@@ -364,7 +367,7 @@ test("separated storage never writes tokens to Storage and updates profile/crede
   // updateEnvironmentProfile cannot touch credentials or sessionId.
   const updatedProfile = await updateEnvironmentProfile("env-a", {
     displayName: "Renamed A2",
-    port: 9001,
+    routes: [manualRoute("http://10.0.0.1:9001")],
     maxRuntimeMode: "full-access",
   });
   expect(updatedProfile.sessionId).toBe("sess-a-1");
@@ -381,6 +384,7 @@ test("separated storage never writes tokens to Storage and updates profile/crede
   expect(rotated).toEqual({
     environmentId: "env-a",
     displayName: "Renamed A2",
+    routes: [manualRoute("http://10.0.0.1:9001")],
     host: "10.0.0.1",
     port: 9001,
     useTls: false,

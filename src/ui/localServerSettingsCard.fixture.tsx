@@ -1,3 +1,4 @@
+import { manualRoute } from "../runtime/routes";
 import { mount, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 import type { ExitResult } from "process";
@@ -24,6 +25,7 @@ function LocalServerSettingsCardFixture() {
     environments: () => [],
     missingCredentialEnvironmentIds: () => [],
     pairAndConnect: async ({ host, port, useTls }) => ({
+      routes: [manualRoute(`http://${host}:${port}`)],
       ...identity, host, port, useTls, displayName: "Local", sessionId: "fixture",
       token: "fixture", maxRuntimeMode: "full-access",
     }),

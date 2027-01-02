@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
@@ -134,6 +135,7 @@ const envDescriptor: EnvironmentDescriptor = {
 const savedEnv: SavedEnvironment = {
   environmentId: "env-1",
   displayName: "Host",
+  routes: [manualRoute("http://127.0.0.1:8080")],
   host: "127.0.0.1",
   port: 8080,
   useTls: false,
@@ -576,6 +578,7 @@ test("registry loads and updates theme, recent models, project model, and runtim
     ...savedEnv,
     environmentId: "env-2",
     displayName: "Host 2",
+    routes: [manualRoute("http://127.0.0.1:8081")],
     port: 8081,
     sessionId: "sess-2",
     token: "tok-2",

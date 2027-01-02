@@ -1,3 +1,4 @@
+import { routeSummary, type ConnectionRoute } from "../runtime/routes";
 import type {
   AdvertisedEndpointKind,
   AdvertisedEndpointsResponse,
@@ -101,9 +102,8 @@ function endpointRank(kind: AdvertisedEndpointKind, url: string): number {
   return 99;
 }
 
-export function peerTargetTitle(target: SavedEnvironment): string {
-  if (isLoopbackHost(target.host)) return target.displayName;
-  return `${target.displayName} (${buildEndpointBaseUrl(target.host, target.port, target.useTls)})`;
+export function peerTargetTitle(target: SavedEnvironment, route: ConnectionRoute | null): string {
+  return route ? `${target.displayName} (${routeSummary(route)})` : target.displayName;
 }
 
 interface PeerAddress {
@@ -114,13 +114,14 @@ interface PeerAddress {
 /** Use the same ordered, distinct origins for the selector and automatic pairing. */
 export function routablePeerAddresses(
   response: AdvertisedEndpointsResponse | null | undefined,
-  fallbackEnv?: Pick<SavedEnvironment, "host" | "port" | "useTls"> | null,
+  fallbackEnv?: Pick<SavedEnvironment, "routes"> | null,
 ): PeerAddress[] {
   if (!response) {
     if (!fallbackEnv) return [];
-    const { host, port, useTls } = fallbackEnv;
-    const target = parseEndpointUrl(buildEndpointBaseUrl(host, port, useTls));
-    return target ? [{ target, label: "Saved address" }] : [];
+    return fallbackEnv.routes.flatMap(route => {
+      const target = parseEndpointUrl(route.url);
+      return target ? [{ target, label: route.label }] : [];
+    });
   }
 
   const candidates: Array<PeerAddress & { rank: number }> = [];
@@ -166,7 +167,7 @@ export function selectPeerEndpoints(
 
 export function rankRoutableEndpoints(
   response: AdvertisedEndpointsResponse | null | undefined,
-  fallbackEnv?: Pick<SavedEnvironment, "host" | "port" | "useTls"> | null,
+  fallbackEnv?: Pick<SavedEnvironment, "routes"> | null,
 ): RankedPeerEndpoints | null {
   return selectPeerEndpoints(routablePeerAddresses(response, fallbackEnv), "auto");
 }
@@ -200,7 +201,7 @@ export function filterBrokerableTargetEnvironments(
  * Determines whether the UI may offer `Also link back (bidirectional)` for a brokered link.
  */
 export function computeLinkBackOffer(
-  sourceEnv: Pick<SavedEnvironment, "environmentId" | "displayName" | "host" | "port" | "useTls">,
+  sourceEnv: Pick<SavedEnvironment, "environmentId" | "displayName" | "routes">,
   targetEnv: Pick<SavedEnvironment, "environmentId" | "displayName">,
   sourceEndpoints: AdvertisedEndpointsResponse | null | undefined,
   targetExistingLinks: readonly PeerLinkRecord[],

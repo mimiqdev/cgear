@@ -13,7 +13,7 @@ function PeerLinksFixture() {
   const slow = new Promise<void>((resolve) => { completeSlow = resolve; });
   const registry = {
     environments: () => servers,
-    getStore: () => ({ connectionState: () => "connected", peerLinks: () => [] }),
+    getStore: () => ({ activeRoute: () => null, connectionState: () => "connected", peerLinks: () => [] }),
     hasSessionScope: () => true,
     refreshPeerLinks: async () => {},
     fetchAdvertisedEndpoints: async (id: string) => {

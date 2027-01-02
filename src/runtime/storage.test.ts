@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
@@ -29,6 +30,7 @@ import {
 const savedEnv: SavedEnvironment = {
   environmentId: "env-1",
   displayName: "Host",
+  routes: [manualRoute("http://127.0.0.1:8080")],
   host: "127.0.0.1",
   port: 8080,
   useTls: false,

@@ -1,3 +1,4 @@
+import { manualRoute, mergeLearnedRoutes, type ConnectionRoute } from "./routes";
 import { batch, computed, signal, untracked, type Accessor, type Signal } from "nsh";
 import { isAvailable } from "nsh/desktop";
 
@@ -340,7 +341,6 @@ import {
   purgeRevokedSessions as purgeRevokedSessionsHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
-  registerServerPublicKey,
   rerunPullRequestCi as rerunPullRequestCiHttp,
   revokeAuthorizedSession as revokeAuthorizedSessionHttp,
   revokePeerLink as revokePeerLinkHttp,
@@ -549,7 +549,8 @@ export interface PairAndConnectInput {
 
 export interface EnvironmentConnection {
   readonly environmentId: EnvironmentId;
-  readonly saved: SavedEnvironment;
+  /** Saved host and preferred route. HTTP uses the supervisor’s verified address. */
+  saved: SavedEnvironment;
   readonly store: EnvironmentStore;
   readonly supervisor: EnvironmentSupervisor;
 }
@@ -702,14 +703,6 @@ function cloneProviderDescriptor(
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
-}
-
-function targetOf(saved: SavedEnvironment): DirectTarget {
-  const target: DirectTarget = { host: saved.host, port: saved.port, useTls: saved.useTls };
-  if (saved.serverPublicKey !== undefined && saved.serverPublicKey.trim() !== "") {
-    target.serverPublicKey = saved.serverPublicKey.trim();
-  }
-  return target;
 }
 
 function cloneModelSelection(selection: ModelSelection): ModelSelection {
@@ -1055,7 +1048,7 @@ export class ClientRegistry {
   private clearServerPublicKeyIfUnused(baseUrl: string): void {
     const targetOrigin = canonicalizeOrigin(baseUrl);
     for (const connection of this.connections.values()) {
-      if (canonicalizeOrigin(buildHttpBaseUrl(targetOf(connection.saved))) === targetOrigin) {
+      if (connection.saved.routes.some(route => route.url === targetOrigin)) {
         return;
       }
     }
@@ -1070,17 +1063,12 @@ export class ClientRegistry {
     const store = existingStore ?? new EnvironmentStore(saved.environmentId);
     store.onActiveThreadActivity = (threadId) =>
       this.scheduleActiveThreadVisit(saved.environmentId, threadId);
-    const target = targetOf(saved);
-    if (target.serverPublicKey !== undefined) {
-      registerServerPublicKey(buildHttpBaseUrl(target), target.serverPublicKey);
-    }
     const supervisor = new EnvironmentSupervisor({
       environmentId: saved.environmentId,
-      target,
+      routes: saved.routes,
+      refreshRoutes: async () => { await this.fetchAdvertisedEndpoints(saved.environmentId); },
       token: saved.token,
-      ...(target.serverPublicKey !== undefined
-        ? { serverPublicKey: target.serverPublicKey }
-        : {}),
+      serverPublicKey: saved.serverPublicKey,
       store,
       refreshCatalog: async isCurrent => {
         await this.refreshProviders(saved.environmentId, isCurrent);
@@ -1141,9 +1129,7 @@ export class ClientRegistry {
     if (input.deviceOs !== undefined) request.deviceOs = input.deviceOs;
     if (input.deviceType !== undefined) request.deviceType = input.deviceType;
     const explicitServerPublicKey = input.serverPublicKey?.trim() || undefined;
-    const savedProfiles = explicitServerPublicKey === undefined
-      ? await loadEnvironmentProfiles()
-      : [];
+    const savedProfiles = await loadEnvironmentProfiles();
     const findSavedPin = (): string | undefined => {
       if (expectedEnvironmentId !== undefined) {
         const liveById = this.connections.get(expectedEnvironmentId)?.saved.serverPublicKey?.trim();
@@ -1154,16 +1140,13 @@ export class ClientRegistry {
         if (storedById) return storedById;
       }
       for (const connection of this.connections.values()) {
-        if (canonicalizeOrigin(buildHttpBaseUrl(targetOf(connection.saved))) === candidateOrigin) {
+        if (connection.saved.routes.some(route => route.url === candidateOrigin)) {
           const livePin = connection.saved.serverPublicKey?.trim();
           if (livePin) return livePin;
         }
       }
       for (const profile of savedProfiles) {
-        const profileOrigin = canonicalizeOrigin(
-          buildHttpBaseUrl({ host: profile.host, port: profile.port, useTls: profile.useTls }),
-        );
-        if (profileOrigin === candidateOrigin) {
+        if (profile.routes.some(route => route.url === candidateOrigin)) {
           const storedPin = profile.serverPublicKey?.trim();
           if (storedPin) return storedPin;
         }
@@ -1195,6 +1178,7 @@ export class ClientRegistry {
     const saved: SavedEnvironment = {
       environmentId: response.environment.environmentId,
       displayName: response.environment.name,
+      routes: [manualRoute(candidateOrigin)],
       host,
       port,
       useTls: input.useTls,
@@ -1261,6 +1245,11 @@ export class ClientRegistry {
         loadedPreferences = { preferences, recentModels, projectModels, runtimeMode };
       }
 
+      const previous = existing?.saved ?? savedProfiles.find(p => p.environmentId === saved.environmentId);
+      if (previous) {
+        saved.routes.push(...previous.routes.filter(route => route.url !== candidateOrigin));
+        saved.ignoredRouteUrls = previous.ignoredRouteUrls?.filter(url => url !== candidateOrigin);
+      }
       await saveEnvironmentWithCredential(saved, this.credentialStore);
       this.lastEnvironmentMutationSeq.set(saved.environmentId, attemptSeq);
       this.missingCredentialEnvironmentIds.update((ids) =>
@@ -1328,6 +1317,55 @@ export class ClientRegistry {
     });
   }
 
+  private updateRoutes(
+    environmentId: EnvironmentId,
+    change: (current: SavedEnvironment) => ConnectionRoute[],
+    owner?: EnvironmentConnection,
+  ): Promise<void> {
+    return this.withEnvironmentLock(environmentId, async () => {
+      if (owner && this.connections.get(environmentId) !== owner) return;
+      const connection = this.requireConnection(environmentId);
+      const current = connection.saved;
+      const routes = change(current);
+      if (routes === current.routes) return;
+      if (!routes.length) throw new Error("A server needs at least one route.");
+      const kept = new Set(routes.map(route => route.url));
+      const ignoredRouteUrls = [...(current.ignoredRouteUrls ?? []), ...current.routes.map(r => r.url)]
+        .filter(url => !kept.has(url));
+      const profile = await updateEnvironmentProfile(environmentId, { routes, ignoredRouteUrls });
+      const saved = { ...profile, token: current.token };
+      batch(() => {
+        connection.saved = saved;
+        connection.supervisor.setRoutes(saved.routes);
+        this.environments.update(entries => entries.map(e => e.environmentId === environmentId ? saved : e));
+      });
+      for (const route of current.routes) {
+        if (!kept.has(route.url)) this.clearServerPublicKeyIfUnused(route.url);
+      }
+    });
+  }
+
+  reorderEnvironmentRoutes(environmentId: EnvironmentId, routeUrls: string[]): Promise<void> {
+    return this.updateRoutes(environmentId, ({ routes }) => {
+      const byUrl = new Map(routes.map(r => [r.url, r]));
+      if (routeUrls.length !== routes.length || new Set(routeUrls).size !== routes.length ||
+          routeUrls.some(url => !byUrl.has(url))) throw new Error("Routes changed. Try again.");
+      return routeUrls.map(url => byUrl.get(url)!);
+    });
+  }
+
+  addEnvironmentRoute(environmentId: EnvironmentId, url: string, label?: string): Promise<void> {
+    return this.updateRoutes(environmentId, ({ routes }) => {
+      const route = manualRoute(url, label);
+      if (routes.some(r => r.url === route.url)) throw new Error("Route already saved.");
+      return [...routes, route];
+    });
+  }
+
+  removeEnvironmentRoute(environmentId: EnvironmentId, url: string): Promise<void> {
+    return this.updateRoutes(environmentId, ({ routes }) => routes.filter(r => r.url !== url));
+  }
+
   async renameEnvironment(
     environmentId: EnvironmentId,
     nextName: string,
@@ -1359,7 +1397,7 @@ export class ClientRegistry {
         } else {
           try {
             const descriptor = await updateEnvironmentNameHttp(
-              buildHttpBaseUrl(targetOf(connection.saved)),
+              connection.supervisor.baseUrl,
               connection.saved.token,
               trimmed,
             );
@@ -1382,10 +1420,7 @@ export class ClientRegistry {
       const updatedSaved: SavedEnvironment = { ...currentSaved, displayName: resolvedName };
 
       if (connection !== undefined) {
-        this.connections.set(environmentId, {
-          ...connection,
-          saved: updatedSaved,
-        });
+        connection.saved = updatedSaved;
         this.refreshConnectionSignals();
       }
       this.environments.update((environments) =>
@@ -1411,7 +1446,7 @@ export class ClientRegistry {
 
       if (connection !== undefined) {
         this.connections.delete(environmentId);
-        this.clearServerPublicKeyIfUnused(buildHttpBaseUrl(targetOf(connection.saved)));
+        for (const route of connection.saved.routes) this.clearServerPublicKeyIfUnused(route.url);
         this.refreshConnectionSignals();
       }
       if (wasActive) {
@@ -1496,7 +1531,7 @@ export class ClientRegistry {
 
       if (connection !== undefined) {
         this.connections.delete(environmentId);
-        this.clearServerPublicKeyIfUnused(buildHttpBaseUrl(targetOf(connection.saved)));
+        for (const route of connection.saved.routes) this.clearServerPublicKeyIfUnused(route.url);
         this.refreshConnectionSignals();
       }
       if (wasActive) {
@@ -2051,7 +2086,7 @@ export class ClientRegistry {
     let rawProviders: ProviderInstanceDescriptor[];
     try {
       rawProviders = await fetchProviders(
-        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.supervisor.baseUrl,
         connection.saved.token,
       );
     } catch (error) {
@@ -2180,7 +2215,7 @@ export class ClientRegistry {
     let rawModels: ProviderModelInfo[];
     try {
       rawModels = await fetchModels(
-        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.supervisor.baseUrl,
         connection.saved.token,
         providerInstanceId,
       );
@@ -2433,7 +2468,7 @@ export class ClientRegistry {
     const read = {};
     this.prReads.set(key, read);
     const snapshot = await fetchThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       refresh,
@@ -2461,7 +2496,7 @@ export class ClientRegistry {
     request: ReviewFastForward,
   ): Promise<void> {
     const connection = this.requireConnection(environmentId);
-    await fastForwardReviewHttp(buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request);
+    await fastForwardReviewHttp(connection.supervisor.baseUrl, connection.saved.token, threadId, request);
     if (this.connections.get(environmentId) === connection) {
       await this.fetchThreadPullRequest(environmentId, threadId, true);
     }
@@ -2474,7 +2509,7 @@ export class ClientRegistry {
   ): Promise<PullRequestInfo> {
     const connection = this.requireConnection(environmentId);
     const pr = await createThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2499,7 +2534,7 @@ export class ClientRegistry {
   ): Promise<PullRequestDiscussionPage> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestDiscussionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      connection.supervisor.baseUrl, connection.saved.token,
       threadId, pr, signal, after, reviewThreadId, linked,
     );
   }
@@ -2510,7 +2545,7 @@ export class ClientRegistry {
   ): Promise<PullRequestActivityPage> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestActivityHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      connection.supervisor.baseUrl, connection.saved.token,
       threadId, pr, kind, page, signal, linked,
     );
   }
@@ -2523,7 +2558,7 @@ export class ClientRegistry {
   ): Promise<PullRequestDiffResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestDiffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       pr,
@@ -2537,7 +2572,7 @@ export class ClientRegistry {
   ): Promise<PullRequestDiscussionPage> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectPullRequestDiscussionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      connection.supervisor.baseUrl, connection.saved.token,
       projectId, pr, signal, after, reviewThreadId, linked,
     );
   }
@@ -2548,7 +2583,7 @@ export class ClientRegistry {
   ): Promise<PullRequestActivityPage> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectPullRequestActivityHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      connection.supervisor.baseUrl, connection.saved.token,
       projectId, pr, kind, page, signal, linked,
     );
   }
@@ -2561,7 +2596,7 @@ export class ClientRegistry {
   ): Promise<PullRequestDiffResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectPullRequestDiffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       pr,
@@ -2577,7 +2612,7 @@ export class ClientRegistry {
   ): Promise<CiLogsResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestCiLogsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       options,
@@ -2592,7 +2627,7 @@ export class ClientRegistry {
   ): Promise<CiRerunResponse> {
     const connection = this.requireConnection(environmentId);
     const result = await rerunPullRequestCiHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       options,
@@ -2610,7 +2645,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestsResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchThreadPullRequestsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -2624,7 +2659,7 @@ export class ClientRegistry {
   ): Promise<ThreadIssuesResponse> {
     const connection = this.requireConnection(environmentId);
     return listThreadIssuesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -2638,7 +2673,7 @@ export class ClientRegistry {
   ): Promise<LinkThreadIssueResponse> {
     const connection = this.requireConnection(environmentId);
     return linkThreadIssueHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2652,7 +2687,7 @@ export class ClientRegistry {
   ): Promise<UnlinkThreadIssueResponse> {
     const connection = this.requireConnection(environmentId);
     return unlinkThreadIssueHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2667,7 +2702,7 @@ export class ClientRegistry {
   ): Promise<IssueDetail> {
     const connection = this.requireConnection(environmentId);
     return readThreadIssueHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       number,
@@ -2683,7 +2718,7 @@ export class ClientRegistry {
   ): Promise<IssueDetail> {
     const connection = this.requireConnection(environmentId);
     return readProjectIssueHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       number,
@@ -2699,7 +2734,7 @@ export class ClientRegistry {
   ): Promise<IssueComment> {
     const connection = this.requireConnection(environmentId);
     return commentThreadIssueHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       number,
@@ -2714,7 +2749,7 @@ export class ClientRegistry {
   ): Promise<IssueListResponse> {
     const connection = this.requireConnection(environmentId);
     return listProjectIssuesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       options,
@@ -2733,7 +2768,7 @@ export class ClientRegistry {
   ): Promise<GlobalPullRequestListResponse> {
     const connection = this.requireConnection(environmentId);
     return listGlobalPullRequestsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       options,
     );
@@ -2751,7 +2786,7 @@ export class ClientRegistry {
   ): Promise<GlobalIssueListResponse> {
     const connection = this.requireConnection(environmentId);
     return listGlobalIssuesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       options,
     );
@@ -2764,7 +2799,7 @@ export class ClientRegistry {
   ): Promise<LinkThreadPullRequestResponse> {
     const connection = this.requireConnection(environmentId);
     return linkThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2778,7 +2813,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestWatchResponse> {
     const connection = this.requireConnection(environmentId);
     return watchThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2792,7 +2827,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestWatchResponse> {
     const connection = this.requireConnection(environmentId);
     return unwatchThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2806,7 +2841,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestRespondResponse> {
     const connection = this.requireConnection(environmentId);
     return respondThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2829,7 +2864,7 @@ export class ClientRegistry {
     );
     this.forgetResolutions((key) => resolving.includes(key));
     const response = await respondSecretRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       requestId,
@@ -2845,7 +2880,7 @@ export class ClientRegistry {
   ): Promise<SavedSecretsListResponse> {
     const connection = this.requireConnection(environmentId);
     return listSavedSecretsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       signal,
     );
@@ -2857,7 +2892,7 @@ export class ClientRegistry {
   ): Promise<SavedSecretSummary> {
     const connection = this.requireConnection(environmentId);
     return saveSecretHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -2869,7 +2904,7 @@ export class ClientRegistry {
   ): Promise<DeleteSavedSecretResponse> {
     const connection = this.requireConnection(environmentId);
     return deleteSavedSecretHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -2881,7 +2916,7 @@ export class ClientRegistry {
   ): Promise<EphemeralSecretFileResponse> {
     const connection = this.requireConnection(environmentId);
     return storeEphemeralSecretFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -2894,7 +2929,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestReviewResponse> {
     const connection = this.requireConnection(environmentId);
     const result = await reviewThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2912,7 +2947,7 @@ export class ClientRegistry {
   ): Promise<ThreadPullRequestMergeResponse> {
     const connection = this.requireConnection(environmentId);
     const result = await mergeThreadPullRequestHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -2938,7 +2973,7 @@ export class ClientRegistry {
     const read = {};
     this.statusReads.set(key, read);
     const status = await fetchVcsStatusHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -2966,7 +3001,7 @@ export class ClientRegistry {
   ): Promise<VcsDiffSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsDiffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -2984,7 +3019,7 @@ export class ClientRegistry {
   ): Promise<ReviewDiffFileContentsResult> {
     const connection = this.requireConnection(environmentId);
     return fetchReviewFileContentsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request, signal,
+      connection.supervisor.baseUrl, connection.saved.token, threadId, request, signal,
     );
   }
 
@@ -2996,7 +3031,7 @@ export class ClientRegistry {
   ): Promise<ReviewDiffGroup> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsDiffGroupHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request, signal,
+      connection.supervisor.baseUrl, connection.saved.token, threadId, request, signal,
     );
   }
 
@@ -3006,7 +3041,7 @@ export class ClientRegistry {
   ): Promise<GitOperationResult> {
     const connection = this.requireConnection(environmentId);
     return gitInitHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
     );
@@ -3018,7 +3053,7 @@ export class ClientRegistry {
   ): Promise<GitOperationResult> {
     const connection = this.requireConnection(environmentId);
     return gitPullHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
     );
@@ -3032,7 +3067,7 @@ export class ClientRegistry {
   ): Promise<GitOperationResult> {
     const connection = this.requireConnection(environmentId);
     return gitPushHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       setUpstream,
@@ -3052,7 +3087,7 @@ export class ClientRegistry {
     let result: GitStackedActionResult;
     try {
       result = await gitStackedActionHttp(
-        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.supervisor.baseUrl,
         connection.saved.token,
         threadId,
         onProgress ? { ...request, actionId } : request,
@@ -3074,7 +3109,7 @@ export class ClientRegistry {
   ): Promise<GitCommitsSnapshot> {
     const connection = this.requireConnection(environmentId);
     return listVcsCommitsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       limit,
@@ -3089,7 +3124,7 @@ export class ClientRegistry {
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
     return stageVcsFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -3103,7 +3138,7 @@ export class ClientRegistry {
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
     return unstageVcsFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -3117,7 +3152,7 @@ export class ClientRegistry {
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
     return discardVcsFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -3131,7 +3166,7 @@ export class ClientRegistry {
   ): Promise<WorkspaceScanFoldersResult> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectFolders(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       signal,
@@ -3143,7 +3178,7 @@ export class ClientRegistry {
   ): Promise<PullRequestInfo> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectPullRequest(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, projectId, reference, signal,
+      connection.supervisor.baseUrl, connection.saved.token, projectId, reference, signal,
     );
   }
 
@@ -3155,7 +3190,7 @@ export class ClientRegistry {
   ): Promise<GitBranchesSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectBranches(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       signal,
@@ -3171,7 +3206,7 @@ export class ClientRegistry {
   ): Promise<GitBranchesSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsBranchesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3187,7 +3222,7 @@ export class ClientRegistry {
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
     const status = await checkoutVcsBranchHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       branch,
@@ -3208,7 +3243,7 @@ export class ClientRegistry {
     const connection = this.requireConnection(environmentId);
     const body: GitCommitRequest = typeof request === "string" ? { message: request } : request;
     return commitVcsChangesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       body,
@@ -3222,7 +3257,7 @@ export class ClientRegistry {
   ): Promise<CheckpointRecord[]> {
     const connection = this.requireConnection(environmentId);
     return fetchCheckpointsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3237,7 +3272,7 @@ export class ClientRegistry {
   ): Promise<ThreadTurnDiff> {
     const connection = this.requireConnection(environmentId);
     return fetchCheckpointTurnDiffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       options,
@@ -3252,7 +3287,7 @@ export class ClientRegistry {
   ): Promise<OkResponse> {
     const connection = this.requireConnection(environmentId);
     return rollbackCheckpointHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       runId,
@@ -3269,7 +3304,7 @@ export class ClientRegistry {
   ): Promise<FileEntry[]> {
     const connection = this.requireConnection(environmentId);
     return fetchFilesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       dir,
@@ -3286,7 +3321,7 @@ export class ClientRegistry {
   ): Promise<FileContent> {
     const connection = this.requireConnection(environmentId);
     return readRemoteFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -3304,7 +3339,7 @@ export class ClientRegistry {
   ): Promise<FileContent> {
     const connection = this.requireConnection(environmentId);
     return readProjectFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       path,
@@ -3320,7 +3355,7 @@ export class ClientRegistry {
   ): Promise<FileWriteResult> {
     const connection = this.requireConnection(environmentId);
     return writeRemoteFileHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -3336,7 +3371,7 @@ export class ClientRegistry {
   ): Promise<FileContentSearchResult> {
     const connection = this.requireConnection(environmentId);
     return searchRemoteFilesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       query,
@@ -3354,7 +3389,7 @@ export class ClientRegistry {
   ): Promise<IgnoredFilesResult> {
     const connection = this.requireConnection(environmentId);
     return fetchIgnoredFilesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       query,
@@ -3370,7 +3405,7 @@ export class ClientRegistry {
   ): Promise<FsBrowseResult> {
     const connection = this.requireConnection(environmentId);
     return browseFilesystemHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       path,
       signal,
@@ -3383,7 +3418,7 @@ export class ClientRegistry {
   ): Promise<EnsureScratchProjectResponse> {
     const connection = this.requireConnection(environmentId);
     return ensureScratchProjectHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -3395,7 +3430,7 @@ export class ClientRegistry {
   ): Promise<CloneProjectResponse> {
     const connection = this.requireConnection(environmentId);
     return cloneProjectHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -3408,7 +3443,7 @@ export class ClientRegistry {
   ): Promise<ProjectGitRemoteInfo> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectGitRemoteHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       signal,
@@ -3422,7 +3457,7 @@ export class ClientRegistry {
   ): Promise<ProjectScriptSettings> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectScriptSettingsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       signal,
@@ -3436,7 +3471,7 @@ export class ClientRegistry {
   ): Promise<ProjectScriptSettings> {
     const connection = this.requireConnection(environmentId);
     return saveProjectScriptSettingsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       request,
@@ -3449,7 +3484,7 @@ export class ClientRegistry {
   ): Promise<ScanAgentSessionsResponse> {
     const connection = this.requireConnection(environmentId);
     return scanAgentSessionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       options,
     );
@@ -3461,7 +3496,7 @@ export class ClientRegistry {
   ): Promise<ImportAgentSessionsResponse> {
     const connection = this.requireConnection(environmentId);
     return importAgentSessionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -3474,7 +3509,7 @@ export class ClientRegistry {
   ): Promise<CreateProjectFromThreadResponse> {
     const connection = this.requireConnection(environmentId);
     return createProjectFromThreadHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       title,
@@ -3487,7 +3522,7 @@ export class ClientRegistry {
   ): Promise<WorkspaceBackendCapabilities> {
     const connection = this.requireConnection(environmentId);
     return fetchWorkspaceBackendsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       signal,
     );
@@ -3499,7 +3534,7 @@ export class ClientRegistry {
   ): Promise<RemountThreadWorkspaceResponse> {
     const connection = this.requireConnection(environmentId);
     const response = await remountThreadWorkspaceHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
     );
@@ -3516,7 +3551,7 @@ export class ClientRegistry {
   ): Promise<RefreshProjectLayerfsBaseResponse> {
     const connection = this.requireConnection(environmentId);
     return refreshProjectLayerfsBaseHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
     );
@@ -3528,7 +3563,7 @@ export class ClientRegistry {
   ): Promise<LayerfsProjectStatus> {
     const connection = this.requireConnection(environmentId);
     return initProjectLayerfsBaseHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
     );
@@ -3541,7 +3576,7 @@ export class ClientRegistry {
   ): Promise<LayerfsProjectStatus> {
     const connection = this.requireConnection(environmentId);
     return getProjectLayerfsStatusHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       projectId,
       signal,
@@ -3553,7 +3588,7 @@ export class ClientRegistry {
   ): Promise<LayerfsCompactResult> {
     const connection = this.requireConnection(environmentId);
     return compactLayerfsStoreHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -3565,7 +3600,7 @@ export class ClientRegistry {
   ): Promise<UnmountThreadWorkspaceResponse> {
     const connection = this.requireConnection(environmentId);
     const response = await unmountThreadWorkspaceHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -3582,7 +3617,7 @@ export class ClientRegistry {
   ): Promise<UnmountIdleLayerfsResponse> {
     const connection = this.requireConnection(environmentId);
     return unmountIdleLayerfsWorkspacesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -3594,7 +3629,7 @@ export class ClientRegistry {
   ): Promise<ExportThreadLayerfsGitBranchResponse> {
     const connection = this.requireConnection(environmentId);
     return exportThreadLayerfsGitBranchHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -3609,7 +3644,7 @@ export class ClientRegistry {
   ): Promise<ThreadWorkspaceProvenanceResponse> {
     const connection = this.requireConnection(environmentId);
     return getThreadWorkspaceProvenanceHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       path,
@@ -3627,7 +3662,7 @@ export class ClientRegistry {
   ): Promise<FileEntrySearchResult> {
     const connection = this.requireConnection(environmentId);
     return searchFileEntriesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       query,
@@ -3645,7 +3680,7 @@ export class ClientRegistry {
   ): Promise<ThreadSearchResult> {
     const connection = this.requireConnection(environmentId);
     return searchThreadsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       query,
       options,
@@ -3660,7 +3695,7 @@ export class ClientRegistry {
   ): Promise<ProjectScriptsSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchProjectScriptsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3681,7 +3716,7 @@ export class ClientRegistry {
   ): Promise<import("../contracts").ThreadPreviewState> {
     const connection = this.requireConnection(environmentId);
     const state = await fetchThreadPreviewHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3697,7 +3732,7 @@ export class ClientRegistry {
   ): Promise<import("../contracts").ThreadPreviewState> {
     const connection = this.requireConnection(environmentId);
     const state = await closeThreadPreviewHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3707,8 +3742,8 @@ export class ClientRegistry {
   }
 
   async getWorktreeSetup(environmentId: EnvironmentId, threadId: ThreadId, signal?: AbortSignal) {
-    const { saved } = this.requireConnection(environmentId);
-    return fetchWorktreeSetup(buildHttpBaseUrl(targetOf(saved)), saved.token, threadId, signal);
+    const { saved, supervisor } = this.requireConnection(environmentId);
+    return fetchWorktreeSetup(supervisor.baseUrl, saved.token, threadId, signal);
   }
 
   async runProjectScript(
@@ -3716,8 +3751,8 @@ export class ClientRegistry {
     threadId: ThreadId,
     request: RunProjectScriptRequest,
   ): Promise<TerminalSessionInfo> {
-    const { saved } = this.requireConnection(environmentId);
-    return runProjectScriptHttp(buildHttpBaseUrl(targetOf(saved)), saved.token, threadId, request);
+    const { saved, supervisor } = this.requireConnection(environmentId);
+    return runProjectScriptHttp(supervisor.baseUrl, saved.token, threadId, request);
   }
 
   async retryWorktreeSetup(
@@ -3725,8 +3760,8 @@ export class ClientRegistry {
     threadId: ThreadId,
     request: RetryWorktreeSetup,
   ): Promise<WorktreeSetupSnapshot> {
-    const { saved } = this.requireConnection(environmentId);
-    return retryWorktreeSetupHttp(buildHttpBaseUrl(targetOf(saved)), saved.token, threadId, request);
+    const { saved, supervisor } = this.requireConnection(environmentId);
+    return retryWorktreeSetupHttp(supervisor.baseUrl, saved.token, threadId, request);
   }
 
   async saveProjectScripts(
@@ -3736,7 +3771,7 @@ export class ClientRegistry {
   ): Promise<ProjectScriptSettings> {
     const connection = this.requireConnection(environmentId);
     return saveProjectScriptsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -3752,7 +3787,7 @@ export class ClientRegistry {
   ): Promise<TerminalSessionInfo> {
     const connection = this.requireConnection(environmentId);
     return createTerminalHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -3766,7 +3801,7 @@ export class ClientRegistry {
   ): Promise<TaskFolderInspection> {
     const connection = this.requireConnection(environmentId);
     return fetchTaskFolderInspection(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3780,7 +3815,7 @@ export class ClientRegistry {
   ): Promise<TerminalSessionInfo[]> {
     const connection = this.requireConnection(environmentId);
     return fetchTerminalsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -3795,7 +3830,7 @@ export class ClientRegistry {
   ): Promise<OkResponse> {
     const connection = this.requireConnection(environmentId);
     return clearTerminalHistoryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       terminalId,
@@ -3811,7 +3846,7 @@ export class ClientRegistry {
   ): Promise<TerminalSessionInfo> {
     const connection = this.requireConnection(environmentId);
     return restartTerminalHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       terminalId,
@@ -3826,7 +3861,7 @@ export class ClientRegistry {
   ): Promise<OkResponse> {
     const connection = this.requireConnection(environmentId);
     const result = await deleteTerminalHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       terminalId,
@@ -3878,7 +3913,7 @@ export class ClientRegistry {
     const connection = this.requireConnection(environmentId);
     const startEpoch = connection.store.getPeerLinksEpoch();
     const links = await fetchPeerLinksHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       signal,
     );
@@ -3900,7 +3935,7 @@ export class ClientRegistry {
   ): Promise<PeerLinkRecord> {
     const connection = this.requireConnection(environmentId);
     const record = await pairPeerLinkHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -3919,7 +3954,7 @@ export class ClientRegistry {
   ): Promise<PeerLinkRecord> {
     const connection = this.requireConnection(environmentId);
     const record = await probePeerLinkHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       linkId,
     );
@@ -3932,7 +3967,7 @@ export class ClientRegistry {
   async revokePeerLink(environmentId: EnvironmentId, linkId: PeerLinkId): Promise<PeerLinkRemoveResult> {
     const connection = this.requireConnection(environmentId);
     const result = await revokePeerLinkHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       linkId,
     );
@@ -4154,7 +4189,7 @@ export class ClientRegistry {
             : "cannot_manage_access",
       requestPairing: () =>
         requestPeerClientPairingHttp(
-          buildHttpBaseUrl(targetOf(via.saved)),
+          via.supervisor.baseUrl,
           via.saved.token,
           target.linkId,
         ),
@@ -4275,7 +4310,7 @@ export class ClientRegistry {
   async fetchThreadShell(environmentId: EnvironmentId, threadId: ThreadId, signal?: AbortSignal) {
     const connection = this.requireConnection(environmentId);
     return fetchThreadShellHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       signal,
@@ -4290,7 +4325,7 @@ export class ClientRegistry {
   ): Promise<HandoffPreviewResponse> {
     const connection = this.requireConnection(environmentId);
     return previewThreadHandoffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -4305,7 +4340,7 @@ export class ClientRegistry {
   ): Promise<ThreadHandoffRecord> {
     const connection = this.requireConnection(environmentId);
     return startThreadHandoffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       request,
@@ -4319,7 +4354,7 @@ export class ClientRegistry {
   ): Promise<ThreadHandoffRecord> {
     const connection = this.requireConnection(environmentId);
     return cancelThreadHandoffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       handoffId,
@@ -4333,7 +4368,7 @@ export class ClientRegistry {
   ): Promise<ThreadShell> {
     const connection = this.requireConnection(environmentId);
     const updated = await adoptThreadHandoffHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       linkId,
@@ -4350,10 +4385,20 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
   ): Promise<AdvertisedEndpointsResponse> {
     const connection = this.requireConnection(environmentId);
-    return fetchAdvertisedEndpointsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+    const active = connection.store.activeRoute();
+    const response = await fetchAdvertisedEndpointsHttp(
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
+    if (active && Array.isArray(response.endpoints)) {
+      await this.updateRoutes(environmentId, saved => {
+        if (connection.store.activeRoute()?.url !== active.url) return saved.routes;
+        const allowHttp = !!saved.serverPublicKey || (active.url.startsWith("http:") &&
+          (active.kind === "lan" || active.kind === "public" || active.kind === "vpn"));
+        return mergeLearnedRoutes(saved.routes, response.endpoints, allowHttp, saved.ignoredRouteUrls);
+      }, connection);
+    }
+    return response;
   }
 
   async fetchServerUpdateChannel(
@@ -4361,7 +4406,7 @@ export class ClientRegistry {
   ): Promise<ServerUpdateChannelResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchServerUpdateChannelHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4372,7 +4417,7 @@ export class ClientRegistry {
   ): Promise<ServerUpdateStatus> {
     const connection = this.requireConnection(environmentId);
     return fetchServerUpdateStatusHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       channel,
     );
@@ -4384,7 +4429,7 @@ export class ClientRegistry {
   ): Promise<ServerUpdateChannelResponse> {
     const connection = this.requireConnection(environmentId);
     return setServerUpdateChannelHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       channel,
     );
@@ -4396,7 +4441,7 @@ export class ClientRegistry {
   ): Promise<ServerUpdateResponse> {
     const connection = this.requireConnection(environmentId);
     return triggerServerUpdateHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       body,
     );
@@ -4405,7 +4450,7 @@ export class ClientRegistry {
   async getServerSettings(environmentId: EnvironmentId): Promise<ServerSettings> {
     const connection = this.requireConnection(environmentId);
     return fetchServerSettingsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4416,7 +4461,7 @@ export class ClientRegistry {
   ): Promise<UsageSummaryResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchUsageSummaryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       query,
     );
@@ -4428,7 +4473,7 @@ export class ClientRegistry {
   ): Promise<HostResourcesResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchHostResourcesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       options,
     );
@@ -4440,7 +4485,7 @@ export class ClientRegistry {
   ): Promise<StorageSummaryResponse> {
     const connection = this.requireConnection(environmentId);
     return getStorageSummaryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       signal,
     );
@@ -4452,7 +4497,7 @@ export class ClientRegistry {
   ): Promise<StorageCleanupReport> {
     const connection = this.requireConnection(environmentId);
     return runStorageCleanupHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       request,
     );
@@ -4464,7 +4509,7 @@ export class ClientRegistry {
   ): Promise<ServerSettings> {
     const connection = this.requireConnection(environmentId);
     return updateServerSettingsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       settings,
     );
@@ -4473,7 +4518,7 @@ export class ClientRegistry {
   async listWorkerPresets(environmentId: EnvironmentId): Promise<WorkerPreset[]> {
     const connection = this.requireConnection(environmentId);
     return fetchWorkerPresetsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4484,7 +4529,7 @@ export class ClientRegistry {
   ): Promise<WorkerPreset> {
     const connection = this.requireConnection(environmentId);
     return createWorkerPresetHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       body,
     );
@@ -4497,7 +4542,7 @@ export class ClientRegistry {
   ): Promise<WorkerPreset> {
     const connection = this.requireConnection(environmentId);
     return updateWorkerPresetHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
       body,
@@ -4507,7 +4552,7 @@ export class ClientRegistry {
   async deleteWorkerPreset(environmentId: EnvironmentId, id: string): Promise<void> {
     const connection = this.requireConnection(environmentId);
     await deleteWorkerPresetHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -4516,7 +4561,7 @@ export class ClientRegistry {
   async listMcpServers(environmentId: EnvironmentId): Promise<McpServerConfig[]> {
     const connection = this.requireConnection(environmentId);
     return fetchMcpServersHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4527,7 +4572,7 @@ export class ClientRegistry {
   ): Promise<McpServerConfig> {
     const connection = this.requireConnection(environmentId);
     return createMcpServerHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       body,
     );
@@ -4540,7 +4585,7 @@ export class ClientRegistry {
   ): Promise<McpServerConfig> {
     const connection = this.requireConnection(environmentId);
     return updateMcpServerHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
       body,
@@ -4550,7 +4595,7 @@ export class ClientRegistry {
   async deleteMcpServer(environmentId: EnvironmentId, id: string): Promise<{ ok: boolean }> {
     const connection = this.requireConnection(environmentId);
     return deleteMcpServerHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -4562,7 +4607,7 @@ export class ClientRegistry {
   ): Promise<McpServerProbeResult> {
     const connection = this.requireConnection(environmentId);
     return probeMcpServerHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -4571,7 +4616,7 @@ export class ClientRegistry {
   async listScheduledTasks(environmentId: EnvironmentId): Promise<ScheduledTaskRecord[]> {
     const connection = this.requireConnection(environmentId);
     return fetchScheduledTasksHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4582,7 +4627,7 @@ export class ClientRegistry {
   ): Promise<ScheduledTaskRecord> {
     const connection = this.requireConnection(environmentId);
     return createScheduledTaskHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       body,
     );
@@ -4595,7 +4640,7 @@ export class ClientRegistry {
   ): Promise<ScheduledTaskRecord> {
     const connection = this.requireConnection(environmentId);
     return updateScheduledTaskHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
       body,
@@ -4608,7 +4653,7 @@ export class ClientRegistry {
   ): Promise<{ ok: boolean }> {
     const connection = this.requireConnection(environmentId);
     return deleteScheduledTaskHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -4620,7 +4665,7 @@ export class ClientRegistry {
   ): Promise<RunScheduledTaskResponse> {
     const connection = this.requireConnection(environmentId);
     return runScheduledTaskNowHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       id,
     );
@@ -4631,7 +4676,7 @@ export class ClientRegistry {
     options?: { includeRevoked?: boolean },
   ): Promise<AuthorizedSessionInfo[]> {
     const connection = this.requireConnection(environmentId);
-    const baseUrl = buildHttpBaseUrl(targetOf(connection.saved));
+    const baseUrl = connection.supervisor.baseUrl;
     // Session diagnostics can run while WS is down. Verify the destination
     // before sending credentials to a saved address after disconnection.
     if (connection.store.connectionState() !== "connected") {
@@ -4651,7 +4696,7 @@ export class ClientRegistry {
   async purgeRevokedSessions(environmentId: EnvironmentId): Promise<{ deletedCount: number }> {
     const connection = this.requireConnection(environmentId);
     return purgeRevokedSessionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
     );
   }
@@ -4662,7 +4707,7 @@ export class ClientRegistry {
   ): Promise<{ ok: boolean }> {
     const connection = this.requireConnection(environmentId);
     const result = await revokeAuthorizedSessionHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       sessionId,
     );
@@ -4678,7 +4723,7 @@ export class ClientRegistry {
   ): Promise<CreateInviteResponse> {
     const connection = this.requireConnection(environmentId);
     return createPairingInviteHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       body,
     );
@@ -4709,7 +4754,7 @@ export class ClientRegistry {
     let rawDescriptor: ProviderInstanceDescriptor;
     try {
       rawDescriptor = await refreshProviderDescriptorHttp(
-        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.supervisor.baseUrl,
         connection.saved.token,
         instanceId,
       );
@@ -4788,7 +4833,7 @@ export class ClientRegistry {
   ): Promise<CancelUsageLimitRecoveryResponse> {
     const connection = this.requireConnection(environmentId);
     return cancelUsageLimitRecoveryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
     );
@@ -4800,7 +4845,7 @@ export class ClientRegistry {
   ): Promise<CommandReceipt> {
     const connection = this.requireConnection(environmentId);
     return retryUsageLimitRecoveryNowHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
     );
@@ -4912,7 +4957,7 @@ export class ClientRegistry {
     if (untilItemId !== undefined) options.untilItemId = untilItemId;
     if (limit !== undefined) options.limit = limit;
     const page = await fetchThreadItemsPageHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       options,
@@ -4934,7 +4979,7 @@ export class ClientRegistry {
 
     const connection = this.requireConnection(environmentId);
     const request = fetchThreadTurnItemHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       itemId,
@@ -5227,7 +5272,7 @@ export class ClientRegistry {
   ): Promise<ChatAttachment> {
     const connection = this.requireConnection(environmentId);
     return uploadAttachmentHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       input,
     );
@@ -5237,7 +5282,7 @@ export class ClientRegistry {
     const connection = this.connections.get(environmentId);
     if (!connection) return "unknown";
     const result = await verifyAttachmentHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, attachmentId,
+      connection.supervisor.baseUrl, connection.saved.token, attachmentId,
     );
     return connection === this.connections.get(environmentId) ? result : "unknown";
   }
@@ -5249,7 +5294,7 @@ export class ClientRegistry {
   ): Promise<AttachmentBytesResult> {
     const connection = this.requireConnection(environmentId);
     return fetchAttachmentBytesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       attachmentId,
       signal,
@@ -5264,7 +5309,7 @@ export class ClientRegistry {
   ): Promise<AttachmentBytesResult> {
     const connection = this.requireConnection(environmentId);
     return fetchWorkspaceRawFileBytesHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       filePath,
@@ -5276,7 +5321,7 @@ export class ClientRegistry {
     const connection = this.connections.get(environmentId);
     if (connection === undefined || attachmentId.trim() === "") return null;
     return buildAttachmentUrl(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       attachmentId,
     );
@@ -5290,7 +5335,7 @@ export class ClientRegistry {
     const connection = this.connections.get(environmentId);
     if (connection === undefined || threadId.trim() === "" || filePath.trim() === "") return null;
     return buildWorkspaceRawFileUrl(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       threadId,
       filePath,
@@ -5393,7 +5438,7 @@ export class ClientRegistry {
   async listTopics(environmentId: EnvironmentId): Promise<TopicShell[]> {
     const connection = this.requireConnection(environmentId);
     const topics = await listTopicsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       { includeArchived: true },
     );
@@ -5408,7 +5453,7 @@ export class ClientRegistry {
   ): Promise<CandidateGroup> {
     const connection = this.requireConnection(environmentId);
     const group = await promoteCandidateHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       groupId,
       winnerTaskId,
@@ -5426,7 +5471,7 @@ export class ClientRegistry {
   async fetchTopicDetail(environmentId: EnvironmentId, topicId: TopicId): Promise<TopicDetail> {
     const connection = this.requireConnection(environmentId);
     const detail = await getTopicDetailHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
     );
@@ -5444,7 +5489,7 @@ export class ClientRegistry {
   ): Promise<TopicUsageSummaryResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchTopicUsageSummaryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       query,
@@ -5458,7 +5503,7 @@ export class ClientRegistry {
   ): Promise<TopicStarterSuggestionsResponse> {
     const connection = this.requireConnection(environmentId);
     return fetchTopicStarterSuggestionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       signal,
@@ -5472,7 +5517,7 @@ export class ClientRegistry {
   ): Promise<TopicMarkdownExportResponse> {
     const connection = this.requireConnection(environmentId);
     return exportTopicMarkdownHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       projectId,
@@ -5486,7 +5531,7 @@ export class ClientRegistry {
   ): Promise<TopicMemoryHistoryRecord[]> {
     const connection = this.requireConnection(environmentId);
     return listTopicMemoryHistoryHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       entryId,
@@ -5500,7 +5545,7 @@ export class ClientRegistry {
   ): Promise<TopicAskRecord[]> {
     const connection = this.requireConnection(environmentId);
     return listTopicAsksHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       limit,
@@ -5515,7 +5560,7 @@ export class ClientRegistry {
   ): Promise<TopicAskRecord> {
     const connection = this.requireConnection(environmentId);
     const result = await respondTopicAskApprovalHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       askId,
@@ -5532,7 +5577,7 @@ export class ClientRegistry {
   ): Promise<TopicHandoffRecord[]> {
     const connection = this.requireConnection(environmentId);
     return listTopicHandoffsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       limit,
@@ -5547,7 +5592,7 @@ export class ClientRegistry {
   ): Promise<TopicHandoffRecord> {
     const connection = this.requireConnection(environmentId);
     const result = await respondTopicHandoffApprovalHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
       handoffId,
@@ -5563,7 +5608,7 @@ export class ClientRegistry {
   ): Promise<TopicHandoffGrant[]> {
     const connection = this.requireConnection(environmentId);
     return listTopicHandoffGrantsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
     );
@@ -5577,7 +5622,7 @@ export class ClientRegistry {
   ): Promise<TopicHandoffGrant> {
     const connection = this.requireConnection(environmentId);
     return createTopicHandoffGrantHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       sourceTopicId,
       targetTopicId,
@@ -5592,7 +5637,7 @@ export class ClientRegistry {
   ): Promise<TopicHandoffGrant> {
     const connection = this.requireConnection(environmentId);
     return revokeTopicHandoffGrantHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       sourceTopicId,
       grantId,
@@ -5605,7 +5650,7 @@ export class ClientRegistry {
   ): Promise<TopicAskGrant[]> {
     const connection = this.requireConnection(environmentId);
     return listTopicAskGrantsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       topicId,
     );
@@ -5619,7 +5664,7 @@ export class ClientRegistry {
   ): Promise<TopicAskGrant> {
     const connection = this.requireConnection(environmentId);
     return createTopicAskGrantHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       sourceTopicId,
       targetTopicId,
@@ -5634,7 +5679,7 @@ export class ClientRegistry {
   ): Promise<TopicAskGrant> {
     const connection = this.requireConnection(environmentId);
     return revokeTopicAskGrantHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.supervisor.baseUrl,
       connection.saved.token,
       sourceTopicId,
       grantId,

@@ -1,3 +1,4 @@
+import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
 import type { Accessor } from "nsh";
 import { cleanup, computed, signal, Text, View } from "nsh";
 import {
@@ -17,7 +18,7 @@ import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { activeThemeStyle, statusMarkStyle } from "./cgearTheme";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { UiIcon, UiIconButton } from "./icons";
-import { connectionMeta, describeError, formatHostPort } from "./logic";
+import { connectionMeta, describeError } from "./logic";
 import { UiButton } from "./primitives";
 import { SettingsGroup } from "./SettingsPrimitives";
 
@@ -316,10 +317,6 @@ function PairedServerRow(props: PairedServerRowProps) {
             </View>
           </If>
           <View class="flex-row items-center gap-1.5 min-w-0">
-            <Text class="font-mono text-xs text-muted-foreground truncate select-text">
-              {formatHostPort(props.saved())}
-            </Text>
-            <Text class="shrink-0 text-xs text-muted-foreground">·</Text>
             <Text
               class="shrink-0 text-xs"
               classList={{
@@ -434,6 +431,7 @@ function PairedServerRow(props: PairedServerRowProps) {
         </If>
       </View>
 
+      <EnvironmentRoutesList registry={props.registry} server={props.saved()} />
       <If when={lastError()}>
         {(message) => (
           <Text class="pl-4.5 text-xs text-destructive select-text">{message()}</Text>

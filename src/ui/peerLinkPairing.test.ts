@@ -1,3 +1,4 @@
+import { manualRoute } from "../runtime/routes";
 import { expect, test } from "nsh/test";
 
 import type { AdvertisedEndpointsResponse, PeerLinkRecord } from "../contracts";
@@ -18,6 +19,7 @@ function makeEnv(overrides: Partial<SavedEnvironment> = {}): SavedEnvironment {
   return {
     environmentId: "env-source",
     displayName: "Source",
+    routes: [manualRoute("http://192.168.1.10:7319")],
     host: "192.168.1.10",
     port: 7319,
     useTls: false,
@@ -78,7 +80,7 @@ test("rankRoutableEndpoints returns null when only loopback endpoints exist", ()
 
   expect(rankRoutableEndpoints(response)).toBeNull();
   expect(
-    rankRoutableEndpoints(null, { host: "127.0.0.1", port: 7319, useTls: false }),
+    rankRoutableEndpoints(null, { routes: [manualRoute("http://127.0.0.1:7319")] }),
   ).toBeNull();
 });
 
@@ -216,11 +218,10 @@ test("hasReversePeerLink detects active reverse link and ignores revoked ones", 
   ).toBe(false);
 });
 
-test("peer target labels hide local client addresses and retain remote origins", () => {
-  for (const host of ["127.0.0.1", "127.0.0.9", "localhost", "[::1]"]) {
-    expect(peerTargetTitle(makeEnv({ host }))).toBe("Source");
-  }
-  expect(peerTargetTitle(makeEnv({ useTls: true }))).toBe("Source (https://192.168.1.10:7319)");
+test("peer target labels follow the live client route", () => {
+  expect(peerTargetTitle(makeEnv(), null)).toBe("Source");
+  expect(peerTargetTitle(makeEnv(), manualRoute("http://[::1]"))).toBe("Source (Local)");
+  expect(peerTargetTitle(makeEnv(), manualRoute("https://box.ts.net"))).toBe("Source (Tailscale · box.ts.net)");
 });
 
 test("automatic and pinned choices share labeled, distinct routable addresses", () => {
@@ -252,6 +253,6 @@ test("automatic and pinned choices share labeled, distinct routable addresses", 
 test("only failed discovery may use a routable saved address", () => {
   expect(peerAddressItems(routablePeerAddresses({ endpoints: [] }, makeEnv()))).toEqual([]);
   expect(peerAddressItems(routablePeerAddresses(null, makeEnv()))).toEqual([
-    { value: "auto", title: "Saved address · http://192.168.1.10:7319" },
+    { value: "auto", title: "LAN · http://192.168.1.10:7319" },
   ]);
 });

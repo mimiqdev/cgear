@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
@@ -801,6 +802,7 @@ test("storage persists and validates serverPublicKey on EnvironmentProfile", asy
   const saved: SavedEnvironment = {
     environmentId: "env-pin",
     displayName: "Pinned Host",
+    routes: [manualRoute("http://127.0.0.1:4444")],
     host: "127.0.0.1",
     port: 4444,
     useTls: false,
@@ -863,7 +865,7 @@ test("supervisor refuses credentials on mismatched or missing pinned serverPubli
       const store = new EnvironmentStore("env-pinned");
       const supervisor = new EnvironmentSupervisor({
         environmentId: "env-pinned",
-        target: { host: "127.0.0.1", port: 4997, useTls: false },
+        routes: [manualRoute("http://127.0.0.1:4997")],
         serverPublicKey: pinnedKey,
         token: "secret-token-must-not-leak",
         store,
@@ -1236,6 +1238,7 @@ test("re-pair enforces saved serverPublicKey pin even when environment is discon
     {
       environmentId: "env-disconnected",
       displayName: "Disconnected Pinned Host",
+      routes: [manualRoute("http://127.0.0.1:4993")],
       host: "127.0.0.1",
       port: 4993,
       useTls: false,

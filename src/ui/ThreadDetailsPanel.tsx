@@ -1,3 +1,4 @@
+import { routeSummary } from "../runtime/routes";
 import { type Accessor, cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input, Progress } from "nsh/base";
 import {
@@ -61,7 +62,6 @@ import {
   connectionMeta,
   findModelInfoForSelection,
   formatClock,
-  formatHostPort,
   modelLabelForSelection,
   parseSortableTimestamp,
   runtimeModeLabel,
@@ -137,16 +137,6 @@ const rowClass =
   "min-h-8 w-full flex-row items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const compactRowClass =
   "min-h-7 w-full flex-row items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-
-function isLocalHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase();
-  return (
-    normalized === "localhost" ||
-    normalized === "127.0.0.1" ||
-    normalized === "::1" ||
-    normalized === "[::1]"
-  );
-}
 
 function prStateLabel(state: PullRequestState): string {
   switch (state) {
@@ -558,12 +548,12 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const env = activeEnvironment();
     const s = store();
     if (!env || !s) return null;
+    const route = s.activeRoute();
     const connState = s.connectionState();
     const meta = connectionMeta(connState);
     return {
       name: s.descriptor()?.name || env.displayName,
-      endpoint: formatHostPort(env),
-      kindLabel: isLocalHost(env.host) ? "Local" : "Remote",
+      endpoint: route ? routeSummary(route) : meta.label,
       connectionState: connState,
       connectionLabel: meta.label,
     };
@@ -908,7 +898,6 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
                 accessibilityLabel={info().connectionLabel}
                 class={`size-1.5 rounded-full ${connectionDotClass(info().connectionState)}`}
               />
-              <Text class="text-[11px] font-medium text-muted-foreground">{info().kindLabel}</Text>
             </View>
           </View>
           <Text class="pl-5.5 truncate font-mono text-[11px] text-muted-foreground select-text">

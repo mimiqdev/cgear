@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 
@@ -12,7 +13,7 @@ import {
   type RpcWebSocketConnectOptions,
   type RpcWebSocketHandlers,
 } from "./rpcClient";
-import { saveEnvironment, type SavedEnvironment } from "./storage";
+import { loadSavedEnvironments, saveEnvironment, type SavedEnvironment } from "./storage";
 import {
   EnvironmentSupervisor,
   reachesConnectionSupervisor,
@@ -273,7 +274,7 @@ test("supervisor blocks incompatible protocolVersion without leaking credentials
     store.setDescriptor(makeDescriptor("env-proto", "Saved Host", "10.0.0.1:8080", 1));
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-proto",
-      target: { host: "10.0.0.1", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.1:8080")],
       token: "secret-tok",
       store,
     });
@@ -353,7 +354,7 @@ test("supervisor blocks missing protocolVersion on initial connect and blocks mi
     const store1 = new EnvironmentStore("env-mid");
     const sup1 = new EnvironmentSupervisor({
       environmentId: "env-mid",
-      target: { host: "10.0.0.2", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.2:8080")],
       token: "tok",
       store: store1,
     });
@@ -370,7 +371,7 @@ test("supervisor blocks missing protocolVersion on initial connect and blocks mi
     const store2 = new EnvironmentStore("env-mid");
     const sup2 = new EnvironmentSupervisor({
       environmentId: "env-mid",
-      target: { host: "10.0.0.2", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.2:8080")],
       token: "tok",
       store: store2,
     });
@@ -502,7 +503,7 @@ test("healthy wakeup probe resubscribes streams with committed cursors without d
     store.setActiveThread("t-main");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-wake",
-      target: { host: "10.0.0.3", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.3:8080")],
       token: "tok",
       store,
       wakeupProbeTimeoutMs: 500,
@@ -663,7 +664,7 @@ test("dead half-open socket probe timeout reconnects immediately, restores main+
     store.setActiveThread("t-main");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-dead",
-      target: { host: "10.0.0.4", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.4:8080")],
       token: "tok",
       store,
       wakeupProbeTimeoutMs: 50,
@@ -814,7 +815,7 @@ test("network-online wakeup resets backoff sleep and application-active-long abo
     const store = new EnvironmentStore("env-backoff");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-backoff",
-      target: { host: "10.0.0.5", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.5:8080")],
       token: "tok",
       store,
     });
@@ -880,6 +881,7 @@ test("offline and protocol-blocked environments do not block healthy environment
   const makeSaved = (id: string, host: string, port: number): SavedEnvironment => ({
     environmentId: id,
     displayName: id,
+    routes: [manualRoute(`http://${host}:${port}`)],
     host,
     port,
     useTls: false,
@@ -935,6 +937,77 @@ test("offline and protocol-blocked environments do not block healthy environment
     await registry.forgetEnvironment("env-blocked");
     await registry.forgetEnvironment("env-ok");
   } finally {
+    RpcWebSocket.connect = originalConnect;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("route failover checks identity before tickets, learns and reconnects without changing host", async () => {
+  await Storage.clear();
+  const originalFetch = globalThis.fetch;
+  const originalConnect = RpcWebSocket.connect;
+  const registry = new ClientRegistry();
+  const sockets: FakeConnection[] = [];
+  const tickets: string[] = [];
+  const primary = "http://10.1.1.1:7319";
+  const secondary = "http://10.1.1.2:7319";
+  const vpn = "http://100.65.1.3:7319";
+  const id = "env-routes";
+  await saveEnvironment({
+    environmentId: id, displayName: "Office", host: "10.1.1.1", port: 7319, useTls: false,
+    sessionId: "session", token: "token", maxRuntimeMode: "auto",
+    routes: [manualRoute(primary), manualRoute(secondary)],
+  });
+  RpcWebSocket.connect = async options => {
+    const socket = new FakeConnection();
+    sockets.push(socket);
+    return makeSocket(socket, options.handlers);
+  };
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/environment") {
+      if (url.origin === primary) return json(makeDescriptor("other", "Other", "other"));
+      return json(makeDescriptor(id, "Office", url.host));
+    }
+    if (url.pathname === "/api/ws-ticket") {
+      tickets.push(url.origin);
+      return json({ ticket: "ticket", scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z" });
+    }
+    if (url.pathname === "/api/environment/endpoints") {
+      return json({ endpoints: [{ url: vpn, label: "VPN IP", kind: "lan", tls: false }] });
+    }
+    return json([]);
+  };
+  try {
+    await registry.init();
+    const store = registry.getStore(id)!;
+    await waitFor(() => registry.environments()[0].routes.length === 3);
+    expect(store.activeRoute()?.url).toBe(secondary);
+    expect(registry.getConnection(id)?.supervisor.baseUrl).toBe(secondary);
+    expect(registry.environments()[0].host).toBe("10.1.1.1");
+    expect(tickets).toEqual([secondary]);
+    sockets[0].push(null);
+    await waitFor(() => store.activeRoute()?.url === vpn);
+    expect(tickets).toEqual([secondary, vpn]);
+    await registry.reorderEnvironmentRoutes(id, [secondary, vpn, primary]);
+    await registry.fetchAdvertisedEndpoints(id);
+    expect(registry.environments()[0].routes.map(r => r.url)).toEqual([secondary, vpn, primary]);
+    expect(store.activeRoute()?.url).toBe(vpn);
+    await registry.removeEnvironmentRoute(id, vpn);
+    await waitFor(() => store.activeRoute()?.url === secondary);
+    await registry.fetchAdvertisedEndpoints(id);
+    expect((await loadSavedEnvironments())[0].routes.map(r => r.url)).toEqual([secondary, primary]);
+    await registry.removeEnvironmentRoute(id, primary);
+    await registry.removeEnvironmentRoute(id, secondary).then(
+      () => { throw new Error("Removed last route"); },
+      error => expect(error.message).toContain("at least one"),
+    );
+    await registry.addEnvironmentRoute(id, "https://office.example/", "Home");
+    expect(registry.environments()).toHaveLength(1);
+    expect(registry.environments()[0].routes.at(-1)?.label).toBe("Home");
+    expect(registry.getStore(id)).toBe(store);
+  } finally {
+    await registry.forgetEnvironment(id);
     RpcWebSocket.connect = originalConnect;
     globalThis.fetch = originalFetch;
   }

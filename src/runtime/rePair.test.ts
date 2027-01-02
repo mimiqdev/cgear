@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 
@@ -191,6 +192,7 @@ test("storage deduplicates saved environments on reload and save while keeping o
   const oldA: SavedEnvironment = {
     environmentId: "env-a",
     displayName: "A Old",
+    routes: [manualRoute("http://10.0.0.1:8081")],
     host: " 10.0.0.1 ",
     port: 8081,
     useTls: false,
@@ -201,6 +203,7 @@ test("storage deduplicates saved environments on reload and save while keeping o
   const envB: SavedEnvironment = {
     environmentId: "env-b",
     displayName: "B",
+    routes: [manualRoute("http://10.0.0.2:8082")],
     host: "10.0.0.2",
     port: 8082,
     useTls: false,
@@ -211,6 +214,7 @@ test("storage deduplicates saved environments on reload and save while keeping o
   const newA: SavedEnvironment = {
     environmentId: "env-a",
     displayName: "A New",
+    routes: [manualRoute("https://10.0.0.99:9443")],
     host: " 10.0.0.99 ",
     port: 9443,
     useTls: true,
@@ -240,7 +244,7 @@ test("storage deduplicates saved environments on reload and save while keeping o
   const loaded = await loadSavedEnvironments();
   expect(loaded).toEqual([{ ...newA, host: "10.0.0.99" }, envB]);
 
-  const newerA: SavedEnvironment = { ...newA, port: 9555, token: "tok-a3" };
+  const newerA: SavedEnvironment = { ...newA, routes: [manualRoute("https://10.0.0.99:9555")], port: 9555, token: "tok-a3" };
   await saveEnvironment(newerA);
   const persisted = await loadSavedEnvironments();
   expect(persisted).toEqual([{ ...newerA, host: "10.0.0.99" }, envB]);
@@ -656,6 +660,7 @@ test("re-pairing a non-active environment keeps active selection and isolates ot
   await saveEnvironment({
     environmentId: "env-a",
     displayName: "Host A",
+    routes: [manualRoute("http://10.0.0.1:8081")],
     host: "10.0.0.1",
     port: 8081,
     useTls: false,
@@ -666,6 +671,7 @@ test("re-pairing a non-active environment keeps active selection and isolates ot
   await saveEnvironment({
     environmentId: "env-b",
     displayName: "Host B",
+    routes: [manualRoute("http://10.0.0.2:8082")],
     host: "10.0.0.2",
     port: 8082,
     useTls: false,
@@ -796,6 +802,7 @@ test("failed re-pair leaves old connection intact and late HTTP auth failure fro
   await saveEnvironment({
     environmentId: "env-a",
     displayName: "Host A",
+    routes: [manualRoute("http://10.0.0.1:8081")],
     host: "10.0.0.1",
     port: 8081,
     useTls: false,
@@ -1037,7 +1044,7 @@ test("supervisor refuses to send saved credentials when endpoint identity does n
     store.setDescriptor(makeDescriptor("env-a", "Real A", "10.0.0.1:8080"));
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-a",
-      target: { host: "10.0.0.9", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.9:8080")],
       token: "secret-tok-a",
       store,
     });
@@ -1056,7 +1063,7 @@ test("supervisor refuses to send saved credentials when endpoint identity does n
     const store2 = new EnvironmentStore("env-a");
     const supervisor2 = new EnvironmentSupervisor({
       environmentId: "env-a",
-      target: { host: "10.0.0.9", port: 8080, useTls: false },
+      routes: [manualRoute("http://10.0.0.9:8080")],
       token: "secret-tok-a",
       store: store2,
     });

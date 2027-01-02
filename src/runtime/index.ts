@@ -1,3 +1,4 @@
+export * from "./routes";
 export * from "./e2eCrypto";
 export * from "./storage";
 export * from "./keychainCredentialStore";

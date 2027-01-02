@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
@@ -864,6 +865,7 @@ test("git, diff, commits, stacked action, and PR CI runtime helpers", async () =
       saved: {
         environmentId: "env-lead",
         displayName: "Lead Host",
+        routes: [manualRoute("http://127.0.0.1:8080")],
         host: "127.0.0.1",
         port: 8080,
         scheme: "http",
@@ -875,7 +877,7 @@ test("git, diff, commits, stacked action, and PR CI runtime helpers", async () =
         lastConnectedAt: null,
       },
       store: leadStore,
-      supervisor: { stop: () => {} },
+      supervisor: { baseUrl: "http://127.0.0.1:8080", stop: () => {} },
     });
     const savedFetch = globalThis.fetch;
     globalThis.fetch = async (input: string | URL | Request) => {
@@ -1071,6 +1073,7 @@ test("history paging prepend, queued-run commands, fork merge, and scheduled tas
     await saveEnvironment({
       environmentId: "env-p2",
       displayName: "Runtime Helpers",
+      routes: [manualRoute("http://127.0.0.1:8080")],
       host: "127.0.0.1",
       port: 8080,
       useTls: false,
@@ -1252,6 +1255,7 @@ test("workspace search and git ergonomics HTTP routes and navigation history", a
     await saveEnvironment({
       environmentId: "env-nav",
       displayName: "Nav",
+      routes: [manualRoute("http://127.0.0.1:8080")],
       host: "127.0.0.1",
       port: 8080,
       useTls: false,
@@ -1600,6 +1604,7 @@ test("createProjectFromThread, regex file search param, and draftRevision signal
     await saveEnvironment({
       environmentId: "env-s4",
       displayName: "Workspace Search",
+      routes: [manualRoute("http://127.0.0.1:8080")],
       host: "127.0.0.1",
       port: 8080,
       useTls: false,

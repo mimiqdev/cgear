@@ -1,3 +1,4 @@
+import { routeTarget, type ConnectionRoute } from "./routes";
 import { batch } from "nsh";
 
 import type {
@@ -17,7 +18,6 @@ import {
   EnvironmentIdentityMismatchError,
   ProtocolVersionMismatchError,
   RpcWebSocket,
-  buildHttpBaseUrl,
   buildWsUrl,
   checkProtocolVersion,
   dispatchCommand as dispatchCommandHttp,
@@ -30,7 +30,6 @@ import {
   isEndpointUnavailableError,
   mintWsTicket,
   registerServerPublicKey,
-  type DirectTarget,
   type RpcWebSocketError,
   type RpcWebSocketHandlers,
 } from "./rpcClient";
@@ -125,7 +124,8 @@ export interface EnvironmentSupervisorStopOptions {
 
 export interface EnvironmentSupervisorOptions {
   environmentId: EnvironmentId;
-  target: DirectTarget;
+  routes: ConnectionRoute[];
+  refreshRoutes?: () => Promise<void>;
   token: string;
   /** Pinned server X25519 public key (unpadded base64url) for identity verification and E2E. */
   serverPublicKey?: string;
@@ -158,12 +158,16 @@ type AttemptOutcome =
  * Owns at most one live WebSocket, drives capped exponential backoff with
  * jitter, stops permanently on auth failures, and re-subscribes the shell and
  * active thread streams from the last committed sequences after reconnect.
- * It never falls back to loopback: the only target is the configured address.
+ * Only explicitly configured routes may target loopback.
  */
 export class EnvironmentSupervisor {
   readonly environmentId: EnvironmentId;
-  private readonly baseUrl: string;
-  private readonly wsUrl: string;
+  private routes: ConnectionRoute[];
+  private readonly wsPath?: string;
+  private readonly refreshRoutes?: () => Promise<void>;
+  private httpUrl: string | null;
+  private attemptingUrl: string | null = null;
+
   private readonly token: string;
   private readonly serverPublicKey: string | undefined;
   private readonly store: EnvironmentStore;
@@ -200,19 +204,14 @@ export class EnvironmentSupervisor {
 
   constructor(options: EnvironmentSupervisorOptions) {
     this.environmentId = options.environmentId;
-    const target: DirectTarget = {
-      host: options.target.host,
-      port: options.target.port,
-      useTls: options.target.useTls,
-    };
-    this.baseUrl = buildHttpBaseUrl(target);
-    this.wsUrl = buildWsUrl(target, options.wsPath);
+    this.routes = options.routes;
+    this.httpUrl = this.routes.length === 1 ? this.routes[0].url : null;
+    this.wsPath = options.wsPath;
+    this.refreshRoutes = options.refreshRoutes;
     this.token = options.token;
-    const pinnedServerPublicKey =
-      options.serverPublicKey?.trim() || options.target.serverPublicKey?.trim() || undefined;
-    this.serverPublicKey = pinnedServerPublicKey;
-    if (pinnedServerPublicKey !== undefined) {
-      registerServerPublicKey(this.baseUrl, pinnedServerPublicKey);
+    this.serverPublicKey = options.serverPublicKey;
+    if (this.serverPublicKey && this.httpUrl) {
+      registerServerPublicKey(this.httpUrl, this.serverPublicKey);
     }
     this.store = options.store;
     this.refreshCatalog = options.refreshCatalog;
@@ -255,7 +254,34 @@ export class EnvironmentSupervisor {
     };
   }
 
-  /** Current connection state (also exposed reactively on the store). */
+  get baseUrl(): string {
+    // Never redirect authenticated HTTP to a newly promoted candidate during setup.
+    if (!this.httpUrl) throw new Error("Waiting for a verified route to this server.");
+    if (this.serverPublicKey) registerServerPublicKey(this.httpUrl, this.serverPublicKey);
+    return this.httpUrl;
+  }
+
+  setRoutes(routes: ConnectionRoute[]): void {
+    this.routes = routes;
+    const active = this.store.activeRoute();
+    const retained = routes.find(r => r.url === active?.url);
+    if (retained) {
+      this.store.activeRoute.set(retained);
+      return;
+    }
+    if (!routes.some(r => r.url === this.httpUrl)) {
+      this.httpUrl = null;
+    }
+    if (this.socket) {
+      this.reconnectSocket(this.socket, this.connectGeneration, "Active route removed.");
+    } else if (this.attemptingUrl && !routes.some(r => r.url === this.attemptingUrl)) {
+      this.attemptGeneration++;
+      this.abortAttempt();
+    } else {
+      this.retryNow();
+    }
+  }
+
   get connectionState(): ConnectionState {
     return this.store.connectionState();
   }
@@ -640,6 +666,7 @@ export class EnvironmentSupervisor {
   }
 
   private async runLoop(loopGen: number): Promise<void> {
+    const attempted = new Set<string>();
     try {
       while (
         !this.stopped &&
@@ -652,7 +679,9 @@ export class EnvironmentSupervisor {
           this.hasConnected || this.failureCount > 0 ? "reconnecting" : "connecting";
         this.setConnectionState(nextState);
 
-        const outcome = await this.runAttempt();
+        const route = this.routes.find(r => !attempted.has(r.url)) ?? this.routes[0];
+        attempted.add(route.url);
+        const outcome = await this.runAttempt(route);
         if (
           this.stopped ||
           this.authFailed ||
@@ -671,6 +700,11 @@ export class EnvironmentSupervisor {
         }
         if (outcome.kind === "stopped") break;
 
+        if (!outcome.stable && !outcome.immediateRetry && !this.wokeDuringSetup &&
+            this.routes.some(r => !attempted.has(r.url))) {
+          continue;
+        }
+        attempted.clear();
         if (outcome.immediateRetry === true || this.wokeDuringSetup) {
           this.wokeDuringSetup = false;
           this.failureCount = 0;
@@ -703,7 +737,8 @@ export class EnvironmentSupervisor {
     }
   }
 
-  private async runAttempt(): Promise<AttemptOutcome> {
+  private async runAttempt(route: ConnectionRoute): Promise<AttemptOutcome> {
+    this.attemptingUrl = route.url;
     const attemptGen = ++this.attemptGeneration;
     const attemptAbort = new AbortController();
     this.attemptAbort = attemptAbort;
@@ -713,7 +748,7 @@ export class EnvironmentSupervisor {
     try {
       let descriptor: EnvironmentDescriptor;
       try {
-        descriptor = await fetchEnvironmentDescriptor(this.baseUrl, attemptAbort.signal);
+        descriptor = await fetchEnvironmentDescriptor(route.url, attemptAbort.signal);
       } catch (error) {
         if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
           return { kind: "stopped" };
@@ -726,9 +761,10 @@ export class EnvironmentSupervisor {
             immediateRetry: true,
           };
         }
-        if (isAuthHttpError(error)) {
+        if (isAuthHttpError(error) && this.routes.length === 1) {
           return { kind: "auth_error", message: messageOf(error) };
         }
+        // Another address may be behind a proxy that refuses descriptor requests.
         return { kind: "failure", message: messageOf(error), stable: false };
       }
 
@@ -752,12 +788,13 @@ export class EnvironmentSupervisor {
         return { kind: "protocol_error", error: protocolError };
       }
 
+      if (this.serverPublicKey) registerServerPublicKey(route.url, this.serverPublicKey);
       let ticket: string | undefined;
       let scopes: AuthScope[] = [];
 
       try {
         const ticketResponse = await mintWsTicket(
-          this.baseUrl,
+          route.url,
           this.token,
           attemptAbort.signal,
         );
@@ -831,7 +868,7 @@ export class EnvironmentSupervisor {
           this.connectGeneration === candidateGeneration;
         try {
           socket = await RpcWebSocket.connect({
-            wsUrl: this.wsUrl,
+            wsUrl: buildWsUrl(routeTarget(route), this.wsPath),
             token: this.token,
             ...(attemptTicket !== undefined ? { ticket: attemptTicket } : {}),
             ...(this.serverPublicKey !== undefined
@@ -880,7 +917,7 @@ export class EnvironmentSupervisor {
         if (isAuthTransportError(connectError)) {
           return { kind: "auth_error", message: messageOf(connectError) };
         }
-        const probe = await this.probeAuth(attemptAbort.signal);
+        const probe = await this.probeAuth(route.url, attemptAbort.signal);
         if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
           return { kind: "stopped" };
         }
@@ -899,6 +936,7 @@ export class EnvironmentSupervisor {
       }
 
       clearTimeout(setupTimer);
+      this.httpUrl = route.url;
       this.socket = socket;
       this.socketScope = socketScope;
       this.hasConnected = true;
@@ -910,6 +948,7 @@ export class EnvironmentSupervisor {
       this.resolveActiveSocketEnd = resolveEnded;
 
       batch(() => {
+        this.store.activeRoute.set(route);
         this.store.connectionState.set("connected");
         this.store.lastError.set(null);
       });
@@ -938,6 +977,7 @@ export class EnvironmentSupervisor {
         this.store.vcsStatusStreams.disconnect(socket);
         this.store.pullRequestStreams.disconnect(socket);
         this.clearPeerRetries();
+        this.store.activeRoute.set(null);
         this.socket = null;
         this.socketScope = null;
       }
@@ -975,6 +1015,7 @@ export class EnvironmentSupervisor {
     } finally {
       clearTimeout(setupTimer);
       if (this.attemptAbort === attemptAbort) {
+        this.attemptingUrl = null;
         this.attemptAbort = null;
       }
     }
@@ -1135,14 +1176,14 @@ export class EnvironmentSupervisor {
     this.lastProbeTs = probeTs;
     this.activeProbeTs = probeTs;
     this.wakeupProbeTimer = setTimeout(() => {
-      this.failActiveProbe(
+      this.reconnectSocket(
         socket,
         socketGeneration,
         "Connection probe timed out after wakeup.",
       );
     }, this.wakeupProbeTimeoutMs);
     void socket.ping(probeTs).catch(() => {
-      this.failActiveProbe(
+      this.reconnectSocket(
         socket,
         socketGeneration,
         "Connection probe failed after wakeup.",
@@ -1170,7 +1211,7 @@ export class EnvironmentSupervisor {
     }
   }
 
-  private failActiveProbe(
+  private reconnectSocket(
     socket: RpcWebSocket,
     socketGeneration: number,
     message: string,
@@ -1211,6 +1252,7 @@ export class EnvironmentSupervisor {
     if (socket) this.store.vcsStatusStreams.disconnect(socket);
     if (socket) this.store.pullRequestStreams.disconnect(socket);
     this.socket = null;
+    this.store.activeRoute.set(null);
     const resolveEnded = this.resolveActiveSocketEnd;
     this.resolveActiveSocketEnd = null;
     resolveEnded?.(event);
@@ -1313,9 +1355,9 @@ export class EnvironmentSupervisor {
     this.pendingCommands.clear();
   }
 
-  private async probeAuth(signal?: AbortSignal): Promise<"ok" | "auth_error" | "unknown"> {
+  private async probeAuth(url: string, signal?: AbortSignal): Promise<"ok" | "auth_error" | "unknown"> {
     try {
-      await fetchProviders(this.baseUrl, this.token, signal);
+      await fetchProviders(url, this.token, signal);
       return "ok";
     } catch (error) {
       return isAuthHttpError(error) ? "auth_error" : "unknown";
@@ -1377,6 +1419,9 @@ export class EnvironmentSupervisor {
         throw protocolError;
       }
       this.store.setDescriptor(descriptor);
+      if (this.store.sessionScopes().some(scope => scope === "access:read" || scope === "orchestration:read")) {
+        void this.refreshRoutes?.().catch(() => undefined);
+      }
       // Reconnect and manual refresh share request ordering. The environment
       // descriptor can predate a manual refresh, so never overwrite the catalog with it.
       const isCurrent = () => !this.stopped && !this.authFailed &&

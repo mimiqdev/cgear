@@ -197,6 +197,9 @@ try {
     const responses = fs.readFileSync(promptLog, "utf8").split("\n").filter(line => line.startsWith("answer:"));
     record("approval-provider-once", responses.length === 1 && responses[0] === "answer:shared-check",
       "provider responses=" + responses.length);
+  } else if (process.argv.includes("--routes")) {
+    const { checkRoutes } = await import("./re-pair.mjs");
+    await checkRoutes({ baseUrl, code: invite.code, record });
   } else if (process.argv.includes("--re-pair")) {
     const { checkRePair } = await import("./re-pair.mjs");
     await checkRePair({ baseUrl, code: invite.code, mintCode: () => mintInvite().code, record });

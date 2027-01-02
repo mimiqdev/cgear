@@ -1,10 +1,10 @@
 //! Direct-IP LAN and Tailscale advertised endpoint discovery.
 //!
 //! Ported from upstream T3 Code (`apps/desktop/src/backend/DesktopServerExposure.ts` and
-//! `apps/desktop/src/backend/tailscaleEndpointProvider.ts` @ `739704f1`).
+//! `apps/desktop/src/backend/tailscaleEndpointProvider.ts` @ `ac5b1a90`).
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -174,16 +174,14 @@ async fn read_tailscale_status_from(candidates: &[&str]) -> Option<TailscaleStat
 #[derive(Default)]
 struct InterfaceAddresses {
     lan: Vec<(String, Ipv4Addr)>,
-    tailscale: Vec<Ipv4Addr>,
+    shared: Vec<(String, Ipv4Addr)>,
+    tailnet_interfaces: HashSet<String>,
 }
 
 impl InterfaceAddresses {
     fn add(&mut self, name: &str, ip: Ipv4Addr) {
         if is_tailscale_ipv4(ip) {
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("utun") || lower.starts_with("tailscale") {
-                self.tailscale.push(ip);
-            }
+            self.shared.push((name.to_ascii_lowercase(), ip));
         } else if is_usable_lan_ipv4(ip)
             && !is_excluded_lan_interface(name)
             && !self.lan.iter().any(|(_, address)| *address == ip)
@@ -192,21 +190,47 @@ impl InterfaceAddresses {
         }
     }
 
-    fn tailscale_ips<'a>(&'a self, status: Option<&'a TailscaleStatus>) -> &'a [Ipv4Addr] {
-        match status {
-            Some(ts) if ts.running => &ts.ipv4_addresses,
-            Some(_) => &[],
-            None => &self.tailscale,
+    fn add_ipv6(&mut self, name: &str, ip: Ipv6Addr) {
+        if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] {
+            self.tailnet_interfaces.insert(name.to_ascii_lowercase());
         }
+    }
+
+    // Resolve after enumeration because getifaddrs can return IPv6 after IPv4.
+    fn is_tailnet(&self, ip: Ipv4Addr, status: Option<&TailscaleStatus>) -> bool {
+        status.is_some_and(|ts| ts.running && ts.ipv4_addresses.contains(&ip))
+            || self.shared.iter().any(|(name, addr)| {
+                *addr == ip
+                    && (name.starts_with("tailscale") || self.tailnet_interfaces.contains(name))
+            })
+    }
+
+    fn tunnel_endpoints(
+        &self,
+        status: Option<&TailscaleStatus>,
+    ) -> impl Iterator<Item = (Ipv4Addr, AdvertisedEndpointKind, &'static str)> {
+        self.shared.iter().filter_map(move |(name, ip)| {
+            if self.is_tailnet(*ip, status) {
+                Some((*ip, AdvertisedEndpointKind::Tailscale, "Tailscale IP"))
+            } else if ["utun", "tun", "tap", "wg", "ppp", "ipsec", "wireguard"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                // The direct-IP wire format groups non-Tailscale private links under LAN.
+                Some((*ip, AdvertisedEndpointKind::Lan, "VPN IP"))
+            } else {
+                None
+            }
+        })
     }
 }
 
 pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
-    active_ipv4_addresses().lan
+    active_addresses().lan
 }
 
 #[cfg(unix)]
-fn active_ipv4_addresses() -> InterfaceAddresses {
+fn active_addresses() -> InterfaceAddresses {
     use std::ffi::CStr;
 
     let mut out = InterfaceAddresses::default();
@@ -233,13 +257,19 @@ fn active_ipv4_addresses() -> InterfaceAddresses {
         }
         // Safety: `ifa_addr` is non-null and valid for reading `sa_family`.
         let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
-        if family != libc::AF_INET {
+        if family != libc::AF_INET && family != libc::AF_INET6 {
             continue;
         }
         // Safety: `ifa_name` is a NUL-terminated C string provided by `getifaddrs`.
         let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() else {
             continue;
         };
+        if family == libc::AF_INET6 {
+            // Safety: AF_INET6 identifies a sockaddr_in6.
+            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            out.add_ipv6(name, Ipv6Addr::from(sin.sin6_addr.s6_addr));
+            continue;
+        }
         // Safety: `sa_family == AF_INET`, so `ifa_addr` points to a `sockaddr_in`.
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
@@ -252,7 +282,7 @@ fn active_ipv4_addresses() -> InterfaceAddresses {
 }
 
 #[cfg(not(unix))]
-fn active_ipv4_addresses() -> InterfaceAddresses {
+fn active_addresses() -> InterfaceAddresses {
     InterfaceAddresses::default()
 }
 
@@ -308,7 +338,7 @@ pub async fn discover_advertised_endpoints(
     };
 
     if ip.is_unspecified() {
-        let addresses = active_ipv4_addresses();
+        let addresses = active_addresses();
         for (iface, lan_ip) in &addresses.lan {
             push_unique(
                 &mut endpoints,
@@ -321,13 +351,13 @@ pub async fn discover_advertised_endpoints(
         }
 
         let status = tailscale_cache.get_status().await;
-        for ts_ip in addresses.tailscale_ips(status.as_ref()) {
+        for (ts_ip, kind, label) in addresses.tunnel_endpoints(status.as_ref()) {
             push_unique(
                 &mut endpoints,
                 &mut seen,
                 format!("http://{ts_ip}:{port}"),
-                AdvertisedEndpointKind::Tailscale,
-                "Tailscale IP".to_owned(),
+                kind,
+                label.to_owned(),
                 false,
             );
         }
@@ -345,7 +375,14 @@ pub async fn discover_advertised_endpoints(
             );
         }
     } else if !ip.is_loopback() {
-        let is_ts = matches!(ip, IpAddr::V4(v4) if is_tailscale_ipv4(v4));
+        let shared = matches!(ip, IpAddr::V4(v4) if is_tailscale_ipv4(v4));
+        let is_ts = match ip {
+            IpAddr::V4(v4) if shared => {
+                active_addresses().is_tailnet(v4, tailscale_cache.get_status().await.as_ref())
+            }
+            IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+            _ => false,
+        };
         let host = match ip {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
@@ -361,6 +398,8 @@ pub async fn discover_advertised_endpoints(
             },
             if is_ts {
                 "Tailscale IP".to_owned()
+            } else if shared {
+                "VPN IP".to_owned()
             } else {
                 "Local network".to_owned()
             },
@@ -413,24 +452,40 @@ exit 1
     }
 
     #[test]
-    fn only_missing_cli_status_uses_active_tunnel_ips() {
+    fn active_tunnels_use_interface_identity_or_running_cli() {
         let mut addresses = InterfaceAddresses::default();
         let first = Ipv4Addr::new(100, 64, 1, 1);
         let second = Ipv4Addr::new(100, 100, 2, 2);
         addresses.add("utun4", first);
         addresses.add("tailscale0", second);
-        for name in ["en0", "wg0", "docker0", "tun0", "tap0"] {
-            addresses.add(name, Ipv4Addr::new(100, 70, 1, 9));
-        }
-        assert!(addresses.lan.is_empty());
-        assert_eq!(addresses.tailscale_ips(None), &[first, second]);
-        let stopped = parse_tailscale_status_json(r#"{"BackendState":"Stopped"}"#).unwrap();
-        assert!(addresses.tailscale_ips(Some(&stopped)).is_empty());
+        addresses.add("eth0", Ipv4Addr::new(100, 70, 1, 9));
+        let labels = |status| {
+            addresses
+                .tunnel_endpoints(status)
+                .map(|(_, _, label)| label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(None), ["VPN IP", "Tailscale IP"]);
         let running = parse_tailscale_status_json(
-            r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.100.2.2"]}}"#,
+            r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.1.1"]}}"#,
         )
         .unwrap();
-        assert_eq!(addresses.tailscale_ips(Some(&running)), &[second]);
+        assert_eq!(labels(Some(&running)), ["Tailscale IP", "Tailscale IP"]);
+    }
+
+    #[test]
+    fn ula_identifies_only_its_own_adapter_even_without_cli() {
+        let mut addresses = InterfaceAddresses::default();
+        addresses.add("utun0", Ipv4Addr::new(100, 64, 1, 1));
+        addresses.add("wg0", Ipv4Addr::new(100, 127, 1, 2));
+        addresses.add_ipv6("utun0", "fd7a:115c:a1e0::1234".parse().unwrap());
+        addresses.add_ipv6("wg0", "fd7a:115c:a1e1::1".parse().unwrap());
+        let stopped = parse_tailscale_status_json(r#"{"BackendState":"Stopped"}"#).unwrap();
+        let labels: Vec<_> = addresses
+            .tunnel_endpoints(Some(&stopped))
+            .map(|(_, _, label)| label)
+            .collect();
+        assert_eq!(labels, ["Tailscale IP", "VPN IP"]);
     }
 
     #[test]
@@ -458,6 +513,6 @@ exit 1
         addresses.add("wg0", Ipv4Addr::new(169, 254, 3, 4));
         addresses.add("wg0", ip);
         assert_eq!(addresses.lan, vec![("wg0".to_owned(), ip)]);
-        assert!(addresses.tailscale.is_empty());
+        assert!(addresses.shared.is_empty());
     }
 }

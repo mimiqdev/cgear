@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import type { ChildProcess, CommandOutput, ExitResult, RunOptions, SpawnOptions } from "process";
@@ -121,6 +122,7 @@ function sampleProfile(environmentId: string, sessionId = "sess-1"): Environment
   return {
     environmentId,
     displayName: `Host ${environmentId}`,
+    routes: [manualRoute("http://10.0.0.10:8081")],
     host: "10.0.0.10",
     port: 8081,
     useTls: false,

@@ -1,3 +1,4 @@
+import { readRoutes, routeTarget, type ConnectionRoute } from "./routes";
 import { Storage } from "nsh";
 
 import type {
@@ -16,6 +17,8 @@ import type {
 export interface EnvironmentProfile {
   environmentId: EnvironmentId;
   displayName: string;
+  routes: ConnectionRoute[];
+  ignoredRouteUrls?: string[];
   host: string;
   port: number;
   useTls: boolean;
@@ -33,7 +36,7 @@ export interface EnvironmentCredential {
 export type EnvironmentProfilePatch = Partial<
   Pick<
     EnvironmentProfile,
-    "displayName" | "host" | "port" | "useTls" | "maxRuntimeMode" | "serverPublicKey"
+    "displayName" | "routes" | "ignoredRouteUrls" | "maxRuntimeMode" | "serverPublicKey"
   >
 >;
 
@@ -246,6 +249,8 @@ export function profileOfEnvironment(environment: SavedEnvironment): Environment
   const profile: EnvironmentProfile = {
     environmentId: environment.environmentId,
     displayName: environment.displayName,
+    routes: environment.routes,
+    ...(environment.ignoredRouteUrls ? { ignoredRouteUrls: environment.ignoredRouteUrls } : {}),
     host: environment.host.trim(),
     port: environment.port,
     useTls: environment.useTls,
@@ -313,15 +318,23 @@ export function parseEnvironmentProfile(value: unknown): EnvironmentProfile | nu
   ) {
     return null;
   }
+  let routes: ConnectionRoute[];
+  try {
+    routes = readRoutes(value.routes, { host, port, useTls });
+  } catch {
+    return null;
+  }
   const profile: EnvironmentProfile = {
     environmentId,
     displayName,
-    host: host.trim(),
-    port,
-    useTls,
+    routes,
+    ...routeTarget(routes[0]),
     sessionId,
     maxRuntimeMode: maxRuntimeMode as RuntimeMode,
   };
+  if (Array.isArray(value.ignoredRouteUrls)) {
+    profile.ignoredRouteUrls = value.ignoredRouteUrls.filter(url => typeof url === "string");
+  }
   if (typeof serverPublicKey === "string") {
     profile.serverPublicKey = serverPublicKey.trim();
   }
@@ -672,9 +685,11 @@ export async function updateEnvironmentProfile(
       environmentId: current.environmentId,
       sessionId: current.sessionId,
       displayName: patch.displayName ?? current.displayName,
-      host: patch.host ?? current.host,
-      port: patch.port ?? current.port,
-      useTls: patch.useTls ?? current.useTls,
+      routes: patch.routes ?? current.routes,
+      ignoredRouteUrls: patch.ignoredRouteUrls ?? current.ignoredRouteUrls,
+      host: current.host,
+      port: current.port,
+      useTls: current.useTls,
       maxRuntimeMode: patch.maxRuntimeMode ?? current.maxRuntimeMode,
       ...(serverPublicKey !== undefined ? { serverPublicKey } : {}),
     });

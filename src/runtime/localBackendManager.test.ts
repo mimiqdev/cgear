@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { describe, expect, test } from "nsh/test";
 import type { ExitResult } from "process";
 
@@ -153,6 +154,7 @@ function createFakeRegistry(options?: {
       const saved: SavedEnvironment = {
         environmentId: input.expectedEnvironmentId ?? "env_local",
         displayName: "Local",
+        routes: [manualRoute(`http://${input.host}:${input.port}`)],
         host: input.host,
         port: input.port,
         useTls: input.useTls,
@@ -343,6 +345,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_saved",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,
@@ -482,6 +485,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_log",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,
@@ -534,6 +538,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_crash",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,
@@ -607,6 +612,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_q",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,
@@ -761,6 +767,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_unpinned_saved",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,
@@ -1032,6 +1039,7 @@ describe("LocalBackendManager", () => {
         {
           environmentId: "env_long",
           displayName: "Local",
+          routes: [manualRoute("http://127.0.0.1:7319")],
           host: "127.0.0.1",
           port: 7319,
           useTls: false,

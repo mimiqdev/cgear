@@ -1,3 +1,4 @@
+import { routeTarget } from "../../runtime/routes";
 import { computed, effect, linkedSignal, Text, View } from "nsh";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle, FieldLabel, Input, Separator } from "nsh-shadcn";
 import type { EnvironmentId, SecretProviderInfo } from "../../contracts";
@@ -35,7 +36,9 @@ export function SecretsSection(props: SecretsSectionProps) {
     const id = props.environmentId;
     if (id === null) return;
     if (operation.action === "store" || operation.action === "delete") secret.set("");
-    const saved = props.registry.getConnection(id)?.saved;
+    const connection = props.registry.getConnection(id);
+    const saved = connection?.saved;
+    const route = connection?.store.activeRoute();
     if (!saved?.serverPublicKey) {
       message.set("Connect to this server with a pinned key to manage secrets.");
       return;
@@ -45,7 +48,7 @@ export function SecretsSection(props: SecretsSectionProps) {
     confirming.set(false);
     message.set("");
     try {
-      const result = await (props.request ?? runSecretOperation)(saved, operation);
+      const result = await (props.request ?? runSecretOperation)(route ? { ...saved, ...routeTarget(route) } : saved, operation);
       if (current !== generation) return;
       switch (operation.action) {
         case "list":

@@ -1,3 +1,4 @@
+import { manualRoute } from "../runtime/routes";
 import { mount, Scroll, signal, Text, View } from "nsh";
 
 import type { AuthorizedSessionInfo, CreateInviteResponse } from "../contracts";
@@ -89,6 +90,7 @@ function EnvironmentsSessionsFixture() {
 
   const mockEnvironments = [
     {
+      routes: [manualRoute("http://192.168.1.10:7319")],
       environmentId: "env-1",
       displayName: "Primary Studio",
       host: "192.168.1.10",
@@ -99,6 +101,7 @@ function EnvironmentsSessionsFixture() {
       serverPublicKey: "x25519-pub-key-sample",
     },
     {
+      routes: [manualRoute("http://10.0.0.8:7319")],
       environmentId: "env-2",
       displayName: "Offline Box",
       host: "10.0.0.8",
@@ -108,6 +111,7 @@ function EnvironmentsSessionsFixture() {
       sessionId: "sess-other-box",
     },
     {
+      routes: [manualRoute("https://10.0.0.99:7443")],
       environmentId: "env-3",
       displayName: "Revoked Box",
       host: "10.0.0.99",
@@ -117,6 +121,7 @@ function EnvironmentsSessionsFixture() {
       sessionId: "sess-revoked-box",
     },
     {
+      routes: [manualRoute("http://10.0.0.50:7319")],
       environmentId: "env-4",
       displayName: "Build Box",
       host: "10.0.0.50",
@@ -128,6 +133,7 @@ function EnvironmentsSessionsFixture() {
   ];
 
   const env1Store = {
+    activeRoute: () => mockEnvironments[0].routes[0],
     connectionState: () => "connected",
     lastError: () => null,
     descriptor: () => ({
@@ -143,6 +149,7 @@ function EnvironmentsSessionsFixture() {
   };
 
   const env2Store = {
+    activeRoute: () => null,
     connectionState: () => "disconnected",
     lastError: () => null,
     descriptor: () => ({
@@ -158,6 +165,7 @@ function EnvironmentsSessionsFixture() {
   };
 
   const env3Store = {
+    activeRoute: () => null,
     connectionState: () => "auth_error",
     lastError: () => null,
     descriptor: () => ({
@@ -173,6 +181,7 @@ function EnvironmentsSessionsFixture() {
   };
 
   const env4Store = {
+    activeRoute: () => mockEnvironments[3].routes[0],
     connectionState: () => "connected",
     lastError: () => null,
     descriptor: () => ({
