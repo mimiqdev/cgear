@@ -1,4 +1,5 @@
 // Unified multi-format attachment and inline media preview dialog.
+// Expanded dialog sizing reference: /tmp/t3code @ ac5b1a90 apps/web/src/components/chat/ExpandedImageDialog.tsx
 // Upstream reference: /tmp/t3code @ 739704f1
 // - apps/web/src/components/media/AttachmentImage.tsx
 // - apps/web/src/components/media/MediaVideoPlayer.tsx
@@ -6,7 +7,7 @@
 // - apps/web/src/components/files/AttachmentFilePreview.tsx
 // - apps/web/src/components/files/AudioPreview.tsx
 
-import type { ScrollRef } from "nsh";
+import type { ScrollRef, Size } from "nsh";
 import {
   Clipboard,
   cleanup,
@@ -14,12 +15,15 @@ import {
   effect,
   Image,
   keymap,
+  linkedSignal,
+  PanResponder,
   Scroll,
   signal,
   Text,
   untracked,
   View,
   WebView,
+  windowSize,
 } from "nsh";
 import {
   DataTable,
@@ -57,6 +61,11 @@ import {
   type MediaUrlState,
 } from "./attachmentMedia";
 import { extensionOf, normalizeMimeType } from "./composerAttachments";
+import {
+  PREVIEW_RESIZE_MIN_WIDTH,
+  previewDialogSize,
+  resizePreviewDialog,
+} from "./attachmentPreviewSize";
 import { openExternalUrl } from "./externalUrl";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiButton } from "./primitives";
@@ -104,8 +113,7 @@ export function computeFittedImageSize(
   viewport: { width: number; height: number },
   mimeType?: string,
 ): { width: number; height: number } {
-  const maxWidth = Math.max(MIN_VIEWPORT_SIZE, viewport.width);
-  const maxHeight = Math.max(MIN_VIEWPORT_SIZE, viewport.height);
+  const { width: maxWidth, height: maxHeight } = viewport;
   if (
     natural === null ||
     !Number.isFinite(natural.width) ||
@@ -127,9 +135,6 @@ export function computeFittedImageSize(
   };
 }
 
-const DEFAULT_DIALOG_WIDTH = 760;
-const DEFAULT_IMAGE_HEIGHT = 460;
-const MIN_VIEWPORT_SIZE = 120;
 const MAX_TEXT_PREVIEW_CHARS = 512 * 1024;
 const MAX_TABLE_PREVIEW_ROWS = 200;
 
@@ -599,7 +604,32 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
   const zoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
   const failedSrc = signal<string | null>(null);
   const naturalSize = signal<{ width: number; height: number } | null>(null);
-  const viewportSize = signal({ width: DEFAULT_DIALOG_WIDTH, height: DEFAULT_IMAGE_HEIGHT });
+  // Size belongs to the open dialog, even when navigating between attachments.
+  const sizing = linkedSignal<{ custom: Size | null; maximized: boolean }>(() => {
+    void props.open;
+    return { custom: null, maximized: false };
+  });
+  const dialogSize = computed(() =>
+    previewDialogSize(windowSize(), sizing().custom, sizing().maximized),
+  );
+  const compactHeader = () => dialogSize().width < 520;
+  const viewportSize = signal<Size>({ width: 1, height: 1 }, {
+    equals: (a, b) => a.width === b.width && a.height === b.height,
+  });
+  const toggleMaximize = () =>
+    sizing.update(({ custom, maximized }) => ({ custom, maximized: !maximized }));
+  const maximizeLabel = () => (sizing().maximized ? "Restore preview" : "Maximize preview");
+  let dragStart: Size;
+  const resizeGrip = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderGrant: () => {
+      dragStart = dialogSize();
+    },
+    onPanResponderMove: (_, { dx, dy }) => {
+      sizing.set({ custom: resizePreviewDialog(windowSize(), dragStart, dx, dy), maximized: false });
+    },
+    onPanResponderTerminationRequest: () => false,
+  });
   const copyState = signal<"idle" | "copied" | "failed">("idle");
   const textState = signal<{
     key: string;
@@ -972,6 +1002,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
 
   effect(() => {
     if (!props.open) return;
+    cleanup(keymap.bind("f", toggleMaximize, { when: "notEditing" }));
     cleanup(
       keymap.bind(
         {
@@ -1014,21 +1045,25 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
       backdropClass="bg-black/70"
       backdropTestID="attachment-preview-backdrop"
       testID="attachment-preview-dialog"
-      class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+      style={{ width: dialogSize().width, height: dialogSize().height }}
+      class="m-auto overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
     >
       <If when={currentItem()}>
         {(item) => (
-          <View class="flex-col" style={{ height: 580 }}>
-            <View class="shrink-0 flex-row flex-wrap items-center gap-2 px-4 py-3">
+          <View class="relative flex-1 min-h-0 flex-col">
+            <View
+              class="relative shrink-0 flex-row flex-wrap items-center gap-2 py-3"
+              classList={{ "px-2": compactHeader(), "px-4": !compactHeader() }}
+            >
               <UiIcon
                 name={mediaKindIconName(currentKind())}
                 class="size-4 shrink-0 tint-muted-foreground"
               />
-              <View class="min-w-0 flex-1 gap-0.5">
+              <View class="min-w-0 flex-1 gap-0.5" classList={{ "pr-16": compactHeader() }}>
                 <View class="min-w-0 flex-row items-center gap-2">
                   <Text
                     testID="attachment-preview-title"
-                    class="truncate text-sm font-semibold text-foreground"
+                    class="min-w-0 shrink truncate text-sm font-semibold text-foreground"
                   >
                     {props.items.length > 1
                       ? `${item().name} (${currentDisplayIndex() + 1}/${props.items.length})`
@@ -1047,7 +1082,13 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 </Text>
               </View>
 
-              <View class="shrink-0 flex-row items-center gap-1">
+              <View
+                class="shrink-0 flex-row flex-wrap items-center"
+                classList={{
+                  "w-full justify-center gap-0.5": compactHeader(),
+                  "gap-1": !compactHeader(),
+                }}
+              >
                 <If when={props.items.length > 1}>
                   <Tooltip
                     trigger={
@@ -1259,6 +1300,25 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                     <TooltipContent text="Open / Download" />
                   </Tooltip>
                 </If>
+              </View>
+
+              <View
+                class="shrink-0 flex-row items-center gap-1"
+                classList={{ "absolute right-2 top-4": compactHeader() }}
+              >
+                <Tooltip
+                  trigger={
+                    <UiIconButton
+                      icon={sizing().maximized ? "minimize2" : "maximize2"}
+                      size="sm"
+                      accessibilityLabel={maximizeLabel()}
+                      onPress={toggleMaximize}
+                      testID="attachment-preview-maximize"
+                    />
+                  }
+                >
+                  <TooltipContent text={`${maximizeLabel()} (F)`} />
+                </Tooltip>
 
                 <Tooltip
                   trigger={
@@ -1281,19 +1341,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
             <View
               class="flex-1 min-h-0 w-full items-center justify-center bg-muted/25 p-3"
               onLayout={({ bounds }) => {
-                if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
-                const nextW = Math.max(
-                  MIN_VIEWPORT_SIZE,
-                  Math.min(860, Math.round(bounds.size.width - 24)),
-                );
-                const nextH = Math.max(
-                  MIN_VIEWPORT_SIZE,
-                  Math.min(500, Math.round(bounds.size.height > 24 ? bounds.size.height - 24 : 470)),
-                );
-                const current = untracked(() => viewportSize());
-                if (current.width !== nextW || current.height !== nextH) {
-                  viewportSize.set({ width: nextW, height: nextH });
-                }
+                // Exclude the p-3 inset on both sides of the measured body.
+                viewportSize.set({
+                  width: Math.max(1, Math.round(bounds.size.width) - 24),
+                  height: Math.max(1, Math.round(bounds.size.height) - 24),
+                });
               }}
             >
               {/* IMAGE */}
@@ -1340,11 +1392,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                       }}
                       zoomable
                       centerContent
-                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      style={viewportSize()}
                       testID="attachment-preview-image-scroll"
                     >
                       <View
-                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        style={viewportSize()}
                         class="items-center justify-center"
                       >
                         <Image
@@ -1393,11 +1445,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   >
                     <View
                       class="overflow-hidden rounded-lg border border-border/70 bg-black"
-                      style={{ width: viewportSize().width, height: 220 }}
+                      style={viewportSize()}
                     >
                       <WebView
                         testID="attachment-preview-audio"
-                        style={{ width: viewportSize().width, height: 220 }}
+                        style={viewportSize()}
                         incognito
                         src={buildHtmlDataUri(
                           buildAudioPlayerHtml(
@@ -1439,11 +1491,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   >
                     <View
                       class="overflow-hidden rounded-lg border border-border/70 bg-black"
-                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      style={viewportSize()}
                     >
                       <WebView
                         testID="attachment-preview-video"
-                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        style={viewportSize()}
                         incognito
                         src={buildHtmlDataUri(
                           buildVideoPlayerHtml(
@@ -1485,11 +1537,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   >
                     <View
                       class="overflow-hidden rounded-lg border border-border/70 bg-background"
-                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      style={viewportSize()}
                     >
                       <WebView
                         testID="attachment-preview-pdf"
-                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        style={viewportSize()}
                         incognito
                         src={effectiveMediaSrc()!}
                       />
@@ -1512,11 +1564,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
               >
                 <View
                   class="overflow-hidden rounded-lg border border-border/70 bg-background"
-                  style={{ width: viewportSize().width, height: viewportSize().height }}
+                  style={viewportSize()}
                 >
                   <WebView
                     testID="attachment-preview-html"
-                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                    style={viewportSize()}
                     incognito
                     scrollable
                     javaScriptEnabled
@@ -1566,7 +1618,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 >
                   <View
                     class="overflow-hidden rounded-lg border border-border/70 bg-background"
-                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                    style={viewportSize()}
                   >
                     <If when={activeTextState()?.truncated === true}>
                       <View class="shrink-0 border-b border-border/60 bg-amber-500/10 px-3 py-1">
@@ -1584,10 +1636,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                       }
                       else={
                         <Scroll
-                          style={{
-                            width: viewportSize().width,
-                            height: viewportSize().height - (activeTextState()?.truncated ? 28 : 0),
-                          }}
+                          class="flex-1 min-h-0 w-full"
                           contentClass="p-3"
                           testID="attachment-preview-text-scroll"
                         >
@@ -1599,13 +1648,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                         </Scroll>
                       }
                     >
-                      <View
-                        class="flex-col"
-                        style={{
-                          width: viewportSize().width,
-                          height: viewportSize().height - (activeTextState()?.truncated ? 28 : 0),
-                        }}
-                      >
+                      <View class="flex-1 min-h-0 w-full flex-col">
                         <DataTable
                           testID="attachment-preview-table-scroll"
                           accessibilityLabel={`${item().name} table`}
@@ -1677,6 +1720,23 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 </View>
               </If>
             </View>
+            <If when={windowSize().width >= PREVIEW_RESIZE_MIN_WIDTH}>
+              <View
+                testID="attachment-preview-resize"
+                accessibilityLabel="Resize preview"
+                class="absolute bottom-0 right-0 size-6 items-center justify-center hover:bg-foreground/5"
+                style={{ cursor: "nwse-resize" }}
+                {...resizeGrip.panHandlers}
+              >
+                <View
+                  class="items-center gap-1"
+                  style={{ pointerEvents: "none", transform: [{ rotate: "-45deg" }] }}
+                >
+                  <View class="h-px w-3 bg-muted-foreground" />
+                  <View class="h-px w-2 bg-muted-foreground" />
+                </View>
+              </View>
+            </If>
           </View>
         )}
       </If>

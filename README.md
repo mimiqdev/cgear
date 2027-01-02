@@ -29,6 +29,7 @@ Built in Rust and [NSH 0.12.0](https://nsh.dev) (`nsh-shadcn` 0.1.9) as a direct
 - **Direct-IP & peer-to-peer** — Single-use invites, X25519 + AES-256-GCM E2E encryption over plain HTTP/WS, scoped sessions, `PeerLinks`, cross-machine `delegate_task`, and `ThreadHandoff` with no cloud relay.
 - **Git & LayerFS workspaces** — Git worktrees (default) and optional **LayerFS** (`v2.0.2+`, CoW snapshots, full-workspace rollback and Timeline forks at turn boundaries, Side-Chat COW sandboxes, Git-native branch export, and external Cargo build cache via `CARGO_BUILD_TARGET_DIR`), plus unified/split diffs, hidden-ref checkpoints, GitHub/Forgejo PRs and CI, jailed files, and native PTY terminals.
 - **Web + Mac app** — Single NSH client for browsers and Apple Silicon macOS with Clean and C-Gear themes, command palette, keyboard shortcuts, and local notifications.
+- **Attachment previews** — Press `F` or use the header button to maximize and restore the preview. Drag the lower-right corner on desktop to resize it. The size carries across attachments until you close the preview.
 - **Automation & recovery** — 5-field cron scheduler, transactional SQLite WAL event log, and restart recovery for eligible goals and delegated tasks.
 
 ## Quick Start
