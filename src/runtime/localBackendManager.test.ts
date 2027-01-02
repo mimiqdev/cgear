@@ -2,6 +2,8 @@ import { describe, expect, test } from "nsh/test";
 import type { ExitResult } from "process";
 
 import type { EnvironmentId } from "../contracts";
+import { createCachedNshStorage } from "../ui/nshPersistence";
+import { DEFAULT_LOCAL_BACKEND_CONFIG, LOCAL_BACKEND_CONFIG_KEY } from "./localBackendConfig";
 import type { PairAndConnectInput } from "./registry";
 import type { SavedEnvironment } from "./storage";
 import {
@@ -121,6 +123,7 @@ function createFakeStorage(initial?: Record<string, string>) {
     async getItem(key: string): Promise<string | null> {
       return map.get(key) ?? null;
     },
+    async removeItem(key: string) { map.delete(key); },
     async setItem(key: string, value: string): Promise<void> {
       map.set(key, value);
     },
@@ -142,6 +145,7 @@ function createFakeRegistry(options?: {
       initCalls += 1;
     },
     environments: () => envs,
+    fetchAdvertisedEndpoints: async () => ({ endpoints: [] }),
     missingCredentialEnvironmentIds: () => missingIds,
     async pairAndConnect(input) {
       pairCalls.push(input);
@@ -217,6 +221,7 @@ function baseDeps(overrides: Partial<LocalBackendDeps> & { clock?: FakeClock }):
       throw new Error("connection refused");
     }) as typeof globalThis.fetch,
     storage: createFakeStorage(),
+    configStorage: createCachedNshStorage(createFakeStorage()),
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     now: clock.now,
@@ -401,7 +406,7 @@ describe("LocalBackendManager", () => {
     expect(spawnCalls).toEqual([
       {
         cmd: DEFAULT_TRUSTED_CGEAR_PATHS[0],
-        args: ["serve", "--host", "127.0.0.1", "--port", "7319", "--ready-json"],
+        args: ["serve", "--host", "127.0.0.1", "--port", "7319", "--max-permission", "full-access", "--ready-json"],
         lines: true,
       },
     ]);
@@ -1526,5 +1531,111 @@ describe("LocalBackendManager", () => {
     expect(spawnPaths).toEqual(["asset:/bin/cgear", "/opt/homebrew/bin/cgear"]);
     expect(runPaths).toEqual(["/opt/homebrew/bin/cgear"]);
     expect(manager.status()).toBe("running");
+  });
+});
+
+describe("managed server launch settings", () => {
+  test("save while stopped persists to a fresh cache and restores a custom IPv6 endpoint before probing", async () => {
+    const disk = createFakeStorage();
+    const fakeReg = createFakeRegistry();
+    const first = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({ configStorage: createCachedNshStorage(disk) }),
+    });
+    const config = {
+      ...DEFAULT_LOCAL_BACKEND_CONFIG,
+      bindMode: "custom", customIp: "fd00::2", port: 1024, maxPermission: "approval-required",
+    } as const;
+    await first.saveLaunchConfig(config);
+    expect(first.status()).toBe("stopped");
+    expect(first.port).toBe(1024);
+
+    const urls: string[] = [];
+    const second = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        configStorage: createCachedNshStorage(disk),
+        fetch: async url => { urls.push(String(url)); return okEnvResponse(); },
+        run: async () => okInviteResult(),
+      }),
+    });
+    await second.start();
+    expect(second.launchConfig()).toEqual(config);
+    expect(urls).toEqual(["http://[fd00::2]:1024/healthz"]);
+    expect(fakeReg.pairCalls[0]?.host).toBe("fd00::2");
+    expect(second.adopted()).toBe(true);
+    await second.saveLaunchConfig(DEFAULT_LOCAL_BACKEND_CONFIG);
+    expect(second.host).toBe("fd00::2");
+    expect(second.port).toBe(1024);
+    expect(urls.length).toBe(1);
+    await second.stop();
+    expect(second.port).toBe(7319);
+  });
+
+  test("Save & Restart replaces the child, checks the bind address and pairs on the new loopback port", async () => {
+    const fakeReg = createFakeRegistry();
+    const children: FakeChild[] = [];
+    const launches: string[][] = [];
+    const urls: string[] = [];
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        spawn: (_, args) => {
+          launches.push(args);
+          const child = new FakeChild(7000 + children.length);
+          child.kill = () => {
+            child.killed++;
+            child.emitExit({ code: null, signal: "SIGTERM" });
+          };
+          children.push(child);
+          const host = args[args.indexOf("--host") + 1];
+          const port = Number(args[args.indexOf("--port") + 1]);
+          void Promise.resolve().then(() => child.emitStdout(JSON.stringify({
+            type: "ready", host, port, environmentId: "env_local", serverPublicKey: "pub_key_123",
+          })));
+          return child;
+        },
+        fetch: async url => { urls.push(String(url)); throw new Error("down"); },
+        run: async () => okInviteResult(),
+      }),
+    });
+    await manager.start();
+    await manager.saveLaunchConfig({
+      ...manager.launchConfig(), bindMode: "all", port: 8008, allowProviderPathRefresh: true,
+    });
+    expect(children[0]!.killed).toBe(1);
+    expect(launches[1]).toEqual([
+      "serve", "--host", "0.0.0.0", "--port", "8008", "--max-permission",
+      "full-access", "--allow-provider-path-refresh", "--ready-json",
+    ]);
+    expect(manager.status()).toBe("running");
+    expect(manager.pid()).toBe(7001);
+    expect(manager.snapshot().host).toBe("0.0.0.0");
+    expect(urls[urls.length - 1]).toBe("http://127.0.0.1:8008/healthz");
+    expect(fakeReg.pairCalls[1]?.host).toBe("127.0.0.1");
+    expect(fakeReg.pairCalls[1]?.port).toBe(8008);
+  });
+
+  test("bad storage restores safe defaults and a failed write leaves the working child alone", async () => {
+    const disk = createFakeStorage({ [LOCAL_BACKEND_CONFIG_KEY]: '{"bindMode":"all","port":1}' });
+    const child = new FakeChild(9933);
+    let probes = 0;
+    const manager = new LocalBackendManager(createFakeRegistry().registry, {
+      deps: baseDeps({
+        configStorage: createCachedNshStorage({
+          ...disk, setItem: async () => { throw new Error("disk full"); },
+        }),
+        spawn: () => child,
+        fetch: async () => {
+          if (++probes === 1) throw new Error("down");
+          return okEnvResponse();
+        },
+        run: async () => okInviteResult(),
+      }),
+    });
+    await manager.start();
+    expect(manager.host).toBe("127.0.0.1");
+    await expect(manager.saveLaunchConfig({ ...manager.launchConfig(), bindMode: "all" }))
+      .rejects.toThrow("Could not save");
+    expect(manager.launchConfig()).toEqual(DEFAULT_LOCAL_BACKEND_CONFIG);
+    expect(manager.status()).toBe("running");
+    expect(child.killed).toBe(0);
   });
 });

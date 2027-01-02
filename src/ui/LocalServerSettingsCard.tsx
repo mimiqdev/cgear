@@ -1,4 +1,4 @@
-import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, resource, Scroll, signal, Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -13,21 +13,26 @@ import {
   FieldContent,
   FieldDescription,
   FieldLabel,
+  Input,
   Separator,
   Spinner,
   Switch,
   toast,
 } from "nsh-shadcn";
 
+import { parseBindIp, validLocalPort, type LocalBackendConfig } from "../runtime/localBackendConfig";
 import type {
   LocalBackendLogEntry,
   LocalBackendManager,
   LocalBackendStatus,
 } from "../runtime/localBackendManager";
+import { formatHost } from "../runtime/rpcClient";
 import { copyTextWithResult } from "./clipboard";
 import type { Tone } from "./logic";
 import { UiIcon } from "./icons";
-import { SOFT_DANGER_BADGE_CLASS, UiButton } from "./primitives";
+import { isLoopbackHost } from "./peerLinkPairing";
+import { UiButton, UiSelect } from "./primitives";
+import { badgeToneClass, badgeVariantForTone, RUNTIME_MODE_ITEMS } from "./SettingsPrimitives";
 
 export function formatLocalServerLogs(logs: readonly LocalBackendLogEntry[]): string {
   return logs.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
@@ -50,33 +55,182 @@ function localServerStatusMeta(status: LocalBackendStatus): { label: string; ton
   }
 }
 
-function badgeVariantForTone(tone: Tone): "default" | "secondary" | "outline" {
-  switch (tone) {
-    case "accent":
-      return "default";
-    case "danger":
-    case "success":
-    case "warning":
-    case "info":
-      return "outline";
-    case "neutral":
-      return "secondary";
-  }
-}
+const BIND_PRESETS = [
+  { value: "loopback", title: "Local only (127.0.0.1)" },
+  { value: "all", title: "All interfaces (0.0.0.0)" },
+  { value: "custom", title: "Custom IP" },
+];
 
-function badgeToneClass(tone: Tone): string | undefined {
-  switch (tone) {
-    case "danger":
-      return SOFT_DANGER_BADGE_CLASS;
-    case "success":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
-    case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
-    case "info":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
-    default:
-      return undefined;
-  }
+type LaunchDraft = Omit<LocalBackendConfig, "port"> & { port: string };
+
+function LocalServerConfiguration(props: LocalServerSettingsCardProps & {
+  busy: boolean;
+  runAction: (action: () => Promise<void>) => Promise<void>;
+}) {
+  const manager = props.manager;
+  const edits = signal<Partial<LaunchDraft>>({});
+  const draft = computed<LaunchDraft>(() => {
+    const saved = manager.launchConfig();
+    return { ...saved, port: String(saved.port), ...edits() };
+  });
+  const edit = (change: Partial<LaunchDraft>) => edits.update(previous => ({ ...previous, ...change }));
+  const custom = () => draft().bindMode === "custom";
+  const customIp = computed(() => custom() ? parseBindIp(draft().customIp) : "");
+  const port = computed(() => /^\d+$/.test(draft().port) ? Number(draft().port) : NaN);
+  const validPort = () => validLocalPort(port());
+  const managed = () => manager.runningConfig() !== null;
+  const disabled = () => props.busy || manager.status() === "starting" || manager.status() === "restarting";
+  const dirty = computed(() => {
+    const baseline = manager.runningConfig() ?? manager.launchConfig();
+    return draft().bindMode !== baseline.bindMode ||
+      customIp() !== baseline.customIp ||
+      port() !== baseline.port ||
+      draft().maxPermission !== baseline.maxPermission ||
+      draft().allowProviderPathRefresh !== baseline.allowProviderPathRefresh;
+  });
+  const networkServer = computed(() =>
+    manager.status() === "running" && (manager.adopted() || !isLoopbackHost(manager.host))
+      ? manager.environmentId()
+      : null,
+  );
+  const addresses = resource(networkServer, async id => {
+    const response = await manager.fetchAdvertisedEndpoints(id);
+    return response.endpoints
+      .filter(endpoint => endpoint.kind !== "loopback")
+      .map(endpoint => `${endpoint.label} · ${endpoint.url}`)
+      .join("\n");
+  });
+  const endpoints = computed(() => {
+    if (!networkServer() || addresses.loading()) return "";
+    return addresses.error() ? "Network addresses unavailable." : addresses();
+  });
+
+  const save = async () => {
+    const ip = customIp();
+    if (ip === null || !validPort()) return;
+    try {
+      await manager.saveLaunchConfig({ ...draft(), customIp: ip, port: port() });
+      edits.set({});
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <View class="gap-3">
+      <If when={endpoints()}>
+        <Text class="text-xs font-mono text-muted-foreground select-text" testID="settings-local-server-endpoints">
+          {endpoints()}
+        </Text>
+      </If>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class="text-sm font-medium text-foreground">Startup settings</Text>
+        <If when={dirty()}>
+          <Badge
+            label={managed() ? "Restart required to apply" : "Unsaved changes"}
+            variant="outline"
+            class={badgeToneClass("warning")}
+            testID="settings-local-server-dirty"
+          />
+        </If>
+        <View class="flex-1" />
+        <UiButton
+          size="sm"
+          variant="primary"
+          label={managed() ? "Save & Restart" : "Save"}
+          disabled={disabled() || !dirty() || !validPort() || customIp() === null}
+          onPress={() => void props.runAction(save)}
+          testID="settings-local-server-save"
+        />
+      </View>
+      <If when={manager.adopted()}>
+        <FieldDescription label="An external server is running. Saved settings apply the next time the desktop starts its own server." />
+      </If>
+      <View class="flex-row flex-wrap items-start gap-3">
+        <Field class="flex-1 min-w-[210px] gap-1.5">
+          <FieldLabel label="Bind address" />
+          <UiSelect
+            items={BIND_PRESETS}
+            value={draft().bindMode}
+            disabled={disabled()}
+            class="w-full"
+            accessibilityLabel="Bind address"
+            onValueChange={({ value }) => {
+              if (value) edit({ bindMode: value as LocalBackendConfig["bindMode"] });
+            }}
+            testID="settings-local-server-bind"
+          />
+        </Field>
+        <Field class="w-24 gap-1.5">
+          <FieldLabel label="Port" />
+          <Input
+            value={draft().port}
+            type="number"
+            invalid={!validPort()}
+            disabled={disabled()}
+            accessibilityLabel="Port"
+            onChange={({ value }) => edit({ port: value })}
+            testID="settings-local-server-port"
+          />
+        </Field>
+        <Field class="flex-1 min-w-[180px] gap-1.5">
+          <FieldLabel label="Max permission" />
+          <UiSelect
+            items={RUNTIME_MODE_ITEMS}
+            value={draft().maxPermission}
+            disabled={disabled()}
+            class="w-full"
+            accessibilityLabel="Max permission"
+            onValueChange={({ value }) => {
+              if (value) edit({ maxPermission: value as LocalBackendConfig["maxPermission"] });
+            }}
+            testID="settings-local-server-permission"
+          />
+        </Field>
+      </View>
+      <If when={!validPort()}>
+        <Text class="text-sm text-destructive">Enter a whole port number from 1024 to 65535.</Text>
+      </If>
+      <If when={custom()}>
+        <Field class="gap-1.5">
+          <FieldLabel label="Custom bind IP" />
+          <Input
+            value={draft().customIp}
+            placeholder="IPv4 or IPv6 address on this machine"
+            invalid={customIp() === null}
+            disabled={disabled()}
+            accessibilityLabel="Custom bind IP"
+            onChange={({ value }) => edit({ customIp: value })}
+            testID="settings-local-server-ip"
+          />
+          <If when={customIp() === null}>
+            <Text class="text-sm text-destructive">Enter a valid IP address without a port.</Text>
+          </If>
+        </Field>
+      </If>
+      <If when={draft().bindMode === "all" || (custom() && !isLoopbackHost(customIp() ?? ""))}>
+        <View class="flex-row items-center gap-2" testID="settings-local-server-security">
+          <UiIcon name="shield" class="size-4 shrink-0 tint-muted-foreground" />
+          <Text class="flex-1 text-sm text-muted-foreground">
+            Other devices may reach this server over LAN or Tailscale. Pairing and end-to-end authentication remain required.
+          </Text>
+        </View>
+      </If>
+      <Field orientation="horizontal">
+        <FieldContent>
+          <FieldLabel label="Allow provider path and custom ACP refresh" />
+          <FieldDescription label="Full-access administrators can apply saved executable paths on refresh." />
+        </FieldContent>
+        <Switch
+          checked={draft().allowProviderPathRefresh}
+          disabled={disabled()}
+          onCheckedChange={({ checked }) => edit({ allowProviderPathRefresh: checked })}
+          accessibilityLabel="Allow provider path and custom ACP refresh"
+          testID="settings-local-server-path-refresh"
+        />
+      </Field>
+    </View>
+  );
 }
 
 export interface LocalServerSettingsCardProps {
@@ -203,7 +357,7 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
           />
         </View>
         <CardDescription
-          description={`${props.manager.host}:${props.manager.port} · ${processLabel()}`}
+          description={`${formatHost(props.manager.host)}:${props.manager.port} · ${processLabel()}`}
           class="font-mono"
         />
       </CardHeader>
@@ -216,6 +370,8 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
           </Alert>
         </If>
 
+        <Separator />
+        <LocalServerConfiguration manager={props.manager} busy={busy()} runAction={runAction} />
         <Separator />
 
         <Field orientation="horizontal">
