@@ -1,7 +1,7 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("TopicOverviewPage 4-tab layout and interactions", () => {
-  test("Memory finishes loading independently of grants and worker changes do not refetch", async () => {
+  test("Memory finishes loading independently of grants and Arena discovery", async () => {
     const app = await open("./topicOverviewPage.fixture.tsx", {
       platform: "linux",
       width: 1100,
@@ -26,6 +26,15 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       expect(app.shows("id:topic-ask-grant-row-topic-other")).toBe(false);
       await app.host.send("grants");
       await app.waitFor("id:topic-ask-grant-row-topic-other");
+
+      // Switch back to Memory while the Overview-only Arena lookup is still pending.
+      await app.press("id:topic-tab-overview");
+      await app.press("id:fixture-toggle-active-worker");
+      await app.waitUntil(() => requests().length === 4);
+      expect(requests()).toEqual(["detail", "detail", "grants", "usage"]);
+      await app.press("id:topic-tab-memory");
+      expect(app.shows("id:topic-memory-row-flat-hairline-layout")).toBe(true);
+      expect(app.shows("role:progressbar[Loading]")).toBe(false);
     } finally {
       app.dispose();
     }

@@ -1,6 +1,28 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("Topic Overview Arena", () => {
+  test("discovers the first Arena from new workers without reloading the rest of Overview", async () => {
+    const app = await open("./topicOverviewWorkers.fixture.tsx", {
+      platform: "linux",
+      width: 1000,
+      height: 870,
+      host: { params: { discoverArena: true } },
+    });
+    try {
+      const requests = () => app.texts("id:overview-events")[0]!.split(",").sort();
+      expect(requests()).toEqual(["detail", "grants", "usage"]);
+      expect(app.shows("id:arena-race")).toBe(false);
+      await app.host.send("delegate");
+      await app.waitFor("id:arena-entry-seq1");
+      expect(app.texts("id:topic-overview-header").join(" ")).toContain("rev 1");
+      expect(requests()).toEqual(["detail", "detail", "grants", "usage"]);
+      await app.press("id:topic-tab-memory");
+      expect(app.shows("role:progressbar[Loading]")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("compares snapshots side by side, inspects the Worker and promotes one winner", async () => {
     const app = await open("./topicOverviewWorkers.fixture.tsx", { platform: "linux", width: 1000, height: 870 });
     try {

@@ -288,21 +288,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return map;
   });
 
+  const workerThreads = computed(() => {
+    const leadId = liveTopic().leadThreadId;
+    return (store()?.threads() ?? []).filter(
+      (t) => !t.archivedAt && !t.sideChat && t.id !== leadId && t.lineage.parentThreadId === leadId,
+    );
+  });
+  const workerCount = computed(() => workerThreads().length);
+
   const workers = computed<DelegatedTaskRecord[]>(() => {
     const delegated = leadThreadDetail()?.delegatedTasks ?? [];
     if (delegated.length > 0) return delegated;
-    const s = store();
-    if (!s) return [];
     const leadId = liveTopic().leadThreadId;
-    return s
-      .threads()
-      .filter(
-        (t) =>
-          (t.archivedAt === undefined || t.archivedAt === null) &&
-          t.sideChat !== true &&
-          t.id !== leadId &&
-          t.lineage.parentThreadId === leadId,
-      )
+    return workerThreads()
       .map((t) => {
         const isActive = t.status === "running" || t.status === "waiting_approval";
         const isFailed = t.status === "error" || t.status === "interrupted";
@@ -401,11 +399,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  let arenaWorkerCount = untracked(workerCount);
   const refreshDetail = async (
     targetEnvId = props.environmentId,
     targetTopicId = props.topic.id,
   ) => {
     const reqSeq = ++detailRequestSeq;
+    const countAtRequest = untracked(workerCount);
     loading.set(untracked(detail) === null);
     loadError.set(null);
     void refreshAskGrants(targetEnvId, targetTopicId).catch(() => {
@@ -428,6 +428,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       ) {
         return;
       }
+      // Workers added during this request may belong to an Arena missing from its response.
+      arenaWorkerCount = countAtRequest;
       detail.set(fetched);
       if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
@@ -460,6 +462,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       usage7dRequestSeq += 1;
       historyRequestSeq += 1;
       const initialTopic = untracked(liveTopic);
+      arenaWorkerCount = untracked(workerCount);
       detail.set(readCachedDetail());
       askGrants.set([]);
       grantTargetTopicId.set("");
@@ -509,11 +512,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   });
 
   const arenas = computed(() => detail()?.candidateGroups ?? []);
-  // Checkpoint capture and promotion can finish without a Topic revision change.
-  // Refresh only the comparison data while Overview is open.
+  // New workers can introduce the first Arena without a Topic revision change.
+  // Discover it immediately, then poll active groups for checkpoints and promotion.
   effect(() => {
+    if (activeTab() !== "overview" || !detail()) return;
+    const count = workerCount();
+    const discover = count !== arenaWorkerCount;
     const groups = arenas();
-    if (activeTab() !== "overview" || !groups.some((g) => g.status === "running" || g.status === "ready")) return;
+    if (!discover && !groups.some((g) => g.status === "running" || g.status === "ready")) return;
     const delay = groups.some((g) => g.status === "running") ? 2500 : 15000;
     const envId = props.environmentId;
     const topicId = props.topic.id;
@@ -521,12 +527,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const poll = async () => {
       try {
         const latest = await props.registry.fetchTopicDetail(envId, topicId);
-        if (!cancelled) detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
+        if (cancelled) return;
+        arenaWorkerCount = count;
+        detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
       } catch {
         if (!cancelled) timer = setTimeout(poll, delay);
       }
     };
-    let timer = setTimeout(poll, delay);
+    let timer = setTimeout(poll, discover ? 0 : delay);
     return () => {
       cancelled = true;
       clearTimeout(timer);
