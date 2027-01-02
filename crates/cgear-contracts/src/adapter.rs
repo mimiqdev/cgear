@@ -426,6 +426,14 @@ pub trait ProviderAdapter: Send + Sync {
     fn driver(&self) -> ProviderDriverKind;
     fn capabilities(&self) -> ProviderCapabilities;
 
+    /// One ephemeral text completion without workspace context, tools, or MCP.
+    /// Never fall back to a normal agent session.
+    async fn generate_isolated(
+        &self, _model: &str, _instructions: &str, _data: &str,
+    ) -> Result<String, ProviderAdapterError> {
+        Err(ProviderAdapterError::Unsupported("isolated generation".into()))
+    }
+
     /// Negotiates runtime capabilities for `cwd` without opening a full model-list probe session.
     async fn negotiate_capabilities(
         &self,

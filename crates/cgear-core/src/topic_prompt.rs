@@ -181,7 +181,7 @@ pub(crate) fn memory_index_line(
     )
 }
 
-fn needs_review(date: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub(crate) fn needs_review(date: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(date) {
         return timestamp <= now;
     }

@@ -834,6 +834,13 @@ impl ProviderAdapter for PiProviderAdapter {
         pi_capabilities()
     }
 
+    async fn generate_isolated(
+        &self, model: &str, instructions: &str, data: &str,
+    ) -> Result<String, ProviderAdapterError> {
+        crate::isolated::generate(&self.config, model, instructions, data).await
+            .map_err(|err| ProviderAdapterError::Protocol(err.to_string()))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
         let mut args = vec![
             "--mode".to_owned(),

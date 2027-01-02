@@ -75,6 +75,8 @@ function makeTopic(
     leadMode: "full",
     strictEnforcement: false,
     workerRuntimeCeiling: "full-access",
+    autoDreamEnabled: true,
+    lastDreamRunOrdinal: 0,
     automationPaused: false,
     maxAutoTurnsPerHumanTurn: 4,
     status: "active",

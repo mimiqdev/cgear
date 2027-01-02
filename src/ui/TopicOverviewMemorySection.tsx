@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, Scroll, Text, View } from "nsh";
+import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Dialog,
@@ -18,6 +18,7 @@ import {
 import type {
   ProjectId,
   ThreadId,
+  TopicShell,
   TopicMemoryCandidate,
   TopicMemoryCandidateId,
   TopicMemoryEntry,
@@ -31,6 +32,7 @@ import type {
 import { UiIcon, HoverView } from "./icons";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { CompactSelect, UiButton, UiErrorBanner } from "./primitives";
+import { formatRelativeTime } from "./sessionsUiLogic";
 import { TopicMemoryCandidatesPanel } from "./TopicMemoryCandidatesPanel";
 import type { TopicMemoryCandidateDraft } from "./topicMemoryCandidateLogic";
 import {
@@ -100,6 +102,10 @@ function MemoryBadges(props: { entry: Accessor<TopicMemoryEntry>; count: number 
 }
 
 export interface TopicOverviewMemoryTabProps {
+  topic: Accessor<TopicShell>;
+  onConsolidate: () => void;
+  promotionIds: Accessor<readonly TopicMemoryEntryId[]>;
+  onReviewPromotion: (entry: TopicMemoryEntry, accept: boolean) => void;
   allMemories: Accessor<readonly TopicMemoryEntry[]>;
   projectTitleById: Accessor<ReadonlyMap<ProjectId, string>>;
   leadThreadId: Accessor<ThreadId>;
@@ -163,6 +169,11 @@ export interface TopicOverviewMemoryTabProps {
 }
 
 export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
+  const now = signal(Date.now());
+  const timer = setInterval(() => now.set(Date.now()), 60_000);
+  cleanup(() => clearInterval(timer));
+  const dreaming = () => props.topic().dreamState === "queued" || props.topic().dreamState === "running";
+  const promotions = computed(() => props.allMemories().filter((entry) => props.promotionIds().includes(entry.id)));
   const filteredMemories = computed(() =>
     filterTopicMemories({
       entries: props.allMemories(),
@@ -739,6 +750,49 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
       testID="topic-memory-section"
       class="flex-1 min-h-0 flex flex-col bg-background"
     >
+      <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2">
+        <Text class="text-xs text-muted-foreground" testID="topic-memory-last-dream">
+          {props.topic().lastDreamAt
+            ? `Last consolidated: ${formatRelativeTime(props.topic().lastDreamAt, now())}`
+            : "Never consolidated"}
+        </Text>
+        <If when={props.topic().dreamState === "failed"}>
+          <Text class="text-xs text-destructive">Consolidation failed. Check Pi and retry.</Text>
+        </If>
+        <UiButton
+          size="sm"
+          variant="secondary"
+          testID="topic-memory-dream"
+          label={dreaming() ? "Consolidating…" : "Consolidate Now"}
+          disabled={dreaming() || props.memBusy() || props.topic().status === "archived"}
+          onPress={props.onConsolidate}
+        />
+      </View>
+      <If when={promotions().length > 0}>
+        <Scroll style={{ maxHeight: 152 }} class="max-h-[152px]">
+          <Each of={promotions()} key={(entry) => entry.id}>
+            {(entry) => (
+              <View class="flex-row flex-wrap items-center gap-2 border-b border-border/50 bg-muted/25 px-3.5 py-2">
+                <View class="min-w-[160px] flex-1 gap-1">
+                  <Text class="text-xs font-medium text-foreground">Promote to Always + Locked</Text>
+                  <Text class="text-xs text-muted-foreground">{entry().summary || entry().slug}</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {`Used in ${props.injectionCount(entry().id)} tasks · Share with all Workers, including blind reviewers`}
+                  </Text>
+                </View>
+                <View class="flex-row gap-1">
+                  <UiButton size="sm" variant="primary" label="Accept" disabled={props.memBusy()}
+                    testID={`topic-promotion-accept-${entry().id}`}
+                    onPress={() => props.onReviewPromotion(entry(), true)} />
+                  <UiButton size="sm" variant="ghost" label="Dismiss" disabled={props.memBusy()}
+                    testID={`topic-promotion-dismiss-${entry().id}`}
+                    onPress={() => props.onReviewPromotion(entry(), false)} />
+                </View>
+              </View>
+            )}
+          </Each>
+        </Scroll>
+      </If>
       <If when={props.pendingCandidates !== undefined && props.onConfirmCandidate !== undefined && props.onDiscardCandidate !== undefined}>
         <TopicMemoryCandidatesPanel
           candidates={props.pendingCandidates!}

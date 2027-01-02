@@ -27,6 +27,8 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     leadMode: "read_only",
     strictEnforcement: false,
     workerRuntimeCeiling: "full-access",
+    autoDreamEnabled: true,
+    lastDreamRunOrdinal: 0,
     automationPaused: false,
     maxAutoTurnsPerHumanTurn: 10,
     status: "active",

@@ -49,6 +49,12 @@ flowchart TB
 - **Dual stream model**: Clients subscribe per environment to `ShellStream` (projects, topics, thread shells, `PendingAttentionItem` summaries, live `activeActivity`) and per active thread to `ThreadStream` (runs, paginated turn items, runtime requests, checkpoints, preview state). Reconnects reconcile sequence numbers and fall back to snapshot reload on gaps.
 - **Restart recovery**: In-flight ordinary runs are marked interrupted (never silently replayed); eligible `/goal` loops, delegated wakeups, and persisted pending handoff exports reconcile safely using transactional receipts.
 
+### Topic memory consolidation (#231)
+
+`cgear-core/src/topic_dream.rs` claims a Topic through `EventSink`, captures its revision and constructs a bounded read-only snapshot. `cgear-server/src/topic_dream.rs` requests one isolated completion outside the writer transaction. The Pi adapter starts a fresh process in an empty temporary directory with tools, extensions, MCP, context files and session persistence disabled. It passes data on stdin, ignores extra launch arguments, strips inherited `CGEAR_*` variables and excludes the RPC session keys from the configured provider environment. The host resolves project remotes outside the write transaction when evaluating proposed pruning. Adapters without isolated generation reject the request.
+
+The commit checks the claimed revision, applies memory changes as Lead-authored commands and publishes one Topic revision for the batch. Each changed entry gets a `topic_memory_history` snapshot. The same transaction records revision-specific `topic_memory_promotions`, marks exact Worker completions in `topic_dream_settlements`, and advances both the Lead run cursor and success timestamp. Late Worker completions are eligible even when their parent run precedes the cursor. The current schema is authoritative. The obsolete Topic Scratch table rebuild and its compatibility tests have been removed.
+
 ## 4. Direct-IP Auth, E2E Transport & Peer Links
 
 - **Pairing**: `cgear invite` mints single-use pairing codes (default TTL 600s) and pairing links pinning the host's X25519 `serverPublicKey`. Sessions are scoped (`AuthScope`) and bounded by host `--max-permission`.

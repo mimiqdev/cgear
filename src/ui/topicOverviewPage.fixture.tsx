@@ -39,6 +39,8 @@ const INITIAL_TOPIC: TopicShell = {
   leadMode: "read_only",
   strictEnforcement: true,
   workerRuntimeCeiling: "full-access",
+  autoDreamEnabled: true,
+  lastDreamRunOrdinal: 0,
   automationPaused: false,
   maxAutoTurnsPerHumanTurn: 15,
   status: "active",
@@ -309,6 +311,7 @@ export default function TopicOverviewPageFixture() {
   let hasResultCard = false;
   let leadWaiting = false;
   let fixtureMemories: TopicMemoryEntry[] = [...MEMORIES];
+  let promotionIds: string[] = [];
   let fixtureCandidates: TopicMemoryCandidate[] = [];
 
   const store = new EnvironmentStore(ENV_ID);
@@ -411,6 +414,7 @@ export default function TopicOverviewPageFixture() {
     return {
       topic: store.topics()[0] ?? INITIAL_TOPIC,
       memoryEntries: fixtureMemories,
+      memoryPromotionIds: promotionIds,
       memoryInjectionCounts: { "mem-1": 7 },
       memoryCandidates: fixtureCandidates,
     };
@@ -595,7 +599,19 @@ export default function TopicOverviewPageFixture() {
           revision: current.revision + 1,
         },
       ]);
+    } else if (cmd.type === "topicDreamNow") {
+      store.topics.set([{ ...current, revision: current.revision + 1, dreamState: "running" }]);
+      host.on("finishDream", () => {
+        promotionIds = ["mem-3"];
+        fixtureMemories = fixtureMemories.map((m) => m.id === "mem-3" ? { ...m, kind: "constraint" } : m);
+        store.topics.set([{ ...current, revision: current.revision + 2, lastDreamAt: new Date().toISOString() }]);
+      });
+    } else if (cmd.type === "topicMemoryPromotionReview") {
+      record(cmd.accept ? "accepted" : "dismissed");
+      promotionIds = [];
+      store.topics.set([{ ...current, revision: current.revision + 1 }]);
     } else if (cmd.type === "topicUpdate") {
+      if (cmd.autoDreamEnabled !== undefined) record(`automatic-${cmd.autoDreamEnabled}`);
       store.topics.set([
         {
           ...current,
@@ -606,6 +622,7 @@ export default function TopicOverviewPageFixture() {
           ...(cmd.workerRuntimeCeiling !== undefined
             ? { workerRuntimeCeiling: cmd.workerRuntimeCeiling }
             : {}),
+          autoDreamEnabled: cmd.autoDreamEnabled ?? current.autoDreamEnabled,
           ...(cmd.automationPaused !== undefined
             ? { automationPaused: cmd.automationPaused }
             : {}),

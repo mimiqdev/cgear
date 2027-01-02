@@ -1,6 +1,31 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("TopicOverviewPage 4-tab layout and interactions", () => {
+  for (const action of ["accept", "dismiss"]) {
+    test(`consolidates once and lets a human ${action} the suggestion`, async () => {
+      const app = await open("./topicOverviewPage.fixture.tsx", { platform: "linux", width: 1100, height: 920 });
+      try {
+        const events = () => app.texts("id:overview-page-events").join(" ");
+        await app.press("id:topic-tab-settings");
+        await app.press("id:topic-settings-auto-dream");
+        await app.waitUntil(() => events().includes("automatic-false"));
+        await app.press("id:topic-tab-memory");
+        expect(app.texts("id:topic-memory-last-dream")).toEqual(["Never consolidated"]);
+        await app.press("id:topic-memory-dream");
+        await app.waitFor("text:Consolidating…");
+        expect(events().split("cmd:topicDreamNow").length).toBe(2);
+        await app.host.send("finishDream");
+        await app.waitFor("text:Promote to Always + Locked");
+        expect(app.texts("id:topic-memory-last-dream").join(" ")).toContain("Last consolidated:");
+        await app.press(`id:topic-promotion-${action}-mem-3`);
+        await app.waitUntil(() => !app.shows("text:Promote to Always + Locked"));
+        expect(events()).toContain(`${action}ed`);
+      } finally {
+        app.dispose();
+      }
+    });
+  }
+
   test("Memory finishes loading independently of grants and Arena discovery", async () => {
     const app = await open("./topicOverviewPage.fixture.tsx", {
       platform: "linux",
@@ -349,6 +374,7 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
 
       // Rollover uses the Topic's saved defaultModelSelection.
       await app.press("id:fixture-set-default-model");
+      await app.waitUntil(() => !app.shows("text:Memory added"));
       await app.press("id:topic-rollover-session");
       await app.waitUntil(() =>
         app.texts("id:overview-page-events")[0]?.includes("rollover:gpt-6.3-astra"),

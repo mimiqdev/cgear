@@ -1560,6 +1560,8 @@ export interface TopicMemoryHistoryRecord {
 /** Why Topic automation is paused: a person paused it, or the Lead used its auto-turn budget. */
 export type AutomationPauseReason = "manual" | "auto_turn_budget";
 
+export type TopicDreamState = "queued" | "running" | "failed";
+
 export interface TopicShell {
   id: TopicId;
   slug: string;
@@ -1571,6 +1573,10 @@ export interface TopicShell {
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
   automationPaused: boolean;
+  autoDreamEnabled: boolean;
+  lastDreamAt?: IsoDateTime;
+  lastDreamRunOrdinal: number;
+  dreamState?: TopicDreamState;
   /** Set exactly when `automationPaused` is true. */
   automationPauseReason?: AutomationPauseReason;
   maxAutoTurnsPerHumanTurn: number;
@@ -1611,6 +1617,7 @@ export interface TopicDetail {
   candidateGroups?: CandidateGroup[];
   topic: TopicShell;
   memoryEntries: TopicMemoryEntry[];
+  memoryPromotionIds?: TopicMemoryEntryId[];
   memoryInjectionCounts?: Record<TopicMemoryEntryId, number>;
   memoryCandidates?: TopicMemoryCandidate[];
 }
@@ -2563,6 +2570,19 @@ export type OrchestrationCommand =
       projects?: TopicProjectLinkInput[];
     }
   | {
+      type: "topicDreamNow";
+      commandId: CommandId;
+      topicId: TopicId;
+    }
+  | {
+      type: "topicMemoryPromotionReview";
+      commandId: CommandId;
+      topicId: TopicId;
+      entryId: TopicMemoryEntryId;
+      expectedRevision: number;
+      accept: boolean;
+    }
+  | {
       type: "topicUpdate";
       commandId: CommandId;
       topicId: TopicId;
@@ -2572,6 +2592,7 @@ export type OrchestrationCommand =
       strictEnforcement?: boolean;
       workerRuntimeCeiling?: RuntimeMode;
       automationPaused?: boolean;
+      autoDreamEnabled?: boolean;
       maxAutoTurnsPerHumanTurn?: number;
       defaultModelSelection?: ModelSelection;
       clearDefaultModel?: boolean;

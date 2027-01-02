@@ -152,7 +152,7 @@ fn restore_cascaded_topic_threads(
 }
 use crate::projection::ProjectionStore;
 
-fn topic_event(topic_id: &TopicId, event: OrchestrationEvent) -> PendingEvent {
+pub(crate) fn topic_event(topic_id: &TopicId, event: OrchestrationEvent) -> PendingEvent {
     PendingEvent {
         aggregate_kind: AggregateKind::Topic,
         stream_id: topic_id.to_string(),
@@ -160,7 +160,7 @@ fn topic_event(topic_id: &TopicId, event: OrchestrationEvent) -> PendingEvent {
     }
 }
 
-fn reject(topic_id: &TopicId, command_type: String, error: impl Into<String>) -> CommandDecision {
+pub(crate) fn reject(topic_id: &TopicId, command_type: String, error: impl Into<String>) -> CommandDecision {
     CommandDecision::Reject {
         aggregate_kind: AggregateKind::Topic,
         aggregate_id: topic_id.to_string(),
@@ -352,6 +352,10 @@ pub(crate) fn build_topic_command(
                 lead_mode,
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
+                auto_dream_enabled: true,
+                last_dream_at: None,
+                last_dream_run_ordinal: 0,
+                dream_state: None,
                 automation_paused: false,
                 automation_pause_reason: None,
                 max_auto_turns_per_human_turn: max_auto_turns_per_human_turn.unwrap_or(15),
@@ -384,6 +388,12 @@ pub(crate) fn build_topic_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::TopicDreamNow { command_id, topic_id } => {
+            crate::topic_dream::queue(tx, command_id, topic_id, fencing_origin, now)
+        }
+        OrchestrationCommand::TopicMemoryPromotionReview {
+            command_id, topic_id, entry_id, expected_revision, accept,
+        } => crate::topic_dream::review(tx, command_id, topic_id, entry_id, expected_revision, accept, fencing_origin, now),
         OrchestrationCommand::TopicUpdate {
             command_id,
             topic_id,
@@ -393,6 +403,7 @@ pub(crate) fn build_topic_command(
             strict_enforcement,
             worker_runtime_ceiling,
             automation_paused,
+            auto_dream_enabled,
             max_auto_turns_per_human_turn,
             default_model_selection,
             clear_default_model,
@@ -442,6 +453,9 @@ pub(crate) fn build_topic_command(
             }
             if let Some(ceiling) = worker_runtime_ceiling {
                 topic.worker_runtime_ceiling = ceiling;
+            }
+            if let Some(enabled) = auto_dream_enabled {
+                topic.auto_dream_enabled = enabled;
             }
             let was_paused = topic.automation_paused;
             if let Some(paused) = automation_paused

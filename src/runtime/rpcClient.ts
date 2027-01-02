@@ -927,6 +927,20 @@ export async function promoteCandidateHttp(
   );
 }
 
+// Use the receipt-backed dispatch path for both HTTP and WebSocket clients.
+export function topicDreamNow(topicId: TopicId) {
+  return { type: "topicDreamNow", topicId } as const;
+}
+
+export function reviewMemoryPromotion(
+  topicId: TopicId,
+  entryId: TopicMemoryEntryId,
+  expectedRevision: number,
+  accept: boolean,
+) {
+  return { type: "topicMemoryPromotionReview", topicId, entryId, expectedRevision, accept } as const;
+}
+
 export async function getTopicDetailHttp(
   baseUrl: string,
   token: string,

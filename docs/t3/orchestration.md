@@ -66,6 +66,14 @@ Use `cgear_topic_thread_find` to locate earlier work and `cgear_topic_memory_lis
 
 C-Gear uses the bundled SQLite FTS5 engine. Startup populates the indexes from existing projections in the same transaction that installs the triggers. Subsequent memory, title, link, task summary and finished assistant message changes update the indexes transactionally. Each search checks current Topic and project bindings before returning results. No network service is involved.
 
+### Background memory consolidation
+
+Use the authenticated `POST /api/rpc/dispatch` endpoint or WS command dispatch. `topicUpdate.autoDreamEnabled` controls automatic runs. `topicDreamNow` takes `commandId` and `topicId`. An accepted receipt queues the request. `topicUpserted` reports `dreamState` as `queued`, `running` or `failed`, cleared on success. `GET /api/topics/{topic_id}` returns pending `memoryPromotionIds` alongside entries. Review with `topicMemoryPromotionReview` using `commandId`, `topicId`, `entryId`, `expectedRevision` and `accept`.
+
+The scheduler polls the manual queue every two seconds and checks automatic eligibility every five minutes. A claim rechecks [idle and activity conditions](../topic-lead.md#auto-dreaming-231) under the writer lock. A manual request bypasses those gates. Both paths share a single-flight claim per Topic. Each Topic uses the current Pi registry entry. Disabling Pi lets the current completion finish and skips the remaining automatic candidates. Manual requests while disabled report failure and can be retried after enabling Pi. On startup, queued requests remain eligible and interrupted running jobs become failed.
+
+Each snapshot covers up to 32 human turns (1,500 characters each), 24 Worker outcomes (1,200 characters each), active entries, injection counts and up to 100 closed links. The input ceiling is 256 KiB and the output ceiling is 128 KiB. Oversize input, a two-minute timeout, invalid output or a concurrent Topic revision change leaves both cursors untouched. Manual retry is immediate. Automatic retry waits at least an hour after failure.
+
 ## 6. Peer Links & Cross-Machine Collaboration
 
 - **Peer address selection.** Selecting a connected target loads its advertised addresses. The client excludes loopback, ranks Tailscale before LAN and prefers HTTPS within each group. Automatic pairing sends the highest-ranked address and its alternatives. Choosing a specific address sends only that origin. The optional reverse link uses the source server’s own ranked addresses. If discovery fails, the client can use a saved non-loopback address. A successful loopback-only response requires a settings change or manual entry.

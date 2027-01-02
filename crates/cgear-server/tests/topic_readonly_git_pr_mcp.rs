@@ -1497,6 +1497,7 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
             lead_mode: None,
             strict_enforcement: None,
             worker_runtime_ceiling: Some(RuntimeMode::ApprovalRequired),
+            auto_dream_enabled: None,
             automation_paused: None,
             max_auto_turns_per_human_turn: None,
             default_model_selection: None,

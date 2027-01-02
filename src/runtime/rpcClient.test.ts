@@ -854,6 +854,8 @@ test("git, diff, commits, stacked action, and PR CI runtime helpers", async () =
         strictEnforcement: false,
         workerRuntimeCeiling: "full-access",
         maxAutoTurnsPerHumanTurn: 4,
+        autoDreamEnabled: true,
+        lastDreamRunOrdinal: 0,
         automationPaused: false,
         projects: [{ topicId: "topic-1", projectId: "p1", isPrimary: true, note: "", addedAt: "2026-12-23T00:00:00Z" }],
         revision: 1,

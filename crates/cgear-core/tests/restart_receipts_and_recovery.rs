@@ -2202,6 +2202,7 @@ async fn topic_lead_restart_continuation_renarrows_grant_against_topic_and_sessi
             lead_mode: None,
             strict_enforcement: None,
             worker_runtime_ceiling: Some(RuntimeMode::AutoAcceptEdits),
+            auto_dream_enabled: None,
             automation_paused: None,
             max_auto_turns_per_human_turn: None,
             default_model_selection: None,
