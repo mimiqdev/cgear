@@ -631,7 +631,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         },
     );
 
-    // 1. Eager discovery in DeferredProxy mode exposes all 5 cgear_topic_* tools
+    // 1. Eager discovery in DeferredProxy mode exposes Topic recall and memory tools
     let eager_tools: Vec<String> = svc
         .list_tools_for_mode(McpToolExposureMode::DeferredProxy)
         .into_iter()
@@ -639,6 +639,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         .collect();
     for expected in [
         "cgear_topic_get",
+        "cgear_topic_thread_find",
         "cgear_topic_memory_list",
         "cgear_topic_memory_get",
         "cgear_topic_memory_upsert",

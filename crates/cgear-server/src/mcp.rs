@@ -832,6 +832,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["topic", "memory", "supersede", "replace", "obsolete"],
     },
     ToolSpec {
+        name: "cgear_topic_thread_find",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["topic", "thread", "search", "recall", "issue", "pr", "file"],
+    },
+    ToolSpec {
         name: "cgear_topic_thread_read",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -954,6 +962,7 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
+    "cgear_topic_thread_find",
     "cgear_topic_thread_read",
 ];
 
@@ -967,6 +976,7 @@ const TOPIC_ASK_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
+    "cgear_topic_thread_find",
     "cgear_topic_thread_read",
 ];
 
@@ -999,6 +1009,7 @@ const TOPIC_READ_TOOL_NAMES: &[&str] = &[
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
+    "cgear_topic_thread_find",
 ];
 
 const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
@@ -1042,6 +1053,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_find",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
     "cgear_topic_handoff",
@@ -1324,6 +1336,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_find",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
     "cgear_topic_handoff",
@@ -1430,6 +1443,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_find",
     "cgear_topic_thread_read",
     "cgear_topic_ask",
     "cgear_topic_handoff",
@@ -2009,6 +2023,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_get" => self.cgear_topic_memory_get(args, access),
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
+            "cgear_topic_thread_find" => self.cgear_topic_thread_find(args, access),
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
             "cgear_topic_ask" => Box::pin(self.cgear_topic_ask(args, access)).await,
             "cgear_topic_handoff" => Box::pin(self.cgear_topic_handoff(args, access)).await,

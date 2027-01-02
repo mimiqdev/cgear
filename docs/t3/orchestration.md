@@ -60,6 +60,12 @@ Tools are exposed per session via `DeferredProxy` (eager core tools + `tool_sear
 - **Dynamic MCP & Scheduler**: `cgear_mcp_servers_read`, `cgear_mcp_server_update` (`full-access` top-level threads, hot-reloads idle cached provider sessions), `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, `run_scheduled_task_now`.
 - **Secrets (`request_secret`)**: Supports single or multi-field (`fields`, max 8) secret prompts with `delivery="file"` (`0600` ephemeral file zeroized on TTL) and `delivery="secret_ref"` (one-time opaque server handle); `inline` is disabled in Topic sessions. `UserInputQuestion.isSecret` answers are delivered in memory (`Zeroizing<String>`) and persisted as `"[REDACTED]"` across SQLite, events, and projections.
 
+### Topic recall
+
+Use `cgear_topic_thread_find` to locate earlier work and `cgear_topic_memory_list` to search durable decisions. Leads can inspect a matching thread with `cgear_topic_thread_read`. See [search filters and visibility](../topic-lead.md#recalling-past-work).
+
+C-Gear uses the bundled SQLite FTS5 engine. Startup populates the indexes from existing projections in the same transaction that installs the triggers. Subsequent memory, title, link, task summary and finished assistant message changes update the indexes transactionally. Each search checks current Topic and project bindings before returning results. No network service is involved.
+
 ## 6. Peer Links & Cross-Machine Collaboration
 
 - **Cross-machine delegation**: `delegate_task` can target a linked peer environment (`environmentId`), preserving permission ceilings, origin fencing, and remote task tracking without falling back to local execution on disconnect.

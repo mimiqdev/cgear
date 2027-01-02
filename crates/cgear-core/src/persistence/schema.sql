@@ -975,3 +975,160 @@ CREATE INDEX IF NOT EXISTS idx_topic_handoffs_target_run
 
 CREATE INDEX IF NOT EXISTS idx_topic_handoffs_root
     ON topic_handoffs(root_handoff_id, hop_depth ASC);
+
+-- Topic recall. Index the current memory revision only. Scope and status are
+-- evaluated against the live projections, never copied into search metadata.
+SAVEPOINT topic_recall;
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_memory_fts USING fts5(slug, content);
+
+CREATE TRIGGER IF NOT EXISTS topic_memory_fts_insert AFTER INSERT ON topic_memory_entries
+BEGIN
+    INSERT INTO topic_memory_fts(rowid, slug, content) VALUES (NEW.rowid, NEW.slug, NEW.content);
+END;
+CREATE TRIGGER IF NOT EXISTS topic_memory_fts_update AFTER UPDATE OF slug, content ON topic_memory_entries
+WHEN OLD.slug IS NOT NEW.slug OR OLD.content IS NOT NEW.content
+BEGIN
+    UPDATE topic_memory_fts SET slug = NEW.slug, content = NEW.content WHERE rowid = OLD.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS topic_memory_fts_delete AFTER DELETE ON topic_memory_entries
+BEGIN
+    DELETE FROM topic_memory_fts WHERE rowid = OLD.rowid;
+END;
+
+-- One document per source keeps completing a turn independent of the length
+-- of the thread. The source key maps the different primary keys to FTS rowids.
+CREATE TABLE IF NOT EXISTS topic_thread_documents (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    run_id TEXT,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topic_thread_documents_thread ON topic_thread_documents(thread_id, id DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_thread_fts USING fts5(
+    body, content='topic_thread_documents', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS topic_thread_fts_insert AFTER INSERT ON topic_thread_documents
+BEGIN
+    INSERT INTO topic_thread_fts(rowid, body) VALUES (NEW.id, NEW.body);
+END;
+CREATE TRIGGER IF NOT EXISTS topic_thread_fts_delete AFTER DELETE ON topic_thread_documents
+BEGIN
+    INSERT INTO topic_thread_fts(topic_thread_fts, rowid, body) VALUES ('delete', OLD.id, OLD.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_title_insert AFTER INSERT ON threads
+BEGIN
+    INSERT INTO topic_thread_documents(source, thread_id, body) VALUES ('title:' || NEW.id, NEW.id, NEW.title);
+END;
+CREATE TRIGGER IF NOT EXISTS recall_title_update AFTER UPDATE OF title ON threads
+WHEN OLD.title IS NOT NEW.title
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'title:' || OLD.id;
+    INSERT INTO topic_thread_documents(source, thread_id, body) VALUES ('title:' || NEW.id, NEW.id, NEW.title);
+END;
+CREATE TRIGGER IF NOT EXISTS recall_title_delete AFTER DELETE ON threads
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'title:' || OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_issue_insert AFTER INSERT ON thread_issues
+BEGIN
+    INSERT INTO topic_thread_documents(source, thread_id, body)
+    VALUES (json_array('issue', NEW.thread_id, NEW.host, NEW.repository, NEW.number),
+            NEW.thread_id, 'Issue #' || NEW.number || ' ' || NEW.title);
+END;
+CREATE TRIGGER IF NOT EXISTS recall_issue_update AFTER UPDATE OF title ON thread_issues
+WHEN NEW.title IS NOT OLD.title
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = json_array('issue', OLD.thread_id, OLD.host, OLD.repository, OLD.number);
+    INSERT INTO topic_thread_documents(source, thread_id, body)
+    VALUES (json_array('issue', NEW.thread_id, NEW.host, NEW.repository, NEW.number),
+            NEW.thread_id, 'Issue #' || NEW.number || ' ' || NEW.title);
+END;
+CREATE TRIGGER IF NOT EXISTS recall_issue_delete AFTER DELETE ON thread_issues
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = json_array('issue', OLD.thread_id, OLD.host, OLD.repository, OLD.number);
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_pr_insert AFTER INSERT ON thread_pull_requests
+WHEN NEW.source != 'stack-dismissed'
+BEGIN
+    INSERT INTO topic_thread_documents(source, thread_id, body)
+    VALUES (json_array('pr', NEW.thread_id, NEW.host, NEW.repository, NEW.number),
+            NEW.thread_id, 'PR #' || NEW.number || ' ' || coalesce(NEW.snapshot_json ->> 'title', ''));
+END;
+CREATE TRIGGER IF NOT EXISTS recall_pr_update AFTER UPDATE OF snapshot_json, source ON thread_pull_requests
+WHEN (OLD.source = 'stack-dismissed') != (NEW.source = 'stack-dismissed')
+  OR OLD.snapshot_json ->> 'title' IS NOT NEW.snapshot_json ->> 'title'
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = json_array('pr', OLD.thread_id, OLD.host, OLD.repository, OLD.number);
+    INSERT INTO topic_thread_documents(source, thread_id, body)
+    SELECT json_array('pr', NEW.thread_id, NEW.host, NEW.repository, NEW.number),
+           NEW.thread_id, 'PR #' || NEW.number || ' ' || coalesce(NEW.snapshot_json ->> 'title', '')
+    WHERE NEW.source != 'stack-dismissed';
+END;
+CREATE TRIGGER IF NOT EXISTS recall_pr_delete AFTER DELETE ON thread_pull_requests
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = json_array('pr', OLD.thread_id, OLD.host, OLD.repository, OLD.number);
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_task_insert AFTER INSERT ON delegated_tasks
+WHEN NEW.summary IS NOT NULL
+BEGIN
+    INSERT INTO topic_thread_documents(source, thread_id, run_id, body)
+    VALUES ('task:' || NEW.task_id, NEW.child_thread_id, NEW.child_run_id, NEW.summary);
+END;
+CREATE TRIGGER IF NOT EXISTS recall_task_update AFTER UPDATE OF summary, child_run_id ON delegated_tasks
+WHEN OLD.summary IS NOT NEW.summary OR OLD.child_run_id IS NOT NEW.child_run_id
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'task:' || OLD.task_id;
+    INSERT INTO topic_thread_documents(source, thread_id, run_id, body)
+    SELECT 'task:' || NEW.task_id, NEW.child_thread_id, NEW.child_run_id, NEW.summary WHERE NEW.summary IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS recall_task_delete AFTER DELETE ON delegated_tasks
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'task:' || OLD.task_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_message_insert AFTER INSERT ON turn_items
+WHEN NEW.item_type = 'assistant_message' AND NEW.payload_json ->> 'streaming' = 0
+BEGIN
+    INSERT INTO topic_thread_documents(source, thread_id, run_id, body)
+    VALUES ('message:' || NEW.id, NEW.thread_id, NEW.run_id, NEW.payload_json ->> 'text');
+END;
+CREATE TRIGGER IF NOT EXISTS recall_message_update AFTER UPDATE OF payload_json, item_type, run_id ON turn_items
+WHEN (OLD.item_type = 'assistant_message' AND OLD.payload_json ->> 'streaming' = 0)
+  OR (NEW.item_type = 'assistant_message' AND NEW.payload_json ->> 'streaming' = 0)
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'message:' || OLD.id;
+    INSERT INTO topic_thread_documents(source, thread_id, run_id, body)
+    SELECT 'message:' || NEW.id, NEW.thread_id, NEW.run_id, NEW.payload_json ->> 'text'
+    WHERE NEW.item_type = 'assistant_message' AND NEW.payload_json ->> 'streaming' = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS recall_message_delete AFTER DELETE ON turn_items
+WHEN OLD.item_type = 'assistant_message'
+BEGIN
+    DELETE FROM topic_thread_documents WHERE source = 'message:' || OLD.id;
+END;
+
+-- The initial population and trigger installation commit together. On later
+-- opens LIMIT 0 skips the source scans, including the turn payloads.
+INSERT INTO topic_memory_fts(rowid, slug, content)
+SELECT rowid, slug, content FROM topic_memory_entries
+LIMIT CASE WHEN EXISTS (SELECT 1 FROM topic_memory_fts) THEN 0 ELSE -1 END;
+
+INSERT INTO topic_thread_documents(source, thread_id, run_id, body)
+SELECT 'title:' || id, id, NULL, title FROM threads
+UNION ALL
+SELECT json_array('issue', thread_id, host, repository, number), thread_id, NULL, 'Issue #' || number || ' ' || title FROM thread_issues
+UNION ALL
+SELECT json_array('pr', thread_id, host, repository, number), thread_id, NULL, 'PR #' || number || ' ' || coalesce(snapshot_json ->> 'title', '')
+FROM thread_pull_requests WHERE source != 'stack-dismissed'
+UNION ALL
+SELECT 'task:' || task_id, child_thread_id, child_run_id, summary FROM delegated_tasks WHERE summary IS NOT NULL
+UNION ALL
+SELECT 'message:' || id, thread_id, run_id, payload_json ->> 'text' FROM turn_items
+WHERE item_type = 'assistant_message' AND payload_json ->> 'streaming' = 0
+LIMIT CASE WHEN EXISTS (SELECT 1 FROM topic_thread_documents) THEN 0 ELSE -1 END;
+RELEASE topic_recall;

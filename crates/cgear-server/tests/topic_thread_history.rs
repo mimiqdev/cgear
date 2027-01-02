@@ -263,11 +263,15 @@ impl Fixture {
         if arguments.get("threadId").is_none() {
             arguments["threadId"] = json!(self.worker);
         }
+        self.invoke(TOOL, arguments).await
+    }
+
+    async fn invoke(&self, tool: &str, arguments: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": TOOL, "arguments": arguments }
+            "params": { "name": tool, "arguments": arguments }
         });
         let response = self
             .app
@@ -287,6 +291,15 @@ impl Fixture {
             .await
             .unwrap();
         serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+    }
+
+    async fn find(&self, args: Value) -> Value {
+        let result = self.invoke("cgear_topic_thread_find", args).await;
+        assert_eq!(
+            result["structuredContent"]["topicId"], "topic_history",
+            "{result}"
+        );
+        result["structuredContent"]["threads"].clone()
     }
 
     async fn read(&self, arguments: Value) -> Value {
@@ -543,6 +556,7 @@ async fn rewound_items_tool_output_and_secret_values_are_never_returned() {
     assert!(!browsed.to_string().contains("sk-super-secret-123"));
 
     for query in ["sk-super-secret", "retracted"] {
+        assert_eq!(fx.find(json!({ "query": query })).await, json!([]));
         assert_eq!(fx.read(json!({ "query": query })).await["items"], json!([]));
     }
     for hidden in ["rewound", "tool", "missing"] {
@@ -818,7 +832,7 @@ async fn reading_a_finished_worker_result_does_not_acknowledge_it() {
             thread_id: fx.worker.clone(),
             run_id: fx.worker_run.clone(),
             native_turn_id: None,
-            summary: Some("done".to_owned()),
+            summary: Some("settled migration".to_owned()),
             usage: None,
             completed_at: IsoDateTime::now(),
         })
@@ -850,6 +864,9 @@ async fn reading_a_finished_worker_result_does_not_acknowledge_it() {
     let before = state();
     assert_eq!(before.0, "completed");
 
+    let cards = fx.find(json!({ "query": "migration" })).await;
+    assert_eq!(cards[0]["threadId"], json!(fx.worker));
+    assert_eq!(cards[0]["snippet"], "settled migration");
     assert_eq!(ids(&fx.read(json!({})).await), ["result"]);
     fx.read(json!({ "query": "done" })).await;
     fx.read(json!({ "itemId": "result", "before": 1, "after": 1 }))
@@ -1131,4 +1148,141 @@ async fn queued_message_promotion_preserves_history_cursor_coverage_and_display_
         ids(&exact_promoted),
         ["m0001", queued_item_id.as_str(), "m0003"]
     );
+}
+
+#[tokio::test]
+async fn thread_find_ranks_and_combines_link_path_and_archive_filters() {
+    let fx = fixture().await;
+    let mut change = fx.tool_call("file-change", "hidden");
+    if let TurnItem::ToolCall { input, .. } = &mut change {
+        *input = json!({"changes": [{"path": "/worktree/src/ui/Sidebar.tsx"}]});
+    }
+    let mut streaming = fx.assistant("draft", None, "unpublished");
+    if let TurnItem::AssistantMessage { streaming, .. } = &mut streaming {
+        *streaming = true;
+    }
+    fx.seed([change, streaming]);
+    assert_eq!(fx.find(json!({"query":"unpublished"})).await, json!([]));
+    fx.seed([fx.assistant("draft", None, "published published published")]);
+    {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection().execute_batch("
+            UPDATE threads SET title='Published with much more unrelated text' WHERE id='th_history_lead';
+            UPDATE threads SET archived_at='2026-12-31' WHERE id='th_history_worker';
+            INSERT INTO thread_issues(thread_id,forge,host,repository,number,url,display_key,title,state,source,linked_at)
+            VALUES ('th_history_worker','github','github.com','a/b',230,'url','#230','sidebar polish','open','manual','t');
+            INSERT INTO thread_pull_requests(thread_id,host,repository,number,url,source,linked_at,snapshot_json)
+            VALUES ('th_history_worker','github.com','a/b',199,'url','manual','t',json_object('title','Compact sidebar')),
+                   ('th_history_worker','github.com','a/b',200,'url','stack-dismissed','t',NULL);
+        ").unwrap();
+    }
+    let cards = fx.find(json!({"query":"published"})).await;
+    assert_eq!(cards[0]["threadId"], json!(fx.worker), "{cards}");
+    assert_eq!(cards[1]["role"], "lead");
+    let query = json!({
+        "query":"PR #199", "filePath":"src/ui/Sidebar.tsx",
+        "issueNumber":230, "prNumber":199
+    });
+    let cards = fx.find(query.clone()).await;
+    assert_eq!(cards.as_array().unwrap().len(), 1, "{cards}");
+    assert_eq!(cards[0]["threadId"], json!(fx.worker));
+    assert_eq!(cards[0]["role"], "worker");
+    assert_eq!(cards[0]["prNumbers"], json!([199]));
+    assert_eq!(cards[0]["issueNumbers"], json!([230]));
+    assert_eq!(cards[0]["snippet"], "PR #199 Compact sidebar");
+    for (field, mismatch) in [
+        ("issueNumber", json!(231)),
+        ("prNumber", json!(200)),
+        ("filePath", json!("bar.tsx")),
+        ("includeArchived", json!(false)),
+        ("query", json!("NEAR( * : \"")),
+    ] {
+        let mut args = query.clone();
+        args[field] = mismatch;
+        assert_eq!(fx.find(args).await, json!([]), "{field}");
+    }
+    assert_eq!(
+        fx.find(json!({"query":"sidebar"}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fx.find(json!({"limit":1})).await.as_array().unwrap().len(),
+        1
+    );
+    for args in [
+        json!({"query":"bad\0query"}),
+        json!({"query":"a".repeat(1025)}),
+        json!({"prNumber":-1}),
+    ] {
+        let result = fx.invoke("cgear_topic_thread_find", args).await;
+        assert_eq!(result["isError"], true, "{result}");
+    }
+}
+
+#[tokio::test]
+async fn memory_list_filters_before_ranked_pagination() {
+    let fx = fixture().await;
+    {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection().execute_batch("
+            INSERT INTO topic_memory_entries(id,topic_id,slug,kind,content,author,project_id,created_at,updated_at,review_after,status)
+            VALUES ('1','topic_history','one','decision','compact compact compact','lead',NULL,'t','1','2000-01-01','active'),
+                   ('2','topic_history','two','fact','compact with lots of other words','lead','proj_history','t','2','2099-01-01','active'),
+                   ('3','topic_history','three','decision','compact','lead',NULL,'t','3',NULL,'superseded');
+        ").unwrap();
+    }
+    for (args, total, slug) in [
+        (json!({"query":"compact","limit":1}), 2, "one"),
+        (json!({"query":"compact","limit":1,"offset":1}), 2, "two"),
+        (
+            json!({"query":"compact","scope":"topic","needsReview":true}),
+            1,
+            "one",
+        ),
+        (
+            json!({"scope":"project","kind":"fact","needsReview":false}),
+            1,
+            "two",
+        ),
+        (
+            json!({"status":"all","kind":"decision","needsReview":false}),
+            1,
+            "three",
+        ),
+    ] {
+        let result = fx.invoke("cgear_topic_memory_list", args).await;
+        let page = &result["structuredContent"];
+        assert_eq!(page["total"], total, "{result}");
+        assert_eq!(page["entries"][0]["slug"], slug);
+    }
+}
+
+#[tokio::test]
+async fn thread_find_caps_cards_after_filtering_and_deduplication() {
+    let fx = fixture().await;
+    fx.seed((0..30).map(|n| fx.assistant(&format!("item-{n}"), None, "unique unique unique")));
+    {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection()
+            .execute_batch(
+                "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<30)
+                 INSERT INTO threads(id,project_id,title,parent_thread_id,created_by,creation_source,
+                                     provider_instance_id,model_selection_json,runtime_mode,interaction_mode,
+                                     root_thread_id,status,created_at,updated_at)
+                 SELECT 'extra-' || n,project_id,'unique match ' || n,parent_thread_id,created_by,creation_source,
+                        provider_instance_id,model_selection_json,runtime_mode,interaction_mode,
+                        root_thread_id,status,created_at,updated_at FROM threads,numbers WHERE id='th_history_worker';",
+            )
+            .unwrap();
+    }
+    let default = fx.find(json!({"query":"unique"})).await;
+    assert_eq!(default.as_array().unwrap().len(), 10);
+    assert_eq!(default[0]["threadId"], json!(fx.worker));
+    let capped = fx.find(json!({"query":"unique","limit":100})).await;
+    assert_eq!(capped.as_array().unwrap().len(), 25);
+    assert_ne!(capped[1]["threadId"], json!(fx.worker));
 }

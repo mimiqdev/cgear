@@ -295,6 +295,31 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         .expect("ext mcp token")
         .clone();
 
+    // The Lead and Worker can discover the same Worker. The unrelated thread
+    // shares its project, which does not make it a Topic member.
+    for token in [&lead_token, &worker_token] {
+        let (_, listed) = mcp_call(&app, token, "cgear_topic_thread_find", json!({})).await;
+        let cards = listed["result"]["structuredContent"]["threads"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{listed}"));
+        assert!(
+            cards
+                .iter()
+                .any(|card| card["threadId"] == json!(worker_tid))
+        );
+        assert!(
+            !cards
+                .iter()
+                .any(|card| card["threadId"] == json!(external_tid))
+        );
+        assert_eq!(
+            cards.iter().any(|card| card["threadId"] == json!(lead_tid)),
+            token == &lead_token
+        );
+    }
+    let (_, external) = mcp_call(&app, &ext_token, "cgear_topic_thread_find", json!({})).await;
+    assert!(is_mcp_tool_error(&external), "{external}");
+
     // 1. Lead CAN cross-project read its own Topic Worker despite being in topic_scratch.
     let (_, lead_read) = mcp_call(
         &app,
@@ -604,6 +629,9 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         .await
         .unwrap();
     assert_eq!(unlink.status, CommandReceiptStatus::Accepted);
+
+    let (_, found) = mcp_call(&app, &lead_token, "cgear_topic_thread_find", json!({})).await;
+    assert!(!is_mcp_tool_error(&found) && !found.to_string().contains(worker_tid.as_str()));
 
     let (_, lead_read_after_unlink) = mcp_call(
         &app,
@@ -916,7 +944,9 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         .and_then(Value::as_str)
         .unwrap_or("");
     assert!(
-        !search_text.contains("cgear_thread_read") && !search_text.contains("cgear_topic_get"),
+        !search_text.contains("cgear_thread_read")
+            && !search_text.contains("cgear_topic_thread_find")
+            && !search_text.contains("cgear_topic_get"),
         "tool_search leaked non-allowlisted tools to blind worker: {search_text}"
     );
 
@@ -926,7 +956,8 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         ("cgear_thread_read", json!({ "threadId": lead_tid })),
         ("cgear_thread_wait", json!({ "threadId": lead_tid })),
         ("cgear_topic_get", json!({})),
-        ("cgear_topic_memory_list", json!({})),
+        ("cgear_topic_memory_list", json!({ "query": "secret" })),
+        ("cgear_topic_thread_find", json!({ "query": "secret" })),
         ("cgear_topic_thread_read", json!({ "threadId": lead_tid })),
         ("delegate_task", json!({ "task": "nested" })),
         ("create_threads", json!({ "threads": [] })),
