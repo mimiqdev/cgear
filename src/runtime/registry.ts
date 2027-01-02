@@ -4686,7 +4686,13 @@ export class ClientRegistry {
       }
       const error = checkProtocolVersion(descriptor);
       if (error !== null) throw error;
-      if (this.connections.get(environmentId) !== connection) {
+      // Route edits retain the connection object. Re-read baseUrl to restore
+      // the pin for the verified origin just before the authenticated request.
+      if (
+        this.connections.get(environmentId) !== connection ||
+        !connection.saved.routes.some(route => route.url === baseUrl) ||
+        connection.supervisor.baseUrl !== baseUrl
+      ) {
         throw new Error("Connection changed during session check.");
       }
     }

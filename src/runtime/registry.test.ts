@@ -811,6 +811,51 @@ test("registry dispatches rename, pin, and fork commands", async () => {
   }
 });
 
+test("removing a pinned route during an offline session check aborts before sending credentials", async () => {
+  await Storage.clear();
+  const { ClientRegistry } = await import("./registry");
+  const { getRegisteredServerPublicKey } = await import("./rpcClient");
+  const registry = new ClientRegistry();
+  const { environmentId, routes: [primary] } = savedEnv;
+  const serverPublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  await saveEnvironment({ ...savedEnv, serverPublicKey });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error("Offline"); };
+  try {
+    await registry.init();
+    await registry.getConnection(environmentId)!.supervisor.stop();
+    await registry.addEnvironmentRoute(environmentId, "https://office.example");
+
+    let started!: () => void;
+    const probing = new Promise<void>(resolve => { started = resolve; });
+    let respond!: (response: Response) => void;
+    const descriptor = new Promise<Response>(resolve => { respond = resolve; });
+    const requests: Array<{ url: string; authenticated: boolean }> = [];
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      requests.push({ url, authenticated: new Headers(init?.headers).has("Authorization") });
+      if (url.endsWith("/api/environment")) {
+        started();
+        return descriptor;
+      }
+      return new Response("[]");
+    };
+
+    const sessions = registry.listAuthorizedSessions(environmentId);
+    await probing;
+    expect(getRegisteredServerPublicKey(primary.url)).toBe(serverPublicKey);
+    await registry.removeEnvironmentRoute(environmentId, primary.url);
+    expect(getRegisteredServerPublicKey(primary.url)).toBeUndefined();
+    respond(new Response(JSON.stringify({ ...envDescriptor, serverPublicKey })));
+    const rejection = await sessions.then(() => null, error => error.message);
+    expect(requests).toEqual([{ url: primary.url + "/api/environment", authenticated: false }]);
+    expect(rejection).toBe("Connection changed during session check.");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await registry.forgetEnvironment(environmentId);
+  }
+});
+
 test("registry exposes settings, MCP, scheduler, session, invite, and provider refresh APIs", async () => {
   await Storage.clear();
   let sessionDestination = envDescriptor;
