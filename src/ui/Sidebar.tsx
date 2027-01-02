@@ -1464,6 +1464,8 @@ export function Sidebar(props: SidebarProps) {
   const showSnoozedShelf = computed(
     () => !isUnifiedMode() && threadFilter() === "all" && snoozedShelfEntries().length > 0,
   );
+  const archivedRowHeight = 44; // 42px with subtitle plus row spacing
+  const archivedBottomPadding = 6;
   const archivedDockEntries = computed(() => unifiedSections().archived);
   const showArchivedDock = computed(
     () => entries().length > 0 && threadFilter() === "all" && archivedDockEntries().length > 0,
@@ -3750,11 +3752,20 @@ export function Sidebar(props: SidebarProps) {
             <List
               testID="sidebar-archived-scroll"
               smoothWheel
-              style={{ maxHeight: 220 }}
-              contentStyle={{ paddingHorizontal: 8, paddingBottom: 6, alignItems: "stretch" }}
+              style={{
+                height: Math.min(
+                  220,
+                  archivedDockEntries().length * archivedRowHeight + archivedBottomPadding,
+                ),
+              }}
+              contentStyle={{
+                paddingHorizontal: 8,
+                paddingBottom: archivedBottomPadding,
+                alignItems: "stretch",
+              }}
               each={archivedDockEntries()}
               keyExtractor={(entry) => entry.key}
-              estimatedItemSize={38}
+              estimatedItemSize={archivedRowHeight}
             >
               {(entry) => {
                 const treeRow = computed<ThreadTreeRow>(() => ({

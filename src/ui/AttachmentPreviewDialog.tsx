@@ -44,6 +44,8 @@ import type { ChatAttachment, EnvironmentId, FileContent, ThreadId } from "../co
 import {
   bytesToBase64,
   classifyMediaKind,
+  inferAttachmentMimeFromId,
+  inferMimeTypeFromPath,
   mediaKindIconName,
   resolveAttachmentImageUrl,
   resolveAttachmentUrl,
@@ -59,7 +61,7 @@ import { openExternalUrl } from "./externalUrl";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiButton } from "./primitives";
 import { formatBytes } from "./logic";
-import { parseAttachmentApiPath } from "./markdownExtensionsLogic";
+import { parseAttachmentApiPath, type MarkdownPreviewImage } from "./markdownExtensionsLogic";
 
 export const IMAGE_PREVIEW_MIN_ZOOM = 1;
 export const IMAGE_PREVIEW_MAX_ZOOM = 8;
@@ -442,6 +444,24 @@ export function parseDelimitedRows(
   const rows = parsed.slice(1, maxRows + 1);
   if (parsed.length > maxRows + 1) truncated = true;
   return { headers, rows, truncated };
+}
+
+export function buildMediaPreviewItemFromMarkdownImage(image: MarkdownPreviewImage): MediaPreviewItem {
+  const { url, alt, path, attachmentId } = image;
+  const mime = url.startsWith("data:")
+    ? normalizeMimeType(url.slice(5))
+    : attachmentId !== undefined
+      ? inferAttachmentMimeFromId(attachmentId)
+      : inferMimeTypeFromPath((path ?? url).split(/[?#]/, 1)[0]!);
+  return {
+    id: `md-img:${attachmentId ?? path ?? url}`,
+    name: alt || path || attachmentId || "Image",
+    mimeType: mime?.startsWith("image/") ? mime : "image/png",
+    src: url,
+    downloadUrl: url,
+    ...(path !== undefined ? { filePath: path } : {}),
+    ...(attachmentId !== undefined ? { attachmentId } : {}),
+  };
 }
 
 export function buildMediaPreviewItemFromAttachment(

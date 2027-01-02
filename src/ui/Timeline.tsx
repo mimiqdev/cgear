@@ -98,6 +98,7 @@ import {
 import {
   AttachmentPreviewDialog,
   buildMediaPreviewItemFromAttachment,
+  buildMediaPreviewItemFromMarkdownImage,
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
 import { writeTextToClipboard } from "./clipboard";
@@ -183,6 +184,7 @@ import {
   isSafeMarkdownLinkUrl,
   resolveMarkdownImageTarget,
   type HtmlPreviewRequest,
+  type MarkdownPreviewImage,
 } from "./markdownExtensionsLogic";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { parseHtmlRenderCard, type HtmlRenderCardData } from "./htmlRenderCards";
@@ -845,24 +847,9 @@ export function Timeline(props: TimelineProps) {
       },
     });
 
-  const openMarkdownImagePreview = (image: {
-    url: string;
-    alt: string;
-    path?: string;
-    attachmentId?: string;
-  }) => {
+  const openMarkdownImagePreview = (image: MarkdownPreviewImage) => {
     previewMedia.set({
-      id: `md-img:${image.attachmentId ?? image.path ?? image.url}`,
-      name: image.alt || image.path || image.attachmentId || "Image",
-      mimeType: image.url.startsWith("data:")
-        ? (image.url.slice(5).split(";", 1)[0] ?? "image/png")
-        : image.attachmentId !== undefined
-          ? (inferAttachmentMimeFromId(image.attachmentId) ?? "image/png")
-          : undefined,
-      src: image.url,
-      downloadUrl: image.url,
-      ...(image.path !== undefined ? { filePath: image.path } : {}),
-      ...(image.attachmentId !== undefined ? { attachmentId: image.attachmentId } : {}),
+      ...buildMediaPreviewItemFromMarkdownImage(image),
       environmentId: actionEnvironmentId(),
       threadId: targetThreadId(),
     });
@@ -3979,7 +3966,7 @@ function NonWorkTimelineItem(props: {
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
   resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
-  onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewMarkdownImage: (image: MarkdownPreviewImage) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
   delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
@@ -4609,7 +4596,7 @@ function AssistantMessageRow(props: {
   onWriteFile?: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
   resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
-  onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewMarkdownImage: (image: MarkdownPreviewImage) => void;
   showFork: boolean;
   forking: boolean;
   forkMeta: ForkTurnActionMeta;

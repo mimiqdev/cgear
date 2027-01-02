@@ -54,6 +54,7 @@ import {
   sanitizeStaticSvg,
   stepHtmlPreviewZoom,
   type HtmlPreviewRequest,
+  type MarkdownPreviewImage,
   type ResolvedMarkdownImage,
 } from "./markdownExtensionsLogic";
 import { UiBadge, UiButton } from "./primitives";
@@ -379,12 +380,7 @@ export interface TimelineMarkdownProps {
   onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
   onCopyText?: CopyTextFn;
   resolveImageUrl?: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: {
-    url: string;
-    alt: string;
-    path?: string;
-    attachmentId?: string;
-  }) => void;
+  onPreviewImage?: (image: MarkdownPreviewImage) => void;
   textViewRef?: (ref: TextViewRef) => void;
   onSelectionChange?: (event: TextViewSelectionEvent) => void;
   searchMatches?: TextViewRange[];
@@ -398,12 +394,7 @@ export interface TimelineMarkdownProps {
 function InlineMarkdownImage(props: {
   image: TextViewImage;
   resolveImageUrl: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: {
-    url: string;
-    alt: string;
-    path?: string;
-    attachmentId?: string;
-  }) => void;
+  onPreviewImage?: (image: MarkdownPreviewImage) => void;
 }) {
   const failedUrl = signal<string | null>(null);
   const loadedSize = signal<{ url: string; width: number; height: number } | null>(null);
