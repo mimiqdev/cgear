@@ -309,10 +309,10 @@ fn parse_tailscale_status_variants() {
 
 #[test]
 fn lan_interface_and_ip_filters() {
-    for excluded in ["docker0", "veth123", "br-012345abcdef", "virbr0", "utun3", "wg0", "lo", "lo0"] {
+    for excluded in ["docker0", "veth123", "br-012345abcdef", "virbr0", "utun3", "tailscale0", "lo", "lo0"] {
         assert!(is_excluded_lan_interface(excluded), "expected {excluded} to be excluded");
     }
-    for allowed in ["en0", "eth0", "wlan0", "enp0s3"] {
+    for allowed in ["en0", "eth0", "wlan0", "enp0s3", "wg0"] {
         assert!(!is_excluded_lan_interface(allowed), "expected {allowed} to be allowed");
     }
 

@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, effect, linkedSignal, resource, signal, Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -30,7 +30,6 @@ import { HoverCollapsibleTrigger, UiIcon, UiIconButton } from "./icons";
 import {
   RUNTIME_MODES,
   describeError,
-  formatHostPort,
   runtimeModeLabel,
 } from "./logic";
 import {
@@ -40,7 +39,10 @@ import {
   computeLinkBackOffer,
   filterBrokerableTargetEnvironments,
   hasReversePeerLink,
-  rankRoutableEndpoints,
+  peerAddressItems,
+  peerTargetTitle,
+  routablePeerAddresses,
+  selectPeerEndpoints,
 } from "./peerLinkPairing";
 import { UiButton, UiSelect } from "./primitives";
 import { SettingsGroup } from "./SettingsPrimitives";
@@ -116,7 +118,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
   const peerTargetItems = computed(() => [
     ...brokerableTargets().map((target) => ({
       value: target.environmentId,
-      title: `${target.displayName} (${formatHostPort(target)})`,
+      title: peerTargetTitle(target),
     })),
     {
       value: MANUAL_PEER_CHOICE,
@@ -145,6 +147,29 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     if (target === null) return false;
     return props.registry.hasSessionScope?.(target.environmentId, "access:write") ?? false;
   });
+
+  // NSH discards superseded loads. Include the source even when two servers share a target.
+  const addressRequest = computed(() => {
+    const source = props.activeEnvironmentId;
+    const target = effectivePeerTargetChoice();
+    return props.open && source !== null && target !== MANUAL_PEER_CHOICE
+      ? { source, target }
+      : null;
+  });
+  const targetEndpoints = resource(addressRequest, ({ target }) =>
+    props.registry.fetchAdvertisedEndpoints(target),
+  );
+  const addressChoice = linkedSignal<string | null>(() => addressRequest() ? "auto" : null);
+  const targetAddresses = computed(() => {
+    if (!addressRequest() || targetEndpoints.loading()) return [];
+    if (targetEndpoints.error()) return routablePeerAddresses(null, selectedBrokeredTarget());
+    return routablePeerAddresses(targetEndpoints());
+  });
+  const addressItems = computed(() => peerAddressItems(targetAddresses()));
+  const pairingEndpoints = computed(() =>
+    selectPeerEndpoints(targetAddresses(), addressChoice() ?? "auto"),
+  );
+  const brokered = computed(() => canBrokerSelectedTarget() && !peerManualOpen());
 
   const linkBackOffer = computed(() => {
     const source = targetEnvironment();
@@ -245,21 +270,8 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     const wantsLinkBack = alsoLinkBack() && linkBackOffer()?.offered === true;
     const cachedBackOffer = linkBackOffer();
 
-    let targetEndpoints: AdvertisedEndpointsResponse | null = null;
-    try {
-      targetEndpoints = await props.registry.fetchAdvertisedEndpoints(target.environmentId);
-    } catch {
-      targetEndpoints = null;
-    }
-    const targetRanked =
-      rankRoutableEndpoints(targetEndpoints) ??
-      rankRoutableEndpoints(null, target);
-    if (targetRanked === null) {
-      peerError.set(
-        `No LAN or Tailscale address found for ${target.displayName}. Open "Manual entry" to enter an address.`,
-      );
-      return;
-    }
+    const targetRanked = pairingEndpoints();
+    if (targetRanked === null) return;
 
     const forwardInvite = await props.registry.createPairingInvite(target.environmentId, {
       label: `Peer link from ${source.displayName}`,
@@ -343,9 +355,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
     }
 
     const brokeredTarget = selectedBrokeredTarget();
-    const hasManualInput = peerManualOpen() || peerCode().trim() !== "";
-    const useBrokered =
-      brokeredTarget !== null && canBrokerSelectedTarget() && !hasManualInput;
+    const useBrokered = brokered();
 
     if (!useBrokered && !peerManualOpen()) {
       peerManualOpen.set(true);
@@ -478,6 +488,10 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
           onPress={() => {
             const env = props.activeEnvironmentId;
             if (env !== null) void loadPeerLinks(env);
+            if (addressRequest()) {
+              addressChoice.set("auto");
+              targetEndpoints.refetch();
+            }
           }}
           testID="peer-links-refresh"
         />
@@ -694,9 +708,41 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
                     peerManualOpen.set(false);
                   }
                 }}
+                disabled={peerBusy()}
+                testID="peer-target-server"
                 accessibilityLabel="Target server to link"
                 class="w-full"
               />
+            </Field>
+          </If>
+
+          <If when={brokered()}>
+            <Field class="gap-1.5">
+              <FieldLabel label="Target address" />
+              <UiSelect
+                items={addressItems()}
+                value={addressItems().length > 0 ? addressChoice() : null}
+                placeholder={targetEndpoints.loading() ? "Loading addresses…" : "No available address"}
+                disabled={peerBusy() || addressItems().length < 2}
+                onValueChange={({ value }) => {
+                  if (value !== null) addressChoice.set(value);
+                }}
+                accessibilityLabel="Target address"
+                testID="peer-target-address"
+                class="w-full"
+              />
+              <If when={!targetEndpoints.loading() && targetEndpoints.error() !== undefined}>
+                <Text class="text-xs text-muted-foreground">
+                  {targetAddresses().length > 0
+                    ? "Couldn’t load advertised addresses. Using the saved address. Refresh to try again."
+                    : "Couldn’t load advertised addresses. Refresh or use Manual entry."}
+                </Text>
+              </If>
+              <If when={!targetEndpoints.loading() && !targetEndpoints.error() && targetAddresses().length === 0}>
+                <Text class="text-xs text-muted-foreground" testID="peer-target-loopback">
+                  The target only advertises loopback (127.0.0.1). Enable All interfaces (0.0.0.0) in its Local Server settings or use Manual entry.
+                </Text>
+              </If>
             </Field>
           </If>
 
@@ -719,12 +765,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
           </Field>
 
           <If
-            when={
-              selectedBrokeredTarget() !== null &&
-              canBrokerSelectedTarget() &&
-              !peerManualOpen() &&
-              linkBackOffer() !== null
-            }
+            when={brokered() && linkBackOffer() !== null}
           >
             <If
               when={linkBackOffer()?.offered === true}
@@ -753,13 +794,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
             </If>
           </If>
 
-          <If
-            when={
-              selectedBrokeredTarget() !== null &&
-              canBrokerSelectedTarget() &&
-              !peerManualOpen()
-            }
-          >
+          <If when={brokered()}>
             <Text class="text-xs text-muted-foreground">
               {`Mints a 60s one-time invite on ${selectedBrokeredTarget()?.displayName ?? "the target"} without exposing or storing the code.`}
             </Text>
@@ -856,7 +891,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
             variant="primary"
             size="md"
             label={peerBusy() ? "Linking…" : "Link server"}
-            disabled={peerBusy() || props.activeEnvironmentId === null}
+            disabled={peerBusy() || props.activeEnvironmentId === null || (brokered() && !pairingEndpoints())}
             leading={
               peerBusy() ? (
                 <Spinner class="size-3.5" />

@@ -1,5 +1,4 @@
 import type {
-  AdvertisedEndpoint,
   AdvertisedEndpointKind,
   AdvertisedEndpointsResponse,
   EnvironmentId,
@@ -102,57 +101,74 @@ function endpointRank(kind: AdvertisedEndpointKind, url: string): number {
   return 99;
 }
 
-/**
- * Filters out loopback endpoints and ranks remaining endpoints with Tailscale first, then LAN.
- * Returns null if no routable non-loopback endpoint exists.
- */
+export function peerTargetTitle(target: SavedEnvironment): string {
+  if (isLoopbackHost(target.host)) return target.displayName;
+  return `${target.displayName} (${buildEndpointBaseUrl(target.host, target.port, target.useTls)})`;
+}
+
+interface PeerAddress {
+  readonly target: PeerEndpointTarget;
+  readonly label: string;
+}
+
+/** Use the same ordered, distinct origins for the selector and automatic pairing. */
+export function routablePeerAddresses(
+  response: AdvertisedEndpointsResponse | null | undefined,
+  fallbackEnv?: Pick<SavedEnvironment, "host" | "port" | "useTls"> | null,
+): PeerAddress[] {
+  if (!response) {
+    if (!fallbackEnv) return [];
+    const { host, port, useTls } = fallbackEnv;
+    const target = parseEndpointUrl(buildEndpointBaseUrl(host, port, useTls));
+    return target ? [{ target, label: "Saved address" }] : [];
+  }
+
+  const candidates: Array<PeerAddress & { rank: number }> = [];
+  const seen = new Set<string>();
+  for (const endpoint of response.endpoints) {
+    if (endpoint.kind === "loopback") continue;
+    const target = parseEndpointUrl(endpoint.url);
+    if (!target || seen.has(target.baseUrl)) continue;
+    seen.add(target.baseUrl);
+    candidates.push({
+      target,
+      label: endpoint.label,
+      rank: endpointRank(endpoint.kind, target.baseUrl),
+    });
+  }
+  return candidates.sort((a, b) => a.rank - b.rank);
+}
+
+export function peerAddressItems(addresses: readonly PeerAddress[]) {
+  const items = addresses.map(({ target, label }) => ({
+    value: target.baseUrl,
+    title: `${label} · ${target.baseUrl}`,
+  }));
+  if (items.length === 0) return [];
+  if (items.length === 1) return [{ value: "auto", title: items[0]!.title }];
+  return [{ value: "auto", title: "Auto (try all advertised)" }, ...items];
+}
+
+export function selectPeerEndpoints(
+  addresses: readonly PeerAddress[],
+  choice: string,
+): RankedPeerEndpoints | null {
+  if (choice !== "auto") {
+    const selected = addresses.find(({ target }) => target.baseUrl === choice);
+    return selected ? { primary: selected.target, alternateUrls: [] } : null;
+  }
+  const [first, ...others] = addresses;
+  return first ? {
+    primary: first.target,
+    alternateUrls: others.map(({ target }) => target.baseUrl),
+  } : null;
+}
+
 export function rankRoutableEndpoints(
   response: AdvertisedEndpointsResponse | null | undefined,
   fallbackEnv?: Pick<SavedEnvironment, "host" | "port" | "useTls"> | null,
 ): RankedPeerEndpoints | null {
-  const candidates: Array<{ target: PeerEndpointTarget; rank: number; order: number }> = [];
-  const seen = new Set<string>();
-
-  if (response !== null && response !== undefined && Array.isArray(response.endpoints)) {
-    response.endpoints.forEach((endpoint: AdvertisedEndpoint, order: number) => {
-      if (endpoint.kind === "loopback") return;
-      const target = parseEndpointUrl(endpoint.url);
-      if (target === null) return;
-      const key = target.baseUrl.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      candidates.push({
-        target,
-        rank: endpointRank(endpoint.kind, target.baseUrl),
-        order,
-      });
-    });
-  } else if (fallbackEnv !== null && fallbackEnv !== undefined) {
-    const rawHost = fallbackEnv.host.trim();
-    if (
-      rawHost !== "" &&
-      !isLoopbackHost(rawHost) &&
-      Number.isInteger(fallbackEnv.port) &&
-      fallbackEnv.port >= 1 &&
-      fallbackEnv.port <= 65535
-    ) {
-      const target: PeerEndpointTarget = {
-        host: rawHost.replace(/^\[|\]$/g, ""),
-        port: fallbackEnv.port,
-        useTls: fallbackEnv.useTls,
-        baseUrl: buildEndpointBaseUrl(rawHost, fallbackEnv.port, fallbackEnv.useTls),
-      };
-      candidates.push({ target, rank: 10, order: 0 });
-    }
-  }
-
-  candidates.sort((a, b) => a.rank - b.rank || a.order - b.order);
-  const first = candidates[0];
-  if (first === undefined) return null;
-  return {
-    primary: first.target,
-    alternateUrls: candidates.slice(1).map((entry) => entry.target.baseUrl),
-  };
+  return selectPeerEndpoints(routablePeerAddresses(response, fallbackEnv), "auto");
 }
 
 /**

@@ -7,7 +7,11 @@ import {
   computeLinkBackOffer,
   filterBrokerableTargetEnvironments,
   hasReversePeerLink,
+  peerAddressItems,
+  peerTargetTitle,
   rankRoutableEndpoints,
+  routablePeerAddresses,
+  selectPeerEndpoints,
 } from "./peerLinkPairing";
 
 function makeEnv(overrides: Partial<SavedEnvironment> = {}): SavedEnvironment {
@@ -210,4 +214,44 @@ test("hasReversePeerLink detects active reverse link and ignores revoked ones", 
       }),
     ]),
   ).toBe(false);
+});
+
+test("peer target labels hide local client addresses and retain remote origins", () => {
+  for (const host of ["127.0.0.1", "127.0.0.9", "localhost", "[::1]"]) {
+    expect(peerTargetTitle(makeEnv({ host }))).toBe("Source");
+  }
+  expect(peerTargetTitle(makeEnv({ useTls: true }))).toBe("Source (https://192.168.1.10:7319)");
+});
+
+test("automatic and pinned choices share labeled, distinct routable addresses", () => {
+  const addresses = routablePeerAddresses({
+    endpoints: [
+      { kind: "loopback", label: "This machine", url: "http://127.0.0.1:7319", tls: false },
+      { kind: "lan", label: "Local network (en0)", url: "http://192.168.1.2:7319", tls: false },
+      { kind: "tailscale", label: "Tailscale IP", url: "http://100.64.0.2:7319", tls: false },
+      { kind: "tailscale", label: "MagicDNS", url: "https://host.ts.net:8443", tls: true },
+      { kind: "lan", label: "Duplicate", url: "http://192.168.1.2:7319/", tls: false },
+    ],
+  });
+  expect(peerAddressItems(addresses)).toEqual([
+    { value: "auto", title: "Auto (try all advertised)" },
+    { value: "https://host.ts.net:8443", title: "MagicDNS · https://host.ts.net:8443" },
+    { value: "http://100.64.0.2:7319", title: "Tailscale IP · http://100.64.0.2:7319" },
+    { value: "http://192.168.1.2:7319", title: "Local network (en0) · http://192.168.1.2:7319" },
+  ]);
+  expect(selectPeerEndpoints(addresses, "auto")?.alternateUrls).toEqual([
+    "http://100.64.0.2:7319", "http://192.168.1.2:7319",
+  ]);
+  expect(selectPeerEndpoints(addresses, "http://192.168.1.2:7319")).toEqual({
+    primary: { host: "192.168.1.2", port: 7319, useTls: false, baseUrl: "http://192.168.1.2:7319" },
+    alternateUrls: [],
+  });
+  expect(selectPeerEndpoints(addresses, "http://stale:7319")).toBeNull();
+});
+
+test("only failed discovery may use a routable saved address", () => {
+  expect(peerAddressItems(routablePeerAddresses({ endpoints: [] }, makeEnv()))).toEqual([]);
+  expect(peerAddressItems(routablePeerAddresses(null, makeEnv()))).toEqual([
+    { value: "auto", title: "Saved address · http://192.168.1.10:7319" },
+  ]);
 });

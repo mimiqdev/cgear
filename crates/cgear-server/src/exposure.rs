@@ -51,12 +51,23 @@ impl TailscaleCache {
     }
 }
 
-/// Returns `true` for loopback, virtual, tunnel, and container adapters excluded from LAN discovery.
+/// Excludes host-only adapters and tunnels other than WireGuard from LAN discovery.
 pub fn is_excluded_lan_interface(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     const PREFIXES: &[&str] = &[
-        "lo", "docker", "br-", "veth", "virbr", "utun", "wg", "tun", "tap", "ppp", "ipsec",
-        "vmnet", "vboxnet",
+        "lo",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "utun",
+        "tailscale",
+        "tun",
+        "tap",
+        "ppp",
+        "ipsec",
+        "vmnet",
+        "vboxnet",
     ];
     PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
@@ -133,25 +144,72 @@ pub fn parse_tailscale_status_json(raw: &str) -> Option<TailscaleStatus> {
 }
 
 async fn read_tailscale_status() -> Option<TailscaleStatus> {
-    let mut cmd = tokio::process::Command::new("tailscale");
-    cmd.args(["status", "--json"]).kill_on_drop(true);
-    let output = tokio::time::timeout(TAILSCALE_CMD_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    read_tailscale_status_from(&[
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ])
+    .await
+}
+
+async fn read_tailscale_status_from(candidates: &[&str]) -> Option<TailscaleStatus> {
+    // Let the OS search PATH first. GUI-launched servers may only have system directories.
+    for candidate in candidates {
+        let mut cmd = tokio::process::Command::new(candidate);
+        cmd.args(["status", "--json"]).kill_on_drop(true);
+        let Ok(output) = tokio::time::timeout(TAILSCALE_CMD_TIMEOUT, cmd.output())
+            .await
+            .ok()?
+        else {
+            continue;
+        };
+        let status = parse_tailscale_status_json(std::str::from_utf8(&output.stdout).ok()?)?;
+        // An explicit stopped state rules out fallback even if the CLI exited with an error.
+        return (output.status.success() || !status.running).then_some(status);
     }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    parse_tailscale_status_json(stdout)
+    None
+}
+
+#[derive(Default)]
+struct InterfaceAddresses {
+    lan: Vec<(String, Ipv4Addr)>,
+    tailscale: Vec<Ipv4Addr>,
+}
+
+impl InterfaceAddresses {
+    fn add(&mut self, name: &str, ip: Ipv4Addr) {
+        if is_tailscale_ipv4(ip) {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("utun") || lower.starts_with("tailscale") {
+                self.tailscale.push(ip);
+            }
+        } else if is_usable_lan_ipv4(ip)
+            && !is_excluded_lan_interface(name)
+            && !self.lan.iter().any(|(_, address)| *address == ip)
+        {
+            self.lan.push((name.to_owned(), ip));
+        }
+    }
+
+    fn tailscale_ips<'a>(&'a self, status: Option<&'a TailscaleStatus>) -> &'a [Ipv4Addr] {
+        match status {
+            Some(ts) if ts.running => &ts.ipv4_addresses,
+            Some(_) => &[],
+            None => &self.tailscale,
+        }
+    }
+}
+
+pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
+    active_ipv4_addresses().lan
 }
 
 #[cfg(unix)]
-pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
+fn active_ipv4_addresses() -> InterfaceAddresses {
     use std::ffi::CStr;
 
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut out = InterfaceAddresses::default();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
 
     // Safety: `getifaddrs` initializes `head` on return value 0, and we free it with `freeifaddrs`.
@@ -182,15 +240,10 @@ pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
         let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() else {
             continue;
         };
-        if is_excluded_lan_interface(name) {
-            continue;
-        }
         // Safety: `sa_family == AF_INET`, so `ifa_addr` points to a `sockaddr_in`.
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        if is_usable_lan_ipv4(ip) && seen.insert(ip) {
-            out.push((name.to_owned(), ip));
-        }
+        out.add(name, ip);
     }
 
     // Safety: `head` was allocated by `getifaddrs`.
@@ -199,8 +252,8 @@ pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
 }
 
 #[cfg(not(unix))]
-pub fn list_lan_ipv4_addresses() -> Vec<(String, Ipv4Addr)> {
-    Vec::new()
+fn active_ipv4_addresses() -> InterfaceAddresses {
+    InterfaceAddresses::default()
 }
 
 fn parse_listen_addr(listen_addr: &str) -> (Option<IpAddr>, u16) {
@@ -255,7 +308,8 @@ pub async fn discover_advertised_endpoints(
     };
 
     if ip.is_unspecified() {
-        for (iface, lan_ip) in list_lan_ipv4_addresses() {
+        let addresses = active_ipv4_addresses();
+        for (iface, lan_ip) in &addresses.lan {
             push_unique(
                 &mut endpoints,
                 &mut seen,
@@ -266,29 +320,29 @@ pub async fn discover_advertised_endpoints(
             );
         }
 
-        if let Some(ts) = tailscale_cache.get_status().await
-            && ts.running
+        let status = tailscale_cache.get_status().await;
+        for ts_ip in addresses.tailscale_ips(status.as_ref()) {
+            push_unique(
+                &mut endpoints,
+                &mut seen,
+                format!("http://{ts_ip}:{port}"),
+                AdvertisedEndpointKind::Tailscale,
+                "Tailscale IP".to_owned(),
+                false,
+            );
+        }
+        if let Some(dns) = status
+            .filter(|ts| ts.running)
+            .and_then(|ts| ts.magic_dns_name)
         {
-            for ts_ip in ts.ipv4_addresses {
-                push_unique(
-                    &mut endpoints,
-                    &mut seen,
-                    format!("http://{ts_ip}:{port}"),
-                    AdvertisedEndpointKind::Tailscale,
-                    "Tailscale IP".to_owned(),
-                    false,
-                );
-            }
-            if let Some(dns) = ts.magic_dns_name {
-                push_unique(
-                    &mut endpoints,
-                    &mut seen,
-                    format!("http://{dns}:{port}"),
-                    AdvertisedEndpointKind::Tailscale,
-                    "Tailscale MagicDNS".to_owned(),
-                    false,
-                );
-            }
+            push_unique(
+                &mut endpoints,
+                &mut seen,
+                format!("http://{dns}:{port}"),
+                AdvertisedEndpointKind::Tailscale,
+                "Tailscale MagicDNS".to_owned(),
+                false,
+            );
         }
     } else if !ip.is_loopback() {
         let is_ts = matches!(ip, IpAddr::V4(v4) if is_tailscale_ipv4(v4));
@@ -329,4 +383,81 @@ pub async fn discover_advertised_endpoints(
     }
 
     AdvertisedEndpointsResponse { endpoints }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_search_skips_missing_binaries_and_respects_the_first_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let cli = dir.join("Tailscale");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+[ "$*" = "status --json" ] || exit 1
+echo '{"BackendState":"Stopped"}'
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status =
+            read_tailscale_status_from(&["/missing/tailscale", cli.to_str().unwrap()]).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!status.unwrap().running);
+    }
+
+    #[test]
+    fn only_missing_cli_status_uses_active_tunnel_ips() {
+        let mut addresses = InterfaceAddresses::default();
+        let first = Ipv4Addr::new(100, 64, 1, 1);
+        let second = Ipv4Addr::new(100, 100, 2, 2);
+        addresses.add("utun4", first);
+        addresses.add("tailscale0", second);
+        for name in ["en0", "wg0", "docker0", "tun0", "tap0"] {
+            addresses.add(name, Ipv4Addr::new(100, 70, 1, 9));
+        }
+        assert!(addresses.lan.is_empty());
+        assert_eq!(addresses.tailscale_ips(None), &[first, second]);
+        let stopped = parse_tailscale_status_json(r#"{"BackendState":"Stopped"}"#).unwrap();
+        assert!(addresses.tailscale_ips(Some(&stopped)).is_empty());
+        let running = parse_tailscale_status_json(
+            r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.100.2.2"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(addresses.tailscale_ips(Some(&running)), &[second]);
+    }
+
+    #[test]
+    fn usable_wireguard_addresses_are_lan_candidates() {
+        let mut addresses = InterfaceAddresses::default();
+        let ip = Ipv4Addr::new(10, 1, 2, 3);
+        for name in [
+            "lo0",
+            "docker0",
+            "br-a",
+            "veth1",
+            "virbr0",
+            "vmnet1",
+            "vboxnet0",
+            "ppp0",
+            "ipsec0",
+            "tun0",
+            "tap0",
+            "utun4",
+            "tailscale0",
+        ] {
+            addresses.add(name, ip);
+        }
+        addresses.add("wg0", Ipv4Addr::LOCALHOST);
+        addresses.add("wg0", Ipv4Addr::new(169, 254, 3, 4));
+        addresses.add("wg0", ip);
+        assert_eq!(addresses.lan, vec![("wg0".to_owned(), ip)]);
+        assert!(addresses.tailscale.is_empty());
+    }
 }
