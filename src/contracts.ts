@@ -1213,9 +1213,10 @@ export type SecretRequestStatus =
   | "cancelled";
 
 export type SecretRequestRespondRequest =
-  | { action: "submit"; value: string; values?: never; savedSecretId?: never }
-  | { action: "submit"; values: Record<string, string>; value?: never; savedSecretId?: never }
-  | { action: "submit"; savedSecretId: string; value?: never; values?: never }
+  | { action: "submit"; value: string; values?: never; savedSecretId?: never; providerReference?: never }
+  | { action: "submit"; values: Record<string, string>; value?: never; savedSecretId?: never; providerReference?: never }
+  | { action: "submit"; savedSecretId: string; value?: never; values?: never; providerReference?: never }
+  | { action: "submit"; providerReference: string; value?: never; values?: never; savedSecretId?: never }
   | { action: "cancel" };
 
 export interface EphemeralSecretFileRequest {
@@ -3771,4 +3772,27 @@ export interface StorageCleanupReport {
   skippedCount: number;
   entries: StorageCleanupEntry[];
   summaryAfter: StorageSummaryResponse;
+}
+
+export type SecretProviderKind = "keyring" | "1password" | "bitwarden";
+export type SecretProviderHealth = "available" | "unavailable";
+
+export interface SecretProviderCapabilities {
+  read: boolean;
+  write: boolean;
+  delete: boolean;
+}
+
+export interface SecretProviderInfo {
+  id: string;
+  kind: SecretProviderKind;
+  displayName: string;
+  capabilities: SecretProviderCapabilities;
+  health: SecretProviderHealth;
+  referenceSyntax: string[];
+}
+
+export interface KeyringSecretRequest {
+  key: string;
+  secret: string;
 }

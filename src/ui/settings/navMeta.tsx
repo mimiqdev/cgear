@@ -63,7 +63,7 @@ export const SETTINGS_SECTION_META: Readonly<Record<SettingsSection, SettingsSec
   secrets: {
     id: "secrets",
     label: SETTINGS_SECTION_LABELS.secrets,
-    description: "Encrypted vault",
+    description: "Secret providers and encrypted vault",
     icon: "keyRound",
   },
   scheduler: {

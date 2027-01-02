@@ -1,3 +1,6 @@
+#[path = "support/secret_provider.rs"]
+mod secret_provider;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -79,12 +82,13 @@ async fn spawn_server(db_path: &Path, worktrees_root: &Path) -> Result<TestServe
     let registry = ProviderRegistry::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let state = AppState::new_with_worktrees_root(
+    let mut state = AppState::new_with_worktrees_root(
         orchestrator,
         registry,
         addr,
         worktrees_root.to_path_buf(),
     );
+    state.secret_providers = secret_provider::registry();
     let server_state = state.clone();
     let task = tokio::spawn(async move {
         let _ = start_server(listener, server_state).await;
@@ -1281,6 +1285,115 @@ async fn e2e_endpoint_skips_outer_compression_while_api_compresses() -> Result<(
             .and_then(|v| v.to_str().ok()),
         Some("gzip"),
         "regular /api/* JSON responses should still be compressed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn secret_providers_require_tunnel_scopes_and_keep_keyring_write_only() -> Result<()> {
+    use cgear_contracts::{AuthScope, ProviderDriverKind, ProviderSettingsEntry, ServerSettings};
+    use cgear_core::SettingsStore;
+    let tmp = TempDir::new("secret-providers");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let public = *server.state.identity.public_key_bytes();
+    let marker = "opaque-test-value";
+    let reference = "secret://keyring/private-key";
+    let mut settings = ServerSettings::default();
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+    entry.env.insert("API_TOKEN".into(), reference.into());
+    settings.providers.insert("pi".into(), entry);
+    {
+        let db = server.state.orchestrator.db().lock().unwrap();
+        SettingsStore::save_server_settings(db.connection(), &settings)?;
+    }
+    let mut tokens = vec![];
+    for scope in [AuthScope::AccessRead, AuthScope::AccessWrite] {
+        let invite = {
+            let mut db = server.state.orchestrator.db().lock().unwrap();
+            create_invite(&mut db, None, vec![scope], RuntimeMode::FullAccess, 300)?
+        };
+        let payload = json!({"code":invite.code, "deviceLabel":"client"});
+        let (_, body) = raw_http(
+            server.addr,
+            "POST",
+            "/api/pairing/exchange",
+            Some(&payload.to_string()),
+        )
+        .await?;
+        let response: Value = serde_json::from_str(&body)?;
+        tokens.push(format!(
+            "Bearer {}",
+            response["accessToken"].as_str().unwrap()
+        ));
+    }
+    let read = &tokens[0];
+    let write = &tokens[1];
+    let list = "/api/secrets/providers";
+    let probe = "/api/secrets/providers/keyring/probe";
+    let store = "/api/secrets/keyring";
+    let delete = "/api/secrets/keyring/private-key";
+    let body = json!({"key":"private-key","secret":marker}).to_string();
+    assert_ne!(
+        raw_http(server.addr, "POST", store, Some(&body)).await?.0,
+        204
+    );
+    for (method, path, auth, expected) in [
+        ("GET", list, "", 401),
+        ("GET", list, write.as_str(), 403),
+        ("POST", probe, read.as_str(), 403),
+        ("POST", store, read.as_str(), 403),
+        ("POST", store, write.as_str(), 204),
+        ("GET", list, read.as_str(), 200),
+        ("POST", probe, write.as_str(), 200),
+        ("GET", "/api/settings", read.as_str(), 200),
+        ("DELETE", delete, read.as_str(), 403),
+        ("DELETE", delete, write.as_str(), 204),
+    ] {
+        let mut request = json!({
+            "method":method, "path":path,
+            "headers":{"authorization":auth, "content-type":"application/json"}
+        });
+        if path == store {
+            request["body"] = json!(body);
+        }
+        let (_, response) = e2e_http_call(server.addr, &public, request).await?;
+        assert_eq!(response["status"], expected, "{method} {path}");
+        assert!(!response.to_string().contains(marker));
+        assert!(!response.to_string().contains(reference));
+        if expected == 204 {
+            assert_eq!(response["body"], "");
+        }
+        if expected == 200 && path == list {
+            let rows: Value = serde_json::from_str(response["body"].as_str().unwrap())?;
+            assert_eq!(rows[0]["health"], "available");
+            assert_eq!(rows[0]["capabilities"]["delete"], true);
+        }
+        if path == "/api/settings" {
+            assert!(!response.to_string().contains("API_TOKEN"));
+            assert_eq!(
+                server
+                    .state
+                    .secret_providers
+                    .resolve(reference)
+                    .await
+                    .unwrap()
+                    .as_str(),
+                marker
+            );
+            let db = server.state.orchestrator.db().lock().unwrap();
+            assert_eq!(
+                SettingsStore::get_server_settings(db.connection())?.providers["pi"].env["API_TOKEN"],
+                reference
+            );
+        }
+    }
+    assert!(
+        server
+            .state
+            .secret_providers
+            .resolve(reference)
+            .await
+            .is_err()
     );
     Ok(())
 }

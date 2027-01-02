@@ -317,3 +317,44 @@ pub struct CreateInviteResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_public_key: Option<String>,
 }
+
+/// Public metadata only. There is deliberately no secret read response.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretProviderKind {
+    Keyring,
+    #[serde(rename = "1password")]
+    OnePassword,
+    Bitwarden,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretProviderCapabilities {
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretProviderHealth {
+    Available,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretProviderInfo {
+    pub id: String,
+    pub kind: SecretProviderKind,
+    pub display_name: String,
+    pub capabilities: SecretProviderCapabilities,
+    pub health: SecretProviderHealth,
+    pub reference_syntax: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct KeyringSecretRequest {
+    pub key: String,
+    pub secret: String,
+}
