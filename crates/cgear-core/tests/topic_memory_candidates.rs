@@ -255,6 +255,8 @@ async fn propose_from_worker_stays_isolated_until_confirmed_and_preserves_anchor
     assert_eq!(detail.memory_candidates.len(), 1);
     let cand = &detail.memory_candidates[0];
     assert_eq!(cand.kind, TopicMemoryKind::Decision);
+    assert_eq!(cand.injection_scope, cgear_contracts::TopicMemoryInjectionScope::OnDemand);
+    assert_eq!(cand.summary, cand.content.lines().next().unwrap());
     assert_eq!(cand.project_id, None);
     assert_eq!(cand.source_anchors.len(), 1);
     assert_eq!(cand.source_anchors[0].thread_id, worker_id);
@@ -309,6 +311,8 @@ async fn propose_from_worker_stays_isolated_until_confirmed_and_preserves_anchor
     assert_eq!(after.memory_entries.len(), 1);
     let entry = &after.memory_entries[0];
     assert_eq!(entry.slug, "sqlite-wal-storage");
+    assert_eq!(entry.summary, "Use SQLite WAL mode for all local persistence.");
+    assert_eq!(entry.injection_scope, cand.injection_scope);
     assert_eq!(entry.author, TopicMemoryAuthor::User);
     assert_eq!(entry.project_id.as_ref(), Some(&proj));
     assert_eq!(entry.source_anchors.len(), 1);
@@ -353,6 +357,8 @@ async fn conflict_detection_optimistic_lock_and_locked_overwrite_rules() {
     // Seed a locked entry at revision 1.
     let seed = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "api-auth-rule".to_owned(),
@@ -373,6 +379,8 @@ async fn conflict_detection_optimistic_lock_and_locked_overwrite_rules() {
     // Lead CANNOT overwrite locked entry.
     let lead_write = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "api-auth-rule".to_owned(),
@@ -652,6 +660,8 @@ async fn collision_preserves_existing_project_scope_unless_cleared() {
     // Seed a project-scoped entry.
     let seed = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "scoped-deploy-rule".to_owned(),

@@ -4,7 +4,7 @@
 //! adds what the Lead could leave out: the human messages behind the task, copied verbatim, and
 //! the Topic memory that governs the target project. It is rebuilt from stored records at
 //! dispatch and whenever the task's run starts, so a retry never revives a withdrawn rule.
-//! Locked entries are mandatory: they are never truncated, and a dispatch whose locked entries
+//! Locked always entries are mandatory: they are never truncated, and a dispatch whose locked entries
 //! exceed [`MAX_LOCKED_BYTES`] is refused instead of silently dropping one.
 
 use std::collections::{HashMap, HashSet};
@@ -14,14 +14,14 @@ use cgear_contracts::{
     Actor, AggregateKind, DelegatedTaskId, DelegationConstraint, DelegationContextChange,
     DelegationContextChangeKind, DelegationContextRecord, DelegationContextStale,
     DelegationSourceMessage, DelegationSourceRole, IsoDateTime, OrchestrationEvent, ProjectId,
-    RunId, ThreadContextPolicy, ThreadId, TopicMemoryEntry, TopicMemoryKind, TopicMemoryStatus,
+    RunId, ThreadContextPolicy, ThreadId, TopicMemoryEntry, TopicMemoryInjectionScope, TopicMemoryStatus,
     TurnItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::event_sink::PendingEvent;
 use crate::projection::ProjectionStore;
-use crate::topic_prompt::{escape_untrusted_tags, sanitize_inline_field, utf8_safe_truncate};
+use crate::topic_prompt::{escape_untrusted_tags, memory_index_line, sanitize_inline_field, utf8_safe_truncate};
 
 /// Total content bytes of in-scope locked entries a dispatch may carry.
 pub const MAX_LOCKED_BYTES: usize = 32_000;
@@ -67,7 +67,11 @@ pub fn assemble(
     };
     let blind = target.context_policy == ThreadContextPolicy::Blind;
 
-    let origin_run_id = origin_human_run(conn, target.parent_thread_id, target.parent_run_id)?;
+    let origin_run_id = if blind {
+        None
+    } else {
+        origin_human_run(conn, target.parent_thread_id, target.parent_run_id)?
+    };
     let (sources, omitted_correction_count) = match &origin_run_id {
         Some(run_id) => {
             let loaded = human_sources(conn, target.parent_thread_id, run_id)?;
@@ -82,20 +86,21 @@ pub fn assemble(
             .filter(|entry| governs(entry, target.project_id, target.context_policy))
             .collect();
     entries.sort_by(|a, b| {
-        b.locked
-            .cmp(&a.locked)
+        let priority = |e: &TopicMemoryEntry| (e.injection_scope == TopicMemoryInjectionScope::Always, e.locked);
+        priority(b)
+            .cmp(&priority(a))
             .then_with(|| b.updated_at.as_str().cmp(a.updated_at.as_str()))
             .then_with(|| a.slug.cmp(&b.slug))
     });
     let locked_bytes: usize = entries
         .iter()
-        .filter(|e| e.locked)
+        .filter(|e| e.locked && e.injection_scope == TopicMemoryInjectionScope::Always)
         .map(|e| e.content.len())
         .sum();
     if locked_bytes > MAX_LOCKED_BYTES {
         let slugs = entries
             .iter()
-            .filter(|e| e.locked)
+            .filter(|e| e.locked && e.injection_scope == TopicMemoryInjectionScope::Always)
             .map(|e| format!("`{}` ({} bytes)", e.slug, e.content.len()))
             .collect::<Vec<_>>()
             .join(", ");
@@ -104,7 +109,7 @@ pub fn assemble(
             target.project_id
         ))));
     }
-    let constraints = entries
+    let mut constraints = entries
         .into_iter()
         .map(|entry| DelegationConstraint {
             entry_id: entry.id,
@@ -113,9 +118,18 @@ pub fn assemble(
             revision: entry.revision,
             locked: entry.locked,
             project_id: entry.project_id,
-            content: entry.content,
+            injection_scope: entry.injection_scope,
+            review_after: entry.review_after,
+            injected: true,
+            content: if entry.injection_scope == TopicMemoryInjectionScope::Always {
+                entry.content
+            } else {
+                entry.summary
+            },
         })
         .collect::<Vec<_>>();
+
+    apply_advisory_budget(&mut constraints);
 
     let mut record = DelegationContextRecord {
         task_id: target.task_id.clone(),
@@ -162,9 +176,11 @@ fn governs(entry: &TopicMemoryEntry, project_id: &ProjectId, policy: ThreadConte
     if entry.project_id.as_ref().is_some_and(|pid| pid != project_id) {
         return false;
     }
-    entry.locked
-        || (policy == ThreadContextPolicy::Normal
-            && matches!(entry.kind, TopicMemoryKind::Constraint | TopicMemoryKind::Decision))
+    match entry.injection_scope {
+        TopicMemoryInjectionScope::Always => entry.locked || policy == ThreadContextPolicy::Normal,
+        TopicMemoryInjectionScope::OnDemand => policy == ThreadContextPolicy::Normal,
+        TopicMemoryInjectionScope::LeadOnly => false,
+    }
 }
 
 /// Walks `parent_run_id` links on the Lead thread back to the first human-started run, so
@@ -459,7 +475,7 @@ pub fn stale_updates(conn: &Connection, events: &[PendingEvent]) -> Result<Vec<P
                 }
                 load(conn, thread_id, &mut touched, &mut order)?;
                 for ctx in touched.values_mut().filter(|c| &c.parent_thread_id == thread_id) {
-                    if ctx.sources.iter().any(|s| &s.item_id == id) {
+                    if ctx.context_policy == ThreadContextPolicy::Blind || ctx.sources.iter().any(|s| &s.item_id == id) {
                         continue;
                     }
                     let stale = ctx.stale.get_or_insert_with(|| DelegationContextStale {
@@ -633,6 +649,42 @@ fn describe_change(change: &DelegationContextChange) -> String {
     }
 }
 
+fn required(c: &DelegationConstraint) -> bool {
+    c.locked && c.injection_scope == TopicMemoryInjectionScope::Always
+}
+
+fn constraint_line(c: &DelegationConstraint) -> String {
+    if c.injection_scope == TopicMemoryInjectionScope::OnDemand {
+        return memory_index_line(
+            &c.slug, c.kind, &c.content, c.review_after.as_deref(), c.locked,
+        ) + "\n";
+    }
+    let scope = c.project_id.as_ref().map_or_else(
+        || "topic".to_owned(),
+        |p| format!("project {}", sanitize_inline_field(p.as_str())),
+    );
+    format!(
+        "- [{} | kind={} rev={} scope={}] {}\n",
+        sanitize_inline_field(&c.slug),
+        c.kind.as_str(),
+        c.revision,
+        scope,
+        sanitize_inline_field(&c.content),
+    )
+}
+
+/// Save the budget decision alongside each retained row for accurate per-task usage.
+fn apply_advisory_budget(constraints: &mut [DelegationConstraint]) {
+    let mut remaining = ADVISORY_MAX_BYTES;
+    for c in constraints.iter_mut().filter(|c| !required(c)) {
+        let cost = constraint_line(c).len();
+        c.injected = cost <= remaining;
+        if c.injected {
+            remaining -= cost;
+        }
+    }
+}
+
 /// Renders the bounded `<delegation_context>` prompt section. `previous_task` labels a
 /// context re-injected into a later, non-delegated session of the same Worker thread.
 pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
@@ -660,6 +712,7 @@ pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
             push_bounded(&mut out, &request.text, cap);
             budget = budget.saturating_sub(request.text.len().min(cap));
         }
+        None if ctx.context_policy == ThreadContextPolicy::Blind => {}
         None => out.push_str(
             "\n[User request] No human message is linked to this task; it was started by an automatic or scheduled Lead turn.\n",
         ),
@@ -725,42 +778,20 @@ pub fn render(ctx: &DelegationContextRecord, previous_task: bool) -> String {
         }
     }
 
-    let line = |c: &DelegationConstraint| {
-        let scope = c
-            .project_id
-            .as_ref()
-            .map_or_else(|| "topic".to_owned(), |p| format!("project {}", sanitize_inline_field(p.as_str())));
-        format!(
-            "- [{} | kind={} rev={} scope={}] ",
-            sanitize_inline_field(&c.slug),
-            c.kind.as_str(),
-            c.revision,
-            scope
-        )
-    };
-    let locked: Vec<&DelegationConstraint> = ctx.constraints.iter().filter(|c| c.locked).collect();
-    out.push_str("\n[Required constraints] Locked by the user; always included in full.\n");
-    if locked.is_empty() {
+    out.push_str("\n[Required constraints] Locked by the user and included in full.\n");
+    if !ctx.constraints.iter().any(required) {
         out.push_str("(none)\n");
     }
-    for c in locked {
-        out.push_str(&line(c));
-        out.push_str(&escape_untrusted_tags(c.content.trim()).replace(['\r', '\n'], " "));
-        out.push('\n');
+    for c in ctx.constraints.iter().filter(|c| required(c)) {
+        out.push_str(&constraint_line(c));
     }
 
-    let advisory: Vec<&DelegationConstraint> = ctx.constraints.iter().filter(|c| !c.locked).collect();
-    if !advisory.is_empty() {
-        out.push_str("\n[Topic constraints and decisions] Recorded by the Lead or user, not locked.\n");
-        let mut used = 0usize;
-        let mut omitted = 0usize;
-        for c in advisory {
-            let mut entry = line(c);
-            entry.push_str(&escape_untrusted_tags(c.content.trim()).replace(['\r', '\n'], " "));
-            entry.push('\n');
-            if used + entry.len() <= ADVISORY_MAX_BYTES {
-                used += entry.len();
-                out.push_str(&entry);
+    if ctx.constraints.iter().any(|c| !required(c)) {
+        out.push_str("\n[Topic memory] Fetch relevant index entries with `cgear_topic_memory_get` by slug.\n");
+        let mut omitted = 0;
+        for c in ctx.constraints.iter().filter(|c| !required(c)) {
+            if c.injected {
+                out.push_str(&constraint_line(c));
             } else {
                 omitted += 1;
             }
@@ -797,13 +828,16 @@ pub fn describe_stale(stale: &DelegationContextStale) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cgear_contracts::{TopicId, TopicMemoryEntryId, TurnItemId};
+    use cgear_contracts::{TopicId, TopicMemoryEntryId, TopicMemoryKind, TurnItemId};
 
     fn constraint(slug: &str, locked: bool, revision: u64, content: &str) -> DelegationConstraint {
         DelegationConstraint {
             entry_id: TopicMemoryEntryId::new(format!("tmem_{slug}")),
             slug: slug.to_owned(),
             kind: TopicMemoryKind::Constraint,
+            injection_scope: TopicMemoryInjectionScope::Always,
+            review_after: None,
+            injected: true,
             revision,
             locked,
             project_id: None,
@@ -823,8 +857,9 @@ mod tests {
 
     fn record(
         sources: Vec<DelegationSourceMessage>,
-        constraints: Vec<DelegationConstraint>,
+        mut constraints: Vec<DelegationConstraint>,
     ) -> DelegationContextRecord {
+        apply_advisory_budget(&mut constraints);
         DelegationContextRecord {
             task_id: DelegatedTaskId::new("task_1"),
             parent_thread_id: ThreadId::new("lead"),

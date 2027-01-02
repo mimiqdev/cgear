@@ -61,6 +61,8 @@ function makeMemory(overrides: Partial<TopicMemoryEntry> = {}): TopicMemoryEntry
     topicId: "topic_1",
     slug: "entry-1",
     kind: "fact",
+    summary: "body",
+    injectionScope: "on_demand",
     content: "body",
     status: "active",
     locked: false,

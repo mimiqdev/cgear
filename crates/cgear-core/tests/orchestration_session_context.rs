@@ -1586,6 +1586,8 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
         .expect("topic create");
     assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
     let memory = |slug: &str, content: &str, locked: bool| OrchestrationCommand::TopicMemoryUpsert {
+        summary: None,
+        injection_scope: Some(cgear_contracts::TopicMemoryInjectionScope::Always),
         command_id: CommandId::generate(),
         topic_id: topic_id.clone(),
         slug: slug.to_owned(),

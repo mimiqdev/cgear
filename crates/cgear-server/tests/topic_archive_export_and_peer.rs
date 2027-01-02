@@ -428,6 +428,8 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
 
     assert_eq!(
         orch.dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "sqlite-only".to_owned(),

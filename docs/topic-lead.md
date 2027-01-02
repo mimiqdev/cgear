@@ -47,7 +47,7 @@ Authoritative DDL lives in [crates/cgear-core/src/persistence/schema.sql](../cra
 1. **Per-run grant**: Human-initiated Lead runs snapshot `delegation_grant = min(Host, PairedSession, PeerLink, topic.worker_runtime_ceiling)` plus `grantedBySessionId`. Automatic wakeups inherit from the triggering task's `parent_run_id`, intersecting across merged batches and checking live session revocation. Steers never escalate permissions.
 2. **Lead MCP allowlist**: Allows read-only repo inspection (`cgear_file_read`, `cgear_file_search`, `cgear_git_status`, `cgear_git_diff`, `cgear_git_log`, `cgear_worktree_*`), PR/Issue/CI read & collaboration tools, browser preview/HTML tools, Topic-scoped scheduled tasks, Topic Memory/Query tools, and delegation (`delegate_task`, `task_status`, `task_cancel`, `cgear_thread_send`). Scoped strictly to bound Projects and authorized child threads.
 3. **Worker boundaries**: Ordinary Topic Workers cannot create standalone threads, answer high-risk approvals, or use `request_secret` with `delivery="inline"` (forced to `file` / `secret_ref`, redacted in persistence).
-4. **`contextPolicy: "blind"` Workers**: Start fresh native sessions with no Topic Brief or unlocked memory, and run under a **default-deny** MCP allowlist blocking cross-thread discovery, history reads, waits, imports, and nested delegation.
+4. **`contextPolicy: "blind"` Workers**: Start fresh native sessions with only locked `always` memory and no Topic Brief or source messages, and run under a **default-deny** MCP allowlist blocking cross-thread discovery, history reads, waits, imports, and nested delegation.
 5. **Human approval guard**: High-risk `runtime_requests` (`command`, `file-change`, `permission`) cannot be auto-accepted by Lead via `cgear_pending_request_respond` and route directly to human **Needs You** without waking Lead. Lead may only answer clarification `user-input` prompts.
 
 ---
@@ -55,24 +55,34 @@ Authoritative DDL lives in [crates/cgear-core/src/persistence/schema.sql](../cra
 ## 4. Memory, Prompt Assembly & Delegation Context
 
 ### 4.1 Memory Concurrency, `locked` Entries & Anchors
-- Brief updates and Memory mutations (`create`, `update`, `supersede`, `restore`) require `expected_revision` and increment `topics.revision` in the same transaction.
+- Brief updates and edits to existing Memory entries require `expectedRevision`. Omit it for creation. Each mutation increments `topics.revision` in the same transaction.
 - `locked = 1` entries can only be created, edited, unlocked, superseded, or restored by human callers (never by Lead).
 - Entries record `source_anchors_json` (`threadId`, `messageId`, `sentAt`, optional `timeZone`) and optional `event_date`.
+
+The Overview editor and `cgear_topic_memory_upsert` accept a one-line `summary` of up to 120 characters. A blank or omitted summary uses the first line of the body, truncated to that limit. The `injectionScope` setting applies to all four memory kinds. Omit it on update to keep the existing scope.
+
+| Injection scope | Lead | Normal Worker | Blind Worker |
+| --- | --- | --- | --- |
+| `on_demand` (default) | Index | Index | Hidden |
+| `always` | Bounded body | Body | Body only when locked |
+| `lead_only` | Index | Hidden | Hidden |
+
+Index rows show slug, kind, summary and any review date. Fetch relevant bodies by slug with `cgear_topic_memory_get`. Workers cannot list, read or retrieve history for Lead-only notes. The Lead snapshot flags due entries with `[needs_review]`. Overview shows **Needs review** and counts saved task contexts that included the row or body in the prompt, once per task. Counts exclude budget omissions, Lead turns and retrievals.
+
+The Lead saves user corrections, preferences and cross-task decisions immediately with a summary and source anchor. Keep one-off implementation details, repository facts, secrets and transient state out of memory. Supersede stage-specific decisions and resolved questions when their Issue or PR merges.
 
 ### 4.2 Bounded Authoritative Snapshot Injection (`assemble_lead_prompt`)
 - **L0 (static prefix)**: Lead role contract + MCP tool rules, delivered via each provider's native system/developer instruction channel.
 - **L1 (repo native)**: `AGENTS.md` / `CLAUDE.md` loaded natively by the CLI.
 - **L2 (bounded authoritative snapshot)**:
-  - Budgets: `Brief` up to 8,000 bytes; Memory up to 12,000 bytes total (`locked` and `constraint` prioritized at up to 1,200 bytes each; remaining active entries indexed at 200 bytes with omission counts pointing to `cgear_topic_memory_list` / `cgear_topic_memory_get`).
+  - The Brief has an 8,000-byte budget. Memory has 12,000 bytes total, with locked entries first and up to 1,200 bytes per `always` body. The snapshot reports omissions and points to `cgear_topic_memory_list`.
   - **Re-injection triggers**: `ProviderAdapter::open_session` returns 3-state `SessionOpenDisposition` (`resumed | created | unconfirmed`). Any `created` or `unconfirmed` session conservatively re-injects the full snapshot. Native `ContextCompacted` events also trigger re-injection; providers without native compaction signals re-inject on `topic_rev` changes or every 20 turns. Context handoff strips prior `[Topic Authoritative Context]` envelopes before summarizing.
 
 ### 4.3 Worker Delegation Context
 Each Topic delegated task receives a server-assembled `DelegationContextRecord` stored in `delegated_task_contexts` and injected before `[Current request]` inside `<delegation_context untrusted_data="true">`:
-- **User words**: Traces `parent_run_id` back to the human-initiated Lead run for the original `request`, plus up to 100 subsequent human `correction` messages (excluding automated wakeups and rolled-back turns).
-- **Constraints**: Always includes all active `locked` entries scoped to the Topic or target `project_id`; normal Workers also receive unlocked `constraint` and `decision` entries (excluding `fact` / `open_question`).
-- **Budgets**: `locked` entries are never truncated (dispatch fails if total exceeds 32 KB). Request 8 KB, per-correction 4 KB (16 KB total), unlocked entries 6 KB, Brief 4 KB; truncated/omitted items remain readable via `cgear_task_context_get`.
-- **Staleness**: New human messages, memory edits, or Brief revisions mark active worker contexts `stale` with a change list without interrupting running workers. Re-dispatches (`targetThreadId`), retries, and queued runs rebuild against the latest state.
-- **Blind mode**: `blind` Workers receive only user words and applicable `locked` entries (no Brief, unlocked memory, or sibling worker details); `cgear_task_context_get` is restricted to their own task.
+- Normal Workers receive the originating human request and up to 100 subsequent human corrections, excluding automated wakeups and rolled-back turns. The request has 8 KB and each correction has 4 KB, with a shared 16 KB cap. The Brief has 4 KB.
+- The table in §4.1 applies to active Topic-wide and target-project entries. Locked `always` bodies must fit in 32 KB or dispatch fails. Other Worker memory shares 6 KB. `cgear_task_context_get` pages through the retained text of the Worker's own tasks, including summaries for indexed rows.
+- Changes to applicable messages, memory or Brief mark active contexts stale without interrupting Workers. Re-dispatches, retries and queued runs rebuild against current state. Blind contexts exclude source messages and the Brief.
 
 ### 4.4 Verbatim User Words as Acceptance Criteria
 When a user's request specifies deliverables or acceptance checks, Lead quotes them verbatim in `delegate_task.acceptance.fromRequest`:
@@ -129,7 +139,7 @@ Use `cgear_topic_thread_find` for one-off Issue or PR details. Leads can pass a 
 - Leads search their own thread and Workers in currently bound projects. Normal Workers search Workers in their own Topic and project. Sharing a repository or granting a cross-Topic ask does not grant search access. Blind Workers cannot search.
 - All filters are optional and combine by intersection. `query` matches thread titles, linked Issue and PR numbers or titles, task summaries and finished assistant messages. `filePath` matches structured path fields in recorded tool inputs, including nested file changes and absolute worktree paths ending in the requested repository path. It does not fetch diffs or inspect live worktrees. `issueNumber` and `prNumber` require current links.
 - `includeArchived` defaults to true. `limit` defaults to 10 and caps at 25. Each thread appears once with its title, role, status, update time, snippet, `issueNumbers` and `prNumbers`. Keyword hits rank by the best matching record, then recent activity. Without keywords the latest updates come first.
-- For durable decisions, `cgear_topic_memory_list` accepts optional `query` on slug and content. `scope` selects `topic` for Topic-wide entries, `project` for entries in visible bound projects, or `all` (default). `needsReview: true` selects entries whose `reviewAfter` has arrived. False includes future and unset dates. These filters combine with `status` (default `active`) and `kind` before pagination.
+- For durable decisions, `cgear_topic_memory_list` accepts optional `query` on slug, summary and content. An optional `injectionScope` filter selects one row of the table in §4.1. `scope` selects `topic` for Topic-wide entries, `project` for entries in visible bound projects, or `all` (default). `needsReview: true` selects entries whose `reviewAfter` has arrived. False includes future and unset dates. These filters combine with `status` (default `active`) and `kind` before pagination.
 - Both keyword searches use SQLite FTS5 BM25. Each space-separated term is literal and all terms must match one record. Punctuation in names such as `Sidebar.tsx` and `#199` is safe. Raw FTS expressions are unsupported. Rewound turns, reasoning and tool output never supply snippets.
 
 **`cgear_topic_thread_read` semantics**:

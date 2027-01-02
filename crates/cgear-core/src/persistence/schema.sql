@@ -510,6 +510,8 @@ CREATE TABLE IF NOT EXISTS topic_memory_entries (
     topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
     slug TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('decision', 'constraint', 'fact', 'open_question')),
+    summary TEXT NOT NULL DEFAULT '',
+    injection_scope TEXT NOT NULL DEFAULT 'on_demand' CHECK (injection_scope IN ('always', 'on_demand', 'lead_only')),
     content TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded')),
     locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
@@ -549,6 +551,8 @@ CREATE TABLE IF NOT EXISTS topic_memory_candidates (
     source_message_id TEXT NOT NULL,
     slug TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('decision', 'constraint', 'fact', 'open_question')),
+    summary TEXT NOT NULL DEFAULT '',
+    injection_scope TEXT NOT NULL DEFAULT 'on_demand' CHECK (injection_scope IN ('always', 'on_demand', 'lead_only')),
     content TEXT NOT NULL,
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     source_anchors_json TEXT NOT NULL DEFAULT '[]',
@@ -979,16 +983,16 @@ CREATE INDEX IF NOT EXISTS idx_topic_handoffs_root
 -- Topic recall. Index the current memory revision only. Scope and status are
 -- evaluated against the live projections, never copied into search metadata.
 SAVEPOINT topic_recall;
-CREATE VIRTUAL TABLE IF NOT EXISTS topic_memory_fts USING fts5(slug, content);
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_memory_fts USING fts5(slug, summary, content);
 
 CREATE TRIGGER IF NOT EXISTS topic_memory_fts_insert AFTER INSERT ON topic_memory_entries
 BEGIN
-    INSERT INTO topic_memory_fts(rowid, slug, content) VALUES (NEW.rowid, NEW.slug, NEW.content);
+    INSERT INTO topic_memory_fts(rowid, slug, summary, content) VALUES (NEW.rowid, NEW.slug, NEW.summary, NEW.content);
 END;
-CREATE TRIGGER IF NOT EXISTS topic_memory_fts_update AFTER UPDATE OF slug, content ON topic_memory_entries
-WHEN OLD.slug IS NOT NEW.slug OR OLD.content IS NOT NEW.content
+CREATE TRIGGER IF NOT EXISTS topic_memory_fts_update AFTER UPDATE OF slug, summary, content ON topic_memory_entries
+WHEN OLD.slug IS NOT NEW.slug OR OLD.summary IS NOT NEW.summary OR OLD.content IS NOT NEW.content
 BEGIN
-    UPDATE topic_memory_fts SET slug = NEW.slug, content = NEW.content WHERE rowid = OLD.rowid;
+    UPDATE topic_memory_fts SET slug = NEW.slug, summary = NEW.summary, content = NEW.content WHERE rowid = OLD.rowid;
 END;
 CREATE TRIGGER IF NOT EXISTS topic_memory_fts_delete AFTER DELETE ON topic_memory_entries
 BEGIN
@@ -1114,8 +1118,8 @@ END;
 
 -- The initial population and trigger installation commit together. On later
 -- opens LIMIT 0 skips the source scans, including the turn payloads.
-INSERT INTO topic_memory_fts(rowid, slug, content)
-SELECT rowid, slug, content FROM topic_memory_entries
+INSERT INTO topic_memory_fts(rowid, slug, summary, content)
+SELECT rowid, slug, summary, content FROM topic_memory_entries
 LIMIT CASE WHEN EXISTS (SELECT 1 FROM topic_memory_fts) THEN 0 ELSE -1 END;
 
 INSERT INTO topic_thread_documents(source, thread_id, run_id, body)

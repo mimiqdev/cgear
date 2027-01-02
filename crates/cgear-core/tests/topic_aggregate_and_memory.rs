@@ -160,6 +160,8 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     // Lead CANNOT create a locked memory entry.
     let lead_locked_create = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "no-force-push".to_owned(),
@@ -180,6 +182,8 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     // User creates a locked memory entry.
     let user_locked_create = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "no-force-push".to_owned(),
@@ -207,6 +211,8 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     // Lead CANNOT update, supersede, or restore a locked entry.
     let lead_update_locked = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "no-force-push".to_owned(),
@@ -239,6 +245,8 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     // Stale expected_revision is rejected even for User.
     let stale_mem = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "no-force-push".to_owned(),
@@ -259,6 +267,8 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
     // User updates, supersedes, and restores with matching revision; full history snapshots recorded.
     let u1 = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "no-force-push".to_owned(),
@@ -1157,6 +1167,8 @@ async fn topic_runtime_cwd_exclusivity_bypass_guards_and_memory_shell_sync() {
 
     let mem_res = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: t1_id.clone(),
             slug: "sync-check".to_owned(),

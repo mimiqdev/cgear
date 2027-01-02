@@ -1048,6 +1048,8 @@ async fn user_memory(
     };
     let receipt = orch
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: Some(cgear_contracts::TopicMemoryInjectionScope::Always),
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: slug.to_owned(),
@@ -1117,6 +1119,27 @@ async fn delegation_context_carries_request_and_scoped_constraints_the_lead_omit
     user_memory(&orch, &topic_id, "a-prefers-sqlite", TopicMemoryKind::Decision, "Repo A stores state in SQLite.", false, Some(proj_a.clone())).await;
     user_memory(&orch, &topic_id, "ci-is-slow", TopicMemoryKind::Fact, "CI takes 20 minutes.", false, None).await;
 
+    use cgear_contracts::TopicMemoryInjectionScope::{LeadOnly, OnDemand};
+    for (slug, scope) in [("indexed", OnDemand), ("private", LeadOnly)] {
+        let receipt = orch.dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: slug.into(),
+            kind: TopicMemoryKind::OpenQuestion,
+            summary: Some(format!("{slug} summary")),
+            injection_scope: Some(scope),
+            content: "body hidden from prompts".into(),
+            author: cgear_contracts::TopicMemoryAuthor::User,
+            locked: Some(true),
+            expected_revision: None,
+            source_anchors: vec![],
+            event_date: None,
+            review_after: Some("2000-01-01".into()),
+            project_id: None,
+        }).await.unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    }
+
     let request = "Fix the login redirect loop. Keep the session cookie name unchanged.";
     let human_run = send_human_turn(&orch, &lead_tid, request, RuntimeMode::FullAccess, Some("sess_ctx")).await;
     let lead_sid = seed_active_session(&orch, &lead_tid);
@@ -1132,20 +1155,40 @@ async fn delegation_context_carries_request_and_scoped_constraints_the_lead_omit
     assert_eq!(ctx_a.sources.len(), 1);
     assert_eq!(ctx_a.sources[0].role, DelegationSourceRole::Request);
     assert_eq!(ctx_a.sources[0].text, request);
-    // Topic-wide locked + repo A decision; never repo B's rule, facts, or the other Topic.
-    assert_eq!(slugs(&ctx_a), vec![("no-force-push", true), ("a-prefers-sqlite", false)]);
+    // Scope applies to every kind, including facts, but excludes repo B and other Topics.
+    let mut used = slugs(&ctx_a);
+    used.sort();
+    assert_eq!(used, vec![("a-prefers-sqlite", false), ("ci-is-slow", false), ("indexed", true), ("no-force-push", true)]);
+    let rendered = cgear_core::delegation_context::render(&ctx_a, false);
+    assert!(rendered.contains("Repo A stores state in SQLite."));
+    assert!(rendered.contains("[indexed | open_question | indexed summary | review_after=2000-01-01"));
+    assert!(rendered.contains("cgear_topic_memory_get"));
+    assert!(!serde_json::to_string(&ctx_a).unwrap().contains("body hidden"));
+    assert!(!rendered.contains("private summary"));
     assert_eq!(ctx_a.project_id, proj_a);
     assert!(ctx_a.brief.is_some());
 
-    // Blind review of repo B: request and locked rules for B only; no unlocked memory or Brief.
+    // Blind review receives applicable locked always rules only.
     let task_b = DelegatedTaskId::generate();
     let receipt = delegate(&orch, &lead_tid, &human_run, &task_b, &ThreadId::generate(), &RunId::generate(), "review", Some(proj_b.clone()), None, Some(ThreadContextPolicy::Blind)).await;
     assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
     let ctx_b = context_of(&orch, &task_b);
-    assert_eq!(ctx_b.sources[0].text, request);
+    assert!(ctx_b.sources.is_empty());
     assert_eq!(slugs(&ctx_b), vec![("b-api-frozen", true), ("no-force-push", true)]);
     assert_eq!(ctx_b.brief, None);
     assert_eq!(ctx_b.brief_revision, None);
+    let blind_prompt = cgear_core::delegation_context::render(&ctx_b, false);
+    assert!(blind_prompt.contains("Repo B public API is frozen."));
+    assert!(!blind_prompt.contains(request));
+    assert!(!blind_prompt.contains("indexed summary"));
+    let detail = orch.get_topic_detail(&topic_id).unwrap().unwrap();
+    let count = |slug| {
+        let entry = detail.memory_entries.iter().find(|e| e.slug == slug).unwrap();
+        detail.memory_injection_counts.get(&entry.id).copied().unwrap_or_default()
+    };
+    assert_eq!(count("no-force-push"), 2);
+    assert_eq!(count("indexed"), 1);
+    assert_eq!(count("private"), 0);
 
     // Automatic wake: a task delegated from the wake run keeps the human request, not the
     // completion notice that started the wake.

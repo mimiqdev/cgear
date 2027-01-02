@@ -3,7 +3,7 @@
 use super::*;
 use cgear_contracts::{
     CommandId, CommandReceiptStatus, OrchestrationCommand, TopicId, TopicMemoryAuthor,
-    TopicMemoryEntryId, TopicMemoryKind, TopicMemorySourceAnchor, TopicMemoryStatus,
+    TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryInjectionScope, TopicMemoryKind, TopicMemorySourceAnchor, TopicMemoryStatus,
 };
 use cgear_core::projection::topic_recall::{MemorySearch, ThreadSearch};
 use serde_json::{Value, json};
@@ -30,13 +30,14 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cgear_topic_memory_list",
-            "description": "List this Topic's memory. Optional keywords rank matching slugs and content by BM25 before pagination.",
+            "description": "List this Topic's memory with summary and injectionScope. Optional keywords rank matching slugs, summaries and content by BM25 before pagination.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "maxLength": 1024, "description": "All keywords must match. FTS operators are literal text." },
                     "scope": { "type": "string", "enum": ["all", "topic", "project"], "description": "All visible entries (default), Topic-wide only, or project-scoped only." },
+                    "injectionScope": { "type": "string", "enum": ["always", "on_demand", "lead_only"] },
                     "needsReview": { "type": "boolean", "description": "True for entries whose reviewAfter has arrived, false for all others." },
                     "status": {
                         "type": "string",
@@ -99,6 +100,14 @@ pub(super) fn definitions() -> Vec<Value> {
                     "kind": {
                         "type": "string",
                         "enum": ["decision", "constraint", "fact", "open_question"]
+                    },
+                    "summary": {
+                        "type": "string", "maxLength": 120,
+                        "description": "One-line index summary. Defaults to the first line of content."
+                    },
+                    "injectionScope": {
+                        "type": "string", "enum": ["always", "on_demand", "lead_only"],
+                        "description": "Always include the body, index for Lead and normal Workers (default), or index for Lead only. Omit on update to retain scope."
                     },
                     "content": {
                         "type": "string",
@@ -298,7 +307,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     },
                     "slug": {
                         "type": "string",
-                        "description": "Return the full content of this constraint."
+                        "description": "Return the retained body or on-demand summary. Use cgear_topic_memory_get for an indexed body."
                     },
                     "brief": {
                         "type": "boolean",
@@ -357,6 +366,13 @@ fn require_lead_topic_id(access: &ResolvedToolAccess) -> Result<TopicId, McpTool
     }
 }
 
+fn injection_scope(args: &Value) -> Result<Option<TopicMemoryInjectionScope>, McpToolError> {
+    args.get("injectionScope")
+        .map(|value| serde_json::from_value(value.clone())
+            .map_err(|_| McpToolError::invalid("Use always, on_demand or lead_only for injectionScope.")))
+        .transpose()
+}
+
 fn parse_memory_kind(raw: &str) -> Result<TopicMemoryKind, McpToolError> {
     match raw {
         "decision" => Ok(TopicMemoryKind::Decision),
@@ -393,7 +409,7 @@ impl OrchestratorMcpService {
             ));
         }
 
-        let detail = {
+        let mut detail = {
             let db = self
                 .orchestrator
                 .db()
@@ -404,6 +420,9 @@ impl OrchestratorMcpService {
                 .ok_or_else(|| McpToolError::new("not_found", format!("Topic `{topic_id}` not found")))?
         };
 
+        if matches!(access.role, ThreadToolRole::TopicWorker { .. }) {
+            detail.memory_entries.retain(|e| e.injection_scope != TopicMemoryInjectionScope::LeadOnly);
+        }
         let active_count = detail
             .memory_entries
             .iter()
@@ -496,6 +515,7 @@ impl OrchestratorMcpService {
         let kind = optional_str(args, &["kind"])?;
         let search = MemorySearch {
             query: query.as_deref(),
+            injection_scope: injection_scope(args)?,
             status: match status.as_deref().unwrap_or("active") {
                 "all" => None,
                 "active" => Some(TopicMemoryStatus::Active),
@@ -577,14 +597,26 @@ impl OrchestratorMcpService {
             } else {
                 None
             };
-            let entry = entry.ok_or_else(|| {
-                McpToolError::new("not_found", "Topic memory entry not found")
-            })?;
+            let not_found = || McpToolError::new("not_found", "Topic memory entry not found");
+            let worker_project = if matches!(access.role, ThreadToolRole::TopicWorker { .. }) {
+                Some(ProjectionStore::topic_memory_worker_project(
+                    conn, &topic_id, &self.scope.parent_thread_id,
+                ).map_err(|e| McpToolError::internal(e.to_string()))?.ok_or_else(not_found)?)
+            } else {
+                None
+            };
+            let visible = |entry: &TopicMemoryEntry| {
+                worker_project.as_ref().is_none_or(|project| {
+                    entry.injection_scope != TopicMemoryInjectionScope::LeadOnly
+                        && entry.project_id.as_ref().is_none_or(|id| id == project)
+                })
+            };
+            let entry = entry.filter(visible).ok_or_else(not_found)?;
             let history = if include_history {
-                Some(
-                    ProjectionStore::list_topic_memory_history(conn, &entry.id)
-                        .map_err(|e| McpToolError::internal(e.to_string()))?,
-                )
+                let mut records = ProjectionStore::list_topic_memory_history(conn, &entry.id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+                records.retain(|record| visible(&record.snapshot));
+                Some(records)
             } else {
                 None
             };
@@ -645,6 +677,8 @@ impl OrchestratorMcpService {
                     slug: slug.clone(),
                     kind,
                     content,
+                    summary: optional_str(args, &["summary"])?,
+                    injection_scope: injection_scope(args)?,
                     author: TopicMemoryAuthor::Lead,
                     locked: None,
                     expected_revision,
@@ -1017,6 +1051,7 @@ impl OrchestratorMcpService {
             page["slug"] = json!(constraint.slug);
             page["revision"] = json!(constraint.revision);
             page["locked"] = json!(constraint.locked);
+            page["injectionScope"] = json!(constraint.injection_scope);
             return Ok(page);
         }
         if brief {
@@ -1056,6 +1091,8 @@ pub(super) fn delegation_context_index(context: &cgear_contracts::DelegationCont
             "kind": c.kind,
             "revision": c.revision,
             "locked": c.locked,
+            "injectionScope": c.injection_scope,
+            "injected": c.injected,
             "projectId": c.project_id,
             "bytes": c.content.len(),
         })).collect::<Vec<_>>(),

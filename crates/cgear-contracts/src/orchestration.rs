@@ -785,6 +785,15 @@ impl TopicMemoryKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TopicMemoryInjectionScope {
+    Always,
+    #[default]
+    OnDemand,
+    LeadOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TopicMemoryStatus {
     #[default]
     Active,
@@ -878,6 +887,8 @@ pub struct TopicMemoryEntry {
     pub topic_id: TopicId,
     pub slug: String,
     pub kind: TopicMemoryKind,
+    pub summary: String,
+    pub injection_scope: TopicMemoryInjectionScope,
     pub content: String,
     pub status: TopicMemoryStatus,
     #[serde(default)]
@@ -926,10 +937,15 @@ pub struct DelegationConstraint {
     pub slug: String,
     pub kind: TopicMemoryKind,
     pub revision: u64,
-    /// Locked entries are mandatory and never truncated or omitted.
+    pub injection_scope: TopicMemoryInjectionScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_after: Option<String>,
+    /// Whether this row fit the rendered prompt budget.
+    pub injected: bool,
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    /// Full body for always, one-line summary for on-demand.
     pub content: String,
 }
 
@@ -1079,6 +1095,8 @@ pub struct TopicMemoryCandidate {
     pub source_message_id: String,
     pub slug: String,
     pub kind: TopicMemoryKind,
+    pub summary: String,
+    pub injection_scope: TopicMemoryInjectionScope,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
@@ -1107,6 +1125,8 @@ pub struct TopicDetail {
     pub topic: TopicShell,
     #[serde(default)]
     pub memory_entries: Vec<TopicMemoryEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory_injection_counts: BTreeMap<TopicMemoryEntryId, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_candidates: Vec<TopicMemoryCandidate>,
 }
@@ -2526,6 +2546,8 @@ pub enum OrchestrationCommand {
         topic_id: TopicId,
         slug: String,
         kind: TopicMemoryKind,
+        summary: Option<String>,
+        injection_scope: Option<TopicMemoryInjectionScope>,
         content: String,
         author: TopicMemoryAuthor,
         #[serde(default)]

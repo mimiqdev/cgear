@@ -1083,7 +1083,13 @@ impl Orchestrator {
     }
 
     pub fn get_topic_detail(&self, topic_id: &TopicId) -> Result<Option<TopicDetail>> {
-        self.with_read_transaction(|tx| ProjectionStore::get_topic_detail(tx, topic_id))
+        self.with_read_transaction(|tx| {
+            let mut detail = ProjectionStore::get_topic_detail(tx, topic_id)?;
+            if let Some(detail) = &mut detail {
+                ProjectionStore::load_memory_injection_counts(tx, detail)?;
+            }
+            Ok(detail)
+        })
     }
 
     pub fn list_topic_memory_history(

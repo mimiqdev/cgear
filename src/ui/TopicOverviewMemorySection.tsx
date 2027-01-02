@@ -24,6 +24,7 @@ import type {
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
   TopicMemoryKind,
+  TopicMemoryInjectionScope,
   TopicMemorySourceAnchor,
   TurnItemId,
 } from "../contracts";
@@ -38,7 +39,6 @@ import {
   handleTopicMarkdownLink,
   memoryKindSurfaceClass,
   memoryKindTextClass,
-  stripMarkdownToExcerpt,
 } from "./topicOverviewHelpers";
 import { formatMemoryKindLabel } from "./topicUiLogic";
 
@@ -60,6 +60,43 @@ const KIND_FILTERS: readonly (TopicMemoryKind | "all")[] = [
 function kindFilterLabel(kind: TopicMemoryKind | "all"): string {
   if (kind === "all") return "All";
   return formatMemoryKindLabel(kind);
+}
+
+const INJECTION_SCOPES = [
+  { value: "on_demand", title: "On demand" },
+  { value: "always", title: "Always" },
+  { value: "lead_only", title: "Lead only" },
+];
+
+function scopeLabel(scope: TopicMemoryInjectionScope, locked: boolean): string {
+  switch (scope) {
+    case "always":
+      return locked ? "Always · Lead + all Workers (incl. blind)" : "Always · Lead + normal Workers";
+    case "on_demand":
+      return "Index · On demand";
+    case "lead_only":
+      return "Index · Lead only";
+  }
+}
+
+function MemoryBadges(props: { entry: Accessor<TopicMemoryEntry>; count: number }) {
+  return (
+    <View class="flex-row flex-wrap items-center gap-1.5">
+      <View class="rounded bg-muted px-1.5 py-0.5">
+        <Text class="text-[10px] font-medium text-foreground/85">
+          {scopeLabel(props.entry().injectionScope, props.entry().locked)}
+        </Text>
+      </View>
+      <If when={props.entry().status === "active" && Date.parse(props.entry().reviewAfter ?? "") <= Date.now()}>
+        <View class="rounded bg-amber-500/12 px-1.5 py-0.5">
+          <Text class="text-[10px] font-medium text-amber-600 dark:text-amber-400">Needs review</Text>
+        </View>
+      </If>
+      <Text class="text-[10px] tabular-nums text-muted-foreground">
+        {`Injected in ${props.count} ${props.count === 1 ? "task" : "tasks"}`}
+      </Text>
+    </View>
+  );
 }
 
 export interface TopicOverviewMemoryTabProps {
@@ -88,6 +125,9 @@ export interface TopicOverviewMemoryTabProps {
   memSlug: Accessor<string>;
   memKind: Accessor<TopicMemoryKind>;
   memContent: Accessor<string>;
+  memSummary: Accessor<string>;
+  memInjectionScope: Accessor<TopicMemoryInjectionScope>;
+  injectionCount: (id: TopicMemoryEntryId) => number;
   memLocked: Accessor<boolean>;
   memProjectId: Accessor<string>;
   memBusy: Accessor<boolean>;
@@ -100,6 +140,8 @@ export interface TopicOverviewMemoryTabProps {
   onChangeKind: (kind: TopicMemoryKind) => void;
   onChangeProjectId: (projectId: string) => void;
   onChangeContent: (value: string) => void;
+  onChangeSummary: (value: string) => void;
+  onChangeInjectionScope: (scope: TopicMemoryInjectionScope) => void;
   onChangeLocked: (locked: boolean) => void;
   onSaveMemory: () => void;
 
@@ -331,8 +373,9 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                         </If>
                       </View>
                       <Text class="truncate text-[11px] text-muted-foreground">
-                        {stripMarkdownToExcerpt(entry().content, 90)}
+                        {entry().summary}
                       </Text>
+                      <MemoryBadges entry={entry} count={props.injectionCount(entry().id)} />
                     </View>
                   </View>
                 );
@@ -412,6 +455,19 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                     }))}
                   />
                 </Field>
+                <Field class="min-w-[140px] flex-1">
+                  <FieldLabel label="Injection scope" />
+                  <CompactSelect
+                    size="sm"
+                    testID="topic-memory-injection-scope"
+                    accessibilityLabel="Injection scope"
+                    value={props.memInjectionScope()}
+                    items={INJECTION_SCOPES}
+                    onValueChange={({ value }) => {
+                      if (value) props.onChangeInjectionScope(value as TopicMemoryInjectionScope);
+                    }}
+                  />
+                </Field>
                 <If when={props.memoryScopeItems().length > 1}>
                   <Field class="min-w-[180px] flex-1">
                     <FieldLabel label="Applies to" />
@@ -424,6 +480,25 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                   </Field>
                 </If>
               </View>
+
+              <Field>
+                <FieldLabel label="Summary" />
+                <Input
+                  class="h-8 w-full min-w-0 rounded-md border border-input bg-transparent px-3 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring"
+                  placeholder="Optional · Defaults to the first line of content"
+                  maxLength={120}
+                  value={props.memSummary()}
+                  onChange={({ value }) => props.onChangeSummary(value)}
+                  testID="topic-memory-summary-input"
+                />
+                <Text class="text-[11px] text-muted-foreground">
+                  {props.memInjectionScope() === "always"
+                    ? "The Lead and normal Workers receive the body. Lock to include blind Workers."
+                    : props.memInjectionScope() === "lead_only"
+                      ? "Only the Lead sees the summary and can fetch the body."
+                      : "The Lead and normal Workers see the summary and can fetch the body."}
+                </Text>
+              </Field>
 
               <Field>
                 <FieldLabel label="Content (Markdown)" />
@@ -563,6 +638,10 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
                         />
                       </View>
                     </View>
+                    <MemoryBadges entry={entry} count={props.injectionCount(entry().id)} />
+                    <Text testID="topic-memory-detail-summary" class="text-xs leading-relaxed text-muted-foreground select-text">
+                      {entry().summary}
+                    </Text>
                   </View>
 
                   <View class="min-w-0" testID="topic-memory-detail-markdown">

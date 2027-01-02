@@ -146,6 +146,8 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
 
     let m_receipt = orchestrator
         .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            summary: None,
+            injection_scope: None,
             command_id: CommandId::generate(),
             topic_id: topic_id.clone(),
             slug: "api-style".to_owned(),
