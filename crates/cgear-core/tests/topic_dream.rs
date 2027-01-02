@@ -113,7 +113,7 @@ async fn gates_and_single_flight_cover_manual_and_automatic_claims() {
         CommandReceiptStatus::Rejected
     );
     blocked();
-    assert!(complete(&orch, job, "{}").is_err());
+    assert!(complete(&orch, job, "{}", |_| None).is_err());
     mark_failed(&orch, None).unwrap();
     let topic = orch.get_topic_shell(&id()).unwrap().unwrap();
     assert_eq!(topic.last_dream_run_ordinal, 0);
@@ -126,7 +126,7 @@ async fn gates_and_single_flight_cover_manual_and_automatic_claims() {
     assert_eq!(candidates(&orch, true).unwrap(), vec![id()]);
     let job = claim(&orch, &id()).unwrap().unwrap();
     blocked();
-    complete(&orch, job, EMPTY).unwrap();
+    complete(&orch, job, EMPTY, |_| None).unwrap();
     let topic = orch.get_topic_shell(&id()).unwrap().unwrap();
     assert_eq!(topic.last_dream_run_ordinal, 10);
     assert!(topic.last_dream_at.is_some());
@@ -152,7 +152,7 @@ async fn gates_and_single_flight_cover_manual_and_automatic_claims() {
     let data: Value = serde_json::from_str(&job.input().unwrap()).unwrap();
     assert_eq!(data["sources"].as_array().unwrap().len(), 5);
     assert_eq!(data["sources"][0]["outcome"], "completed");
-    complete(&orch, job, EMPTY).unwrap();
+    complete(&orch, job, EMPTY, |_| None).unwrap();
     sql(
         &orch,
         "UPDATE topics SET last_dream_at='2020-01-02T00:00:00Z'",
@@ -176,7 +176,7 @@ async fn consolidation_anchors_changes_and_audits_human_promotions() {
         "closed",
     ] {
         assert_eq!(send(&orch,json!({"type":"topicMemoryUpsert","slug":slug,"kind":"constraint",
-            "author":"user","locked":slug=="locked","content":format!("Rule {slug} #19"),
+            "author":"user","locked":slug=="locked","content":if slug=="closed" {"Rule org/repo#19"} else {"Unrelated rule"},
             "reviewAfter":if ["expired","locked"].contains(&slug) {"2020-01-01"} else {"2100-01-01"}})).await,CommandReceiptStatus::Accepted);
     }
     sql(
@@ -184,14 +184,14 @@ async fn consolidation_anchors_changes_and_audits_human_promotions() {
         r#"INSERT INTO delegated_task_contexts
         SELECT task_id,child_thread_id,parent_thread_id,json_object('constraints',json((SELECT json_group_array(json_object('entryId',id,'injected',1)) FROM topic_memory_entries))),updated_at FROM delegated_tasks;
         INSERT INTO thread_issues VALUES ('worker','github','github.com','org/repo',19,'https://github.com/org/repo/issues/19','#19','Fix','closed','agent','2026-01-01');
-        UPDATE topic_memory_entries SET content='Unrelated' WHERE slug='fresh';"#,
+"#,
     );
     let edit = |slug: &str| json!({"slug":slug,"kind":"constraint","summary":"Short","content":"New 2026-01-01","sources":[0]});
     let mut merge = edit("keep");
     merge["merge"] = json!(["duplicate", "locked"]);
     let plan = json!({"extract":[edit("new"),edit("locked")],"consolidate":[merge],
         "prune":["expired","locked","fresh","closed"],"promote":["locked","accept","dismiss"]});
-    complete(&orch, manual(&orch).await, &plan.to_string()).unwrap();
+    complete(&orch, manual(&orch).await, &plan.to_string(), |_| None).unwrap();
     let detail = orch.get_topic_detail(&id()).unwrap().unwrap();
     let entry = |slug: &str| {
         detail
@@ -232,6 +232,7 @@ async fn consolidation_anchors_changes_and_audits_human_promotions() {
         &orch,
         manual(&orch).await,
         r#"{"extract":[],"consolidate":[],"prune":[],"promote":["dismiss"]}"#,
+        |_| None,
     )
     .unwrap();
     let detail = orch.get_topic_detail(&id()).unwrap().unwrap();
@@ -256,11 +257,11 @@ async fn incremental_batches_do_not_advance_past_unseen_turns_or_concurrent_edit
     seed_turns(&orch, 40);
     let job = manual(&orch).await;
     assert_eq!(send(&orch,json!({"type":"topicMemoryUpsert","slug":"changed","kind":"fact","content":"Human edit","author":"user","locked":true})).await,CommandReceiptStatus::Accepted);
-    assert!(complete(&orch, job, EMPTY).is_err());
+    assert!(complete(&orch, job, EMPTY, |_| None).is_err());
     mark_failed(&orch, Some(&id())).unwrap();
     let job = manual(&orch).await;
     assert!(job.input().unwrap().contains("turn 1\""));
-    complete(&orch, job, EMPTY).unwrap();
+    complete(&orch, job, EMPTY, |_| None).unwrap();
     assert_eq!(
         orch.get_topic_shell(&id())
             .unwrap()
@@ -271,7 +272,7 @@ async fn incremental_batches_do_not_advance_past_unseen_turns_or_concurrent_edit
     let job = manual(&orch).await;
     let input = job.input().unwrap();
     assert!(input.contains("turn 33\"") && !input.contains("turn 32\""));
-    complete(&orch, job, EMPTY).unwrap();
+    complete(&orch, job, EMPTY, |_| None).unwrap();
     assert_eq!(
         orch.get_topic_shell(&id())
             .unwrap()
@@ -294,7 +295,7 @@ async fn failed_history_write_rolls_back_memory_settlements_and_cursor() {
     );
     let plan = r#"{"extract":[{"slug":"preference","kind":"constraint","summary":"User preference",
         "content":"Use local fixtures","sources":[0]}],"consolidate":[],"prune":[],"promote":[]}"#;
-    let error = complete(&orch, job, plan).unwrap_err();
+    let error = complete(&orch, job, plan, |_| None).unwrap_err();
     assert!(format!("{error:#}").contains("simulated history failure"));
     mark_failed(&orch, Some(&id())).unwrap();
     let detail = orch.get_topic_detail(&id()).unwrap().unwrap();
@@ -304,8 +305,55 @@ async fn failed_history_write_rolls_back_memory_settlements_and_cursor() {
     let retry = manual(&orch).await;
     assert!(retry.input().unwrap().contains("Result 5"));
     sql(&orch, "DROP TRIGGER reject_history");
-    complete(&orch, retry, plan).unwrap();
+    complete(&orch, retry, plan, |_| None).unwrap();
     let detail = orch.get_topic_detail(&id()).unwrap().unwrap();
     assert_eq!(detail.memory_entries.len(), 1);
     assert_eq!(detail.topic.last_dream_run_ordinal, 1);
+}
+
+#[tokio::test]
+async fn topic_dream_pruning_resolves_bare_numbers_against_the_bound_repository() {
+    let orch = setup().await;
+    sql(
+        &orch,
+        r#"
+        INSERT INTO projects(id,title,workspace_root,created_at,updated_at)
+            VALUES('project-a','A','/fixture/a','2026-01-01','2026-01-01');
+        INSERT INTO topic_projects(topic_id,project_id,is_primary,added_at)
+            VALUES('topic','project-a',1,'2026-01-01');
+        INSERT INTO thread_issues VALUES
+            ('lead','github','github.com','org/A',19,'https://github.com/org/A/issues/19','#19','Open','open','agent','2026-01-01'),
+            ('lead','github','github.com','org/B',19,'https://github.com/org/B/issues/19','#19','Closed','closed','agent','2026-01-01'),
+            ('lead','github','elsewhere.test','org/A',19,'https://elsewhere.test/org/A/issues/19','#19','Other host','closed','agent','2026-01-01');
+        INSERT INTO thread_pull_requests(thread_id,host,repository,number,url,source,linked_at,snapshot_json)
+            VALUES('lead','github.com','org/A',20,'https://github.com/org/A/pull/20','manual','2026-01-01','{"pullRequest":{"state":"merged"}}');
+    "#,
+    );
+    for (slug, reference) in [
+        ("open", "issue #19"),
+        ("qualified-open", "org/A#19"),
+        ("external", "org/B#19"),
+        ("merged", "PR #20"),
+        ("full-url", "https://github.com/org/B/issues/19"),
+    ] {
+        let cmd = json!({"type":"topicMemoryUpsert","slug":slug,"kind":"fact","author":"user","content":reference});
+        assert_eq!(send(&orch, cmd).await, CommandReceiptStatus::Accepted);
+    }
+    let plan = r#"{"extract":[],"consolidate":[],"prune":["open","qualified-open","external","merged","full-url"],"promote":[]}"#;
+    complete(&orch, manual(&orch).await, plan, |root| {
+        assert_eq!(root, "/fixture/a");
+        Some(Repository {
+            host: "github.com".into(),
+            slug: "org/A".into(),
+        })
+    })
+    .unwrap();
+    let detail = orch.get_topic_detail(&id()).unwrap().unwrap();
+    for entry in detail.memory_entries {
+        let expected = match entry.slug.as_str() {
+            "open" | "qualified-open" => TopicMemoryStatus::Active,
+            _ => TopicMemoryStatus::Superseded,
+        };
+        assert_eq!(entry.status, expected, "{}", entry.slug);
+    }
 }

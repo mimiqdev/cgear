@@ -14,6 +14,17 @@ pub const CGEAR_RUNTIME_MODE_ENV: &str = "CGEAR_RUNTIME_MODE";
 pub const CGEAR_LEAD_MODE_ENV: &str = "CGEAR_LEAD_MODE";
 pub const CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY: &str = "coordinator-read-only";
 pub const CGEAR_PI_EXTENSION_PATH_ENV: &str = "CGEAR_PI_EXTENSION_PATH";
+// Only a normal RPC session may install these values for its own extension.
+pub(crate) const SESSION_ENV_KEYS: &[&str] = &[
+    CGEAR_MCP_URL_ENV,
+    CGEAR_MCP_BEARER_TOKEN_ENV,
+    CGEAR_EXTRA_MCP_SERVERS_ENV,
+    CGEAR_DEVELOPER_INSTRUCTIONS_ENV,
+    CGEAR_LEAD_MODE_ENV,
+    CGEAR_PI_EXTENSION_PATH_ENV,
+    CGEAR_RUNTIME_MODE_ENV,
+];
+
 pub const PI_FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -166,13 +177,9 @@ pub fn build_pi_rpc_launch(
 
     let mut env = base_env.clone();
     // Discard any inherited MCP credentials so they never leak across sessions.
-    env.remove(CGEAR_MCP_URL_ENV);
-    env.remove(CGEAR_MCP_BEARER_TOKEN_ENV);
-    env.remove(CGEAR_EXTRA_MCP_SERVERS_ENV);
-    env.remove(CGEAR_DEVELOPER_INSTRUCTIONS_ENV);
-    env.remove(CGEAR_LEAD_MODE_ENV);
-    env.remove(CGEAR_PI_EXTENSION_PATH_ENV);
-    env.remove(CGEAR_RUNTIME_MODE_ENV);
+    for &key in SESSION_ENV_KEYS {
+        env.remove(key);
+    }
 
     if let Some(ext) = ext_str {
         env.insert(CGEAR_PI_EXTENSION_PATH_ENV.to_owned(), ext);

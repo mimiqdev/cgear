@@ -1,6 +1,6 @@
 //! Topic memory maintenance. The model only sees a snapshot and returns a plan.
 //! Claim and commit are short, separate transactions. No lock spans inference.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use cgear_contracts::*;
@@ -161,6 +161,39 @@ struct Source {
     outcome: Option<String>,
 }
 
+pub struct Repository {
+    pub host: String,
+    pub slug: String,
+}
+
+#[derive(Serialize)]
+struct ClosedLink {
+    host: String,
+    repository: String,
+    number: u64,
+    url: String,
+}
+
+impl ClosedLink {
+    fn matches(&self, token: &str, project_repo: Option<&Repository>) -> bool {
+        if token == self.url {
+            return true;
+        }
+        let Some((repo, number)) = token.rsplit_once('#') else {
+            return false;
+        };
+        if number.parse::<u64>().ok() != Some(self.number) {
+            return false;
+        }
+        match project_repo {
+            Some(project) if !project.host.eq_ignore_ascii_case(&self.host) => false,
+            _ if !repo.is_empty() => repo.eq_ignore_ascii_case(&self.repository),
+            Some(project) => project.slug.eq_ignore_ascii_case(&self.repository),
+            None => false,
+        }
+    }
+}
+
 /// Private fields bind a completion to the exact snapshot that was claimed.
 pub struct Dream {
     topic: TopicShell,
@@ -168,7 +201,7 @@ pub struct Dream {
     settlements: Vec<(String, String)>,
     sources: Vec<Source>,
     entries: Vec<TopicMemoryEntry>,
-    closed: Vec<String>,
+    closed: Vec<ClosedLink>,
     uses: std::collections::BTreeMap<TopicMemoryEntryId, u64>,
 }
 
@@ -295,10 +328,17 @@ fn snapshot(
 
     let closed = tx.prepare_cached(
         "WITH members AS (SELECT id FROM threads WHERE root_thread_id=?1 OR attached_topic_id=?2)
-         SELECT url FROM thread_issues WHERE state='closed' AND thread_id IN members
-         UNION SELECT url FROM thread_pull_requests WHERE snapshot_json->>'$.pullRequest.state' IN ('closed','merged')
-         AND thread_id IN members LIMIT 100")?
-        .query_map(params![lead, topic.id.as_str()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+         SELECT host, repository, number, url FROM thread_issues
+         WHERE state='closed' AND thread_id IN members
+         UNION SELECT host, repository, number, url FROM thread_pull_requests
+         WHERE snapshot_json->>'$.pullRequest.state' IN ('closed','merged')
+           AND thread_id IN members LIMIT 100")?
+        .query_map(params![lead, topic.id.as_str()], |row| Ok(ClosedLink {
+            host: row.get(0)?,
+            repository: row.get(1)?,
+            number: row.get(2)?,
+            url: row.get(3)?,
+        }))?.collect::<rusqlite::Result<_>>()?;
     let uses = ProjectionStore::memory_injection_counts(tx, &topic.lead_thread_id)?;
     let entries = ProjectionStore::list_topic_memory_entries(tx, &topic.id, false)?;
     topic.dream_state = Some(TopicDreamState::Running);
@@ -386,7 +426,22 @@ impl Dream {
         self.entries.iter().find(|e| e.slug == slug)
     }
 
-    fn commands(&self, plan: Plan) -> Result<(Vec<OrchestrationCommand>, Vec<&TopicMemoryEntry>)> {
+    fn project_for(&self, entry: &TopicMemoryEntry) -> Option<&ProjectId> {
+        match (&entry.project_id, self.topic.projects.as_slice()) {
+            (Some(id), bindings) => bindings
+                .iter()
+                .find(|b| b.project_id == *id)
+                .map(|b| &b.project_id),
+            (None, [only]) => Some(&only.project_id),
+            _ => None,
+        }
+    }
+
+    fn commands(
+        &self,
+        plan: Plan,
+        repositories: &HashMap<&ProjectId, Repository>,
+    ) -> Result<(Vec<OrchestrationCommand>, Vec<&TopicMemoryEntry>)> {
         let mut commands = vec![];
         let mut changed = HashSet::new();
         let mut retire = vec![];
@@ -457,22 +512,24 @@ impl Dream {
         let now = chrono::Utc::now();
         for slug in plan.prune {
             let entry = self.entry(&slug).context("Unknown prune target")?;
+            if entry.locked {
+                continue;
+            }
             let expired = entry
                 .review_after
                 .as_deref()
                 .is_some_and(|date| crate::topic_prompt::needs_review(date, now));
-            let closed = self.closed.iter().any(|url| {
-                let number = url.rsplit('/').next().unwrap();
-                let unambiguous = self.topic.projects.len() <= 1;
-                entry
-                    .content
-                    .split(|c: char| c.is_whitespace() || "()[]{}<>,;`".contains(c))
-                    .map(|token| token.trim_end_matches('.'))
-                    .any(|token| {
-                        token == url || (unambiguous && token.strip_prefix('#') == Some(number))
-                    })
-            });
-            if !entry.locked && (expired || closed) {
+            let project_repo = self.project_for(entry).and_then(|id| repositories.get(id));
+            let closed = entry
+                .content
+                .split(|c: char| c.is_whitespace() || "()[]{}<>,;`".contains(c))
+                .map(|token| token.trim_end_matches('.'))
+                .any(|token| {
+                    self.closed
+                        .iter()
+                        .any(|link| link.matches(token, project_repo))
+                });
+            if expired || closed {
                 retire.push(entry);
             }
         }
@@ -505,9 +562,33 @@ impl Dream {
 
 /// Plan distinct entry writes against the same Topic revision. Only the final
 /// TopicUpdated event is emitted, alongside all individual history snapshots.
-pub fn complete(orch: &Orchestrator, dream: Dream, output: &str) -> Result<()> {
-    let plan = serde_json::from_str(output)?;
-    let (commands, suggestions) = dream.commands(plan)?;
+pub fn complete(
+    orch: &Orchestrator,
+    dream: Dream,
+    output: &str,
+    detect_repo: impl Fn(&str) -> Option<Repository>,
+) -> Result<()> {
+    let plan: Plan = serde_json::from_str(output)?;
+    // A member thread may link to any repository. Resolve the remote of each
+    // relevant project once, before the write transaction and outside the model.
+    let mut repositories = HashMap::new();
+    if !dream.closed.is_empty() {
+        let projects: HashSet<_> = plan
+            .prune
+            .iter()
+            .filter_map(|slug| dream.entry(slug))
+            .filter(|entry| !entry.locked && entry.content.contains('#'))
+            .filter_map(|entry| dream.project_for(entry))
+            .collect();
+        for id in projects {
+            if let Some(project) = orch.get_project_shell(id)?
+                && let Some(remote) = detect_repo(&project.workspace_root)
+            {
+                repositories.insert(id, remote);
+            }
+        }
+    }
+    let (commands, suggestions) = dream.commands(plan, &repositories)?;
     let id = &dream.topic.id;
     orch.event_sink().write_internal_with(|tx| {
         let mut topic = ProjectionStore::get_topic_shell(tx, id)?.context("Missing Topic")?;

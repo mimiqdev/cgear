@@ -32,7 +32,7 @@ The server portion of A19 is implemented for macOS Keychain and Linux Secret Ser
 
 ## Topic memory consolidation
 
-[Auto-Dreaming](../topic-lead.md#auto-dreaming-231) is C-Gear-specific. No corresponding feature was found at `t3code@ac5b1a90c1f54f702863aa65dd91047645248774`. Offline tests cover trigger gates, concurrency, anchors, locked entries, history, promotion decisions and the isolated Pi launch. NSH tests exercise the Overview controls. Real model judgments about contradictions, dates and relevance remain unverified.
+[Auto-Dreaming](../topic-lead.md#auto-dreaming-231) is C-Gear-specific. No corresponding feature was found at `t3code@ac5b1a90c1f54f702863aa65dd91047645248774`. Offline tests cover trigger gates, concurrency, anchors, locked entries, history, promotion decisions, repository-specific pruning, isolated Pi environment filtering and disabling Pi between Topics. NSH tests exercise the Overview controls. Real model judgments about contradictions, dates and relevance remain unverified.
 
 ## Current Known Gaps & Roadmap
 

@@ -41,17 +41,27 @@ async fn run(
         provider.generate_isolated(&model, INSTRUCTIONS, &input),
     )
     .await??;
-    topic_dream::complete(orch, job, output.trim())
+    // Resolve shorthand references on the host, outside both Pi and the writer transaction.
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        topic_dream::complete(&orch, job, output.trim(), |root| {
+            let remote = cgear_workspace::forge::detect_forge_remote(root)?;
+            Some(topic_dream::Repository {
+                slug: remote.slug(),
+                host: remote.host,
+            })
+        })
+    })
+    .await?
 }
 
 async fn tick(orch: &Orchestrator, registry: &ProviderRegistry, automatic: bool) -> Result<()> {
-    let provider = registry
-        .get(&ProviderInstanceId::new("pi"))
-        .filter(|p| p.enabled);
-    if automatic && provider.is_none() {
-        return Ok(());
-    }
+    let pi = ProviderInstanceId::new(crate::provider_config::PI_INSTANCE_ID);
     for id in topic_dream::candidates(orch, automatic)? {
+        let provider = registry.get(&pi).filter(|p| p.enabled);
+        if automatic && provider.is_none() {
+            break;
+        }
         let adapter = provider.as_ref().map(|p| p.adapter.as_ref());
         match topic_dream::claim(orch, &id) {
             Ok(Some(job)) => {
@@ -102,21 +112,95 @@ mod tests {
     use cgear_provider_pi::{PiAdapterConfig, PiProviderAdapter};
     use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
+    async fn create_topic(orch: &Orchestrator, name: &str) -> TopicId {
+        let id = TopicId::new(name);
+        let create: OrchestrationCommand = serde_json::from_value(serde_json::json!({
+            "type": "topicCreate", "commandId": CommandId::generate(), "topicId": id,
+            "title": name, "slug": name, "leadThreadId": format!("lead-{name}"),
+            "providerInstanceId": "pi", "modelSelection": {"instanceId":"pi","model":"test","options":[]}
+        })).unwrap();
+        assert_eq!(
+            orch.dispatch(create).await.unwrap().status,
+            CommandReceiptStatus::Accepted
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn topic_dream_disabling_pi_during_first_completion_skips_remaining_topics() {
+        let orch = Orchestrator::new(
+            Database::open_in_memory().unwrap(),
+            OrchestratorConfig::default(),
+        );
+        create_topic(&orch, "first").await;
+        create_topic(&orch, "second").await;
+        orch.db().lock().unwrap().connection().execute_batch(
+            "UPDATE topics SET created_at='2020-01-01T00:00:00Z';
+             WITH RECURSIVE turns(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM turns WHERE i<10)
+             INSERT INTO runs(id,thread_id,ordinal,status,provider_instance_id,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,requested_at)
+             SELECT lead_thread_id || i, lead_thread_id,i,'completed','pi','{}','approval-required','default','user','client',created_at FROM topics, turns;
+             INSERT INTO turn_items(id,thread_id,run_id,ordinal,history_seq,item_type,payload_json,created_at,updated_at)
+             SELECT 'msg-'||id,thread_id,id,ordinal,ordinal,'user_message',json_object('createdBy','user','text','turn '||ordinal),requested_at,requested_at FROM runs;"
+        ).unwrap();
+        let due = topic_dream::candidates(&orch, true).unwrap();
+        assert_eq!(due.len(), 2);
+        let path = std::env::temp_dir().join(format!("fake-pi-{}", uuid::Uuid::new_v4()));
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+echo call >> "$0.calls"
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+echo '{"extract":[],"consolidate":[],"prune":[],"promote":[]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = Arc::new(PiProviderAdapter::new(
+            PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+                .with_binary_path(path.to_string_lossy()),
+        ));
+        let registry = ProviderRegistry::new();
+        registry.register(adapter.clone(), "test", true);
+        let calls = path.with_extension("calls");
+        let release = path.with_extension("release");
+        let disable = async {
+            while !calls.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            registry.replace(adapter, "test", false);
+            fs::write(&release, "").unwrap();
+        };
+        timeout(Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(tick(&orch, &registry, true), disable);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+        assert!(
+            orch.get_topic_shell(&due[0])
+                .unwrap()
+                .unwrap()
+                .last_dream_at
+                .is_some()
+        );
+        let skipped = orch.get_topic_shell(&due[1]).unwrap().unwrap();
+        assert_eq!(skipped.dream_state, None);
+        assert_eq!(skipped.last_dream_at, None);
+        for file in [path, calls, release] {
+            fs::remove_file(file).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn topic_dream_isolated_provider_and_failure_recovery() {
         let orch = Orchestrator::new(
             Database::open_in_memory().unwrap(),
             OrchestratorConfig::default(),
         );
-        let id = TopicId::new("topic");
-        let create: OrchestrationCommand=serde_json::from_value(serde_json::json!({
-            "type":"topicCreate","commandId":"create","topicId":"topic","title":"Test","slug":"test",
-            "leadThreadId":"lead","providerInstanceId":"pi","modelSelection":{"instanceId":"pi","model":"test","options":[]}
-        })).unwrap();
-        assert_eq!(
-            orch.dispatch(create).await.unwrap().status,
-            CommandReceiptStatus::Accepted
-        );
+        let id = create_topic(&orch, "topic").await;
         let manual = || {
             orch.dispatch(OrchestrationCommand::TopicDreamNow {
                 command_id: CommandId::generate(),

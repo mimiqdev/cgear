@@ -327,13 +327,9 @@ impl PiRpcConnection {
             cmd.current_dir(cwd);
         }
         // Clear sensitive C-Gear extension env vars inherited from parent before applying per-session env.
-        cmd.env_remove("CGEAR_MCP_URL")
-            .env_remove("CGEAR_MCP_BEARER_TOKEN")
-            .env_remove("CGEAR_EXTRA_MCP_SERVERS")
-            .env_remove("CGEAR_DEVELOPER_INSTRUCTIONS")
-            .env_remove("CGEAR_LEAD_MODE")
-            .env_remove("CGEAR_PI_EXTENSION_PATH")
-            .env_remove("CGEAR_RUNTIME_MODE");
+        for &key in crate::mcp_extension::SESSION_ENV_KEYS {
+            cmd.env_remove(key);
+        }
         if !options.env.is_empty() {
             cmd.envs(&options.env);
         }
