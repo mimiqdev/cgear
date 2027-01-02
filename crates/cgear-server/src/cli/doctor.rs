@@ -296,6 +296,7 @@ pub fn inspect_data_dir(data_dir: &Path, strict: bool) -> DoctorReport {
     }
 
     checks.push(check_providers(loaded_settings.as_ref()));
+    checks.push(check_secret_providers());
     if let Some(settings) = loaded_settings.as_ref()
         && settings
             .providers
@@ -1004,6 +1005,29 @@ fn check_layerfs_backend(
             remediation: None,
             details: Some(details),
         }
+    }
+}
+
+// Doctor is read-only. Never execute a manager, unlock a vault or read a reference.
+fn check_secret_providers() -> DoctorCheck {
+    let installed = |binary| resolve_executable(binary).is_some();
+    let keyring = match std::env::consts::OS {
+        "macos" => installed("security"),
+        "linux" => installed("secret-tool"),
+        _ => false,
+    };
+    let op = installed("op");
+    let bw = installed("bw");
+    let bws = installed("bws");
+    DoctorCheck {
+        id: "secret_providers".to_owned(),
+        status: CheckStatus::Ok,
+        message: format!("Optional secret CLIs found: keyring={keyring}, op={op}, bw={bw}, bws={bws}"),
+        remediation: None,
+        details: Some(serde_json::json!({
+            "keyring": keyring, "1password": op, "bitwarden": bw || bws,
+            "bw": bw, "bws": bws,
+        })),
     }
 }
 

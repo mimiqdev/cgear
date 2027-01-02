@@ -91,6 +91,7 @@ pub struct AppState {
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
     pub preview_browser: crate::preview_browser::PreviewBrowserManager,
+    pub secret_providers: crate::secrets::SecretProviderRegistry,
     pub saved_secrets_key: crate::saved_secrets::SavedSecretsKey,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
@@ -310,6 +311,7 @@ impl AppState {
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
             preview_browser,
+            secret_providers: Default::default(),
             saved_secrets_key: crate::saved_secrets::SavedSecretsKey::new(),
             secret_requests,
             pr_watcher: PrWatcher::new(),
@@ -3508,7 +3510,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(get_healthz))
         .route("/api/e2e", post(post_e2e))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_E2E_BODY_BYTES))
-        .layer(axum::Extension(inner_router))
+        .layer(axum::Extension(inner_router.merge(crate::secrets::api::routes(state.clone()))))
         .with_state(state.clone())
         .merge(compressed_inner)
         .layer(axum::middleware::from_fn_with_state(state, crate::cors::apply))

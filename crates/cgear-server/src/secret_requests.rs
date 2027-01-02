@@ -949,7 +949,7 @@ pub(crate) async fn post_secret_request_respond(
     AxumPath((thread_id_raw, request_id)): AxumPath<(String, String)>,
     payload: Result<Json<SecretRequestRespondRequest>, JsonRejection>,
 ) -> ApiResult<SecretRequestRespondResponse> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let thread_id = ThreadId::new(thread_id_raw);
     let Json(body) = payload.map_err(|_| {
         // Do not echo raw JSON rejection text because it could contain the submitted secret.
@@ -980,14 +980,16 @@ pub(crate) async fn post_secret_request_respond(
             value,
             values,
             saved_secret_id,
+            provider_reference,
         } => {
             let provided_count =
                 usize::from(value.is_some())
                     + usize::from(values.is_some())
-                    + usize::from(saved_secret_id.is_some());
+                    + usize::from(saved_secret_id.is_some())
+                    + usize::from(provider_reference.is_some());
             if provided_count != 1 {
                 return Err(ApiError::bad_request(
-                    "Provide exactly one of value, values, or savedSecretId.",
+                    "Provide exactly one of value, values, savedSecretId, or providerReference.",
                 ));
             }
             if !meta.fields.is_empty() {
@@ -997,6 +999,14 @@ pub(crate) async fn post_secret_request_respond(
                     ));
                 };
                 ParsedSubmitPayload::Multi(validate_multi_values(&meta.fields, raw_values)?)
+            } else if let Some(reference) = provider_reference {
+                // Only the authenticated responder can select a manager item. Never let a
+                // tool turn a reference into inline plaintext or a readable file.
+                crate::auth::require_scope(&session, AuthScope::AccessWrite).map_err(ApiError::from_auth)?;
+                if meta.delivery != SecretDeliveryMode::SecretRef {
+                    return Err(ApiError::bad_request("providerReference requires secret_ref delivery."));
+                }
+                ParsedSubmitPayload::Single(state.secret_providers.resolve(&reference).await?)
             } else if let Some(raw) = value {
                 if raw.trim().is_empty() {
                     return Err(ApiError::bad_request("Secret value must not be empty."));

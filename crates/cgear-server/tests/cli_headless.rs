@@ -1416,7 +1416,9 @@ fn doctor_json_reports_acp_agents_availability_and_redacts_env() {
     let agy_bin = write_fake_executable(&bin_dir, "agy");
     let acp_ok_bin = write_fake_executable(&bin_dir, "fake-acp-agent");
 
+    write_fake_executable(&bin_dir, "op");
     let mut env_secret = BTreeMap::new();
+    env_secret.insert("OP_KEY".to_owned(), "op://Private/SecretItem/credential".to_owned());
     env_secret.insert("ACP_API_KEY".to_owned(), "super-secret-acp-doctor-value".to_owned());
 
     let mut providers = BTreeMap::new();
@@ -1491,6 +1493,11 @@ fn doctor_json_reports_acp_agents_availability_and_redacts_env() {
     assert!(!ok_raw.contains("super-secret-acp-doctor-value"));
     assert!(!ok_raw.contains("ACP_API_KEY"));
     let ok_doc = parse_json(&ok_out.stdout, "doctor acp ok");
+    assert!(!ok_raw.contains("SecretItem"));
+    let managers = ok_doc["checks"].as_array().unwrap().iter()
+        .find(|c| c["id"] == "secret_providers").unwrap();
+    assert_eq!(managers["details"]["1password"], true);
+    assert_eq!(managers["details"]["bitwarden"], false);
     let acp_ok = ok_doc["checks"]
         .as_array()
         .expect("checks array")
@@ -1551,4 +1558,178 @@ fn doctor_json_reports_acp_agents_availability_and_redacts_env() {
         .find(|v| v["instanceId"] == "acp-enabled-missing")
         .expect("acp-enabled-missing");
     assert_eq!(missing["found"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_launch_resolves_references_per_spawn_without_leaking_to_argv_or_errors() {
+    use cgear_contracts::{
+        ProviderDriverKind, ProviderInstanceId, ProviderSettingsEntry, ServerSettings,
+    };
+    use cgear_server::provider_config::{CodexLaunchSpec, resolve_codex_config};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("provider-secret");
+    let op = tmp.path().join("op");
+    std::fs::write(
+        &op,
+        r#"#!/bin/sh
+test "$*" = "read --no-newline op://Vault/Service/token" || exit 1
+if test -f fail; then
+  echo PRIVATE-MANAGER-OUTPUT >&2
+  echo PRIVATE-MANAGER-OUTPUT
+  exit 1
+fi
+if test -f rotate; then printf second; else printf first; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Codex);
+    entry.command = Some("/bin/sh".into());
+    entry.env.insert(
+        "SERVICE_TOKEN".into(),
+        "secret://1password/Vault/Service/token".into(),
+    );
+    entry.env.insert("PLAIN".into(), "literal".into());
+    let mut settings = ServerSettings::default();
+    settings.providers.insert("codex".into(), entry);
+    let spec = CodexLaunchSpec::from_startup(ProviderInstanceId::new("codex"), None);
+    let config = resolve_codex_config(&spec, &settings).unwrap();
+    assert_eq!(
+        config.binary_path,
+        std::env::current_exe().unwrap().to_string_lossy()
+    );
+    assert!(!config.env.contains_key("SERVICE_TOKEN"));
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cgear"))
+            .current_dir(tmp.path())
+            .env("PATH", tmp.path())
+            .envs(&config.env)
+            .args([
+                "-c",
+                r#"
+test -z "$CGEAR_SECRET_LAUNCH" && test "$PLAIN" = literal || exit 1
+if test -f rotate; then test "$SERVICE_TOKEN" = second; else test "$SERVICE_TOKEN" = first; fi
+"#,
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    std::fs::write(tmp.path().join("rotate"), "").unwrap();
+    assert!(run().status.success());
+    std::fs::write(tmp.path().join("fail"), "").unwrap();
+    let failure = run();
+    assert!(!failure.status.success());
+    assert!(failure.stdout.is_empty());
+    let error = String::from_utf8_lossy(&failure.stderr);
+    assert!(!error.contains("PRIVATE-MANAGER-OUTPUT"));
+    assert!(!error.contains("Vault"));
+    assert_eq!(
+        settings.providers["codex"].env["SERVICE_TOKEN"],
+        "secret://1password/Vault/Service/token"
+    );
+}
+
+#[test]
+fn invalid_antigravity_settings_with_secret_leave_server_running_and_provider_disabled() {
+    use cgear_contracts::{ProviderDriverKind, ProviderSettingsEntry};
+
+    let root = TempDir::new("invalid-agy-settings");
+    let data_dir = root.path();
+    let file = data_dir.join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Antigravity);
+    entry.enabled = false;
+    entry.options.gemini_dir = Some(file.display().to_string());
+    entry
+        .env
+        .insert("API_KEY".into(), "secret://keyring/private-item".into());
+    let mut settings = ServerSettings::default();
+    settings.providers.insert("antigravity".into(), entry);
+    let db = Database::open(data_dir.join("cgear.db")).unwrap();
+    SettingsStore::save_server_settings(db.connection(), &settings).unwrap();
+    checkpoint_and_close(db);
+
+    let port = pick_free_port();
+    let log = data_dir.join("serve.log");
+    let child = base_cmd(data_dir)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--allow-provider-path-refresh",
+        ])
+        .env("PATH", data_dir)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut server = ChildGuard::new(child);
+    let descriptor = wait_for_environment_http(&mut server, port, Duration::from_secs(10));
+    let providers = descriptor["providers"].as_array().unwrap();
+    let agy = providers
+        .iter()
+        .find(|p| p["instanceId"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy["enabled"], false);
+    assert!(
+        providers
+            .iter()
+            .any(|p| p["instanceId"] == "pi" && p["enabled"] == true)
+    );
+    let logs = std::fs::read_to_string(log).unwrap();
+    assert!(logs.contains("not a directory"), "{logs}");
+    assert!(!logs.contains("private-item"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_secret_launch_finds_executable_only_available_through_mise_which() {
+    use cgear_contracts::{ProviderDriverKind, ProviderInstanceId, ProviderSettingsEntry};
+    use cgear_server::provider_config::{PiLaunchSpec, resolve_pi_config};
+
+    let tmp = TempDir::new("pi-mise-secret");
+    let bin = tmp.path();
+    let mise = write_fake_executable(bin, "mise");
+    std::fs::write(
+        mise,
+        r#"#!/bin/sh
+test "$*" = "which pi" && test -z "$SERVICE_TOKEN" || exit 1
+printf '%s\n' "$HOME/installed-pi"
+"#,
+    )
+    .unwrap();
+    let pi = write_fake_executable(bin, "installed-pi");
+    std::fs::write(
+        pi,
+        r#"#!/bin/sh
+test "$1" = "--version" && test "$SERVICE_TOKEN" = "resolved" && test -z "$CGEAR_SECRET_LAUNCH" || exit 1
+printf installed-pi
+"#,
+    )
+    .unwrap();
+    let op = write_fake_executable(bin, "op");
+    std::fs::write(op, "#!/bin/sh\nprintf resolved\n").unwrap();
+
+    let mut entry = ProviderSettingsEntry::new(ProviderDriverKind::Pi);
+    for key in ["PATH", "HOME", "MISE_DATA_DIR", "XDG_DATA_HOME"] {
+        entry.env.insert(key.into(), bin.display().to_string());
+    }
+    entry
+        .env
+        .insert("SERVICE_TOKEN".into(), "op://Work/Pi/token".into());
+    let mut settings = ServerSettings::default();
+    settings.providers.insert("pi".into(), entry);
+    let spec = PiLaunchSpec::from_startup(ProviderInstanceId::new("pi"), None, bin.join("ext"));
+    let config = resolve_pi_config(&spec, &settings).unwrap();
+    let output = Command::new(CGEAR_BIN)
+        .envs(config.env)
+        .env_remove("SERVICE_TOKEN")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"installed-pi");
 }

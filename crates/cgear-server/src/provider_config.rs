@@ -48,6 +48,7 @@ pub const AGY_GEMINI_DIR_ENV: &str = "CGEAR_AGY_GEMINI_DIR";
 /// Environment keys reserved for C-Gear's internal runtime/MCP wiring.
 /// User-configured provider `env` entries must never override these.
 const RESERVED_INTERNAL_ENV_KEYS: &[&str] = &[
+    crate::secrets::launch::LAUNCH_ENV,
     "CGEAR_MCP_URL",
     "CGEAR_MCP_BEARER_TOKEN",
     "CGEAR_EXTRA_MCP_SERVERS",
@@ -834,7 +835,7 @@ pub fn resolve_pi_config(
         .apply_server_settings
         .then(|| settings.providers.get(spec.instance_id.as_str()))
         .flatten();
-    let binary_path = resolve_binary_path(
+    let mut binary_path = resolve_binary_path(
         &spec.instance_id,
         "providers.pi.command",
         spec.launch_binary_override.as_ref(),
@@ -843,7 +844,12 @@ pub fn resolve_pi_config(
         spec.apply_server_settings,
     )?;
     let extra_args = merge_provider_args(&spec.extra_args, saved_entry.map(|e| e.args.as_slice()));
-    let env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    let mut env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    crate::secrets::launch::prepare_with_lookup(
+        &mut binary_path,
+        &mut env,
+        crate::secrets::launch::BinaryLookup::WithMise,
+    );
     let mut config = PiAdapterConfig::new(spec.instance_id.clone())
         .with_binary_path(binary_path)
         .with_extra_args(extra_args)
@@ -865,7 +871,7 @@ pub fn resolve_codex_config(
         .apply_server_settings
         .then(|| settings.providers.get(spec.instance_id.as_str()))
         .flatten();
-    let binary_path = resolve_binary_path(
+    let mut binary_path = resolve_binary_path(
         &spec.instance_id,
         "providers.codex.command",
         spec.launch_binary_override.as_ref(),
@@ -874,7 +880,8 @@ pub fn resolve_codex_config(
         spec.apply_server_settings,
     )?;
     let extra_args = merge_provider_args(&spec.extra_args, saved_entry.map(|e| e.args.as_slice()));
-    let env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    let mut env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    crate::secrets::launch::prepare(&mut binary_path, &mut env);
     Ok(CodexAdapterConfig::new(spec.instance_id.clone())
         .with_binary_path(binary_path)
         .with_extra_args(extra_args)
@@ -893,7 +900,7 @@ pub fn resolve_antigravity_config(
         .apply_server_settings
         .then(|| settings.providers.get(spec.instance_id.as_str()))
         .flatten();
-    let binary_path = resolve_binary_path(
+    let mut binary_path = resolve_binary_path(
         &spec.instance_id,
         "providers.antigravity.command",
         spec.launch_binary_override.as_ref(),
@@ -903,7 +910,8 @@ pub fn resolve_antigravity_config(
     )?;
     let gemini_dir = resolve_gemini_dir(spec, settings)?;
     let extra_args = merge_provider_args(&spec.extra_args, saved_entry.map(|e| e.args.as_slice()));
-    let env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    let mut env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    crate::secrets::launch::prepare(&mut binary_path, &mut env);
     let mut config = AntigravityAdapterConfig::new(spec.instance_id.clone())
         .with_binary_path(binary_path)
         .with_extra_args(extra_args)
@@ -927,7 +935,7 @@ pub fn resolve_claude_config(
         .apply_server_settings
         .then(|| settings.providers.get(spec.instance_id.as_str()))
         .flatten();
-    let binary_path = resolve_binary_path(
+    let mut binary_path = resolve_binary_path(
         &spec.instance_id,
         "providers.claude.command",
         spec.launch_binary_override.as_ref(),
@@ -936,7 +944,8 @@ pub fn resolve_claude_config(
         spec.apply_server_settings,
     )?;
     let extra_args = merge_provider_args(&spec.extra_args, saved_entry.map(|e| e.args.as_slice()));
-    let env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    let mut env = merge_provider_env(&spec.env, saved_entry.map(|e| &e.env));
+    crate::secrets::launch::prepare(&mut binary_path, &mut env);
     Ok((binary_path, extra_args, env))
 }
 

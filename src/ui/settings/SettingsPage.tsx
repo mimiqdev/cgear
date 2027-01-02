@@ -107,6 +107,7 @@ import { ProjectsSection } from "./ProjectsSection";
 import { ProvidersSection } from "./ProvidersSection";
 import { ServerScopeBar } from "./ServerScopeBar";
 import { ServersAccessSection } from "./ServersAccessSection";
+import { SecretsSection } from "./SecretsSection";
 import {
   DEFAULT_SERVER_SETTINGS,
   createSettingsEpochTracker,
@@ -1528,6 +1529,7 @@ export function SettingsPage(props: SettingsPageProps) {
         </If>
 
         <If when={section() === "secrets"}>
+          <SecretsSection registry={props.registry} environmentId={activeEnvironmentId()} />
           <TargetAnchor
             id="saved-secrets"
             highlighted={highlightedTargetId() === "saved-secrets"}

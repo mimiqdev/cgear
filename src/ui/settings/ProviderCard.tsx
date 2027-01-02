@@ -355,7 +355,7 @@ export function ProviderCard(props: ProviderCardProps) {
                 <SettingsField
                   value={draft().envText}
                   onChange={(value) => updateDraft({ envText: value })}
-                  placeholder={"API_KEY=your-secret\nLOG_LEVEL=info"}
+                  placeholder={"API_KEY=secret://keyring/api-key\nLOG_LEVEL=info"}
                   multiline
                   minHeight={72}
                   mono

@@ -1,3 +1,6 @@
+#[path = "support/secret_provider.rs"]
+mod secret_provider;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,7 +88,7 @@ async fn setup_harness() -> TestHarness {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
-    let state = AppState::new_with_worktrees_root(
+    let mut state = AppState::new_with_worktrees_root(
         orchestrator.clone(),
         registry,
         addr,
@@ -182,7 +185,7 @@ async fn setup_harness() -> TestHarness {
         let op_invite = create_invite(
             &mut db,
             Some("operate".to_owned()),
-            vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate],
+            vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate, AuthScope::AccessWrite],
             RuntimeMode::FullAccess,
             300,
         )
@@ -222,6 +225,7 @@ async fn setup_harness() -> TestHarness {
         (op_session.access_token, ro_session.access_token)
     };
 
+    state.secret_providers = secret_provider::registry();
     let server_state = state.clone();
     let server = tokio::spawn(async move {
         let _ = start_server(listener, server_state).await;
@@ -1314,6 +1318,7 @@ async fn secret_ref_end_to_end_flows_into_run_command_with_secret() {
     let h = setup_harness().await;
     let secret = "cgear-e2e-ref-secret-889900";
 
+    h.state.secret_providers.get("keyring").unwrap().put("sudo-pass", secret).await.unwrap();
     let addr = h.addr;
     let token = h.mcp_token.clone();
     let mcp_task = tokio::spawn(async move {
@@ -1339,7 +1344,7 @@ async fn secret_ref_end_to_end_flows_into_run_command_with_secret() {
         h.addr,
         &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
         &h.operate_token,
-        &json!({ "action": "submit", "value": secret }),
+        &json!({ "action": "submit", "providerReference": "secret://keyring/sudo-pass" }),
     )
     .await;
     assert_eq!(status, 200);

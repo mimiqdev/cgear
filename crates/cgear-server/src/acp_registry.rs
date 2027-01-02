@@ -422,10 +422,13 @@ impl AcpLaunchSpec {
     }
 
     pub fn to_adapter_config(&self) -> AcpAdapterConfig {
-        AcpAdapterConfig::new(self.instance_id.clone(), self.command.clone())
+        let mut command = self.command.clone();
+        let mut env = self.env.clone();
+        crate::secrets::launch::prepare(&mut command, &mut env);
+        AcpAdapterConfig::new(self.instance_id.clone(), command)
             .with_display_name(self.display_name.clone())
             .with_args(self.args.clone())
-            .with_env(self.env.clone())
+            .with_env(env)
             .with_default_model(self.default_model.clone())
             .with_request_timeout(self.request_timeout)
     }
@@ -457,8 +460,7 @@ pub(crate) async fn build_acp_adapter(
                 .await;
         ensure_probe_ready(instance_id, probed)?
     };
-    let mut config = spec.to_adapter_config();
-    config.command = command;
+    let config = spec.to_adapter_config();
     Ok((Arc::new(AcpProviderAdapter::new(config)), status))
 }
 

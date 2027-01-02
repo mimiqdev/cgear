@@ -28,6 +28,7 @@ pub mod saved_secrets;
 pub mod scheduler;
 pub mod secret_exec;
 pub mod secret_requests;
+pub mod secrets;
 mod settle_scripts;
 mod worktree_setup;
 pub mod settings_api;

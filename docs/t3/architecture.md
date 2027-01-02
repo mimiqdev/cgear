@@ -64,6 +64,25 @@ flowchart TB
 - **Security boundary**: Persisted command/path overrides and custom ACP instances require both `--allow-provider-path-refresh` and `--max-permission full-access` to auto-load or refresh. `GET /api/settings` omits `env` secrets; `PUT /api/settings` preserves existing `env` when omitted and clears it on `{}`. `cgear doctor` validates enabled instances and redacts all `env` values.
 - **Settings UI**: `Settings → Providers` renders a single expandable card list plus `+ Add Provider` (writable in single-environment scope; read-only in `All Machines`).
 
+### Server secret providers
+
+In **Settings → Secrets**, choose one server and store a key such as `api-key`. In **Providers**, set `API_KEY=secret://keyring/api-key` and refresh the provider. Use a whole reference as the variable value. Literal values remain ordinary persisted settings.
+
+| Source on the execution host | References | Operations |
+| --- | --- | --- |
+| macOS Keychain (`security`) or Linux Secret Service (`secret-tool`) | `secret://keyring/<key>` | Read, store or replace, delete |
+| 1Password (`op`) | `secret://1password/<vault>/<item>/<field>` or `op://<vault>/<item>/<field>` | Read |
+| Bitwarden Secrets Manager (`bws`) | `secret://bitwarden/<id>` or `bws://<id>` | Read |
+| Bitwarden Password Manager (`bw`) | `bw://<item>/<field>` for username, password, notes or a named custom field | Read |
+
+The server account needs access to the chosen CLI and vault. Keyring entries use service `cgear` under that account. Writes use stdin. macOS uses Base64 inside the `security -i` input line and rejects lines of 4096 bytes or more. Availability probes check the default keychain or Secret Service, `op whoami`, or the presence of a working Bitwarden CLI. A probe does not guarantee access to a particular item. The read-only `secret_providers` doctor check reports CLI presence without running a manager.
+
+The normal provider override policy applies. If a built-in provider’s startup configuration is invalid, the server logs a warning and uses that provider’s host defaults. It preserves the enabled flag and leaves saved settings available for repair.
+
+For launches with references, adapters retain a launch description in reserved `CGEAR_SECRET_LAUNCH`. For Pi, the launcher checks the explicit path or searches `PATH`, known mise shim directories and finally `mise which` before reading secrets. A short-lived `cgear` child resolves references through `SecretProviderRegistry` into zeroizing buffers and passes the values in the target process environment. Unix uses `exec` to preserve stdio and process identity. A missing secret stops that launch. Rotation takes effect at the next spawn. Only trusted provider executables should receive secrets.
+
+The E2E tunnel exposes `GET /api/secrets/providers` with `access:read`. `POST /api/secrets/providers/{id}/probe`, `POST /api/secrets/keyring` (JSON fields `key` and `secret`) and `DELETE /api/secrets/keyring/{key}` require `access:write`. Keyring mutations return 204. There is no HTTP value lookup. For a single-field `request_secret` with `secret_ref` delivery, a responder with both `orchestration:operate` and `access:write` may submit `providerReference`. The tool receives only the usual one-use handle.
+
 ## 6. Workspace Backends: Git Worktrees & Optional LayerFS
 
 `WorkspaceBackendRouter` (`crates/cgear-workspace/src/router.rs`) always registers `GitWorktreeBackend` (default) and optionally registers `LayerfsBackend` (`crates/cgear-workspace/src/layerfs.rs`) when `layerfs >= 2.0.2` is probed on the host.

@@ -256,6 +256,9 @@ fn resolve_web_dir(
 }
 
 fn main() -> ExitCode {
+    if let Some(status) = cgear_server::secrets::launch::run_if_requested() {
+        return status;
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -330,6 +333,20 @@ struct ReadyEvent {
     version: String,
 }
 
+// Settings must stay reachable to repair a broken provider. Discard its saved
+// command, arguments and environment together, preserving the host's executable.
+fn startup_config<T>(
+    resolved: Result<T, cgear_core::effect_worker::ProviderRefreshError>,
+    host_binary: Option<&str>,
+    default_binary: &str,
+    fallback: impl FnOnce(&str) -> T,
+) -> T {
+    resolved.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Invalid provider configuration, using startup defaults");
+        fallback(host_binary.unwrap_or(default_binary))
+    })
+}
+
 async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     if args.ready_json {
         // Keep stdout reserved for the structured readiness JSON line.
@@ -375,35 +392,63 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         "startup recovery complete"
     );
 
-    let pi_instance_id = ProviderInstanceId::new("pi");
-    let pi_config = PiAdapterConfig::new(pi_instance_id.clone())
-        .with_binary_path(args.pi_bin.clone().unwrap_or_else(|| "pi".to_owned()))
-        .with_extension_cache_dir(data_dir.join("pi-extensions"));
-    let pi_adapter = Arc::new(PiProviderAdapter::new(pi_config));
-
-    let codex_instance_id = ProviderInstanceId::new("codex");
-    let codex_config = CodexAdapterConfig::new(codex_instance_id.clone())
-        .with_binary_path(args.codex_bin.clone().unwrap_or_else(|| "codex".to_owned()));
-    let codex_adapter = Arc::new(CodexProviderAdapter::new(codex_config));
-
-    let agy_instance_id = ProviderInstanceId::new("antigravity");
-    let mut agy_config = AntigravityAdapterConfig::new(agy_instance_id.clone())
-        .with_binary_path(args.agy_bin.clone().unwrap_or_else(|| "agy".to_owned()));
-    let agy_override = args
-        .agy_gemini_dir
-        .clone()
-        .or_else(|| std::env::var_os("CGEAR_AGY_GEMINI_DIR").map(PathBuf::from));
-    if let Some(gemini_dir) = agy_override.clone() {
-        agy_config = agy_config.with_gemini_dir(gemini_dir);
-    }
-    let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
-
     let saved_settings = {
         let db = orchestrator.db().lock().expect("database mutex poisoned");
         cgear_core::SettingsStore::get_server_settings(db.connection())?
     };
     let allow_persisted_provider_overrides =
         args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess;
+
+    use cgear_server::provider_config::{
+        AntigravityLaunchSpec, CodexLaunchSpec, PiLaunchSpec, resolve_antigravity_config,
+        resolve_codex_config, resolve_pi_config,
+    };
+    // A reference must travel with its intended executable and arguments. Keep
+    // unrelated built-ins on their normal CLI defaults until explicit refresh.
+    let defaults = cgear_contracts::ServerSettings::default();
+    let startup_settings = |id: &str| {
+        if allow_persisted_provider_overrides
+            && saved_settings.providers.get(id)
+                .is_some_and(|entry| cgear_server::secrets::launch::has_references(&entry.env))
+        {
+            &saved_settings
+        } else {
+            &defaults
+        }
+    };
+    let pi_instance_id = ProviderInstanceId::new("pi");
+    let pi_spec = PiLaunchSpec::from_startup(
+        pi_instance_id.clone(), args.pi_bin, data_dir.join("pi-extensions"),
+    );
+    let codex_spec = CodexLaunchSpec::from_startup(ProviderInstanceId::new("codex"), args.codex_bin);
+    let agy_override = args.agy_gemini_dir.clone()
+        .or_else(|| std::env::var_os("CGEAR_AGY_GEMINI_DIR").map(PathBuf::from));
+    let agy_spec = AntigravityLaunchSpec::from_startup(
+        ProviderInstanceId::new("antigravity"), args.agy_bin, agy_override,
+    );
+    let pi_config = startup_config(
+        resolve_pi_config(&pi_spec, startup_settings("pi")),
+        pi_spec.launch_binary_override.as_deref(),
+        &pi_spec.default_binary,
+        |bin| PiAdapterConfig::new(pi_instance_id.clone())
+            .with_binary_path(bin)
+            .with_extension_cache_dir(pi_spec.extension_cache_dir.clone()),
+    );
+    let codex_config = startup_config(
+        resolve_codex_config(&codex_spec, startup_settings("codex")),
+        codex_spec.launch_binary_override.as_deref(),
+        &codex_spec.default_binary,
+        |bin| CodexAdapterConfig::new(codex_spec.instance_id.clone()).with_binary_path(bin),
+    );
+    let agy_config = startup_config(
+        resolve_antigravity_config(&agy_spec, startup_settings("antigravity")),
+        agy_spec.launch_binary_override.as_deref(),
+        &agy_spec.default_binary,
+        |bin| AntigravityAdapterConfig::new(agy_spec.instance_id.clone()).with_binary_path(bin),
+    );
+    let pi_adapter = Arc::new(PiProviderAdapter::new(pi_config));
+    let codex_adapter = Arc::new(CodexProviderAdapter::new(codex_config));
+    let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
 
     let pi_enabled = saved_settings
         .providers
@@ -425,6 +470,14 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     registry.register(streaming_provider(pi_adapter), "Pi", pi_enabled);
     registry.register(streaming_provider(codex_adapter), "Codex", codex_enabled);
     registry.register(streaming_provider(agy_adapter), "Antigravity", agy_enabled);
+    let claude_config = |spec: &cgear_server::ClaudeLaunchSpec, settings: &cgear_contracts::ServerSettings| {
+        startup_config(
+            cgear_server::provider_config::resolve_claude_config(spec, settings),
+            spec.launch_binary_override.as_deref(),
+            &spec.default_binary,
+            |bin| (bin.to_owned(), Vec::new(), Default::default()),
+        )
+    };
     let mut claude_is_persisted = false;
     let claude_spec = if let Some(binary) = args.claude_bin.clone() {
         let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
@@ -433,12 +486,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             .get(cgear_server::CLAUDE_INSTANCE_ID)
             .map(|e| e.enabled)
             .unwrap_or(true);
-        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id.clone(), binary.clone());
+        let spec = cgear_server::ClaudeLaunchSpec::from_startup(instance_id.clone(), Some(binary));
+        let (binary, extra_args, env) = claude_config(&spec, startup_settings(instance_id.as_str()));
+        let adapter = cgear_provider_claude::ClaudeAdapter::new(instance_id, binary)
+            .with_extra_args(extra_args)
+            .with_extra_env(env);
         registry.register(streaming_provider(Arc::new(adapter)), "Claude", claude_enabled);
-        Some(cgear_server::ClaudeLaunchSpec::from_startup(
-            instance_id,
-            Some(binary),
-        ))
+        Some(spec)
     } else if allow_persisted_provider_overrides
         && let Some(claude_entry) = saved_settings.providers.get(cgear_server::CLAUDE_INSTANCE_ID)
         // driver-branch-ok: startup adapter registration for persisted optional Claude entry.
@@ -447,8 +501,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         claude_is_persisted = true;
         let instance_id = ProviderInstanceId::new(cgear_server::CLAUDE_INSTANCE_ID);
         let spec = cgear_server::ClaudeLaunchSpec::from_startup(instance_id.clone(), None);
-        let (binary, extra_args, env) = cgear_server::provider_config::resolve_claude_config(&spec, &saved_settings)
-            .unwrap_or_else(|_| ("claude".to_owned(), Vec::new(), std::collections::BTreeMap::new()));
+        let (binary, extra_args, env) = claude_config(&spec, &saved_settings);
         let display_name = claude_entry
             .display_name
             .as_deref()
@@ -505,25 +558,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         }
     }
 
-    // Never execute a previously stored path just because the host restarted.
+    // The same host opt-in gates subsequent refreshes.
     if allow_persisted_provider_overrides {
-        use cgear_server::{
-            AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
-            ProviderLaunchSpec,
-        };
+        use cgear_server::{ConfiguredProviderRebuilder, ProviderLaunchSpec};
         let rebuilder = ConfiguredProviderRebuilder::new()
-            .with_spec(ProviderLaunchSpec::Pi(PiLaunchSpec::from_startup(
-                pi_instance_id.clone(),
-                args.pi_bin,
-                data_dir.join("pi-extensions"),
-            )))
-            .with_spec(ProviderLaunchSpec::Codex(CodexLaunchSpec::from_startup(
-                codex_instance_id,
-                args.codex_bin,
-            )))
-            .with_spec(ProviderLaunchSpec::Antigravity(
-                AntigravityLaunchSpec::from_startup(agy_instance_id, args.agy_bin, agy_override),
-            ));
+            .with_spec(ProviderLaunchSpec::Pi(pi_spec))
+            .with_spec(ProviderLaunchSpec::Codex(codex_spec))
+            .with_spec(ProviderLaunchSpec::Antigravity(agy_spec));
         if let Some(spec) = claude_spec {
             if claude_is_persisted {
                 rebuilder.register_persisted(ProviderLaunchSpec::Claude(spec));

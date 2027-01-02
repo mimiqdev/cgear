@@ -604,7 +604,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
                 <SettingsField
                   value={addDraft().envText}
                   onChange={(value) => updateAddDraft({ envText: value })}
-                  placeholder={"API_KEY=your-secret\nLOG_LEVEL=info"}
+                  placeholder={"API_KEY=secret://keyring/api-key\nLOG_LEVEL=info"}
                   multiline
                   minHeight={72}
                   mono

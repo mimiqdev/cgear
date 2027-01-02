@@ -230,6 +230,8 @@ pub enum SecretRequestRespondRequest {
         values: Option<BTreeMap<String, String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         saved_secret_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_reference: Option<String>,
     },
     Cancel,
 }
@@ -241,6 +243,7 @@ impl std::fmt::Debug for SecretRequestRespondRequest {
                 value,
                 values,
                 saved_secret_id,
+                provider_reference,
             } => f
                 .debug_struct("Submit")
                 .field("value", &value.as_ref().map(|_| "[REDACTED]"))
@@ -253,6 +256,7 @@ impl std::fmt::Debug for SecretRequestRespondRequest {
                     }),
                 )
                 .field("saved_secret_id", saved_secret_id)
+                .field("provider_reference", &provider_reference.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
             Self::Cancel => f.write_str("Cancel"),
         }
