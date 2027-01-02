@@ -21,6 +21,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
 } from "nsh";
 import {
   Dialog,
@@ -134,6 +135,7 @@ import {
 import { UiBadge, UiButton, UiErrorBanner, UiTooltip } from "./primitives";
 import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
+  TIMELINE_MINIMAP_MIN_ITEMS,
   deriveTimelineMinimapItems,
   estimateTimelineVisibleRange,
   resolveTimelineMinimapCurrentIndex,
@@ -145,6 +147,7 @@ import {
   isVisibleWhileRunQueued,
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
+import { SIDEBAR_NARROW_BREAKPOINT } from "./workspaceLayout";
 import { TimelineMinimap } from "./TimelineMinimap";
 import {
   buildTimelineItemIndexMap,
@@ -155,7 +158,6 @@ import {
   firstItemIdOfRow,
 } from "./timelineListRows";
 import {
-  readingScopeKey,
   resolveRestore,
   timelineReadingStore,
   TimelineReadingSession,
@@ -605,6 +607,9 @@ onEnvironmentForgotten((environmentId) => timelineReadingStore.forgetEnvironment
 onThreadRemoved((environmentId, threadId) =>
   timelineReadingStore.forgetThread(environmentId, threadId),
 );
+
+const ESTIMATED_ROW_HEIGHT = 120;
+const FOLLOW_THRESHOLD = 32;
 
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
@@ -1312,6 +1317,11 @@ export function Timeline(props: TimelineProps) {
   });
 
   const minimapItems = computed(() => deriveTimelineMinimapItems(items()));
+  const minimapVisible = computed(() =>
+    props.embedded !== true &&
+    windowSize().width >= SIDEBAR_NARROW_BREAKPOINT &&
+    minimapItems().length >= TIMELINE_MINIMAP_MIN_ITEMS,
+  );
   const itemIndexById = computed(() => buildTimelineItemIndexMap(items()));
 
   const wakeFolds = computed(() =>
@@ -1474,33 +1484,63 @@ export function Timeline(props: TimelineProps) {
         : { environmentId, threadId, embedded: props.embedded === true };
     });
 
+  const footerHeight = props.embedded === true ? 12 : 20;
+  const rowHeights = new Map<string, number>();
+  let visibleRows: ViewToken<TimelineSegment>[] = [];
+  let activeScope: ReadingScope | null = null;
+  let readingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingRows: readonly TimelineSegment[] | null = null;
+
+  const cancelReadingPosition = () => {
+    if (readingTimer !== null) clearTimeout(readingTimer);
+    readingTimer = null;
+    pendingRows = null;
+  };
+
+  // A bridge read at teardown sees the next thread or a detached list.
+  // NSH already reported the first visible row. Recover its pixel offset
+  // from the outgoing list's measured rows and estimates only on early exit.
+  const leaveReadingPosition = () => {
+    const firstVisibleRow = visibleRows[0]?.index ?? 0;
+    const row = pendingRows?.[firstVisibleRow];
+    if (pendingRows && row) {
+      let top = lastContentHeight - footerHeight;
+      for (let i = pendingRows.length - 1; i >= firstVisibleRow; i--) {
+        top -= rowHeights.get(pendingRows[i]!.key) ?? ESTIMATED_ROW_HEIGHT;
+      }
+      const offset = lastScrollOffsetY - top;
+      readingSession.record(activeScope, {
+        atBottom: false,
+        hasItems: true,
+        anchor: { itemId: firstItemIdOfRow(row), offset },
+      });
+    }
+    cancelReadingPosition();
+    rowHeights.clear();
+  };
+
   const recordReadingPosition = () => {
-    const scope = readingScope();
-    if (!readingSession.isTracking(scope) || untracked(items).length === 0) return;
+    cancelReadingPosition();
+    if (activeScope === null || readingSession.pendingRestore() !== null || untracked(items).length === 0) return;
     if (untracked(stickToBottom)) {
-      readingSession.record(scope, { atBottom: true, hasItems: true });
+      readingSession.record(readingScope(), { atBottom: true, hasItems: true });
       return;
     }
-    void listRef?.measureScrollPosition().then((position) => {
-      // Measured after layout: the thread or the reader may have moved on.
-      const current = readingScope();
-      if (
-        position === null ||
-        scope === null ||
-        current === null ||
-        readingScopeKey(current) !== readingScopeKey(scope) ||
-        untracked(stickToBottom)
-      ) {
-        return;
-      }
+    pendingRows = untracked(segments);
+    const timer = setTimeout(async () => {
+      const position = await listRef?.measureScrollPosition();
+      if (timer !== readingTimer || !position || untracked(stickToBottom)) return;
       const row = untracked(segments)[position.index];
-      if (row === undefined) return;
-      readingSession.record(current, {
+      if (!row) return;
+      readingSession.record(readingScope(), {
         atBottom: false,
-        hasItems: untracked(items).length > 0,
+        hasItems: true,
         anchor: { itemId: firstItemIdOfRow(row), offset: position.offset },
       });
-    });
+      pendingRows = null;
+      readingTimer = null;
+    }, 160);
+    readingTimer = timer;
   };
 
   const saveExpansion = () => {
@@ -2130,6 +2170,7 @@ export function Timeline(props: TimelineProps) {
     clearSearchScrollTimer();
     clearAnchorScrollTimer();
     clearRestoreTimer();
+    leaveReadingPosition();
     readingSession.end();
     pendingPaginationAnchor = null;
     savedFocusBeforeSearch = null;
@@ -2141,6 +2182,9 @@ export function Timeline(props: TimelineProps) {
   effect(() => {
     const context = timelineContext();
     if (context !== lastContext) {
+      leaveReadingPosition();
+      activeScope = readingScope();
+      lastScrollOffsetY = 0;
       lastContext = context;
       lastScrolledListContext = null;
       toolbarPointerInside = false;
@@ -2164,7 +2208,7 @@ export function Timeline(props: TimelineProps) {
       lastCitationCursorId = null;
       lastScrolledSearchKey = null;
       const { plan, saved } = readingSession.begin(
-        readingScope(),
+        activeScope,
         untracked(
           () => requestedItemId() !== null || requestedCitation() !== null,
         ),
@@ -2218,17 +2262,9 @@ export function Timeline(props: TimelineProps) {
 
   // Keep minimap position synced with thread items when at bottom or before first scroll event.
   effect(() => {
+    if (!minimapVisible()) return;
     const turns = minimapItems();
     const total = items().length;
-    if (turns.length === 0 || total === 0) {
-      batch(() => {
-        if (untracked(minimapVisibleStart) !== null) minimapVisibleStart.set(null);
-        if (untracked(minimapVisibleEnd) !== null) minimapVisibleEnd.set(null);
-        if (untracked(minimapCurrentIndex) !== null) minimapCurrentIndex.set(null);
-        if (!untracked(minimapAtEnd)) minimapAtEnd.set(true);
-      });
-      return;
-    }
     if (stickToBottom()) {
       const targetIndex = turns.length - 1;
       batch(() => {
@@ -2374,65 +2410,69 @@ export function Timeline(props: TimelineProps) {
     recordReadingPosition();
   });
 
-  const handleViewableItemsChange = (info: {
-    viewableItems: ViewToken<TimelineSegment>[];
-    changed: ViewToken<TimelineSegment>[];
-  }) => {
-    const indices = info.viewableItems.map((token) => token.index);
-    const range = resolveVisibleTurnItemRange(segments(), indices, itemIndexById());
-    if (range === null) return;
-    minimapVisibleStart.set(range.start);
-    minimapVisibleEnd.set(range.end);
-    const nextCurrent = resolveTimelineMinimapCurrentIndex({
+  const visibleTurnRange = () => resolveVisibleTurnItemRange(
+    segments(),
+    visibleRows.map((token) => token.index),
+    itemIndexById(),
+  );
+
+  const turnForRange = (start: number | null, end: number | null) =>
+    resolveTimelineMinimapCurrentIndex({
       items: minimapItems(),
-      visibleStartIndex: range.start,
-      visibleEndIndex: range.end,
+      visibleStartIndex: start,
+      visibleEndIndex: end,
     });
-    if (nextCurrent !== null) {
-      minimapCurrentIndex.set(nextCurrent);
-    }
+
+  const updateMinimapRange = (start: number | null, end: number | null) => {
+    if (minimapVisibleStart() !== start) minimapVisibleStart.set(start);
+    if (minimapVisibleEnd() !== end) minimapVisibleEnd.set(end);
+    const current = turnForRange(start, end);
+    if (current !== null && current !== minimapCurrentIndex()) minimapCurrentIndex.set(current);
   };
 
-  const handleScroll = (event: ScrollEvent) => {
+  const handleViewableItemsChange = (info: { viewableItems: ViewToken<TimelineSegment>[] }) => {
+    visibleRows = info.viewableItems;
+    if (!minimapVisible()) return;
+    const range = visibleTurnRange();
+    if (range !== null) batch(() => updateMinimapRange(range.start, range.end));
+  };
+
+  const handleScroll = (event: ScrollEvent) => batch(() => {
+    const previousY = lastScrollOffsetY;
     lastScrollOffsetY = event.offset.y;
     if (event.size.height > 0) lastViewportHeight = event.size.height;
     if (event.contentSize.height > 0) lastContentHeight = event.contentSize.height;
-    if (toolbarSelection() !== null) {
-      dismissToolbarSelection(false);
-    }
-    const distanceFromBottom =
-      event.contentSize.height - (event.offset.y + event.size.height);
-    // Opening a thread can emit a bottom scroll before the requested row is laid out,
-    // or before the saved position is restored.
+    if (toolbarSelection() !== null) dismissToolbarSelection(false);
+    const distanceFromBottom = event.contentSize.height - (event.offset.y + event.size.height);
+    const atEnd = distanceFromBottom <= 1;
+    // Row estimates can shrink while still pinned to the end. Once the reader
+    // moves away, only a downward scroll should re-enter the follow threshold.
+    const wasFollowing = stickToBottom();
     if (requestedScrollTimer === null && readingSession.pendingRestore() === null) {
-      stickToBottom.set(distanceFromBottom <= 32);
+      const follow = atEnd || (
+        distanceFromBottom <= FOLLOW_THRESHOLD &&
+        (wasFollowing ? event.offset.y >= previousY - 2 : event.offset.y > previousY)
+      );
+      if (follow !== wasFollowing) stickToBottom.set(follow);
     }
-    if (event.size.height > 0) recordReadingPosition();
-    minimapAtEnd.set(distanceFromBottom <= 1);
-    if (event.size.height > 0) {
+    if (event.size.height > 0 && (!stickToBottom() || !wasFollowing || pendingRows !== null)) {
+      recordReadingPosition();
+    }
+    if (!minimapVisible()) return;
+    if (minimapAtEnd() !== atEnd) minimapAtEnd.set(atEnd);
+    if (event.size.height > 0 && minimapContainerHeight() !== event.size.height) {
       minimapContainerHeight.set(event.size.height);
     }
-    if (event.size.width > 0) {
-      minimapSideGutter.set(Math.max(0, Math.floor((event.size.width - 736) / 2)));
-    }
-    const list = items();
+    const gutter = Math.max(0, Math.floor((event.size.width - 736) / 2));
+    if (event.size.width > 0 && minimapSideGutter() !== gutter) minimapSideGutter.set(gutter);
     const range = estimateTimelineVisibleRange({
-      itemCount: list.length,
+      itemCount: items().length,
       scrollY: event.offset.y,
       viewportHeight: event.size.height,
       contentHeight: event.contentSize.height,
     });
-    minimapVisibleStart.set(range.start);
-    minimapVisibleEnd.set(range.end);
-    const nextCurrent = resolveTimelineMinimapCurrentIndex({
-      items: minimapItems(),
-      visibleStartIndex: range.start,
-      visibleEndIndex: range.end,
-    });
-    if (nextCurrent !== null) {
-      minimapCurrentIndex.set(nextCurrent);
-    }
-  };
+    updateMinimapRange(range.start, range.end);
+  });
 
   const loadEarlier = async (untilItemId?: string) => {
     if (loadingEarlier()) return;
@@ -2790,7 +2830,8 @@ export function Timeline(props: TimelineProps) {
         lastContentHeight > 0 ? Math.min(maxOffset, lastScrollOffsetY + step) : lastScrollOffsetY + step,
       );
       lastScrollOffsetY = nextOffset;
-      stickToBottom.set(lastContentHeight > 0 && maxOffset - nextOffset <= 32);
+      stickToBottom.set(lastContentHeight > 0 && maxOffset - nextOffset <= FOLLOW_THRESHOLD);
+      if (stickToBottom()) recordReadingPosition();
       listRef.scrollToOffset({ offset: nextOffset, animated: false });
     };
     const scrollTimelineToTop = () => {
@@ -2807,7 +2848,10 @@ export function Timeline(props: TimelineProps) {
     const jumpTimelineTurn = (direction: -1 | 1, count = 1) => {
       const turns = minimapItems();
       if (turns.length === 0) return;
-      const current = minimapCurrentIndex() ?? (stickToBottom() ? turns.length - 1 : 0);
+      // With no rail, resolve the current turn only when the shortcut is used.
+      const range = minimapVisible() ? null : visibleTurnRange();
+      const index = range ? turnForRange(range.start, range.end) : minimapCurrentIndex();
+      const current = index ?? (stickToBottom() ? turns.length - 1 : 0);
       const targetIndex = Math.max(0, Math.min(turns.length - 1, current + direction * Math.max(1, count)));
       const target = turns[targetIndex];
       if (target !== undefined) {
@@ -2939,7 +2983,7 @@ export function Timeline(props: TimelineProps) {
       />
 
       <View class="absolute top-0 bottom-0 left-2 z-20 justify-center">
-        <If when={props.embedded !== true}>
+        <If when={minimapVisible()}>
           <TimelineMinimap
             items={minimapItems}
             currentIndex={minimapCurrentIndex}
@@ -2971,7 +3015,7 @@ export function Timeline(props: TimelineProps) {
         contentStyle={{ alignItems: "stretch" }}
         each={segments()}
         keyExtractor={(seg) => seg.key}
-        estimatedItemSize={120}
+        estimatedItemSize={ESTIMATED_ROW_HEIGHT}
         initialScrollAtEnd={
           requestedItemId() === null &&
           requestedCitation() === null &&
@@ -2981,7 +3025,9 @@ export function Timeline(props: TimelineProps) {
             return saved === null || saved.atBottom;
           })
         }
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48, animated: false }}
+        maintainVisibleContentPosition={
+          stickToBottom() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated: false } : undefined
+        }
         onScroll={handleScroll}
         onViewableItemsChange={handleViewableItemsChange}
         viewabilityConfig={{ minimumViewTime: 0 }}
@@ -3159,11 +3205,21 @@ export function Timeline(props: TimelineProps) {
           );
         }}
         footer={() => (
-          <View style={{ height: props.embedded === true ? 12 : 20 }} />
+          <View style={{ height: footerHeight }} />
         )}
       >
-        {(seg) => (
-          <View
+        {(seg) => {
+          // Recycled cells of equal height do not fire another layout event.
+          let height: number | undefined;
+          effect(() => {
+            const key = seg().key;
+            if (height !== undefined) rowHeights.set(key, height);
+          });
+          return <View
+            onLayout={({ bounds }) => {
+              height = bounds.size.height;
+              rowHeights.set(seg().key, height);
+            }}
             class={props.embedded === true ? "w-full px-3.5" : "w-full self-center px-5"}
             style={props.embedded === true ? undefined : { maxWidth: 736 }}
           >
@@ -3388,8 +3444,8 @@ export function Timeline(props: TimelineProps) {
                 }}
               </If>
             </View>
-          </View>
-        )}
+          </View>;
+        }}
       </List>
 
       <If when={toolbarSelection()}>

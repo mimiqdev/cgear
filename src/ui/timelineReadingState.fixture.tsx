@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { type ListRef, mount, signal, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
@@ -78,6 +78,18 @@ function notification(threadId: ThreadId, name: string): TurnItem {
 function history(threadId: ThreadId): TurnItem[] {
   const items: TurnItem[] = [];
   for (let i = 0; i < 40; i += 1) {
+    if (threadId === "b" && (i === 1 || i === 30)) {
+      items.push({
+        type: "user_message",
+        id: `b-turn-${i}` as TurnItemId,
+        threadId,
+        runId: null,
+        createdBy: "user",
+        creationSource: "client",
+        text: `question ${i}`,
+        createdAt: AT,
+      });
+    }
     items.push(message(threadId, `n${i}`));
     if (threadId === "a" && i === 20) {
       items.push(tool(threadId, "tool1"), tool(threadId, "tool2"));
@@ -113,6 +125,7 @@ function Fixture() {
   internal.activeEnvironmentId.set(ENV_ID);
   internal.activeThreadId.set("a" as ThreadId);
 
+  const measurements = signal(0);
   const shown = signal(true);
   const requested = signal<JumpRequest<TimelineJumpTarget> | null>(null);
   let nonce = 0;
@@ -133,7 +146,19 @@ function Fixture() {
   );
 
   return (
-    <View class="h-full w-full flex-col bg-background">
+    <View
+      class="h-full w-full flex-col bg-background"
+      ref={(node) => {
+        // NSH refs share a prototype within this isolated test app.
+        const refs: ListRef = Object.getPrototypeOf(node);
+        const measure = refs.measureScrollPosition;
+        refs.measureScrollPosition = function () {
+          measurements.update((count) => count + 1);
+          return measure.call(this);
+        };
+      }}
+    >
+      <Text testID="measurements">{measurements()}</Text>
       <View class="flex-row">
         <Control id="open-a" onPress={() => select("a" as ThreadId)} />
         <Control id="open-b" onPress={() => select("b" as ThreadId)} />
