@@ -230,6 +230,26 @@ mount(() => (
       />
     </View>
     <View class="flex-col gap-2">
+      {[1, 46].map((count) => (
+        <View
+          role="button"
+          focusable
+          testID={`set-archives-${count}`}
+          onPress={() => {
+            const active = store.threads().filter((thread) => thread.archivedAt === null);
+            const normal = active.find((thread) => thread.id === NORMAL_ID)!;
+            const archived = Array.from({ length: count }, (_, i) => ({
+              ...normal,
+              id: `archived-${String(i).padStart(2, "0")}` as ThreadId,
+              title: `Archived thread ${i}`,
+              archivedAt: "2026-12-31T08:00:00Z",
+            }));
+            store.threads.set([...active, ...archived]);
+          }}
+        >
+          <Text>{count} archives</Text>
+        </View>
+      ))}
       <Text testID="active-page">{activePage()}</Text>
       <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
       <Text testID="dispatched-commands">{() => JSON.stringify(dispatchedCommands())}</Text>

@@ -22,6 +22,7 @@ import {
   buildAudioPlayerHtml,
   buildDelimitedDataTable,
   buildMediaPreviewItemFromAttachment,
+  buildMediaPreviewItemFromMarkdownImage,
   buildVideoPlayerHtml,
   canEmbedSandboxedHtmlPreview,
   decodeBase64ToUtf8,
@@ -192,8 +193,26 @@ test("unpinned environment keeps using attachmentUrl directly", () => {
   expect(urlCalls).toBe(1);
 });
 
+test("Markdown images use their source for preview and keep extensionless alt text as the title", () => {
+  const alt = "#279 Command Deck 原型";
+  for (const [source, mime] of [
+    [{ path: "shots/deck.webp", url: "/api/raw?token=abc" }, "image/webp"],
+    [{ url: "https://example.org/deck.JPG?v=1#view" }, "image/jpeg"],
+    [{ url: "http://example.org/render?id=279" }, "image/png"],
+    [{ url: "https://example.org/render.html" }, "image/png"],
+    [{ url: "/api/attachments/att-1-svg", attachmentId: "att-1-svg" }, "image/svg+xml"],
+    [{ url: "data:image/gif;base64,R0lGODlh" }, "image/gif"],
+  ] as const) {
+    const item = buildMediaPreviewItemFromMarkdownImage({ ...source, alt });
+    expect(item.name).toBe(alt);
+    expect(item.mimeType).toBe(mime);
+    expect(classifyMediaKind(item.mimeType, item.name)).toBe("image");
+  }
+});
+
 test("classifyMediaKind categorizes images, media, documents, code, tables, and binaries", () => {
   expect(classifyMediaKind("image/png", "shot.png")).toBe("image");
+  expect(classifyMediaKind("image/png", "Screenshot of app.ts")).toBe("image");
   expect(classifyMediaKind("application/octet-stream", "photo.webp")).toBe("image");
   expect(classifyMediaKind("video/mp4", "demo.mp4")).toBe("video");
   expect(classifyMediaKind("application/octet-stream", "clip.mov")).toBe("video");

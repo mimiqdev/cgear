@@ -106,10 +106,10 @@ export function classifyMediaKind(
   const mime = normalizeMimeType(mimeType);
   const ext = extensionOf(fileName ?? "");
 
+  if (mime.startsWith("image/") || IMAGE_EXTS.has(ext)) return "image";
   // Handle TypeScript `.ts` files misreported as MPEG-TS video by browsers.
   if (ext === "ts" || ext === "tsx") return "code";
 
-  if (mime.startsWith("image/") || IMAGE_EXTS.has(ext)) return "image";
   if (mime === "application/pdf" || ext === "pdf") return "pdf";
   if (
     mime === "text/csv" ||

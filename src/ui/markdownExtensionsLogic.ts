@@ -1224,6 +1224,13 @@ export interface MarkdownImageEmbed {
   readonly title?: string;
 }
 
+export interface MarkdownPreviewImage {
+  url: string;
+  alt: string;
+  path?: string;
+  attachmentId?: string;
+}
+
 export type ResolvedMarkdownImage =
   | { readonly kind: "external"; readonly url: string }
   | { readonly kind: "data"; readonly url: string }

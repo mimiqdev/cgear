@@ -400,6 +400,36 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
+  test("Archived dock sizes to one thread, caps a live update to 46 and collapses", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      const header = "id:sidebar-archived-header";
+      const list = "id:sidebar-archived-scroll";
+      await app.waitFor("id:thread-thread-normal-1");
+      await app.press("id:set-archives-1");
+      expect(app.count(list)).toBe(0);
+      await app.press(header);
+      expect(app.layout(list)?.height).toBe(50);
+      await app.waitFor("id:thread-archived-00");
+      await app.press("id:set-archives-46");
+      expect(app.texts("id:sidebar-archived-count")).toContain("46");
+      expect(app.layout(list)?.height).toBe(220);
+      await app.scroll(list, 2200);
+      await app.waitFor("id:thread-archived-45");
+      await app.press("id:set-archives-1");
+      expect(app.layout(list)?.height).toBe(50);
+      await app.waitFor("id:thread-archived-00");
+      await app.press(header);
+      expect(app.count(list)).toBe(0);
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("archiving a regular thread shows an Undo toast that restores it", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
