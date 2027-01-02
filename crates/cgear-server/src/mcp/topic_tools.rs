@@ -5,6 +5,7 @@ use cgear_contracts::{
     CommandId, CommandReceiptStatus, OrchestrationCommand, TopicId, TopicMemoryAuthor,
     TopicMemoryEntryId, TopicMemoryKind, TopicMemorySourceAnchor, TopicMemoryStatus,
 };
+use cgear_core::projection::topic_recall::{MemorySearch, ThreadSearch};
 use serde_json::{Value, json};
 
 #[path = "topic_tools/history.rs"]
@@ -29,11 +30,14 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cgear_topic_memory_list",
-            "description": "List memory entries for this Topic with optional status/kind filters and pagination.",
+            "description": "List this Topic's memory. Optional keywords rank matching slugs and content by BM25 before pagination.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "query": { "type": "string", "maxLength": 1024, "description": "All keywords must match. FTS operators are literal text." },
+                    "scope": { "type": "string", "enum": ["all", "topic", "project"], "description": "All visible entries (default), Topic-wide only, or project-scoped only." },
+                    "needsReview": { "type": "boolean", "description": "True for entries whose reviewAfter has arrived, false for all others." },
                     "status": {
                         "type": "string",
                         "enum": ["active", "superseded", "all"],
@@ -153,6 +157,23 @@ pub(super) fn definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["entryId", "expectedRevision"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cgear_topic_thread_find",
+            "description": "Find threads in this Topic, including archived threads by default. Workers search their own bound project. Combine filters to narrow results. Leads can follow up with cgear_topic_thread_read.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "maxLength": 1024, "description": "BM25 keywords in a title, linked Issue or PR, delegated summary or finished assistant message. Operators are literal text." },
+                    "filePath": { "type": "string", "description": "Repository path recorded in tool inputs, including file changes." },
+                    "issueNumber": { "type": "integer", "minimum": 1 },
+                    "prNumber": { "type": "integer", "minimum": 1 },
+                    "includeArchived": { "type": "boolean", "default": true },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 }
+                },
                 "additionalProperties": false
             }
         }),
@@ -301,6 +322,18 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
+fn recall_query(args: &Value) -> Result<Option<String>, McpToolError> {
+    let query = optional_str(args, &["query"])?;
+    if let Some(q) = &query
+        && (q.contains('\0') || q.chars().count() > 1024)
+    {
+        return Err(McpToolError::invalid(
+            "Use at most 1024 characters without NUL in `query`.",
+        ));
+    }
+    Ok(query)
+}
+
 fn require_topic_read_id(access: &ResolvedToolAccess) -> Result<TopicId, McpToolError> {
     match &access.role {
         ThreadToolRole::TopicLead { topic_id }
@@ -411,50 +444,90 @@ impl OrchestratorMcpService {
         }))
     }
 
+    pub(super) fn cgear_topic_thread_find(
+        &self,
+        args: &Value,
+        access: &ResolvedToolAccess,
+    ) -> Result<Value, McpToolError> {
+        let topic_id = require_topic_read_id(access)?;
+        let query = recall_query(args)?;
+        let path = optional_str(args, &["filePath"])?;
+        let file_path = path.as_deref().map(|s| s.trim_start_matches("./"));
+        if file_path.is_some_and(|s| s.trim().is_empty() || s.contains('\0')) {
+            return Err(McpToolError::invalid("Use a non-empty `filePath`."));
+        }
+        let number = |key: &str| {
+            let n = optional_u64(args, &[key])?;
+            if n.is_some_and(|n| n == 0 || n > i64::MAX as u64) {
+                return Err(McpToolError::invalid(format!("Invalid `{key}`.")));
+            }
+            Ok(n)
+        };
+        let search = ThreadSearch {
+            query: query.as_deref(),
+            file_path,
+            issue_number: number("issueNumber")?,
+            pr_number: number("prNumber")?,
+            include_archived: optional_bool(args, &["includeArchived"])?.unwrap_or(true),
+            limit: optional_u64(args, &["limit"])?.unwrap_or(10).clamp(1, 25),
+        };
+        let threads = self
+            .orchestrator
+            .with_read_connection(|conn| {
+                ProjectionStore::find_topic_threads(
+                    conn,
+                    &topic_id,
+                    &self.scope.parent_thread_id,
+                    search,
+                )
+            })
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+        Ok(json!({ "topicId": topic_id, "threads": threads }))
+    }
+
     pub(super) fn cgear_topic_memory_list(
         &self,
         args: &Value,
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
         let topic_id = require_topic_read_id(access)?;
-        let status_filter = args
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("active");
-        let kind_filter = match args.get("kind").and_then(Value::as_str) {
-            Some(raw) => Some(parse_memory_kind(raw)?),
-            None => None,
+        let query = recall_query(args)?;
+        let status = optional_str(args, &["status"])?;
+        let kind = optional_str(args, &["kind"])?;
+        let search = MemorySearch {
+            query: query.as_deref(),
+            status: match status.as_deref().unwrap_or("active") {
+                "all" => None,
+                "active" => Some(TopicMemoryStatus::Active),
+                "superseded" => Some(TopicMemoryStatus::Superseded),
+                _ => return Err(McpToolError::invalid("Invalid memory status.")),
+            },
+            kind: kind.as_deref().map(parse_memory_kind).transpose()?,
+            project_scoped: match optional_str(args, &["scope"])?.as_deref() {
+                None | Some("all") => None,
+                Some("topic") => Some(false),
+                Some("project") => Some(true),
+                _ => {
+                    return Err(McpToolError::invalid(
+                        "Use `all`, `topic` or `project` for scope.",
+                    ));
+                }
+            },
+            needs_review: optional_bool(args, &["needsReview"])?,
         };
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(50)
-            .clamp(1, 200) as usize;
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-
-        let detail = {
-            let db = self
-                .orchestrator
-                .db()
-                .lock()
-                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::get_topic_detail(db.connection(), &topic_id)
-                .map_err(|e| McpToolError::internal(e.to_string()))?
-                .ok_or_else(|| McpToolError::new("not_found", format!("Topic `{topic_id}` not found")))?
-        };
-
-        let filtered: Vec<_> = detail
-            .memory_entries
-            .into_iter()
-            .filter(|e| match status_filter {
-                "all" => true,
-                "active" => e.status == TopicMemoryStatus::Active,
-                "superseded" => e.status == TopicMemoryStatus::Superseded,
-                _ => false,
+        let limit = optional_u64(args, &["limit"])?.unwrap_or(50).clamp(1, 200) as usize;
+        let offset = optional_u64(args, &["offset"])?.unwrap_or(0) as usize;
+        let filtered = self
+            .orchestrator
+            .with_read_connection(|conn| {
+                ProjectionStore::search_topic_memory(
+                    conn,
+                    &topic_id,
+                    &self.scope.parent_thread_id,
+                    search,
+                )
             })
-            .filter(|e| kind_filter.is_none_or(|k| e.kind == k))
-            .collect();
-
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
         let total = filtered.len();
         let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
 

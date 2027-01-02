@@ -24,6 +24,8 @@ use serde::de::DeserializeOwned;
 
 use crate::thread_search;
 
+pub mod topic_recall;
+
 fn query_row_cached<T, P, F>(
     conn: &Connection,
     sql: &str,

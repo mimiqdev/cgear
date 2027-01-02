@@ -513,6 +513,22 @@ async fn cross_topic_ask_bounded_answer_attribution_isolation_and_loop_preventio
         .await;
     assert!(is_mcp_error(&read_b_scratch));
 
+    // A grant to ask B never expands A's searchable corpus.
+    let (_, found) = h
+        .mcp_call(&token_a, "cgear_topic_thread_find", json!({}))
+        .await;
+    let cards = &found["result"]["structuredContent"]["threads"];
+    assert_eq!(cards.as_array().unwrap().len(), 1);
+    assert_eq!(cards[0]["threadId"], json!(lead_a));
+    let (_, memory) = h
+        .mcp_call(
+            &token_a,
+            "cgear_topic_memory_list",
+            json!({"query":"INTERNAL_MEMORY_TOKEN_98765"}),
+        )
+        .await;
+    assert_eq!(memory["result"]["structuredContent"]["entries"], json!([]));
+
     // A asks B.
     let (_, ask_resp) = h
         .mcp_call(
@@ -546,9 +562,18 @@ async fn cross_topic_ask_bounded_answer_attribution_isolation_and_loop_preventio
     let (_, b_get) = h.mcp_call(&token_b, "cgear_topic_get", json!({})).await;
     assert!(!is_mcp_error(&b_get), "target must read its own topic: {b_get}");
     let (_, b_mem) = h
-        .mcp_call(&token_b, "cgear_topic_memory_list", json!({}))
+        .mcp_call(&token_b, "cgear_topic_memory_list", json!({"query":"INTERNAL_MEMORY_TOKEN_98765"}))
         .await;
     assert!(!is_mcp_error(&b_mem), "target must read its own memory: {b_mem}");
+
+    assert_eq!(b_mem["result"]["structuredContent"]["total"], 1);
+    let (_, b_find) = h
+        .mcp_call(&token_b, "cgear_topic_thread_find", json!({}))
+        .await;
+    assert_eq!(
+        b_find["result"]["structuredContent"]["threads"][0]["threadId"],
+        json!(lead_b)
+    );
 
     // - B CANNOT modify its own Memory.
     let (_, b_upsert) = h

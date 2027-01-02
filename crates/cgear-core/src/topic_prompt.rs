@@ -202,6 +202,10 @@ Role & Boundaries:\n\
         ),
     };
 
+    out.push_str(
+        "\n- For past Issue or PR work, use `cgear_topic_thread_find` with keywords, a file path or a linked number, then `cgear_topic_thread_read` for exact messages. Keep one-off details out of Topic Memory. Search durable decisions with `cgear_topic_memory_list` and its optional `query`.",
+    );
+
     if let Some(custom) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("\n\nUser Custom Instructions:\n");
         out.push_str(custom);
@@ -569,6 +573,11 @@ mod tests {
         assert!(full_prompt_1.static_instructions.contains("Full Coordinator mode"));
         assert!(full_prompt_1.static_instructions.contains("delegate_task"));
         assert!(!full_prompt_1.static_instructions.contains("MUST NOT edit repository files"));
+
+        for prompt in [&ro_enforced_prompt, &full_prompt_1] {
+            assert!(prompt.static_instructions.contains("cgear_topic_thread_find"));
+            assert!(prompt.static_instructions.contains("cgear_topic_thread_read"));
+        }
 
         full.topic_revision = 42;
         full.brief_markdown = "Changed brief".to_owned();

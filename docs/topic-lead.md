@@ -110,9 +110,10 @@ When a user's request specifies deliverables or acceptance checks, Lead quotes t
 | Tool | Access | Summary |
 | :--- | :--- | :--- |
 | `cgear_topic_get` | Lead / non-blind Worker | Read Brief, bound projects, active worker summary, and Memory overview. |
-| `cgear_topic_memory_list` / `get` | Lead / non-blind Worker | List Memory summaries or fetch full entry + source anchors by `slug`. |
+| `cgear_topic_memory_list` / `get` | Lead / non-blind Worker | Search and page through Memory entries or fetch one entry and its source anchors by `slug`. |
 | `cgear_topic_memory_upsert` / `supersede` | **Lead only** | Optimistic-locked (`expectedRevision`) writes; rejects `locked=1` entries; optional `projectId` scope. |
 | `cgear_task_context_get` | Topic Worker (incl. blind) | Read own task's delegation context index, staleness diff, or paginated full text (§4.3). |
+| `cgear_topic_thread_find` | Lead / non-blind Worker | Find compact thread cards by keywords, file path, Issue or PR. |
 | `cgear_topic_thread_read` | **Lead only** | Bounded cursor-paginated history & neighbor reads (see semantics below). |
 | `cgear_topic_ask` | **Lead only** | Same-environment read-only cross-Topic question (first call requires user approval `once`/`always`; target answers read-only; returns bounded summary only). |
 | `cgear_file_{read,search}` / `cgear_git_{status,diff,log}` / `cgear_worktree_{list,status}` | Lead / normal thread | Read-only jailed inspection of bound Projects or authorized Worker worktrees. |
@@ -120,6 +121,16 @@ When a user's request specifies deliverables or acceptance checks, Lead quotes t
 | `preview_*` / `html_preview` / `html_render` | Lead / normal thread | Shared headless browser preview and sandboxed HTML rendering. |
 | `schedule_task` / `list_scheduled_tasks` / `delete_scheduled_task` / `run_scheduled_task_now` | Lead / normal thread | Topic-level and bound-project cron tasks (no `new_thread` when 0 projects bound). |
 | `delegate_task` / `task_status` / `task_cancel` / `cgear_task_accept` | Lead | Delegation, status/snapshot inspection, cancellation, and acceptance decisions. |
+
+### Recalling past work
+
+Use `cgear_topic_thread_find` for one-off Issue or PR details. Leads can pass a returned `threadId` to `cgear_topic_thread_read` for the exact conversation. Neither call acknowledges delegated results.
+
+- Leads search their own thread and Workers in currently bound projects. Normal Workers search Workers in their own Topic and project. Sharing a repository or granting a cross-Topic ask does not grant search access. Blind Workers cannot search.
+- All filters are optional and combine by intersection. `query` matches thread titles, linked Issue and PR numbers or titles, task summaries and finished assistant messages. `filePath` matches structured path fields in recorded tool inputs, including nested file changes and absolute worktree paths ending in the requested repository path. It does not fetch diffs or inspect live worktrees. `issueNumber` and `prNumber` require current links.
+- `includeArchived` defaults to true. `limit` defaults to 10 and caps at 25. Each thread appears once with its title, role, status, update time, snippet, `issueNumbers` and `prNumbers`. Keyword hits rank by the best matching record, then recent activity. Without keywords the latest updates come first.
+- For durable decisions, `cgear_topic_memory_list` accepts optional `query` on slug and content. `scope` selects `topic` for Topic-wide entries, `project` for entries in visible bound projects, or `all` (default). `needsReview: true` selects entries whose `reviewAfter` has arrived. False includes future and unset dates. These filters combine with `status` (default `active`) and `kind` before pagination.
+- Both keyword searches use SQLite FTS5 BM25. Each space-separated term is literal and all terms must match one record. Punctuation in names such as `Sidebar.tsx` and `#199` is safe. Raw FTS expressions are unsupported. Rewound turns, reasoning and tool output never supply snippets.
 
 **`cgear_topic_thread_read` semantics**:
 - Returns user/assistant messages, errors, and secret-request metadata only (never tool calls, reasoning, system records, or rolled-back turns); strictly read-only (no ACK).
