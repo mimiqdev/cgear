@@ -75,8 +75,10 @@ export interface TopicOverviewPageProps {
 }
 
 export function TopicOverviewPage(props: TopicOverviewPageProps) {
+  const store = computed(() => props.registry.getStore(props.environmentId));
+  const readCachedDetail = () => untracked(() => store()?.getTopicDetail(props.topic.id) ?? null);
   const activeTab = signal<TopicOverviewTab>("overview");
-  const detail = signal<TopicDetail | null>(null);
+  const detail = signal<TopicDetail | null>(readCachedDetail());
   const loading = signal(false);
   const loadError = signal<string | null>(null);
 
@@ -134,12 +136,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const restoreBusy = signal(false);
 
   let detailRequestSeq = 0;
+  let grantsRequestSeq = 0;
   let usage7dRequestSeq = 0;
   let historyRequestSeq = 0;
   let lastIdentityKey = `${props.environmentId}:${props.topic.id}`;
   let lastFetchedKey = "";
-
-  const store = computed(() => props.registry.getStore(props.environmentId));
 
   const sessionCeiling = computed<RuntimeMode>(
     () =>
@@ -287,21 +288,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return map;
   });
 
+  const workerThreads = computed(() => {
+    const leadId = liveTopic().leadThreadId;
+    return (store()?.threads() ?? []).filter(
+      (t) => !t.archivedAt && !t.sideChat && t.id !== leadId && t.lineage.parentThreadId === leadId,
+    );
+  });
+  const workerCount = computed(() => workerThreads().length);
+
   const workers = computed<DelegatedTaskRecord[]>(() => {
     const delegated = leadThreadDetail()?.delegatedTasks ?? [];
     if (delegated.length > 0) return delegated;
-    const s = store();
-    if (!s) return [];
     const leadId = liveTopic().leadThreadId;
-    return s
-      .threads()
-      .filter(
-        (t) =>
-          (t.archivedAt === undefined || t.archivedAt === null) &&
-          t.sideChat !== true &&
-          t.id !== leadId &&
-          t.lineage.parentThreadId === leadId,
-      )
+    return workerThreads()
       .map((t) => {
         const isActive = t.status === "running" || t.status === "waiting_approval";
         const isFailed = t.status === "error" || t.status === "interrupted";
@@ -392,13 +391,26 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const refreshAskGrants = async (envId: EnvironmentId, topicId: TopicId) => {
+    const reqSeq = ++grantsRequestSeq;
+    const grants = await props.registry.listTopicAskGrants(envId, topicId);
+    if (reqSeq === grantsRequestSeq && props.environmentId === envId && props.topic.id === topicId) {
+      askGrants.set(grants);
+    }
+  };
+
+  let arenaWorkerCount = untracked(workerCount);
   const refreshDetail = async (
     targetEnvId = props.environmentId,
     targetTopicId = props.topic.id,
   ) => {
     const reqSeq = ++detailRequestSeq;
-    loading.set(true);
+    const countAtRequest = untracked(workerCount);
+    loading.set(untracked(detail) === null);
     loadError.set(null);
+    void refreshAskGrants(targetEnvId, targetTopicId).catch(() => {
+      // Keep the current grants if this background refresh fails.
+    });
     try {
       const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
       if (
@@ -416,22 +428,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       ) {
         return;
       }
+      // Workers added during this request may belong to an Arena missing from its response.
+      arenaWorkerCount = countAtRequest;
       detail.set(fetched);
       if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
         briefBaseRevision.set(fetched.topic.briefRevision);
-      }
-      try {
-        const grants = await props.registry.listTopicAskGrants(targetEnvId, targetTopicId);
-        if (
-          reqSeq === detailRequestSeq &&
-          props.environmentId === targetEnvId &&
-          props.topic.id === targetTopicId
-        ) {
-          askGrants.set(grants);
-        }
-      } catch {
-        // Non-fatal: keep existing grant list when offline or unavailable.
       }
     } catch (err) {
       if (
@@ -460,7 +462,10 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       usage7dRequestSeq += 1;
       historyRequestSeq += 1;
       const initialTopic = untracked(liveTopic);
-      detail.set(untracked(store)?.getTopicDetail(topicId) ?? null);
+      arenaWorkerCount = untracked(workerCount);
+      detail.set(readCachedDetail());
+      askGrants.set([]);
+      grantTargetTopicId.set("");
       usage7d.set(null);
       usage7dError.set(null);
       briefEditing.set(false);
@@ -497,8 +502,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       }
     }
 
-    const workerCount = store()?.threads().filter((t) => t.lineage.parentThreadId === liveTopic().leadThreadId && !t.archivedAt).length;
-    const fetchKey = `${envId}:${topicId}:${rev}:${workerCount}`;
+    const fetchKey = `${identityKey}:${rev}`;
     if (fetchKey === lastFetchedKey) {
       return;
     }
@@ -508,11 +512,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   });
 
   const arenas = computed(() => detail()?.candidateGroups ?? []);
-  // Checkpoint capture and promotion can finish without a Topic revision change.
-  // Refresh only the comparison data while Overview is open.
+  // New workers can introduce the first Arena without a Topic revision change.
+  // Discover it immediately, then poll active groups for checkpoints and promotion.
   effect(() => {
+    if (activeTab() !== "overview" || !detail()) return;
+    const count = workerCount();
+    const discover = count !== arenaWorkerCount;
     const groups = arenas();
-    if (activeTab() !== "overview" || !groups.some((g) => g.status === "running" || g.status === "ready")) return;
+    if (!discover && !groups.some((g) => g.status === "running" || g.status === "ready")) return;
     const delay = groups.some((g) => g.status === "running") ? 2500 : 15000;
     const envId = props.environmentId;
     const topicId = props.topic.id;
@@ -520,12 +527,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const poll = async () => {
       try {
         const latest = await props.registry.fetchTopicDetail(envId, topicId);
-        if (!cancelled) detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
+        if (cancelled) return;
+        arenaWorkerCount = count;
+        detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
       } catch {
         if (!cancelled) timer = setTimeout(poll, delay);
       }
     };
-    let timer = setTimeout(poll, delay);
+    let timer = setTimeout(poll, discover ? 0 : delay);
     return () => {
       cancelled = true;
       clearTimeout(timer);
@@ -933,11 +942,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         scope,
       );
       grantTargetTopicId.set("");
-      const grants = await props.registry.listTopicAskGrants(
-        props.environmentId,
-        liveTopic().id,
-      );
-      askGrants.set(grants);
+      await refreshAskGrants(props.environmentId, liveTopic().id);
       toast.success("Cross-Topic ask access granted");
     } catch (err) {
       scopeError.set(describeError(err));
@@ -955,11 +960,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         liveTopic().id,
         grantId,
       );
-      const grants = await props.registry.listTopicAskGrants(
-        props.environmentId,
-        liveTopic().id,
-      );
-      askGrants.set(grants);
+      await refreshAskGrants(props.environmentId, liveTopic().id);
       toast.success("Cross-Topic ask access revoked");
     } catch (err) {
       scopeError.set(describeError(err));

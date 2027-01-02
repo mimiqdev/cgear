@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
@@ -378,6 +378,29 @@ export default function TopicOverviewWorkersFixture() {
     unknownRuns: { total: 0, lead: 0, workers: 0, human: 0, auto: 0, leadAuto: 0 },
     byModel: [],
   });
+
+  if (host.params.discoverArena) {
+    const threads = store.threads();
+    store.threads.set(threads.filter((t) => !arena.entries.some((e) => e.threadId === t.id)));
+    let delegated = false;
+    host.on("delegate", () => {
+      delegated = true;
+      store.threads.set(threads);
+    });
+    registry.fetchTopicDetail = async () => {
+      record("detail");
+      return delegated ? topicDetail : { ...topicDetail, candidateGroups: [] };
+    };
+    registry.listTopicAskGrants = async () => {
+      record("grants");
+      return [];
+    };
+    const fetchUsage = registry.fetchTopicUsageSummary;
+    registry.fetchTopicUsageSummary = (...args) => {
+      record("usage");
+      return fetchUsage(...args);
+    };
+  }
 
   return (
     <View class="h-full w-full flex-col bg-background">
