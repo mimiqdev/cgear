@@ -28,6 +28,8 @@ export interface HydrateUiStorageOptions {
 export type UiStorageChangeListener = (key: string, value: string | null) => void;
 
 export interface CachedNshStorage extends SyncStorageLike {
+  /** Reads the backing store after pending writes to this key. Rejects on failure, returns null for absence. */
+  readPersistedItem(key: string): Promise<string | null>;
   /** Increments whenever async hydration or an external `change` event updates a tracked key. */
   readonly revision: Accessor<number>;
   /** Monotonic version for local writes and external changes to `key` (0 if untouched). */
@@ -260,6 +262,11 @@ export function createCachedNshStorage(
     getItem(key: string): string | null {
       ensureChangeSubscription();
       return cache.get(key) ?? null;
+    },
+    async readPersistedItem(key: string): Promise<string | null> {
+      if (adapter === null || disposed) throw new Error("NSH storage unavailable.");
+      await writeChains.get(key);
+      return adapter.getItem(key);
     },
     setItem(key: string, value: string): void {
       ensureChangeSubscription();

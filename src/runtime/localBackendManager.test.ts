@@ -1535,6 +1535,50 @@ describe("LocalBackendManager", () => {
 });
 
 describe("managed server launch settings", () => {
+  test("a storage read error blocks launch until Start can restore the saved permission ceiling", async () => {
+    const saved = { ...DEFAULT_LOCAL_BACKEND_CONFIG, maxPermission: "approval-required" };
+    const disk = createFakeStorage({ [LOCAL_BACKEND_CONFIG_KEY]: JSON.stringify(saved) });
+    let reads = 0;
+    let probes = 0;
+    const launches: string[][] = [];
+    const manager = new LocalBackendManager(createFakeRegistry().registry, {
+      deps: baseDeps({
+        configStorage: createCachedNshStorage({
+          ...disk,
+          async getItem(key) {
+            if (++reads === 1) throw new Error("storage unavailable");
+            return disk.getItem(key);
+          },
+        }),
+        fetch: async () => {
+          if (++probes === 1) throw new Error("down");
+          return okEnvResponse();
+        },
+        spawn: (_, args) => {
+          launches.push(args);
+          return new FakeChild(7123);
+        },
+        run: async () => okInviteResult(),
+      }),
+    });
+
+    await manager.start();
+    expect(manager.status()).toBe("error");
+    expect(manager.lastError()).toContain("Could not read local server settings");
+    expect(manager.lastError()).toContain("storage unavailable");
+    expect(probes).toBe(0);
+    expect(launches).toHaveLength(0);
+
+    await manager.start();
+    expect(reads).toBe(2);
+    expect(manager.status()).toBe("running");
+    expect(manager.lastError()).toBeNull();
+    expect(launches).toEqual([[
+      "serve", "--host", "127.0.0.1", "--port", "7319", "--max-permission",
+      "approval-required", "--ready-json",
+    ]]);
+  });
+
   test("save while stopped persists to a fresh cache and restores a custom IPv6 endpoint before probing", async () => {
     const disk = createFakeStorage();
     const fakeReg = createFakeRegistry();

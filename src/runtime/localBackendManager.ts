@@ -109,7 +109,7 @@ export interface LocalBackendDeps {
   ) => Promise<LocalBackendProcessRunResult>;
   fetch: typeof globalThis.fetch;
   storage: LocalBackendStorage;
-  configStorage: Pick<CachedNshStorage, "getItem" | "setItem" | "hydrateKeys" | "flush">;
+  configStorage: Pick<CachedNshStorage, "readPersistedItem" | "setItem">;
   setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
   now: () => number;
@@ -437,7 +437,7 @@ export class LocalBackendManager {
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly cycleConfig = signal(DEFAULT_LOCAL_BACKEND_CONFIG);
-  private configLoaded?: Promise<void>;
+  private configLoaded = false;
   private preferencesLoaded = false;
   private preferenceMutationGen = 0;
 
@@ -595,16 +595,24 @@ export class LocalBackendManager {
     this.clearRetryTimer();
   }
 
-  private async loadLaunchConfig(): Promise<void> {
-    const storage = this.deps.configStorage;
-    await storage.hydrateKeys([LOCAL_BACKEND_CONFIG_KEY]);
-    const config = readLocalBackendConfig(storage.getItem(LOCAL_BACKEND_CONFIG_KEY));
+  private async loadLaunchConfig(gen: number): Promise<void> {
+    if (this.configLoaded) return;
+    const raw = await this.deps.configStorage.readPersistedItem(LOCAL_BACKEND_CONFIG_KEY);
+    if (gen !== this.activeGeneration) return;
+    const config = readLocalBackendConfig(raw);
     if (config) this.launchConfig.set(config);
+    this.configLoaded = true;
   }
 
-  private async loadPreferences(): Promise<void> {
-    this.configLoaded ??= this.loadLaunchConfig();
-    await Promise.all([this.configLoaded, this.loadQuitPreference()]);
+  private async loadPreferences(gen: number): Promise<void> {
+    try {
+      await Promise.all([this.loadLaunchConfig(gen), this.loadQuitPreference()]);
+    } catch (error) {
+      if (gen !== this.activeGeneration) return;
+      const message = `Could not read local server settings. Press Start to retry. ${describeError(error)}`;
+      this.appendLog("stderr", message);
+      this.handleFailure(gen, message, true);
+    }
   }
 
   async saveLaunchConfig(config: LocalBackendConfig): Promise<void> {
@@ -612,10 +620,8 @@ export class LocalBackendManager {
     const storage = this.deps.configStorage;
     const value = JSON.stringify(config);
     storage.setItem(LOCAL_BACKEND_CONFIG_KEY, value);
-    await storage.flush();
-    // uiStorage absorbs adapter write errors. Confirm persistence before stopping a working server.
-    await storage.hydrateKeys([LOCAL_BACKEND_CONFIG_KEY], { force: true });
-    if (storage.getItem(LOCAL_BACKEND_CONFIG_KEY) !== value) {
+    // Confirm persistence before stopping a working server.
+    if (await storage.readPersistedItem(LOCAL_BACKEND_CONFIG_KEY) !== value) {
       throw new Error("Could not save local server settings.");
     }
     this.launchConfig.set(config);
@@ -684,7 +690,7 @@ export class LocalBackendManager {
     const gen = ++this.activeGeneration;
     this.status.set("starting");
 
-    await this.loadPreferences();
+    await this.loadPreferences(gen);
     if (gen !== this.activeGeneration || !this.desiredRunning) return;
     await this.runStartCycle(gen, "starting");
   }
@@ -726,7 +732,7 @@ export class LocalBackendManager {
     this.lastError.set(null);
     this.status.set("restarting");
 
-    await this.loadPreferences();
+    await this.loadPreferences(gen);
     if (gen !== this.activeGeneration || !this.desiredRunning) return;
 
     if (this.adopted() && this.activeChild === null) {
