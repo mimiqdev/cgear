@@ -124,14 +124,14 @@ describe("topicStore and HTTP parsing", () => {
     expect(store.topics()[0]?.revision).toBe(2);
     expect(store.getTopicDetail("topic_1")?.topic.revision).toBe(2);
 
-    // ShellStream topicUpserted with higher revision invalidates stale cached memory detail.
+    // The shell advances while the last complete detail remains readable.
     store.applyShellMessage({
       type: "topicUpserted",
       seq: 2,
       topic: makeTopic({ revision: 3, briefRevision: 2, briefMd: "v2" }),
     });
     expect(store.topics()[0]?.revision).toBe(3);
-    expect(store.getTopicDetail("topic_1")).toBeNull();
+    expect(store.getTopicDetail("topic_1")?.topic.revision).toBe(2);
 
     // Newer HTTP detail at rev 4 must NOT be rolled back by older WS topicUpserted (rev 3) or snapshot (rev 3).
     store.setTopicDetail(makeDetail(makeTopic({ revision: 4, briefRevision: 3, briefMd: "v4" })));
@@ -152,7 +152,7 @@ describe("topicStore and HTTP parsing", () => {
     });
     expect(store.topics()[0]?.revision).toBe(4);
 
-    // reconcileTopics preserves newly added WS topics and invalidates stale detail cache on higher revision.
+    // Listing topics preserves newly added WS topics and the last complete detail.
     store.applyShellMessage({
       type: "topicUpserted",
       seq: 5,
@@ -161,12 +161,32 @@ describe("topicStore and HTTP parsing", () => {
     store.reconcileTopics([makeTopic({ revision: 5, briefRevision: 4, briefMd: "v5" })]);
     expect(store.topics().map((t) => t.id).sort()).toEqual(["topic_1", "topic_ws_new"]);
     expect(store.topics().find((t) => t.id === "topic_1")?.revision).toBe(5);
-    expect(store.getTopicDetail("topic_1")).toBeNull();
+    expect(store.getTopicDetail("topic_1")?.topic.revision).toBe(4);
 
     // reset() clears topics and topicDetails.
     store.reset();
     expect(store.topics()).toEqual([]);
     expect(store.getTopicDetail("topic_1")).toBeNull();
+  });
+
+  test("snapshots retain detail until revalidation and evict it when the topic disappears", () => {
+    const store = new EnvironmentStore("env_1");
+    const cached = makeDetail(makeTopic());
+    store.setTopicDetail(cached);
+    const newer = makeTopic({ revision: 3 });
+    const snapshot = { type: "snapshot" as const, projects: [], threads: [] };
+    store.applyShellMessage({ ...snapshot, seq: 1, topics: [newer] });
+
+    expect(store.topics()[0]?.revision).toBe(3);
+    expect(store.getTopicDetail(newer.id)).toBe(cached);
+    expect(store.setTopicDetail(makeDetail(makeTopic({ revision: 2 })))).toBe(false);
+    expect(store.getTopicDetail(newer.id)).toBe(cached);
+
+    const fresh = makeDetail(newer);
+    store.setTopicDetail(fresh);
+    expect(store.getTopicDetail(newer.id)).toBe(fresh);
+    store.applyShellMessage({ ...snapshot, seq: 2, topics: [] });
+    expect(store.getTopicDetail(newer.id)).toBeNull();
   });
 
   test("EnvironmentStore updates pendingAttention on snapshot, attentionUpdated, and clears on reset", () => {

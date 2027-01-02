@@ -329,7 +329,7 @@ export class EnvironmentStore {
 
   /** Per-thread detail cache, keyed by thread id. */
   readonly threadDetails = new Map<ThreadId, ThreadDetail>();
-  /** Per-topic detail cache, keyed by topic id. */
+  /** Last complete detail per topic, kept at its own revision until revalidated. */
   readonly topicDetails = new Map<TopicId, TopicDetail>();
   private readonly topicDetailsRevision = signal<number>(0);
   /** Latest server-side agent preview state per thread (ephemeral, synced via WS). */
@@ -741,13 +741,6 @@ export class EnvironmentStore {
           topicDetailsChanged = true;
         }
       }
-      for (const topic of incomingTopics) {
-        const cached = this.topicDetails.get(topic.id);
-        if (cached !== undefined && cached.topic.revision !== topic.revision) {
-          this.topicDetails.delete(topic.id);
-          topicDetailsChanged = true;
-        }
-      }
       if (topicDetailsChanged) {
         this.topicDetailsRevision.update((rev) => rev + 1);
       }
@@ -813,16 +806,8 @@ export class EnvironmentStore {
             upsertById(topics, msg.topic, (topic) => topic.id),
           );
           const cached = this.topicDetails.get(msg.topic.id);
-          if (cached !== undefined) {
-            if (cached.topic.revision !== msg.topic.revision) {
-              // Memory entries in the cached detail may be stale when topic revision advances.
-              this.topicDetails.delete(msg.topic.id);
-            } else {
-              this.topicDetails.set(msg.topic.id, {
-                ...cached,
-                topic: msg.topic,
-              });
-            }
+          if (cached?.topic.revision === msg.topic.revision) {
+            this.topicDetails.set(msg.topic.id, { ...cached, topic: msg.topic });
             this.topicDetailsRevision.update((rev) => rev + 1);
           }
           this.shellSeq.set(msg.seq);
@@ -932,18 +917,10 @@ export class EnvironmentStore {
     const existingById = new Map(this.topics().map((topic) => [topic.id, topic]));
     const seen = new Set<TopicId>();
     const next: TopicShell[] = [];
-    let detailInvalidated = false;
     for (const topic of incoming) {
       seen.add(topic.id);
       const existing = existingById.get(topic.id);
-      const chosen =
-        existing !== undefined && existing.revision > topic.revision ? existing : topic;
-      next.push(chosen);
-      const cached = this.topicDetails.get(chosen.id);
-      if (cached !== undefined && cached.topic.revision < chosen.revision) {
-        this.topicDetails.delete(chosen.id);
-        detailInvalidated = true;
-      }
+      next.push(existing !== undefined && existing.revision > topic.revision ? existing : topic);
     }
     // Preserve topics newly added via ShellStream during an in-flight HTTP list request.
     for (const [id, existing] of existingById) {
@@ -951,12 +928,7 @@ export class EnvironmentStore {
         next.push(existing);
       }
     }
-    batch(() => {
-      this.topics.set(next);
-      if (detailInvalidated) {
-        this.topicDetailsRevision.update((rev) => rev + 1);
-      }
-    });
+    this.topics.set(next);
   }
 
   setTopicDetail(detail: TopicDetail): boolean {

@@ -75,8 +75,10 @@ export interface TopicOverviewPageProps {
 }
 
 export function TopicOverviewPage(props: TopicOverviewPageProps) {
+  const store = computed(() => props.registry.getStore(props.environmentId));
+  const readCachedDetail = () => untracked(() => store()?.getTopicDetail(props.topic.id) ?? null);
   const activeTab = signal<TopicOverviewTab>("overview");
-  const detail = signal<TopicDetail | null>(null);
+  const detail = signal<TopicDetail | null>(readCachedDetail());
   const loading = signal(false);
   const loadError = signal<string | null>(null);
 
@@ -134,12 +136,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const restoreBusy = signal(false);
 
   let detailRequestSeq = 0;
+  let grantsRequestSeq = 0;
   let usage7dRequestSeq = 0;
   let historyRequestSeq = 0;
   let lastIdentityKey = `${props.environmentId}:${props.topic.id}`;
   let lastFetchedKey = "";
-
-  const store = computed(() => props.registry.getStore(props.environmentId));
 
   const sessionCeiling = computed<RuntimeMode>(
     () =>
@@ -392,13 +393,24 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const refreshAskGrants = async (envId: EnvironmentId, topicId: TopicId) => {
+    const reqSeq = ++grantsRequestSeq;
+    const grants = await props.registry.listTopicAskGrants(envId, topicId);
+    if (reqSeq === grantsRequestSeq && props.environmentId === envId && props.topic.id === topicId) {
+      askGrants.set(grants);
+    }
+  };
+
   const refreshDetail = async (
     targetEnvId = props.environmentId,
     targetTopicId = props.topic.id,
   ) => {
     const reqSeq = ++detailRequestSeq;
-    loading.set(true);
+    loading.set(untracked(detail) === null);
     loadError.set(null);
+    void refreshAskGrants(targetEnvId, targetTopicId).catch(() => {
+      // Keep the current grants if this background refresh fails.
+    });
     try {
       const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
       if (
@@ -420,18 +432,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
         briefBaseRevision.set(fetched.topic.briefRevision);
-      }
-      try {
-        const grants = await props.registry.listTopicAskGrants(targetEnvId, targetTopicId);
-        if (
-          reqSeq === detailRequestSeq &&
-          props.environmentId === targetEnvId &&
-          props.topic.id === targetTopicId
-        ) {
-          askGrants.set(grants);
-        }
-      } catch {
-        // Non-fatal: keep existing grant list when offline or unavailable.
       }
     } catch (err) {
       if (
@@ -460,7 +460,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       usage7dRequestSeq += 1;
       historyRequestSeq += 1;
       const initialTopic = untracked(liveTopic);
-      detail.set(untracked(store)?.getTopicDetail(topicId) ?? null);
+      detail.set(readCachedDetail());
+      askGrants.set([]);
+      grantTargetTopicId.set("");
       usage7d.set(null);
       usage7dError.set(null);
       briefEditing.set(false);
@@ -497,8 +499,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       }
     }
 
-    const workerCount = store()?.threads().filter((t) => t.lineage.parentThreadId === liveTopic().leadThreadId && !t.archivedAt).length;
-    const fetchKey = `${envId}:${topicId}:${rev}:${workerCount}`;
+    const fetchKey = `${identityKey}:${rev}`;
     if (fetchKey === lastFetchedKey) {
       return;
     }
@@ -933,11 +934,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         scope,
       );
       grantTargetTopicId.set("");
-      const grants = await props.registry.listTopicAskGrants(
-        props.environmentId,
-        liveTopic().id,
-      );
-      askGrants.set(grants);
+      await refreshAskGrants(props.environmentId, liveTopic().id);
       toast.success("Cross-Topic ask access granted");
     } catch (err) {
       scopeError.set(describeError(err));
@@ -955,11 +952,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         liveTopic().id,
         grantId,
       );
-      const grants = await props.registry.listTopicAskGrants(
-        props.environmentId,
-        liveTopic().id,
-      );
-      askGrants.set(grants);
+      await refreshAskGrants(props.environmentId, liveTopic().id);
       toast.success("Cross-Topic ask access revoked");
     } catch (err) {
       scopeError.set(describeError(err));

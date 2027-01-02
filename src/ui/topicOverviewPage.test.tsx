@@ -1,6 +1,55 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("TopicOverviewPage 4-tab layout and interactions", () => {
+  test("Memory finishes loading independently of grants and worker changes do not refetch", async () => {
+    const app = await open("./topicOverviewPage.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 920,
+      host: { params: { deferRequests: true } },
+    });
+    try {
+      await app.press("id:topic-tab-memory");
+      expect(app.shows("role:progressbar[Loading]")).toBe(true);
+      const requests = () => app.texts("id:overview-page-events")[0]!.split(",").sort();
+      expect(requests()).toEqual(["detail", "grants", "usage"]);
+      await app.host.send("detail");
+      await app.waitFor("id:topic-memory-row-flat-hairline-layout");
+      expect(app.shows("role:progressbar[Loading]")).toBe(false);
+
+      await app.press("id:fixture-toggle-active-worker");
+      expect(app.texts("id:topic-overview-header").join(" ")).toContain("1 active worker");
+      await app.press("id:fixture-toggle-active-worker");
+      expect(app.texts("id:topic-overview-header").join(" ")).toContain("0 active workers");
+      expect(requests()).toEqual(["detail", "grants", "usage"]);
+      await app.press("id:topic-tab-settings");
+      expect(app.shows("id:topic-ask-grant-row-topic-other")).toBe(false);
+      await app.host.send("grants");
+      await app.waitFor("id:topic-ask-grant-row-topic-other");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("opens with cached Memory and revalidates without a loading spinner", async () => {
+    const app = await open("./topicOverviewPage.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 920,
+      host: { params: { deferRequests: true, cached: true } },
+    });
+    try {
+      await app.press("id:topic-tab-memory");
+      expect(app.shows("id:topic-memory-row-flat-hairline-layout")).toBe(true);
+      expect(app.shows("id:topic-memory-row-api-theme-parity")).toBe(false);
+      expect(app.shows("role:progressbar[Loading]")).toBe(false);
+      await app.host.send("detail");
+      await app.waitFor("id:topic-memory-row-api-theme-parity");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("renders compact header, 4 tabs, Overview Brief Markdown + Quick Controls, live strip gating, Master-Detail Memory, Workers & Usage, and Settings", async () => {
     const app = await open("./topicOverviewPage.fixture.tsx", {
       platform: "linux",

@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
@@ -389,11 +389,22 @@ export default function TopicOverviewPageFixture() {
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_ID);
 
-  registry.fetchTopicDetail = async (): Promise<TopicDetail> => ({
-    topic: store.topics()[0] ?? INITIAL_TOPIC,
-    memoryEntries: fixtureMemories,
-    memoryCandidates: fixtureCandidates,
-  });
+  if (host.params.cached) {
+    store.setTopicDetail({ topic: INITIAL_TOPIC, memoryEntries: MEMORIES.slice(0, 1) });
+    store.reconcileTopics([{ ...INITIAL_TOPIC, revision: INITIAL_TOPIC.revision + 1 }]);
+  }
+  const deferRequest = (name: string) => {
+    record(name);
+    return new Promise<void>((resolve) => host.on(name, () => resolve()));
+  };
+  registry.fetchTopicDetail = async (): Promise<TopicDetail> => {
+    if (host.params.deferRequests) await deferRequest("detail");
+    return {
+      topic: store.topics()[0] ?? INITIAL_TOPIC,
+      memoryEntries: fixtureMemories,
+      memoryCandidates: fixtureCandidates,
+    };
+  };
 
   let fixtureGrants: TopicAskGrant[] = [
     {
@@ -404,7 +415,10 @@ export default function TopicOverviewPageFixture() {
       createdAt: "2026-12-29T00:00:00Z",
     },
   ];
-  registry.listTopicAskGrants = async () => [...fixtureGrants];
+  registry.listTopicAskGrants = async () => {
+    if (host.params.deferRequests) await deferRequest("grants");
+    return [...fixtureGrants];
+  };
   registry.createTopicAskGrant = async (_env, sourceTopicId, targetTopicId, scope) => {
     record(`grant:create:${targetTopicId}:${scope}`);
     const g = {
@@ -430,6 +444,7 @@ export default function TopicOverviewPageFixture() {
     topicId,
     query,
   ): Promise<TopicUsageSummaryResponse> => {
+    if (host.params.deferRequests) record("usage");
     if (failNextUsage) {
       failNextUsage = false;
       throw new Error("Manual refresh failed");
