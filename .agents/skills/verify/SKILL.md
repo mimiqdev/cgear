@@ -45,6 +45,8 @@ Run the end-to-end isolated verification driver:
 ```bash
 node .agents/skills/verify/scripts/drive.mjs
 ```
+With Chromium configured, run `node .agents/skills/verify/scripts/drive.mjs --routes` to pair once, add and promote a second loopback route in Settings, reload, block the preferred address and verify fallback to the original server.
+
 With Chromium configured, run `node .agents/skills/verify/scripts/drive.mjs --re-pair` to check a second loopback port through an isolated proxy, including rejected pairing, session replacement, draft retention, reload and an offline/online transition with WebSocket ping, pong and cursor resubscription.
 
 The driver exercises the real user path on an isolated server:

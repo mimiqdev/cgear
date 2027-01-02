@@ -18,7 +18,7 @@ import {
   readLocalBackendConfig,
   type LocalBackendConfig,
 } from "./localBackendConfig";
-import { formatHost } from "./rpcClient";
+import { canonicalizeOrigin, formatHost } from "./rpcClient";
 import type { PairAndConnectInput } from "./registry";
 import type { SavedEnvironment } from "./storage";
 
@@ -1062,9 +1062,7 @@ export class LocalBackendManager {
     const saved = this.registry.environments().find(
       (env) =>
         env.environmentId === probed.environmentId &&
-        env.host.trim() === host &&
-        env.port === this.port &&
-        env.useTls === false,
+        env.routes.some(route => route.url === canonicalizeOrigin(this.probeUrl(""))),
     );
 
     if (saved !== undefined && !missingIds.has(saved.environmentId)) {

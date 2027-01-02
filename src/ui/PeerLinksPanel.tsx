@@ -1,3 +1,4 @@
+import { routeSummary } from "../runtime/routes";
 import { computed, effect, linkedSignal, resource, signal, Text, View } from "nsh";
 import {
   Alert,
@@ -118,7 +119,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
   const peerTargetItems = computed(() => [
     ...brokerableTargets().map((target) => ({
       value: target.environmentId,
-      title: peerTargetTitle(target),
+      title: peerTargetTitle(target, props.registry.getStore(target.environmentId)?.activeRoute() ?? null),
     })),
     {
       value: MANUAL_PEER_CHOICE,
@@ -566,10 +567,12 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
                 () => confirmingRevokeId() === link().id,
               );
               const isRevoking = computed(() => revokingId() === link().id);
-              const subtitle = computed(
-                () =>
-                  `${link().peerBaseUrl} · ${runtimeModeLabel(link().maxRuntimeMode)} · ${health().label}`,
-              );
+              const peer = computed(() => environments().find(e => e.environmentId === link().peerEnvironmentId));
+              const subtitle = computed(() => {
+                const route = peer() && props.registry.getStore(link().peerEnvironmentId)?.activeRoute();
+                const address = route ? routeSummary(route) : link().peerBaseUrl;
+                return `${address} · ${runtimeModeLabel(link().maxRuntimeMode)} · ${health().label}`;
+              });
 
               return (
                 <View
@@ -584,7 +587,7 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
                     <View class="flex-1 min-w-0 gap-0.5">
                       <View class="flex-row items-center gap-1.5">
                         <Text class="text-sm font-medium text-foreground truncate">
-                          {link().peerName}
+                          {peer()?.displayName || link().peerName}
                         </Text>
                         <Text class="text-xs text-muted-foreground">
                           {bidirectional() ? "↔" : "→"}
@@ -664,6 +667,9 @@ export function PeerLinksPanel(props: PeerLinksPanelProps) {
                         {bidirectional()
                           ? `Bidirectional link between ${targetEnvironment()?.displayName ?? "this server"} and ${link().peerName}.`
                           : `One-way link: ${targetEnvironment()?.displayName ?? "this server"} → ${link().peerName}.`}
+                      </Text>
+                      <Text class="font-mono text-xs text-muted-foreground select-text">
+                        {`Peer link: ${link().peerBaseUrl}`}
                       </Text>
                       <Text class="font-mono text-xs text-muted-foreground select-text">
                         {`Token hint: ${link().accessTokenHint}`}

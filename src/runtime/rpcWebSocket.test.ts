@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
@@ -202,7 +203,7 @@ test("supervisor reconnects and resubscribes with committed sequences", async ()
     store.setActiveThread("t1");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-sup",
-      target: { host: "127.0.0.1", port: 9999, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:9999")],
       token: "tok",
       store,
     });
@@ -273,7 +274,11 @@ test("supervisor reconnects and resubscribes with committed sequences", async ()
         isReasoning: false,
       },
     });
-    await waitFor(() => store.shellSeq() === 10 && store.getThreadSeq("t1") === 6);
+    // Headless tests have no mounted view to drive an animation frame.
+    await waitFor(() => {
+      store.flushPendingTextDeltas("t1");
+      return store.shellSeq() === 10 && store.getThreadSeq("t1") === 6;
+    });
 
     // Simulate a transport drop; supervisor should reconnect and resubscribe.
     conn1.fail(new Error("connection reset"));
@@ -413,7 +418,7 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
     const store = new EnvironmentStore("env-term");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-term",
-      target: { host: "127.0.0.1", port: 9998, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:9998")],
       token: "tok",
       store,
     });
@@ -582,6 +587,7 @@ test("registry auto-connects all environments and switches project+thread", asyn
   const envA: SavedEnvironment = {
     environmentId: "env-a",
     displayName: "Host A",
+    routes: [manualRoute("http://127.0.0.1:8081")],
     host: "127.0.0.1",
     port: 8081,
     useTls: false,
@@ -592,6 +598,7 @@ test("registry auto-connects all environments and switches project+thread", asyn
   const envB: SavedEnvironment = {
     environmentId: "env-b",
     displayName: "Host B",
+    routes: [manualRoute("http://127.0.0.1:8082")],
     host: "127.0.0.1",
     port: 8082,
     useTls: false,

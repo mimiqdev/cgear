@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { expect, test } from "nsh/test";
 
 import { PROTOCOL_VERSION } from "../contracts";
@@ -29,7 +30,7 @@ test("supervisor enters auth_error on 401 ticket without retrying", async () => 
     store.sessionScopes.set(["access:write"]);
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-auth",
-      target: { host: "127.0.0.1", port: 1, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:1")],
       token: "bad-token",
       store,
     });
@@ -68,7 +69,7 @@ test("supervisor retries a transient failure then stops on auth failure", async 
     const store = new EnvironmentStore("env-retry");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-retry",
-      target: { host: "127.0.0.1", port: 1, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:1")],
       token: "tok",
       store,
     });
@@ -159,7 +160,7 @@ test("supervisor isolates store.lastError from domain and RPC error frames", asy
     const store = new EnvironmentStore("env-iso");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-iso",
-      target: { host: "127.0.0.1", port: 9123, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:9123")],
       token: "tok-iso",
       store,
     });

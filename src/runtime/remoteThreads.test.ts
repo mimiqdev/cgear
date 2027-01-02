@@ -1,3 +1,4 @@
+import { manualRoute } from "./routes";
 import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 
@@ -255,6 +256,7 @@ function savedEnv(
   return {
     environmentId,
     displayName,
+    routes: [manualRoute(`http://127.0.0.1:${port}`)],
     host: "127.0.0.1",
     port,
     useTls: false,
@@ -435,7 +437,7 @@ test("supervisor isolates peer relay errors from host auth state and prunes only
     const store = new EnvironmentStore("env-a");
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-a",
-      target: { host: "127.0.0.1", port: 9101, useTls: false },
+      routes: [manualRoute("http://127.0.0.1:9101")],
       token: "tok-a",
       store,
     });

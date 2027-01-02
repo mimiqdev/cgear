@@ -113,3 +113,52 @@ export async function checkRePair({ baseUrl, code, mintCode, record }) {
     proxy.close();
   }
 }
+
+export async function checkRoutes({ baseUrl, code, record }) {
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const proxy = secondAddress(baseUrl);
+  try {
+    await once(proxy, "listening");
+    const next = "http://127.0.0.1:" + proxy.address().port;
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(14000);
+    await page.route("**/*", route =>
+      [baseUrl, next].includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+    const button = text => page.getByText(text, { exact: true }).first().click();
+    const showRoutes = async () => {
+      await page.keyboard.press("Control+,");
+      await button("Paired Servers");
+      await page.getByText("In use", { exact: true }).waitFor();
+    };
+    await page.goto(baseUrl);
+    await button("Manual IP");
+    await page.getByPlaceholder("7319").fill(new URL(baseUrl).port);
+    await page.getByPlaceholder("One-time pairing code from the server").fill(code);
+    const exchange = page.waitForResponse("**/api/pairing/exchange");
+    await button("Pair & connect");
+    record("pair", (await exchange).ok(), "isolated loopback server");
+    await page.getByText("Pair & connect", { exact: true }).waitFor({ state: "hidden" });
+    await showRoutes();
+    await button("Add route");
+    await page.getByPlaceholder("https://server.example.com").fill(next);
+    await button("Save route");
+    await page.getByLabel("Move up " + next, { exact: true }).click();
+    await page.waitForFunction(url =>
+      document.querySelector('[aria-label="Move up ' + url + '"]')?.matches(':disabled, [aria-disabled=true]'), next);
+
+    async function verifyReload(name, expected) {
+      const opened = page.waitForEvent("websocket");
+      await page.reload();
+      const socket = await opened;
+      await showRoutes();
+      record(name, new URL(socket.url()).port === new URL(expected).port, "one route in use");
+    }
+    await verifyReload("preferred", next);
+    await page.route(next + "/**", route => route.abort());
+    await verifyReload("fallback", baseUrl);
+  } finally {
+    await browser.close();
+    proxy.close();
+  }
+}

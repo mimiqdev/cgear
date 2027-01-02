@@ -70,6 +70,8 @@ cgear peer-pair --host 192.168.1.20 --port 7319
 
 Open `http://<HOST>:7319` in a browser (or launch the Mac app), choose **Pair a server → Paste Invite**, and paste the pairing link (or optional `--json` payload). When `--host` is omitted on a server bound to `0.0.0.0`, `cgear invite` never emits `0.0.0.0` (it selects the single detected LAN IPv4 when unambiguous, or asks you to pass `--host`).
 
+A paired host keeps one identity across networks. In **Access & Sessions** or the saved servers list, use **Add route** to enter an HTTP or HTTPS origin for the same host. The client also learns eligible addresses advertised by the server. Move routes up or down to set the next connection order. **In use** marks the current connection. Removing that route triggers reconnection, and at least one route must remain. An address you remove stays excluded from discovery until you add it again.
+
 To link two connected servers in **Peer Links**, choose **Target server** and check **Target address**. With several addresses, **Auto (try all advertised)** prefers Tailscale, then LAN. Pick a specific address to use only that interface. If the target advertises only loopback, enable **All interfaces (0.0.0.0)** in its **Local Server** settings and refresh Peer Links, or use **Manual entry** with a reachable address and pairing code.
 
 ### Self-update

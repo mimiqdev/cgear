@@ -9,7 +9,7 @@ function Fixture() {
   const last = signal("none");
   const registry = {
     hasSessionScope: () => true,
-    getConnection: (environmentId: EnvironmentId) => ({ saved: { environmentId, serverPublicKey: "test" } }),
+    getConnection: (environmentId: EnvironmentId) => ({ store: { activeRoute: () => null }, saved: { environmentId, serverPublicKey: "test" } }),
   } as unknown as ClientRegistry;
   const keyring: SecretProviderInfo = {
     id: "keyring",

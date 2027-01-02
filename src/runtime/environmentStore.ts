@@ -1,3 +1,4 @@
+import type { ConnectionRoute } from "./routes";
 import { PullRequestStreams, VcsBranchStreams, VcsStatusStreams } from "./vcsStatus";
 import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
@@ -290,6 +291,7 @@ export class EnvironmentStore {
   readonly environmentId: EnvironmentId;
 
   readonly sessionScopes = signal<readonly AuthScope[]>([]);
+  readonly activeRoute = signal<ConnectionRoute | null>(null);
   readonly connectionState: Signal<ConnectionState> = signal<ConnectionState>("disconnected");
   readonly lastError: Signal<string | null> = signal<string | null>(null);
   readonly descriptor: Signal<EnvironmentDescriptor | null> =
@@ -2365,6 +2367,7 @@ export class EnvironmentStore {
     this.commandOutputs.reset();
     batch(() => {
       this.sessionScopes.set([]);
+      this.activeRoute.set(null);
       this.connectionState.set("disconnected");
       this.lastError.set(null);
       this.descriptor.set(null);

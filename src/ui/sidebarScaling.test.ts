@@ -1,3 +1,4 @@
+import { manualRoute } from "../runtime/routes";
 import { expect, test } from "nsh/test";
 
 import type {
@@ -174,6 +175,7 @@ function makeSavedEnv(id: string, displayName: string): SavedEnvironment {
   return {
     environmentId: id as EnvironmentId,
     displayName,
+    routes: [manualRoute("http://127.0.0.1:8080")],
     host: "127.0.0.1",
     port: 8080,
     useTls: false,

@@ -272,6 +272,7 @@ function ChatComposerThemeFixture() {
     store,
     client: {},
     supervisor: {
+      baseUrl: "http://127.0.0.1:41999",
       start() {},
       stop() {},
       subscribeThread() {},

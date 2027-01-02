@@ -1,3 +1,4 @@
+import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
 import type { ViewRef } from "nsh";
 import { cleanup, computed, effect, signal, Text, View } from "nsh";
 import { NumberInput } from "nsh/base";
@@ -32,7 +33,7 @@ import {
   HoverView,
   UiIcon,
 } from "./icons";
-import { RUNTIME_MODES, describeError, formatHostPort, runtimeModeLabel } from "./logic";
+import { RUNTIME_MODES, describeError, runtimeModeLabel } from "./logic";
 import { formatServerInviteJson } from "./PairedServersCard";
 import { PeerLinksPanel } from "./PeerLinksPanel";
 import { UiButton, UiSelect, UiTooltip } from "./primitives";
@@ -956,7 +957,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
             {(server) => (
               <SettingsGroup
                 label="This Server"
-                description={`Address: ${formatHostPort(server())}`}
+                description={server().displayName}
               >
                 <View class="gap-3 px-6 py-4">
                   <View class="flex-row items-center gap-2.5">
@@ -989,6 +990,7 @@ export function EnvironmentsSessionsSection(props: EnvironmentsSessionsSectionPr
                   </View>
                   <ToneAlert message={serverRenameError()} />
                   <ToneAlert message={serverRenameNote()} tone="warning" />
+                  <EnvironmentRoutesList registry={props.registry} server={server()} />
                   <Separator />
                   <View class="gap-2.5">
                     <View class="flex-row flex-wrap items-center justify-between gap-2">

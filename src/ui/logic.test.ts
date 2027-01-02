@@ -1,3 +1,4 @@
+import { manualRoute } from "../runtime/routes";
 import { expect, test } from "nsh/test";
 
 import type { ProviderModelInfo, ThreadShell, TurnItem } from "../contracts";
@@ -159,6 +160,7 @@ test("runtime mode ceiling and status helpers", () => {
   const saved = {
     environmentId: "env-1",
     displayName: "Host",
+    routes: [manualRoute("http://127.0.0.1:7319")],
     host: "127.0.0.1",
     port: 7319,
     useTls: false,
