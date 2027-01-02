@@ -81,6 +81,8 @@ function makeCandidate(overrides: Partial<TopicMemoryCandidate> = {}): TopicMemo
     sourceMessageId: "item_1",
     slug: "use-sqlite-wal",
     kind: "decision",
+    summary: "Use SQLite WAL mode.",
+    injectionScope: "on_demand",
     content: "Use SQLite WAL mode.",
     status: "pending",
     createdAt: "2026-12-31T00:00:00.000Z",

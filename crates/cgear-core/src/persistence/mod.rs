@@ -1155,6 +1155,8 @@ mod tests {
                     slug TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    injection_scope TEXT NOT NULL DEFAULT 'on_demand',
                     status TEXT NOT NULL DEFAULT 'active',
                     locked INTEGER NOT NULL DEFAULT 0,
                     author TEXT NOT NULL,

@@ -800,6 +800,8 @@ pub(crate) fn build_topic_command(
             slug,
             kind,
             content,
+            summary,
+            injection_scope,
             author,
             locked,
             expected_revision,
@@ -843,6 +845,7 @@ pub(crate) fn build_topic_command(
                 ));
             }
 
+            let summary = crate::topic_prompt::memory_summary(summary.as_deref(), &content);
             let existing = ProjectionStore::get_topic_memory_entry_by_slug(tx, &topic_id, &slug)?;
             let new_topic_revision = topic.revision + 1;
             let (entry, action) = if let Some(existing) = existing {
@@ -889,6 +892,8 @@ pub(crate) fn build_topic_command(
                     slug,
                     kind,
                     content,
+                    summary,
+                    injection_scope: injection_scope.unwrap_or(existing.injection_scope),
                     status: existing.status,
                     locked: locked.unwrap_or(existing.locked),
                     author,
@@ -924,6 +929,8 @@ pub(crate) fn build_topic_command(
                     slug,
                     kind,
                     content,
+                    summary,
+                    injection_scope: injection_scope.unwrap_or_default(),
                     status: TopicMemoryStatus::Active,
                     locked: locked.unwrap_or(false),
                     author,

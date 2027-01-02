@@ -4077,11 +4077,29 @@ impl ProjectionStore {
         let memory_entries = Self::list_topic_memory_entries(conn, topic_id, true)?;
         let memory_candidates = Self::list_topic_memory_candidates(conn, topic_id, true)?;
         Ok(Some(TopicDetail {
+            memory_injection_counts: Default::default(),
             candidate_groups: Self::candidate_groups(conn, &topic.lead_thread_id)?,
             topic,
             memory_entries,
             memory_candidates,
         }))
+    }
+
+    /// Overview-only aggregate. Avoid scanning prior task contexts on each Lead turn.
+    pub fn load_memory_injection_counts(conn: &Connection, detail: &mut TopicDetail) -> Result<()> {
+        // One stored context per task. Reassembly replaces it, so retries cannot inflate usage.
+        let mut counts = conn.prepare_cached(
+            "SELECT item.value ->> 'entryId', count(*)
+             FROM delegated_task_contexts d, json_each(d.context_json, '$.constraints') item
+             WHERE d.parent_thread_id = ?1 AND item.value ->> 'injected'
+             GROUP BY item.value ->> 'entryId'",
+        )?;
+        detail.memory_injection_counts = counts
+            .query_map([detail.topic.lead_thread_id.as_str()], |row| {
+                Ok((TopicMemoryEntryId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(())
     }
 
     pub fn list_topic_projects(
@@ -4231,13 +4249,13 @@ impl ProjectionStore {
     ) -> Result<Vec<TopicMemoryEntry>> {
         let sql = if include_superseded {
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id, summary, injection_scope
              FROM topic_memory_entries
              WHERE topic_id = ?1
              ORDER BY locked DESC, status ASC, updated_at DESC"
         } else {
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id, summary, injection_scope
              FROM topic_memory_entries
              WHERE topic_id = ?1 AND status = 'active'
              ORDER BY locked DESC, updated_at DESC"
@@ -4258,7 +4276,7 @@ impl ProjectionStore {
         query_row_cached(
             conn,
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id, summary, injection_scope
              FROM topic_memory_entries WHERE id = ?1",
             [entry_id.as_str()],
             map_topic_memory_entry_row,
@@ -4275,7 +4293,7 @@ impl ProjectionStore {
         query_row_cached(
             conn,
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id, summary, injection_scope
              FROM topic_memory_entries WHERE topic_id = ?1 AND slug = ?2",
             params![topic_id.as_str(), slug],
             map_topic_memory_entry_row,
@@ -4293,11 +4311,13 @@ impl ProjectionStore {
             tx,
             "INSERT INTO topic_memory_entries (
                 id, topic_id, slug, kind, content, status, locked, author, revision,
-                source_anchors_json, event_date, review_after, created_at, updated_at, project_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                source_anchors_json, event_date, review_after, created_at, updated_at, project_id, summary, injection_scope
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 content = excluded.content,
+                summary = excluded.summary,
+                injection_scope = excluded.injection_scope,
                 status = excluded.status,
                 locked = excluded.locked,
                 author = excluded.author,
@@ -4323,6 +4343,8 @@ impl ProjectionStore {
                 entry.created_at.as_str(),
                 entry.updated_at.as_str(),
                 entry.project_id.as_ref().map(ProjectId::as_str),
+                entry.summary,
+                enum_to_str(&entry.injection_scope)?,
             ],
         )?;
         Ok(())
@@ -4378,14 +4400,14 @@ impl ProjectionStore {
         let sql = if pending_only {
             "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
                     project_id, source_anchors_json, existing_entry_id, expected_revision,
-                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at, summary, injection_scope
              FROM topic_memory_candidates
              WHERE topic_id = ?1 AND status = 'pending'
              ORDER BY created_at DESC"
         } else {
             "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
                     project_id, source_anchors_json, existing_entry_id, expected_revision,
-                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at, summary, injection_scope
              FROM topic_memory_candidates
              WHERE topic_id = ?1
              ORDER BY created_at DESC"
@@ -4407,7 +4429,7 @@ impl ProjectionStore {
             conn,
             "SELECT candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
                     project_id, source_anchors_json, existing_entry_id, expected_revision,
-                    existing_content, existing_kind, existing_locked, status, created_at, updated_at
+                    existing_content, existing_kind, existing_locked, status, created_at, updated_at, summary, injection_scope
              FROM topic_memory_candidates
              WHERE candidate_id = ?1",
             [candidate_id.as_str()],
@@ -4427,12 +4449,14 @@ impl ProjectionStore {
             "INSERT INTO topic_memory_candidates (
                 candidate_id, topic_id, source_thread_id, source_message_id, slug, kind, content,
                 project_id, source_anchors_json, existing_entry_id, expected_revision,
-                existing_content, existing_kind, existing_locked, status, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                existing_content, existing_kind, existing_locked, status, created_at, updated_at, summary, injection_scope
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(candidate_id) DO UPDATE SET
                 slug = excluded.slug,
                 kind = excluded.kind,
                 content = excluded.content,
+                summary = excluded.summary,
+                injection_scope = excluded.injection_scope,
                 project_id = excluded.project_id,
                 source_anchors_json = excluded.source_anchors_json,
                 existing_entry_id = excluded.existing_entry_id,
@@ -4460,6 +4484,8 @@ impl ProjectionStore {
                 candidate.status.as_str(),
                 candidate.created_at.as_str(),
                 candidate.updated_at.as_str(),
+                candidate.summary,
+                enum_to_str(&candidate.injection_scope)?,
             ],
         )?;
         Ok(())
@@ -6207,6 +6233,8 @@ fn map_topic_memory_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Topic
         topic_id: TopicId::new(row.get::<_, String>(1)?),
         slug: row.get(2)?,
         kind,
+        summary: row.get(15)?,
+        injection_scope: enum_from_str(&row.get::<_, String>(16)?).map_err(from_sql_err)?,
         content: row.get(4)?,
         status,
         locked: row.get::<_, i64>(6)? != 0,
@@ -6265,6 +6293,8 @@ fn map_topic_memory_candidate_row(
         source_message_id: row.get(3)?,
         slug: row.get(4)?,
         kind,
+        summary: row.get(17)?,
+        injection_scope: enum_from_str(&row.get::<_, String>(18)?).map_err(from_sql_err)?,
         content: row.get(6)?,
         project_id: row.get::<_, Option<String>>(7)?.map(ProjectId::new),
         source_anchors,

@@ -202,3 +202,18 @@ fn projection_edits_dismissals_and_deletes_remove_old_terms() {
     )
     .unwrap();
 }
+
+#[test]
+fn summary_only_edits_reindex_and_lead_only_rows_never_reach_worker_search() {
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.connection();
+    conn.execute_batch(SEED).unwrap();
+    conn.execute("UPDATE topic_memory_entries SET summary='compact' WHERE id='1'", []).unwrap();
+    assert_eq!(memory(conn, "a", "compact"), ["1"]);
+    conn.execute("UPDATE topic_memory_entries SET summary='densityguide' WHERE id='1'", []).unwrap();
+    assert!(memory(conn, "lead", "compact").is_empty());
+    assert_eq!(memory(conn, "a", "densityguide"), ["1"]);
+    conn.execute("UPDATE topic_memory_entries SET injection_scope='lead_only' WHERE id='1'", []).unwrap();
+    assert_eq!(memory(conn, "lead", "densityguide"), ["1"]);
+    assert!(memory(conn, "a", "densityguide").is_empty());
+}

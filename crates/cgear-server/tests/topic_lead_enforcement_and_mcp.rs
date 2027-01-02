@@ -603,6 +603,8 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
 
     // User creates a locked constraint entry
     orch.dispatch(OrchestrationCommand::TopicMemoryUpsert {
+        summary: None,
+        injection_scope: Some(cgear_contracts::TopicMemoryInjectionScope::Always),
         command_id: CommandId::generate(),
         topic_id: topic_id.clone(),
         slug: "hard-rule".into(),
@@ -684,6 +686,8 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
                 "slug": "lead-note",
                 "kind": "fact",
                 "content": "Initial fact",
+                "summary": "UniqueIndexLabel",
+                "injectionScope": "lead_only",
                 "sourceAnchors": [{
                     "threadId": "th_1",
                     "sentAt": "2026-12-26T10:00:00Z",
@@ -696,6 +700,18 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
     let entry_id = upserted["entry"]["id"].as_str().unwrap().to_owned();
     assert_eq!(upserted["entry"]["author"], "lead");
     assert_eq!(upserted["entry"]["locked"], false);
+    assert_eq!(upserted["entry"]["summary"], "UniqueIndexLabel");
+    assert_eq!(upserted["entry"]["injectionScope"], "lead_only");
+    let list = svc.call_tool("cgear_topic_memory_list", &json!({
+        "query": "UniqueIndexLabel", "injectionScope": "lead_only"
+    })).await.unwrap();
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["entries"][0], upserted["entry"]);
+    let filtered = svc.call_tool("cgear_topic_memory_list", &json!({
+        "query": "UniqueIndexLabel", "injectionScope": "always"
+    })).await.unwrap();
+    assert_eq!(filtered["total"], 0);
+    assert!(svc.call_tool("cgear_topic_memory_list", &json!({"injectionScope":"invalid"})).await.is_err());
 
     // Lead cannot overwrite user-locked entry
     let locked_err = svc
@@ -1610,6 +1626,8 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .unwrap();
     assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
     orch.dispatch(OrchestrationCommand::TopicMemoryUpsert {
+        summary: None,
+        injection_scope: Some(cgear_contracts::TopicMemoryInjectionScope::Always),
         command_id: CommandId::generate(),
         topic_id: topic_id.clone(),
         slug: "hard-rule".into(),
@@ -1667,6 +1685,12 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .await
         .expect("scoped upsert");
     assert_eq!(scoped["entry"]["projectId"], json!(project_id));
+    assert_eq!(scoped["entry"]["injectionScope"], "on_demand");
+    assert_eq!(scoped["entry"]["summary"], "Use SQLite.");
+    let private = lead_svc.call_tool("cgear_topic_memory_upsert", &json!({
+        "slug": "lead-private", "kind": "fact", "content": "private body",
+        "injectionScope": "lead_only", "summary": "private keyword"
+    })).await.unwrap();
     let unbound = lead_svc
         .call_tool(
             "cgear_topic_memory_upsert",
@@ -1713,15 +1737,13 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
     let (blind_task, blind_svc) = &workers[0];
     let (normal_task, normal_svc) = &workers[1];
 
-    // A blind reviewer reads the request and locked rule, through the proxy too, but no
-    // unlocked memory, Brief, or Topic memory tools.
+    // Blind task context includes only the locked always rule.
     let index = blind_svc
         .call_tool("tool_call", &json!({ "name": "cgear_task_context_get", "arguments": {} }))
         .await
         .expect("blind index");
     assert_eq!(index["taskId"], json!(blind_task));
-    assert_eq!(index["sources"][0]["role"], "request");
-    assert_eq!(index["sources"][0]["bytes"], request.len());
+    assert_eq!(index["sources"], json!([]));
     let constraint_slugs: Vec<&str> = index["constraints"]
         .as_array()
         .unwrap()
@@ -1729,12 +1751,15 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .map(|c| c["slug"].as_str().unwrap())
         .collect();
     assert_eq!(constraint_slugs, vec!["hard-rule"]);
-    let item_id = index["sources"][0]["itemId"].as_str().unwrap().to_owned();
-    let first = blind_svc
+    let normal = normal_svc.call_tool("cgear_task_context_get", &json!({})).await.unwrap();
+    assert_eq!(normal["sources"][0]["role"], "request");
+    assert_eq!(normal["sources"][0]["bytes"], request.len());
+    let item_id = normal["sources"][0]["itemId"].as_str().unwrap().to_owned();
+    let first = normal_svc
         .call_tool("cgear_task_context_get", &json!({ "itemId": item_id, "maxBytes": 256 }))
         .await
         .expect("first page");
-    let second = blind_svc
+    let second = normal_svc
         .call_tool("cgear_task_context_get", &json!({ "itemId": item_id, "offset": first["nextOffset"] }))
         .await
         .expect("second page");
@@ -1743,7 +1768,7 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         request
     );
     assert_eq!(second["nextOffset"], Value::Null);
-    for hidden in [json!({ "slug": "repo-uses-sqlite" }), json!({ "brief": true })] {
+    for hidden in [json!({ "itemId": item_id }), json!({ "slug": "repo-uses-sqlite" }), json!({ "brief": true })] {
         let err = blind_svc.call_tool("cgear_task_context_get", &hidden).await.expect_err("hidden from blind");
         assert_eq!(err.code, "not_found", "{hidden}");
     }
@@ -1759,7 +1784,14 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .await
         .expect_err("foreign task");
     assert_eq!(foreign.code, "not_found");
-    let normal = normal_svc.call_tool("cgear_task_context_get", &json!({})).await.expect("normal index");
+    let body = normal_svc.call_tool("cgear_topic_memory_get", &json!({"slug":"repo-uses-sqlite"})).await.unwrap();
+    assert_eq!(body["entry"]["content"], "Use SQLite.");
+    for args in [json!({"slug":"lead-private"}), json!({"entryId":private["entry"]["id"],"includeHistory":true})] {
+        let err = normal_svc.call_tool("cgear_topic_memory_get", &args).await.unwrap_err();
+        assert_eq!(err.code, "not_found");
+    }
+    let visible = normal_svc.call_tool("cgear_topic_memory_list", &json!({})).await.unwrap();
+    assert_eq!(visible["total"], 2);
     assert_eq!(normal["briefRevision"], 1);
 
     // The Lead sees which revisions each Worker received.
@@ -1777,6 +1809,17 @@ async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_stat
         .map(|c| (c["slug"].as_str().unwrap(), c["revision"].as_u64().unwrap()))
         .collect();
     assert_eq!(used, vec![("hard-rule", 1), ("repo-uses-sqlite", 1)]);
+
+    // Publishing a note does not publish its private history.
+    lead_svc.call_tool("cgear_topic_memory_upsert", &json!({
+        "slug":"lead-private", "kind":"fact", "content":"public body",
+        "expectedRevision":1, "injectionScope":"always"
+    })).await.unwrap();
+    let published = normal_svc.call_tool("cgear_topic_memory_get", &json!({
+        "slug":"lead-private", "includeHistory":true
+    })).await.unwrap();
+    assert_eq!(published["history"].as_array().unwrap().len(), 1);
+    assert_eq!(published["history"][0]["snapshot"]["content"], "public body");
 }
 
 #[tokio::test]

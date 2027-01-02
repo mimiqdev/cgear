@@ -466,6 +466,8 @@ async fn cross_topic_ask_bounded_answer_attribution_isolation_and_loop_preventio
     assert_eq!(
         h.orch
             .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+                summary: None,
+                injection_scope: None,
                 command_id: CommandId::generate(),
                 topic_id: topic_b.clone(),
                 slug: "secret-internal-decision".to_owned(),

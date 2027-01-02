@@ -40,6 +40,34 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
     }
   });
 
+  test("edits summary and injection scope and preserves both when locking", async () => {
+    const app = await open("./topicOverviewPage.fixture.tsx", {
+      platform: "linux",
+      width: 1100,
+      height: 920,
+    });
+    try {
+      await app.press("id:topic-tab-memory");
+      await app.waitFor("id:topic-memory-row-api-theme-parity");
+      await app.press("id:topic-memory-row-api-theme-parity");
+      await app.press("id:topic-memory-detail-edit");
+      await app.type("id:topic-memory-summary-input", "Theme agreement");
+      await app.press("id:topic-memory-injection-scope");
+      await app.press("text:Always");
+      await app.press("id:topic-memory-save");
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-row-api-theme-parity").join(" ").includes("Always · Lead + normal Workers"),
+      );
+      await app.press("id:topic-memory-detail-lock");
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-row-api-theme-parity").join(" ").includes("incl. blind"),
+      );
+      expect(app.texts("id:topic-memory-detail-summary").join(" ")).toContain("Theme agreement");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("opens with cached Memory and revalidates without a loading spinner", async () => {
     const app = await open("./topicOverviewPage.fixture.tsx", {
       platform: "linux",
@@ -170,6 +198,12 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       expect(app.shows("id:topic-memory-detail-markdown")).toBe(true);
       expect(app.texts("id:topic-memory-detail-slug").join(" ")).toContain("flat-hairline-layout");
       expect(app.shows("id:topic-memory-locked-flat-hairline-layout")).toBe(true);
+      const row = app.texts("id:topic-memory-row-flat-hairline-layout").join(" ");
+      expect(row).toContain("Use hairline borders in the Overview");
+      expect(row).toContain("Always · Lead + all Workers (incl. blind)");
+      expect(row).toContain("Needs review");
+      expect(row).toContain("Injected in 7 tasks");
+      expect(app.texts("id:topic-memory-row-api-theme-parity").join(" ")).toContain("Index · On demand");
       expect(app.shows("id:topic-memory-row-legacy-card-grid")).toBe(false);
 
       // Source anchor in detail footer routes to Lead message.
@@ -203,6 +237,9 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       await app.press("id:topic-memory-add");
       await app.waitFor("id:topic-memory-editor");
       await app.type("id:topic-memory-slug-input", "fresh-decision");
+      await app.type("id:topic-memory-summary-input", "Container layout");
+      await app.press("id:topic-memory-injection-scope");
+      await app.press("text:Lead only");
       await app.type("id:topic-memory-content-input", "Keep breakpoints container-driven.");
       await app.press("id:topic-memory-save");
       await app.waitFor("id:topic-memory-detail");
@@ -210,13 +247,16 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
         app.texts("id:topic-memory-detail-slug").join(" ").includes("fresh-decision"),
       );
 
+      expect(app.texts("id:topic-memory-detail-summary").join(" ")).toContain("Container layout");
+      expect(app.texts("id:topic-memory-detail").join(" ")).toContain("Index · Lead only");
       await app.press("id:topic-memory-toggle-superseded");
       await app.waitUntil(() => app.texts("id:topic-memory-toggle-superseded").join(" ").includes("Active / Superseded"));
 
       // Re-clicking the active row or another row while editing with unsaved changes preserves the draft.
       await app.press("id:topic-memory-detail-edit");
       await app.waitFor("id:topic-memory-editor");
-      await app.type("id:topic-memory-content-input", " (unsaved)");
+      expect(app.texts("id:topic-memory-injection-scope").join(" ")).toContain("Lead only");
+      await app.type("id:topic-memory-summary-input", "Changed summary");
       await app.press("id:topic-memory-row-fresh-decision");
       expect(app.shows("id:topic-memory-editor")).toBe(true);
       await app.press("id:topic-memory-row-api-theme-parity");

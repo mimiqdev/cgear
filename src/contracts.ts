@@ -1434,6 +1434,7 @@ export type ThreadContextPolicy = "normal" | "blind";
 export type TopicLeadMode = "read_only" | "full";
 export type TopicStatus = "active" | "done" | "archived";
 export type TopicMemoryKind = "decision" | "constraint" | "fact" | "open_question";
+export type TopicMemoryInjectionScope = "always" | "on_demand" | "lead_only";
 export type TopicMemoryStatus = "active" | "superseded";
 export type TopicMemoryAuthor = "user" | "lead";
 export type TopicMemoryHistoryAction = "create" | "update" | "supersede" | "restore";
@@ -1465,6 +1466,8 @@ export interface TopicMemoryEntry {
   topicId: TopicId;
   slug: string;
   kind: TopicMemoryKind;
+  summary: string;
+  injectionScope: TopicMemoryInjectionScope;
   content: string;
   status: TopicMemoryStatus;
   locked: boolean;
@@ -1493,6 +1496,9 @@ export interface DelegationConstraint {
   entryId: TopicMemoryEntryId;
   slug: string;
   kind: TopicMemoryKind;
+  injectionScope: TopicMemoryInjectionScope;
+  reviewAfter?: string;
+  injected: boolean;
   revision: number;
   locked: boolean;
   projectId?: ProjectId;
@@ -1586,6 +1592,8 @@ export interface TopicMemoryCandidate {
   sourceMessageId: string;
   slug: string;
   kind: TopicMemoryKind;
+  summary: string;
+  injectionScope: TopicMemoryInjectionScope;
   content: string;
   projectId?: ProjectId;
   sourceAnchors?: TopicMemorySourceAnchor[];
@@ -1603,6 +1611,7 @@ export interface TopicDetail {
   candidateGroups?: CandidateGroup[];
   topic: TopicShell;
   memoryEntries: TopicMemoryEntry[];
+  memoryInjectionCounts?: Record<TopicMemoryEntryId, number>;
   memoryCandidates?: TopicMemoryCandidate[];
 }
 
@@ -2600,6 +2609,8 @@ export type OrchestrationCommand =
       topicId: TopicId;
       slug: string;
       kind: TopicMemoryKind;
+      summary?: string;
+      injectionScope?: TopicMemoryInjectionScope;
       content: string;
       author: TopicMemoryAuthor;
       locked?: boolean;

@@ -302,6 +302,7 @@ pub(crate) fn handle_propose_candidate(
     }];
 
     let existing = ProjectionStore::get_topic_memory_entry_by_slug(tx, &topic_id, &slug)?;
+    let injection_scope = existing.as_ref().map(|e| e.injection_scope).unwrap_or_default();
     let (
         default_project_id,
         existing_entry_id,
@@ -328,6 +329,8 @@ pub(crate) fn handle_propose_candidate(
         source_message_id: source_message_id.to_string(),
         slug,
         kind,
+        summary: crate::topic_prompt::memory_summary(None, &content),
+        injection_scope,
         content,
         project_id: default_project_id,
         source_anchors,
@@ -497,6 +500,8 @@ pub(crate) fn handle_confirm_candidate(
             topic_id: topic_id.clone(),
             slug: final_slug,
             kind: final_kind,
+            summary: crate::topic_prompt::memory_summary(None, &final_content),
+            injection_scope: existing.injection_scope,
             content: final_content,
             status: TopicMemoryStatus::Active,
             locked: locked.unwrap_or(existing.locked),
@@ -525,6 +530,8 @@ pub(crate) fn handle_confirm_candidate(
             topic_id: topic_id.clone(),
             slug: final_slug,
             kind: final_kind,
+            summary: crate::topic_prompt::memory_summary(None, &final_content),
+            injection_scope: candidate.injection_scope,
             content: final_content,
             status: TopicMemoryStatus::Active,
             locked: locked.unwrap_or(false),

@@ -2,8 +2,8 @@
 //! determine visibility. Resolve both in the same snapshot as the search.
 use super::{ProjectionStore, enum_to_str, map_topic_memory_entry_row};
 use anyhow::Result;
-use cgear_contracts::{ThreadId, TopicId, TopicMemoryEntry, TopicMemoryKind, TopicMemoryStatus};
-use rusqlite::{Connection, params};
+use cgear_contracts::{ProjectId, ThreadId, TopicId, TopicMemoryEntry, TopicMemoryInjectionScope, TopicMemoryKind, TopicMemoryStatus};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 // A Worker must still belong to a bound project. A Lead can span all bindings.
@@ -37,6 +37,7 @@ pub struct MemorySearch<'a> {
     pub query: Option<&'a str>,
     pub status: Option<TopicMemoryStatus>,
     pub kind: Option<TopicMemoryKind>,
+    pub injection_scope: Option<TopicMemoryInjectionScope>,
     pub project_scoped: Option<bool>,
     pub needs_review: Option<bool>,
 }
@@ -64,6 +65,20 @@ pub struct ThreadCard {
 }
 
 impl ProjectionStore {
+    /// Apply the same live binding check as search before reading entries or their history.
+    pub fn topic_memory_worker_project(
+        conn: &Connection,
+        topic: &TopicId,
+        caller: &ThreadId,
+    ) -> Result<Option<ProjectId>> {
+        let mut stmt = conn.prepare_cached(&format!(
+            "WITH caller AS ({CALLER}) SELECT project_id FROM caller WHERE NOT is_lead"
+        ))?;
+        Ok(stmt.query_row(params![topic.as_str(), caller.as_str()], |row| {
+            Ok(ProjectId::new(row.get::<_, String>(0)?))
+        }).optional()?)
+    }
+
     pub fn search_topic_memory(
         conn: &Connection,
         topic: &TopicId,
@@ -82,13 +97,15 @@ impl ProjectionStore {
             "WITH caller AS ({CALLER})
              SELECT m.id, m.topic_id, m.slug, m.kind, m.content, m.status, m.locked, m.author,
                     m.revision, m.source_anchors_json, m.event_date, m.review_after,
-                    m.created_at, m.updated_at, m.project_id
+                    m.created_at, m.updated_at, m.project_id, m.summary, m.injection_scope
              FROM caller c JOIN topic_memory_entries m ON m.topic_id = c.topic_id
              {index}
              WHERE (m.project_id IS NULL OR (
                  (c.is_lead OR m.project_id = c.project_id) AND EXISTS (
                      SELECT 1 FROM topic_projects p WHERE p.topic_id = c.topic_id AND p.project_id = m.project_id
                  )))
+               AND (c.is_lead OR m.injection_scope != 'lead_only')
+               AND (?8 IS NULL OR m.injection_scope = ?8)
                AND (?4 IS NULL OR m.status = ?4)
                AND (?5 IS NULL OR m.kind = ?5)
                AND (?6 IS NULL OR (m.project_id IS NOT NULL) = ?6)
@@ -105,6 +122,7 @@ impl ProjectionStore {
                 search.kind.as_ref().map(enum_to_str).transpose()?,
                 search.project_scoped,
                 search.needs_review,
+                search.injection_scope.as_ref().map(enum_to_str).transpose()?,
             ],
             map_topic_memory_entry_row,
         )?;

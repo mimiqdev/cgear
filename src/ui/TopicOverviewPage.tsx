@@ -21,6 +21,7 @@ import type {
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
   TopicMemoryKind,
+  TopicMemoryInjectionScope,
   TopicShell,
   TopicUsageSummaryResponse,
   TurnItemId,
@@ -103,6 +104,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const editingEntry = signal<TopicMemoryEntry | null>(null);
   const memSlug = signal("");
   const memKind = signal<TopicMemoryKind>("decision");
+  const memSummary = signal("");
+  const memInjectionScope = signal<TopicMemoryInjectionScope>("on_demand");
   const memContent = signal("");
   const memLocked = signal(false);
   /** Bound project the entry applies to; "" applies Topic-wide. */
@@ -399,13 +402,15 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
-  let arenaWorkerCount = untracked(workerCount);
+  // Follow-up tasks can add injections without creating a Worker thread.
+  const delegationKey = computed(() => `${workerCount()}:${workers().length}`);
+  let fetchedDelegations = untracked(delegationKey);
   const refreshDetail = async (
     targetEnvId = props.environmentId,
     targetTopicId = props.topic.id,
   ) => {
     const reqSeq = ++detailRequestSeq;
-    const countAtRequest = untracked(workerCount);
+    const delegationsAtRequest = untracked(delegationKey);
     loading.set(untracked(detail) === null);
     loadError.set(null);
     void refreshAskGrants(targetEnvId, targetTopicId).catch(() => {
@@ -429,7 +434,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         return;
       }
       // Workers added during this request may belong to an Arena missing from its response.
-      arenaWorkerCount = countAtRequest;
+      fetchedDelegations = delegationsAtRequest;
       detail.set(fetched);
       if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
@@ -462,7 +467,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       usage7dRequestSeq += 1;
       historyRequestSeq += 1;
       const initialTopic = untracked(liveTopic);
-      arenaWorkerCount = untracked(workerCount);
+      fetchedDelegations = untracked(delegationKey);
       detail.set(readCachedDetail());
       askGrants.set([]);
       grantTargetTopicId.set("");
@@ -512,13 +517,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   });
 
   const arenas = computed(() => detail()?.candidateGroups ?? []);
-  // New workers can introduce the first Arena without a Topic revision change.
+  // New Workers change injection counts and can introduce the first Arena without a Topic revision change.
   // Discover it immediately, then poll active groups for checkpoints and promotion.
   effect(() => {
-    if (activeTab() !== "overview" || !detail()) return;
-    const count = workerCount();
-    const discover = count !== arenaWorkerCount;
-    const groups = arenas();
+    if ((activeTab() !== "overview" && activeTab() !== "memory") || !detail()) return;
+    const key = delegationKey();
+    const discover = key !== fetchedDelegations;
+    const groups = activeTab() === "overview" ? arenas() : [];
     if (!discover && !groups.some((g) => g.status === "running" || g.status === "ready")) return;
     const delay = groups.some((g) => g.status === "running") ? 2500 : 15000;
     const envId = props.environmentId;
@@ -528,13 +533,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       try {
         const latest = await props.registry.fetchTopicDetail(envId, topicId);
         if (cancelled) return;
-        arenaWorkerCount = count;
-        detail.update((current) => current && ({ ...current, candidateGroups: latest.candidateGroups }));
+        fetchedDelegations = key;
+        detail.update((current) => current && ({
+          ...current,
+          candidateGroups: latest.candidateGroups,
+          memoryInjectionCounts: latest.memoryInjectionCounts,
+        }));
       } catch {
         if (!cancelled) timer = setTimeout(poll, delay);
       }
     };
-    let timer = setTimeout(poll, discover ? 0 : delay);
+    // Coalesce rapid Worker updates while the user is browsing Memory.
+    const discoveryDelay = activeTab() === "memory" ? 300 : 0;
+    let timer = setTimeout(poll, discover ? discoveryDelay : delay);
     return () => {
       cancelled = true;
       clearTimeout(timer);
@@ -663,6 +674,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     editingEntry.set(null);
     memSlug.set("");
     memKind.set("decision");
+    memSummary.set("");
+    memInjectionScope.set("on_demand");
     memContent.set("");
     memLocked.set(false);
     memProjectId.set("");
@@ -674,6 +687,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     editingEntry.set(entry);
     memSlug.set(entry.slug);
     memKind.set(entry.kind);
+    memSummary.set(entry.summary);
+    memInjectionScope.set(entry.injectionScope);
     memContent.set(entry.content);
     memLocked.set(entry.locked);
     memProjectId.set(entry.projectId ?? "");
@@ -686,12 +701,15 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const mode = memoryEditorMode();
     if (mode === "none") return false;
     if (mode === "create") {
-      return memSlug().trim() !== "" || memContent().trim() !== "";
+      return memSlug().trim() !== "" || memContent().trim() !== "" ||
+        memSummary().trim() !== "" || memInjectionScope() !== "on_demand";
     }
     const editing = editingEntry();
     if (!editing) return false;
     return (
       memKind() !== editing.kind ||
+      memSummary() !== editing.summary ||
+      memInjectionScope() !== editing.injectionScope ||
       memContent() !== editing.content ||
       memLocked() !== editing.locked ||
       memProjectId() !== (editing.projectId ?? "")
@@ -725,6 +743,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         topicId: liveTopic().id,
         slug,
         kind: memKind(),
+        summary: memSummary().trim(),
+        injectionScope: memInjectionScope(),
         content,
         author: "user",
         locked: memLocked(),
@@ -768,6 +788,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         topicId: liveTopic().id,
         slug: entry.slug,
         kind: entry.kind,
+        summary: entry.summary,
+        injectionScope: entry.injectionScope,
         content: entry.content,
         author: "user",
         locked: !entry.locked,
@@ -1493,6 +1515,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           editingEntry={editingEntry}
           memSlug={memSlug}
           memKind={memKind}
+          memSummary={memSummary}
+          memInjectionScope={memInjectionScope}
+          injectionCount={(id) => detail()?.memoryInjectionCounts?.[id] ?? 0}
           memContent={memContent}
           memLocked={memLocked}
           memProjectId={memProjectId}
@@ -1505,6 +1530,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           onChangeSlug={(value) => memSlug.set(value)}
           onChangeKind={(kind) => memKind.set(kind)}
           onChangeProjectId={(projectId) => memProjectId.set(projectId)}
+          onChangeSummary={memSummary.set}
+          onChangeInjectionScope={memInjectionScope.set}
           onChangeContent={(value) => memContent.set(value)}
           onChangeLocked={(locked) => memLocked.set(locked)}
           onSaveMemory={() => void saveMemory()}

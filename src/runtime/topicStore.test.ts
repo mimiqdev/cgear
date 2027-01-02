@@ -55,6 +55,8 @@ describe("topicStore and HTTP parsing", () => {
           topicId: "topic_http_1",
           slug: "sqlite",
           kind: "decision",
+          summary: "Use SQLite",
+          injectionScope: "on_demand",
           content: "Use SQLite",
           status: "active",
           locked: false,
